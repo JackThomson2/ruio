@@ -1,0 +1,14 @@
+[package]
+name = "ruio-kqueue"
+description = "The kqueue readiness engine of ruio, for macOS"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc.workspace = true
+ruio-engine.workspace = true
+
+[lints]
+workspace = true

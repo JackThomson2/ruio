@@ -608,6 +608,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ruio-kqueue"
+version = "0.0.0"
+dependencies = [
+ "libc",
+ "ruio-engine",
+]
+
+[[package]]
 name = "ruio-macros"
 version = "0.0.0"
 

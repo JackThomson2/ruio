@@ -1,0 +1,239 @@
+//! Nonblocking socketpair I/O, without depending on the executor or facade.
+#![cfg(target_os = "macos")]
+
+use std::cell::RefCell;
+use std::io::{self, Read, Write};
+use std::os::fd::AsFd;
+use std::os::unix::net::UnixStream;
+use std::pin::Pin;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context, Poll, Wake, Waker};
+use std::time::{Duration, Instant};
+
+use ruio_engine::{Build, Engine, Unpark};
+use ruio_kqueue::{Builder, Kqueue, Readiness};
+
+const LIMIT: Duration = Duration::from_secs(5);
+
+fn setup() -> (Kqueue, UnixStream, UnixStream) {
+    let (socket, peer) = UnixStream::pair().unwrap();
+    socket.set_nonblocking(true).unwrap();
+    peer.set_nonblocking(true).unwrap();
+    (Builder::new().build().unwrap(), socket, peer)
+}
+
+fn poll(wait: &mut Readiness, waker: &Waker) -> Poll<io::Result<()>> {
+    Pin::new(wait).poll(&mut Context::from_waker(waker))
+}
+
+#[derive(Default)]
+struct Count(AtomicUsize);
+
+impl Wake for Count {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+impl Count {
+    fn waker(self: &Arc<Self>) -> Waker {
+        self.clone().into()
+    }
+
+    fn assert_released(self: &Arc<Self>, wakes: usize) {
+        assert_eq!(self.0.load(Ordering::Relaxed), wakes);
+        assert_eq!(Arc::strong_count(self), 1, "engine retained the waker");
+    }
+}
+
+#[test]
+fn independent_directions_conflicts_and_latest_waker() {
+    let (engine, socket, mut peer) = setup();
+    let reg = engine.handle().register_owned(socket.into()).unwrap();
+    let (old, latest, writer) = (
+        Arc::<Count>::default(),
+        Arc::<Count>::default(),
+        Arc::<Count>::default(),
+    );
+    let (mut read, mut write) = (reg.readable(), reg.writable());
+    assert!(poll(&mut read, &old.waker()).is_pending());
+    assert!(poll(&mut read, &latest.waker()).is_pending());
+    old.assert_released(0);
+    assert!(
+        matches!(poll(&mut reg.clone().readable(), Waker::noop()), Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::AlreadyExists)
+    );
+    assert!(poll(&mut write, &writer.waker()).is_pending());
+    engine.park(Some(LIMIT)).unwrap();
+    writer.assert_released(1);
+    assert!(matches!(
+        poll(&mut write, Waker::noop()),
+        Poll::Ready(Ok(()))
+    ));
+    assert!(poll(&mut read, &latest.waker()).is_pending());
+    // A write after EV_ADD wakes the parked engine via the socket itself.
+    let writing = std::thread::spawn(move || peer.write_all(b"x").unwrap());
+    engine.park(Some(LIMIT)).unwrap();
+    writing.join().unwrap();
+    latest.assert_released(1);
+    assert!(matches!(
+        poll(&mut read, Waker::noop()),
+        Poll::Ready(Ok(()))
+    ));
+}
+
+#[test]
+fn cancelling_a_probed_wait_cannot_deliver_its_event_to_a_replacement() {
+    let (engine, mut socket, mut peer) = setup();
+    // Ready *before* registration, including before arming the filter.
+    peer.write_all(b"x").unwrap();
+    let reg = engine.handle().register(socket.as_fd()).unwrap();
+    let old = Arc::<Count>::default();
+    let mut read = reg.readable();
+    assert!(poll(&mut read, &old.waker()).is_pending());
+    assert!(engine.has_work());
+    assert!(engine.has_work());
+    drop(read);
+    old.assert_released(0);
+    socket.read_exact(&mut [0]).unwrap();
+
+    let next = Arc::<Count>::default();
+    let mut read = reg.readable();
+    assert!(poll(&mut read, &next.waker()).is_pending());
+    engine.submit().unwrap(); // delivers the stale ticket
+    assert!(poll(&mut read, &next.waker()).is_pending());
+    drop(peer); // EOF is readable
+    engine.park(Some(LIMIT)).unwrap();
+    next.assert_released(1);
+    assert!(matches!(
+        poll(&mut read, Waker::noop()),
+        Poll::Ready(Ok(()))
+    ));
+}
+
+#[test]
+fn park_delivering_probed_io_consumes_a_prior_unpark() {
+    let (engine, socket, mut peer) = setup();
+    let reg = engine.handle().register_owned(socket.into()).unwrap();
+    let mut read = reg.readable();
+    assert!(poll(&mut read, Waker::noop()).is_pending());
+    peer.write_all(b"x").unwrap();
+    assert!(engine.has_work()); // buffer the one-shot before posting the permit
+    engine.unparker().unpark();
+    engine.park(Some(LIMIT)).unwrap();
+    assert!(matches!(
+        poll(&mut read, Waker::noop()),
+        Poll::Ready(Ok(()))
+    ));
+    assert!(!engine.has_work());
+
+    let timeout = Duration::from_millis(20);
+    let start = Instant::now();
+    engine.park(Some(timeout)).unwrap();
+    assert!(start.elapsed() >= timeout, "a permit woke two parks");
+}
+
+#[test]
+fn a_forgotten_wait_still_owns_its_registered_descriptor() {
+    let (engine, socket, mut peer) = setup();
+    let reg = engine.handle().register(socket.as_fd()).unwrap();
+    let count = Arc::<Count>::default();
+    let mut read = reg.readable();
+    assert!(poll(&mut read, &count.waker()).is_pending());
+    std::mem::forget(read);
+    drop(reg);
+    drop(socket);
+    peer.write_all(b"x").unwrap();
+    engine.park(Some(LIMIT)).unwrap();
+    count.assert_released(1);
+}
+
+#[test]
+fn shutdown_wakes_pending_waits_and_late_handles_fail() {
+    let (engine, socket, _peer) = setup();
+    let handle = engine.handle();
+    let reg = handle.register(socket.as_fd()).unwrap();
+    let count = Arc::<Count>::default();
+    let mut read = reg.readable();
+    assert!(poll(&mut read, &count.waker()).is_pending());
+    drop(engine);
+    count.assert_released(1);
+    for mut wait in [read, reg.writable()] {
+        assert!(
+            matches!(poll(&mut wait, Waker::noop()), Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::BrokenPipe)
+        );
+    }
+    assert_eq!(
+        handle.register(socket.as_fd()).unwrap_err().kind(),
+        io::ErrorKind::BrokenPipe
+    );
+}
+
+thread_local! {
+    static ON_WAKE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+}
+
+struct Reenter;
+
+impl Wake for Reenter {
+    fn wake(self: Arc<Self>) {
+        ON_WAKE.take().unwrap()();
+    }
+}
+
+#[test]
+fn a_nested_park_can_deliver_the_rest_of_a_ready_batch() {
+    let (engine, socket, mut peer) = setup();
+    let engine = Rc::new(engine);
+    let reg = engine.handle().register_owned(socket.into()).unwrap();
+    let (mut read, mut write) = (reg.readable(), reg.writable());
+    peer.write_all(b"x").unwrap(); // both filters are ready at EV_ADD
+    let waker = Arc::new(Reenter).into();
+    assert!(poll(&mut read, &waker).is_pending());
+    assert!(poll(&mut write, &waker).is_pending());
+
+    let nested = engine.clone();
+    ON_WAKE.set(Some(Box::new(move || {
+        // Either filter can be first. Replace the other's waker so only
+        // this first delivery re-enters the engine.
+        let other = match (
+            poll(&mut read, Waker::noop()),
+            poll(&mut write, Waker::noop()),
+        ) {
+            (Poll::Ready(Ok(())), Poll::Pending) => &mut write,
+            (Poll::Pending, Poll::Ready(Ok(()))) => &mut read,
+            state => panic!("expected one delivered event, got {state:?}"),
+        };
+        nested.park(Some(LIMIT)).unwrap();
+        assert!(matches!(poll(other, Waker::noop()), Poll::Ready(Ok(()))));
+    })));
+    engine.park(Some(LIMIT)).unwrap();
+    assert!(ON_WAKE.take().is_none(), "neither filter woke the task");
+}
+
+#[test]
+fn a_waker_can_cancel_and_rearm_during_delivery() {
+    let (engine, socket, mut peer) = setup();
+    let reg = engine.handle().register_owned(socket.into()).unwrap();
+    let (mut write, mut old) = (reg.writable(), reg.readable());
+    let cancelled = Arc::<Count>::default();
+    let rearmed = Arc::<Count>::default();
+    assert!(poll(&mut old, &cancelled.waker()).is_pending());
+    assert!(poll(&mut write, &Arc::new(Reenter).into()).is_pending());
+    let next = rearmed.waker();
+    let armed = std::rc::Rc::new(RefCell::new(None));
+    let keep = armed.clone();
+    ON_WAKE.set(Some(Box::new(move || {
+        drop(old);
+        let mut read = reg.readable();
+        assert!(poll(&mut read, &next).is_pending());
+        keep.replace(Some(read));
+    })));
+    engine.park(Some(LIMIT)).unwrap();
+    cancelled.assert_released(0);
+    assert!(armed.borrow().is_some());
+    peer.write_all(b"x").unwrap();
+    engine.park(Some(LIMIT)).unwrap();
+    rearmed.assert_released(1);
+}
