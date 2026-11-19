@@ -527,8 +527,10 @@ dependencies = [
  "ruio-driver",
  "ruio-executor",
  "ruio-iocp",
+ "ruio-kqueue",
  "ruio-macros",
  "ruio-sys",
+ "socket2",
  "tokio",
 ]
 

@@ -33,6 +33,10 @@ ruio-sys.workspace = true
 [target.'cfg(all(windows, not(ruio_engine = "park")))'.dependencies]
 ruio-iocp.workspace = true
 
+[target.'cfg(all(target_os = "macos", not(ruio_engine = "park")))'.dependencies]
+ruio-kqueue.workspace = true
+socket2 = "0.6.5"
+
 [dev-dependencies]
 # For the tests and examples of portable I/O polled where no runtime runs:
 # `futures::executor::block_on` on a plain thread, and tokio's own

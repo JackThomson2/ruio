@@ -1,6 +1,6 @@
-//! An async runtime for Linux, built on io_uring.
+//! A thread-per-core async runtime.
 //!
-//! Each thread runs its own [`Runtime`] around its own io_uring ring. Tasks
+//! On Linux each thread runs its own [`Runtime`] around its own io_uring ring. Tasks
 //! spawned with [`spawn`] stay on their thread, so their futures need not be
 //! `Send`, and the I/O they start reaches the kernel in batches: one system
 //! call per turn of the runtime's loop, however many operations are queued.
@@ -116,10 +116,14 @@ channels' receivers and intervals implement the `Stream` and
 `FusedStream` of futures-core."#
 )]
 #![cfg_attr(
-    not(any(ruio_uring, ruio_iocp)),
+    ruio_kqueue,
+    doc = "On macOS, [`net`] offers local TCP and [`io::AsyncFd`] waits for descriptor readiness on the runtime's kqueue."
+)]
+#![cfg_attr(
+    not(any(ruio_uring, ruio_iocp, ruio_kqueue)),
     doc = r#"
 Built for a system whose engine ruio offers no I/O on yet, ruio has the
-executor's API alone: on macOS, or wherever it is built with
+executor's API alone. This also holds wherever it is built with
 `--cfg ruio_engine="park"`, on the park engine of `ruio-engine`, which
 runs no I/O. That is runtimes, tasks, timers, the channels and locks of
 [`sync`], the blocking pool and [`Cores`], whose threads are pinned on
@@ -143,8 +147,7 @@ pub use ruio_macros::{main, test};
 
 pub mod buf;
 
-// The I/O, which runs on io_uring and, in part, on the I/O completion port,
-// and io_uring's own API.
+// The io_uring driver's own API.
 #[cfg(ruio_uring)]
 pub use ruio_executor::driver;
 
@@ -162,11 +165,17 @@ pub mod io;
 #[cfg(ruio_iocp)]
 #[path = "iocp/io.rs"]
 pub mod io;
+#[cfg(ruio_kqueue)]
+#[path = "io/kqueue.rs"]
+pub mod io;
 #[cfg(ruio_uring)]
 pub mod net;
 // The completion port engine's part of `net`, under io_uring's names.
 #[cfg(ruio_iocp)]
 #[path = "iocp/net.rs"]
+pub mod net;
+#[cfg(ruio_kqueue)]
+#[path = "net/kqueue.rs"]
 pub mod net;
 #[cfg(ruio_uring)]
 pub mod process;
