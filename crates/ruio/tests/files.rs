@@ -336,10 +336,9 @@ async fn symbolic_links_name_files_and_directories() -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(any(ruio_uring, ruio_iocp))]
 #[ruio::test]
 async fn a_directorys_entries_are_read() -> io::Result<()> {
-    // More than one batch of them, on either engine.
+    // More than one batch on each engine.
     const FILES: usize = 150;
     let scratch = Scratch::new("entries");
     for file in 0..FILES {
@@ -377,8 +376,30 @@ async fn a_directorys_entries_are_read() -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+#[ruio::test]
+async fn a_symlink_entry_keeps_its_directory_after_rename() -> io::Result<()> {
+    let scratch = Scratch::new("renamed-entry");
+    let before = scratch.path("before");
+    fs::create_dir(&before).await?;
+    let name = "link-雪";
+    let link = before.join(name);
+    fs::symlink("missing", &link).await?;
+    let mut dir = within(fs::read_dir(&before)).await?;
+    let entry = within(dir.next_entry()).await?.expect("one entry");
+    drop(dir);
+    fs::rename(&before, scratch.path("after")).await?;
+    assert_eq!(entry.path(), link);
+    assert_eq!(entry.file_name(), name);
+    assert!(within(entry.file_type()).await?.is_symlink());
+    let status = within(entry.metadata()).await?;
+    assert!(status.is_symlink());
+    assert_eq!(status.ino(), entry.ino());
+    Ok(())
+}
+
 /// A directory's entries are a `Stream` of futures-core.
-#[cfg(all(feature = "futures", any(ruio_uring, ruio_iocp)))]
+#[cfg(feature = "futures")]
 #[ruio::test]
 async fn a_directorys_entries_are_a_stream() -> io::Result<()> {
     use futures_util::StreamExt;
@@ -395,5 +416,6 @@ async fn a_directorys_entries_are_a_stream() -> io::Result<()> {
     names.sort();
     assert_eq!(names, ["one", "two"]);
     assert!(entries.is_terminated());
+    assert!(within(StreamExt::next(&mut entries)).await.is_none());
     Ok(())
 }

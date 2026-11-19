@@ -126,6 +126,8 @@ peer with [`connect`](net::UdpSocket::connect).
 [`fs::File`] and [`fs::OpenOptions`] use the blocking pool, as do file
 resizing, metadata and path operations such as [`fs::rename`]. Reads and
 writes stage bytes and dropping the future does not cancel a submitted job.
+[`fs::read_dir`] reads entries in batches; dropping a pending wait on a
+reader does not skip entries.
 For example, read a prefix without changing the file position:
 
 ```no_run

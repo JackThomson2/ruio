@@ -65,7 +65,8 @@ and returns the supplied buffer, including on error or timeout.
 `ruio::io::AsyncFd` waits for readiness on nonblocking descriptors.
 `ruio::fs` runs file I/O, metadata, resizing and path operations on the
 blocking pool. Paths can be read, written, renamed, copied, linked and
-removed, and directories can be created or removed. Files use staging
+removed. Use `fs::read_dir` and `next_entry` to list a directory in batches,
+or consume it as a `Stream` with the `futures` feature. Files use staging
 buffers: dropping a future does not cancel a submitted job. macOS has no
 Unix socket facade, multishot I/O, buffer pool, portable I/O or
 `ruio-compat` adapter.

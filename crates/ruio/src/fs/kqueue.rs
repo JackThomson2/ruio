@@ -5,10 +5,11 @@
 //! its position. Each job keeps the file open and uses its own staging
 //! bytes; it never accesses the caller's buffer.
 
+use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt};
-use std::path::Path;
+use std::os::unix::fs::{DirEntryExt, FileExt, FileTypeExt, MetadataExt};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::buf::{BufResult, IoBuf, IoBufMut};
@@ -17,6 +18,9 @@ use crate::buf::{BufResult, IoBuf, IoBufMut};
 mod pool_call;
 use pool_call::Call;
 pub use pool_call::{FileCall, SetLen, SyncAll, SyncData};
+#[path = "pool_dir.rs"]
+mod pool_dir;
+pub use pool_dir::{ReadDir, read_dir};
 #[path = "pool_path.rs"]
 mod pool_path;
 pub use pool_path::*;
@@ -213,6 +217,45 @@ impl OpenOptions {
 pub async fn symlink(original: impl AsRef<Path>, link: impl AsRef<Path>) -> io::Result<()> {
     let (original, link) = (original.as_ref().to_owned(), link.as_ref().to_owned());
     pooled(move || std::os::unix::fs::symlink(original, link)).await
+}
+
+/// An entry returned by [`ReadDir`]. It keeps the directory handle alive
+/// for lookups even after the reader is dropped.
+#[derive(Debug)]
+pub struct DirEntry(Arc<fs::DirEntry>);
+
+impl DirEntry {
+    fn from_std(entry: fs::DirEntry) -> Self {
+        Self(Arc::new(entry))
+    }
+
+    /// The directory path as opened, joined with the entry's name.
+    pub fn path(&self) -> PathBuf {
+        self.0.path()
+    }
+
+    /// The entry's name in the directory.
+    pub fn file_name(&self) -> OsString {
+        self.0.file_name()
+    }
+
+    /// The inode number recorded in the directory.
+    pub fn ino(&self) -> u64 {
+        self.0.ino()
+    }
+
+    /// The entry's type, without following symbolic links. Run on the
+    /// pool since a directory need not supply the type with the name.
+    pub async fn file_type(&self) -> io::Result<FileType> {
+        let entry = self.0.clone();
+        pooled(move || entry.file_type().map(FileType)).await
+    }
+
+    /// Metadata for the entry itself, without following symbolic links.
+    pub async fn metadata(&self) -> io::Result<Metadata> {
+        let entry = self.0.clone();
+        pooled(move || entry.metadata().map(Metadata)).await
+    }
 }
 
 impl Metadata {
