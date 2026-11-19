@@ -1138,7 +1138,9 @@ descriptor and file I/O described below. Park runs no I/O.
   writes at the shared position or an explicit offset stage bytes so the
   worker never touches the caller's buffer. A submitted job may still
   write or advance the position after its future is dropped. `sync_all`
-  and `sync_data` also run on the pool, not on kqueue.
+  and `sync_data` also run on the pool, as do file metadata, permissions and
+  resizing. Path operations use the standard library on the pool, including
+  whole-file reads and writes, links, copying, renaming and removal.
   CI's `macos` job runs kqueue conformance and readiness tests and the
   `ruio` TCP, UDP, descriptor and file tests natively.
 - **Windows: an I/O completion port, a proof of concept.** The
@@ -1577,7 +1579,7 @@ What is left, in order:
    adapter under ruio's own runtime, which hang at times on the port; and
    a turn that costs no call to the port while an operation is in flight.
 2. Extending macOS beyond its current TCP, UDP, descriptor readiness and
-   file subset, for example to filesystem path operations.
+   file subset, for example to directory iteration and portable files.
 3. Pinning `Cores`' threads on macOS, which offers only affinity hints.
 
 

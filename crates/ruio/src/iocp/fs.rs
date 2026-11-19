@@ -81,17 +81,14 @@ use std::ffi::OsString;
 use std::fmt;
 use std::future::{Future, poll_fn};
 use std::io::{self, Seek as _, SeekFrom};
-use std::marker::PhantomData;
 use std::mem;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::slice;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use ruio_executor::blocking::BlockingHandle;
-use ruio_executor::time::{self, Sleep};
 use ruio_iocp::fs as iocp;
 
 use crate::buf::{BufLease, BufPool, BufResult, IoBuf, IoBufMut};
@@ -100,6 +97,14 @@ pub use ruio_iocp::{ReadExact as ReadExactAt, WriteAll as WriteAllAt};
 
 #[path = "fs/portable.rs"]
 pub mod portable;
+
+#[path = "../fs/pool_call.rs"]
+mod pool_call;
+use pool_call::Call;
+pub use pool_call::{FileCall, SetLen, SyncAll, SyncData};
+#[path = "../fs/pool_path.rs"]
+mod pool_path;
+pub use pool_path::*;
 
 /// How many entries of a directory one job of the blocking pool reads.
 const BATCH: usize = 64;
@@ -620,131 +625,6 @@ impl futures_core::stream::FusedStream for ReadStream<'_> {
     }
 }
 
-/// What a file asks of the blocking pool.
-#[derive(Clone, Copy, Debug)]
-enum Call {
-    SyncAll,
-    SyncData,
-    SetLen(u64),
-    /// A range to make room for: its offset, and its length.
-    Allocate(u64, u64),
-}
-
-/// The future of a call on a file that Windows has no overlapped form of,
-/// which runs on the blocking pool: [`File::sync_all`], [`File::sync_data`],
-/// [`File::set_len`] and [`File::allocate`], under the names [`SyncAll`],
-/// [`SyncData`], [`SetLen`] and [`Allocate`], and the same of a
-/// [`portable::File`], whose future, which borrows a file that is `Sync`,
-/// is `Send`.
-///
-/// It starts the call when first polled. Dropping it leaves a call that
-/// has started to finish on the pool.
-#[must_use = "futures do nothing unless polled"]
-pub struct FileCall<'a, F = File> {
-    state: CallState,
-    /// How long the call may take, from when it starts.
-    timeout: Option<Duration>,
-    /// The file the call is made on, which the future borrows: one that
-    /// belongs to its thread, as what it starts then does, or a portable
-    /// one.
-    _file: PhantomData<&'a F>,
-}
-
-impl<F> FileCall<'_, F> {
-    /// The call `call` on `file`, to start when first polled.
-    fn new(file: Arc<std::fs::File>, call: Call) -> Self {
-        Self {
-            state: CallState::Unstarted(file, call),
-            timeout: None,
-            _file: PhantomData,
-        }
-    }
-
-    /// Fails the call with [`io::ErrorKind::TimedOut`] if it has not
-    /// finished `duration` after it starts. Nothing stops a call on the
-    /// pool, where it finishes all the same, as it does when its future is
-    /// dropped.
-    ///
-    /// This has no effect once the call has started.
-    pub fn timeout(mut self, duration: Duration) -> Self {
-        if matches!(self.state, CallState::Unstarted(..)) {
-            self.timeout = Some(duration);
-        }
-        self
-    }
-}
-
-enum CallState {
-    /// Not started yet: the file, and the call to make on it.
-    Unstarted(Arc<std::fs::File>, Call),
-    /// On the blocking pool, waited for until the sleep ends if the call
-    /// has a timeout.
-    Running(BlockingHandle<io::Result<()>>, Option<Sleep>),
-    /// Finished.
-    Finished,
-}
-
-impl<F> Future for FileCall<'_, F> {
-    type Output = io::Result<()>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.get_mut();
-        loop {
-            match mem::replace(&mut this.state, CallState::Finished) {
-                CallState::Unstarted(file, call) => {
-                    let job = ruio_executor::spawn_blocking(move || match call {
-                        Call::SyncAll => file.sync_all(),
-                        Call::SyncData => file.sync_data(),
-                        Call::SetLen(len) => file.set_len(len),
-                        Call::Allocate(offset, len) => allocate(&file, offset, len),
-                    });
-                    this.state = CallState::Running(job, this.timeout.map(time::sleep));
-                }
-                CallState::Running(mut job, mut limit) => {
-                    if let Poll::Ready(done) = Pin::new(&mut job).poll(cx) {
-                        // A `JoinError` is a panic inside the call: the job
-                        // cannot be cancelled, as nothing but this holds its
-                        // handle.
-                        return Poll::Ready(done.map_err(io::Error::other).and_then(|done| done));
-                    }
-                    if let Some(sleep) = &mut limit
-                        && Pin::new(sleep).poll(cx).is_ready()
-                    {
-                        // The job finishes on the pool, as dropped.
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "the call on the blocking pool did not finish in time",
-                        )));
-                    }
-                    this.state = CallState::Running(job, limit);
-                    return Poll::Pending;
-                }
-                CallState::Finished => panic!("a file's call polled after it completed"),
-            }
-        }
-    }
-}
-
-impl<F> fmt::Debug for FileCall<'_, F> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let state = match &self.state {
-            CallState::Unstarted(_, call) => format!("{call:?}, not started"),
-            CallState::Running(..) => "running".to_owned(),
-            CallState::Finished => "finished".to_owned(),
-        };
-        f.debug_struct("FileCall").field("state", &state).finish()
-    }
-}
-
-/// The future of [`File::sync_all`].
-pub type SyncAll<'a> = FileCall<'a>;
-
-/// The future of [`File::sync_data`].
-pub type SyncData<'a> = FileCall<'a>;
-
-/// The future of [`File::set_len`].
-pub type SetLen<'a> = FileCall<'a>;
-
 /// The future of [`File::allocate`].
 pub type Allocate<'a> = FileCall<'a>;
 
@@ -885,259 +765,6 @@ impl Default for OpenOptions {
     }
 }
 
-/// A file's status, as the standard library reports it.
-#[derive(Clone, Debug)]
-pub struct Metadata(std::fs::Metadata);
-
-impl Metadata {
-    /// The file's type.
-    pub fn file_type(&self) -> FileType {
-        FileType(self.0.file_type())
-    }
-
-    /// Whether the file is a regular file.
-    pub fn is_file(&self) -> bool {
-        self.0.is_file()
-    }
-
-    /// Whether the file is a directory.
-    pub fn is_dir(&self) -> bool {
-        self.0.is_dir()
-    }
-
-    /// Whether the file is a symbolic link, which a status reports only
-    /// when asked not to follow it, as [`symlink_metadata`] does.
-    pub fn is_symlink(&self) -> bool {
-        self.0.is_symlink()
-    }
-
-    /// The file's size in bytes.
-    #[expect(
-        clippy::len_without_is_empty,
-        reason = "as the standard library's `Metadata`, whose size is a length"
-    )]
-    pub fn len(&self) -> u64 {
-        self.0.len()
-    }
-
-    /// The file's permissions.
-    pub fn permissions(&self) -> std::fs::Permissions {
-        self.0.permissions()
-    }
-
-    /// When the file was last modified.
-    ///
-    /// # Errors
-    ///
-    /// What the standard library reports if the system did not say.
-    pub fn modified(&self) -> io::Result<SystemTime> {
-        self.0.modified()
-    }
-
-    /// When the file was last read.
-    ///
-    /// # Errors
-    ///
-    /// As for [`modified`](Metadata::modified).
-    pub fn accessed(&self) -> io::Result<SystemTime> {
-        self.0.accessed()
-    }
-
-    /// When the file was made.
-    ///
-    /// # Errors
-    ///
-    /// As for [`modified`](Metadata::modified).
-    pub fn created(&self) -> io::Result<SystemTime> {
-        self.0.created()
-    }
-}
-
-/// A file's type. Made by [`Metadata::file_type`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FileType(std::fs::FileType);
-
-impl FileType {
-    /// Whether it is a regular file.
-    pub fn is_file(self) -> bool {
-        self.0.is_file()
-    }
-
-    /// Whether it is a directory.
-    pub fn is_dir(self) -> bool {
-        self.0.is_dir()
-    }
-
-    /// Whether it is a symbolic link.
-    pub fn is_symlink(self) -> bool {
-        self.0.is_symlink()
-    }
-}
-
-/// The status of the file at `path`, which follows symbolic links.
-///
-/// # Errors
-///
-/// What the system reports, such as `NotFound`.
-pub async fn metadata(path: impl AsRef<Path>) -> io::Result<Metadata> {
-    let path = path.as_ref().to_owned();
-    pooled(move || std::fs::metadata(path)).await.map(Metadata)
-}
-
-/// The status of the file at `path`, or of the symbolic link itself if it
-/// is one.
-///
-/// # Errors
-///
-/// As for [`metadata`].
-pub async fn symlink_metadata(path: impl AsRef<Path>) -> io::Result<Metadata> {
-    let path = path.as_ref().to_owned();
-    pooled(move || std::fs::symlink_metadata(path))
-        .await
-        .map(Metadata)
-}
-
-/// Whether anything is at `path`: `Ok(false)` if nothing is, and an error
-/// if that cannot be told.
-///
-/// # Errors
-///
-/// What the system reports, other than that nothing is there.
-pub async fn try_exists(path: impl AsRef<Path>) -> io::Result<bool> {
-    let path = path.as_ref().to_owned();
-    pooled(move || path.try_exists()).await
-}
-
-/// What the symbolic link at `path` points to.
-///
-/// # Errors
-///
-/// What the system reports, as for a path that is no symbolic link.
-pub async fn read_link(path: impl AsRef<Path>) -> io::Result<PathBuf> {
-    let path = path.as_ref().to_owned();
-    pooled(move || std::fs::read_link(path)).await
-}
-
-/// The absolute path of `path`, with every symbolic link in it followed,
-/// as the standard library gives it: on Windows, in the `\\?\` form.
-///
-/// # Errors
-///
-/// What the system reports, such as `NotFound`.
-pub async fn canonicalize(path: impl AsRef<Path>) -> io::Result<PathBuf> {
-    let path = path.as_ref().to_owned();
-    pooled(move || std::fs::canonicalize(path)).await
-}
-
-/// Sets the permissions of the file at `path`.
-///
-/// # Errors
-///
-/// What the system reports.
-pub async fn set_permissions(path: impl AsRef<Path>, perm: std::fs::Permissions) -> io::Result<()> {
-    let path = path.as_ref().to_owned();
-    pooled(move || std::fs::set_permissions(path, perm)).await
-}
-
-/// Reads the whole file at `path`, as the standard library's `fs::read`
-/// does, on the blocking pool.
-///
-/// # Errors
-///
-/// What opening and reading the file report.
-pub async fn read(path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
-    let path = path.as_ref().to_owned();
-    pooled(move || std::fs::read(path)).await
-}
-
-/// Reads the whole file at `path` as a string.
-///
-/// # Errors
-///
-/// As for [`read`], and `InvalidData` if the file is not UTF-8.
-pub async fn read_to_string(path: impl AsRef<Path>) -> io::Result<String> {
-    let path = path.as_ref().to_owned();
-    pooled(move || std::fs::read_to_string(path)).await
-}
-
-/// Writes `contents` to the file at `path`, creating it or emptying it
-/// first, on the blocking pool, whose thread gets a copy of the bytes: the
-/// buffer itself may belong to this one.
-///
-/// # Errors
-///
-/// What opening and writing the file report.
-pub async fn write<B: IoBuf>(path: impl AsRef<Path>, contents: B) -> io::Result<()> {
-    let path = path.as_ref().to_owned();
-    // SAFETY: an `IoBuf`'s first `bytes_init` bytes from `stable_ptr` are
-    // initialized, and the buffer is not touched while they are copied.
-    let bytes = unsafe { slice::from_raw_parts(contents.stable_ptr(), contents.bytes_init()) };
-    let bytes = bytes.to_vec();
-    drop(contents);
-    pooled(move || std::fs::write(path, bytes)).await
-}
-
-/// Removes the file at `path`.
-///
-/// # Errors
-///
-/// What the system reports, such as `NotFound`.
-pub async fn remove_file(path: impl AsRef<Path>) -> io::Result<()> {
-    let path = path.as_ref().to_owned();
-    pooled(move || std::fs::remove_file(path)).await
-}
-
-/// Removes the directory at `path`, which must be empty.
-///
-/// # Errors
-///
-/// What the system reports.
-pub async fn remove_dir(path: impl AsRef<Path>) -> io::Result<()> {
-    let path = path.as_ref().to_owned();
-    pooled(move || std::fs::remove_dir(path)).await
-}
-
-/// Creates a directory at `path`, in a directory that exists.
-///
-/// # Errors
-///
-/// What the system reports, such as `AlreadyExists`.
-pub async fn create_dir(path: impl AsRef<Path>) -> io::Result<()> {
-    let path = path.as_ref().to_owned();
-    pooled(move || std::fs::create_dir(path)).await
-}
-
-/// Creates a directory at `path`, and every directory above it that does
-/// not exist. It is no error for the directory to exist already.
-///
-/// # Errors
-///
-/// What the system reports.
-pub async fn create_dir_all(path: impl AsRef<Path>) -> io::Result<()> {
-    let path = path.as_ref().to_owned();
-    pooled(move || std::fs::create_dir_all(path)).await
-}
-
-/// Renames `from` to `to`, replacing a file there.
-///
-/// # Errors
-///
-/// What the system reports.
-pub async fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
-    let (from, to) = (from.as_ref().to_owned(), to.as_ref().to_owned());
-    pooled(move || std::fs::rename(from, to)).await
-}
-
-/// Makes `link` another name of the file `original`.
-///
-/// # Errors
-///
-/// What the system reports.
-pub async fn hard_link(original: impl AsRef<Path>, link: impl AsRef<Path>) -> io::Result<()> {
-    let (original, link) = (original.as_ref().to_owned(), link.as_ref().to_owned());
-    pooled(move || std::fs::hard_link(original, link)).await
-}
-
 /// Makes `link` a symbolic link to `original`, which it holds as given and
 /// which need not exist.
 ///
@@ -1168,28 +795,6 @@ pub async fn symlink(original: impl AsRef<Path>, link: impl AsRef<Path>) -> io::
         }
     })
     .await
-}
-
-/// Copies the file `from` to `to`, replacing a file there, and reports how
-/// many bytes it copied.
-///
-/// # Errors
-///
-/// What the system reports.
-pub async fn copy(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<u64> {
-    let (from, to) = (from.as_ref().to_owned(), to.as_ref().to_owned());
-    pooled(move || std::fs::copy(from, to)).await
-}
-
-/// Removes the directory at `path` and everything in it, as the standard
-/// library's `remove_dir_all` does.
-///
-/// # Errors
-///
-/// What the system reports.
-pub async fn remove_dir_all(path: impl AsRef<Path>) -> io::Result<()> {
-    let path = path.as_ref().to_owned();
-    pooled(move || std::fs::remove_dir_all(path)).await
 }
 
 /// The entries of the directory at `path`, which [`ReadDir`] reads.

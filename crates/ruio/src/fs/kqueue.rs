@@ -7,13 +7,21 @@
 
 use std::fs;
 use std::io::{self, Read, Write};
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt};
 use std::path::Path;
 use std::sync::Arc;
 
 use crate::buf::{BufResult, IoBuf, IoBufMut};
 
-async fn on_pool<R: Send + 'static>(
+#[path = "pool_call.rs"]
+mod pool_call;
+use pool_call::Call;
+pub use pool_call::{FileCall, SetLen, SyncAll, SyncData};
+#[path = "pool_path.rs"]
+mod pool_path;
+pub use pool_path::*;
+
+async fn pooled<R: Send + 'static>(
     f: impl FnOnce() -> io::Result<R> + Send + 'static,
 ) -> io::Result<R> {
     crate::spawn_blocking(f).await.map_err(io::Error::other)?
@@ -63,7 +71,7 @@ impl File {
     ) -> BufResult<usize, B> {
         let file = self.0.clone();
         let len = buf.bytes_total();
-        let result = on_pool(move || {
+        let result = pooled(move || {
             let mut bytes = vec![0; len];
             let n = match offset {
                 Some(offset) => file.read_at(&mut bytes, offset),
@@ -103,14 +111,8 @@ impl File {
 
     async fn write_inner<B: IoBuf>(&self, buf: B, offset: Option<u64>) -> BufResult<usize, B> {
         let file = self.0.clone();
-        let len = buf.bytes_init();
-        let bytes = if len == 0 {
-            Vec::new()
-        } else {
-            // SAFETY: IoBuf guarantees `len` initialized bytes at this pointer.
-            unsafe { std::slice::from_raw_parts(buf.stable_ptr(), len) }.to_vec()
-        };
-        let result = on_pool(move || match offset {
+        let bytes = pool_path::staged(&buf);
+        let result = pooled(move || match offset {
             Some(offset) => file.write_at(&bytes, offset),
             None => (&*file).write(&bytes),
         })
@@ -119,15 +121,30 @@ impl File {
     }
 
     /// Flushes the file's data and metadata to its device.
-    pub async fn sync_all(&self) -> io::Result<()> {
-        let file = self.0.clone();
-        on_pool(move || file.sync_all()).await
+    pub fn sync_all(&self) -> SyncAll<'_> {
+        FileCall::new(self.0.clone(), Call::SyncAll)
     }
 
     /// Flushes the file's data and the metadata needed to retrieve it.
-    pub async fn sync_data(&self) -> io::Result<()> {
+    pub fn sync_data(&self) -> SyncData<'_> {
+        FileCall::new(self.0.clone(), Call::SyncData)
+    }
+
+    /// Truncates or extends this file without changing its position.
+    pub fn set_len(&self, len: u64) -> SetLen<'_> {
+        FileCall::new(self.0.clone(), Call::SetLen(len))
+    }
+
+    /// Returns metadata for this open file, even after it is renamed or unlinked.
+    pub async fn metadata(&self) -> io::Result<Metadata> {
         let file = self.0.clone();
-        on_pool(move || file.sync_data()).await
+        pooled(move || file.metadata().map(Metadata)).await
+    }
+
+    /// Changes the permissions of this open file.
+    pub async fn set_permissions(&self, perm: fs::Permissions) -> io::Result<()> {
+        let file = self.0.clone();
+        pooled(move || file.set_permissions(perm)).await
     }
 }
 
@@ -187,6 +204,77 @@ impl OpenOptions {
     pub async fn open(&self, path: impl AsRef<Path>) -> io::Result<File> {
         let options = self.0.clone();
         let path = path.as_ref().to_owned();
-        on_pool(move || options.open(path).map(|file| File(Arc::new(file)))).await
+        pooled(move || options.open(path).map(|file| File(Arc::new(file)))).await
+    }
+}
+
+/// Creates a symbolic link containing `original` as given, even if it does
+/// not exist. A relative target is interpreted relative to the link.
+pub async fn symlink(original: impl AsRef<Path>, link: impl AsRef<Path>) -> io::Result<()> {
+    let (original, link) = (original.as_ref().to_owned(), link.as_ref().to_owned());
+    pooled(move || std::os::unix::fs::symlink(original, link)).await
+}
+
+impl Metadata {
+    /// The file's type and permission bits.
+    pub fn mode(&self) -> u32 {
+        self.0.mode()
+    }
+
+    /// The file's inode number.
+    pub fn ino(&self) -> u64 {
+        self.0.ino()
+    }
+
+    /// The device the file is on.
+    pub fn dev(&self) -> u64 {
+        self.0.dev()
+    }
+
+    /// The number of hard links to the file.
+    pub fn nlink(&self) -> u64 {
+        self.0.nlink()
+    }
+
+    /// The user that owns the file.
+    pub fn uid(&self) -> u32 {
+        self.0.uid()
+    }
+
+    /// The group that owns the file.
+    pub fn gid(&self) -> u32 {
+        self.0.gid()
+    }
+
+    /// The preferred block size for I/O.
+    pub fn blksize(&self) -> u64 {
+        self.0.blksize()
+    }
+
+    /// The number of 512-byte blocks allocated to this file.
+    pub fn blocks(&self) -> u64 {
+        self.0.blocks()
+    }
+}
+
+impl FileType {
+    /// Whether it is a block device.
+    pub fn is_block_device(self) -> bool {
+        self.0.is_block_device()
+    }
+
+    /// Whether it is a character device.
+    pub fn is_char_device(self) -> bool {
+        self.0.is_char_device()
+    }
+
+    /// Whether it is a named pipe.
+    pub fn is_fifo(self) -> bool {
+        self.0.is_fifo()
+    }
+
+    /// Whether it is a Unix socket.
+    pub fn is_socket(self) -> bool {
+        self.0.is_socket()
     }
 }

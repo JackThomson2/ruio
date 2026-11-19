@@ -123,9 +123,10 @@ addresses and use the local runtime's kqueue to retry nonblocking operations.
 through `send_to` and `recv_from`, or `send` and `recv` after selecting a
 peer with [`connect`](net::UdpSocket::connect).
 [`io::AsyncFd`] offers readiness waits, not completed reads or writes.
-[`fs::File`] and [`fs::OpenOptions`] use the blocking pool, not kqueue:
-reads and writes stage bytes and dropping the future does not cancel a
-submitted job. For example, read a prefix without changing the file position:
+[`fs::File`] and [`fs::OpenOptions`] use the blocking pool, as do file
+resizing, metadata and path operations such as [`fs::rename`]. Reads and
+writes stage bytes and dropping the future does not cancel a submitted job.
+For example, read a prefix without changing the file position:
 
 ```no_run
 #[ruio::main]

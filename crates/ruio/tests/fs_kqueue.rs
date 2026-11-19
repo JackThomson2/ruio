@@ -6,7 +6,7 @@ use std::marker::PhantomData;
 use std::rc::Rc;
 
 use ruio::buf::{IoBuf, IoBufMut};
-use ruio::fs::File;
+use ruio::fs::{self, File};
 
 struct Local(Vec<u8>, PhantomData<Rc<()>>);
 
@@ -77,4 +77,32 @@ async fn failed_read_leaves_the_buffer_alone() -> io::Result<()> {
     assert!(result.is_err());
     assert_eq!(buf, b"keep");
     Ok(())
+}
+
+#[test]
+fn path_work_needs_no_runtime_and_resize_uses_the_open_handle() -> io::Result<()> {
+    futures_executor::block_on(async {
+        let path = std::env::temp_dir().join(format!("ruio-fs-unlinked-{}", std::process::id()));
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .await?;
+        fs::write(&path, Local(vec![0xff], PhantomData)).await?;
+        assert_eq!(
+            fs::read_to_string(&path).await.unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        let readonly = File::open(&path).await?;
+        fs::remove_file(&path).await?;
+        assert!(readonly.set_len(0).await.is_err());
+        drop(file.set_len(32)); // Unpolled: the worker must not be started.
+        assert_eq!(file.metadata().await?.len(), 1);
+        file.set_len(2).await?;
+        assert_eq!(readonly.metadata().await?.len(), 2);
+        let perm = file.metadata().await?.permissions();
+        file.set_permissions(perm).await?;
+        Ok(())
+    })
 }

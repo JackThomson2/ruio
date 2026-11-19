@@ -1,16 +1,19 @@
-//! Files as every engine with I/O offers them, through the API the engines
-//! share: the tests name nothing that only one engine has, and run on
-//! io_uring and on the I/O completion port alike.
+//! Filesystem contracts shared by the engines that offer each operation.
 
-#![cfg(any(ruio_uring, ruio_iocp))]
+#![cfg(any(ruio_uring, ruio_iocp, ruio_kqueue))]
 
 mod support;
 
-use std::io::{self, ErrorKind, Write as _};
+#[cfg(any(ruio_uring, ruio_iocp))]
+use std::io::Write as _;
+use std::io::{self, ErrorKind};
 use std::path::PathBuf;
 
+#[cfg(any(ruio_uring, ruio_iocp))]
 use ruio::buf::IoBuf;
-use ruio::fs::{self, File, OpenOptions};
+#[cfg(any(ruio_uring, ruio_iocp))]
+use ruio::fs::OpenOptions;
+use ruio::fs::{self, File};
 
 use support::within;
 
@@ -37,6 +40,7 @@ impl Drop for Scratch {
     }
 }
 
+#[cfg(any(ruio_uring, ruio_iocp))]
 #[ruio::test]
 async fn what_is_written_at_offsets_reads_back() -> io::Result<()> {
     let scratch = Scratch::new("offsets");
@@ -70,6 +74,7 @@ async fn what_is_written_at_offsets_reads_back() -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(any(ruio_uring, ruio_iocp))]
 #[ruio::test]
 async fn reads_and_writes_at_the_position_move_it_on() -> io::Result<()> {
     let scratch = Scratch::new("position");
@@ -95,6 +100,7 @@ async fn reads_and_writes_at_the_position_move_it_on() -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(any(ruio_uring, ruio_iocp))]
 #[ruio::test]
 async fn files_open_as_their_options_say() -> io::Result<()> {
     let scratch = Scratch::new("options");
@@ -122,6 +128,7 @@ async fn files_open_as_their_options_say() -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(any(ruio_uring, ruio_iocp))]
 #[ruio::test]
 async fn an_append_at_the_position_leaves_it_at_the_end() -> io::Result<()> {
     let scratch = Scratch::new("append-position");
@@ -151,17 +158,18 @@ async fn an_append_at_the_position_leaves_it_at_the_end() -> io::Result<()> {
 async fn a_file_is_synced_resized_and_measured() -> io::Result<()> {
     let scratch = Scratch::new("resize");
     let path = scratch.path("file");
+    std::fs::write(&path, b"0123456789")?;
     let mut options = File::options();
-    options.read(true).write(true).create(true);
+    options.read(true).write(true);
     let file = within(options.open(&path)).await?;
-    within(file.write_all_at("0123456789", 0)).await.0?;
     within(file.sync_all()).await?;
     within(file.sync_data()).await?;
     let status = within(file.metadata()).await?;
     assert!(status.is_file());
     assert_eq!(status.len(), 10);
 
-    within(file.set_len(4)).await?;
+    let resize: fs::SetLen<'_> = file.set_len(4);
+    within(resize.timeout(support::PATIENCE)).await?;
     assert_eq!(within(file.metadata()).await?.len(), 4);
     let (read, buf) = within(file.read_at(Vec::with_capacity(16), 0)).await;
     assert_eq!(read?, 4);
@@ -175,6 +183,7 @@ async fn a_file_is_synced_resized_and_measured() -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(any(ruio_uring, ruio_iocp))]
 #[ruio::test]
 async fn room_is_made_for_a_range_of_a_file() -> io::Result<()> {
     let scratch = Scratch::new("allocate");
@@ -205,6 +214,7 @@ async fn room_is_made_for_a_range_of_a_file() -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(any(ruio_uring, ruio_iocp))]
 #[ruio::test]
 async fn an_open_files_permissions_are_set() -> io::Result<()> {
     let scratch = Scratch::new("permissions");
@@ -326,6 +336,7 @@ async fn symbolic_links_name_files_and_directories() -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(any(ruio_uring, ruio_iocp))]
 #[ruio::test]
 async fn a_directorys_entries_are_read() -> io::Result<()> {
     // More than one batch of them, on either engine.
@@ -367,7 +378,7 @@ async fn a_directorys_entries_are_read() -> io::Result<()> {
 }
 
 /// A directory's entries are a `Stream` of futures-core.
-#[cfg(feature = "futures")]
+#[cfg(all(feature = "futures", any(ruio_uring, ruio_iocp)))]
 #[ruio::test]
 async fn a_directorys_entries_are_a_stream() -> io::Result<()> {
     use futures_util::StreamExt;

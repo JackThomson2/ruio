@@ -63,8 +63,9 @@ Use `send_to` and `recv_from` for individual addresses, or `connect` to
 select a peer for `send` and `recv`. Each operation transfers one datagram
 and returns the supplied buffer, including on error or timeout.
 `ruio::io::AsyncFd` waits for readiness on nonblocking descriptors.
-`ruio::fs::{File, OpenOptions}` provides sequential and positioned reads
-and writes and data/file sync on the blocking pool. Files use staging
+`ruio::fs` runs file I/O, metadata, resizing and path operations on the
+blocking pool. Paths can be read, written, renamed, copied, linked and
+removed, and directories can be created or removed. Files use staging
 buffers: dropping a future does not cancel a submitted job. macOS has no
 Unix socket facade, multishot I/O, buffer pool, portable I/O or
 `ruio-compat` adapter.
