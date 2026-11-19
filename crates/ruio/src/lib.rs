@@ -157,6 +157,9 @@ pub mod fs;
 #[cfg(ruio_iocp)]
 #[path = "iocp/fs.rs"]
 pub mod fs;
+#[cfg(ruio_kqueue)]
+#[path = "fs/kqueue.rs"]
+pub mod fs;
 #[cfg(all(feature = "futures", ruio_uring))]
 mod futures_impls;
 #[cfg(ruio_uring)]

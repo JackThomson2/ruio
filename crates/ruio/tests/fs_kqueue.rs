@@ -1,0 +1,80 @@
+//! Owned-buffer file operations on macOS.
+#![cfg(ruio_kqueue)]
+
+use std::io;
+use std::marker::PhantomData;
+use std::rc::Rc;
+
+use ruio::buf::{IoBuf, IoBufMut};
+use ruio::fs::File;
+
+struct Local(Vec<u8>, PhantomData<Rc<()>>);
+
+// SAFETY: the Vec owns the allocation and supplies all bounds and pointers.
+unsafe impl IoBuf for Local {
+    fn stable_ptr(&self) -> *const u8 {
+        self.0.stable_ptr()
+    }
+
+    fn bytes_init(&self) -> usize {
+        self.0.len()
+    }
+
+    fn bytes_total(&self) -> usize {
+        self.0.capacity()
+    }
+}
+
+// SAFETY: only the operation holding Local can write into the Vec.
+unsafe impl IoBufMut for Local {
+    fn stable_mut_ptr(&mut self) -> *mut u8 {
+        self.0.stable_mut_ptr()
+    }
+
+    unsafe fn set_init(&mut self, pos: usize) {
+        // SAFETY: the caller guarantees the initialized prefix of this Vec.
+        unsafe { self.0.set_init(pos) };
+    }
+}
+
+#[ruio::test]
+async fn positioned_io_preserves_the_sequential_position() -> io::Result<()> {
+    let path = std::env::temp_dir().join(format!("ruio-fs-kqueue-{}", std::process::id()));
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .await?;
+    std::fs::remove_file(path)?;
+
+    let mut data = Vec::with_capacity(16);
+    data.extend_from_slice(b"abc");
+    let (n, data) = file.write(Local(data, PhantomData)).await;
+    assert_eq!(n?, 3);
+    assert_eq!(data.0, b"abc");
+    assert_eq!(file.write_at("XY", 3).await.0?, 2);
+
+    let (n, prefix) = file.read_at(Vec::with_capacity(2).slice(..2), 0).await;
+    assert_eq!(n?, 2);
+    assert_eq!(prefix.into_inner(), b"ab");
+    let (n, tail) = file.read(Local(Vec::with_capacity(8), PhantomData)).await;
+    assert_eq!(n?, 2);
+    assert_eq!(tail.0, b"XY");
+    let (n, tail) = file.read(tail).await;
+    assert_eq!(n?, 0);
+    assert_eq!(tail.0, b"XY");
+    file.sync_data().await?;
+    file.sync_all().await
+}
+
+#[ruio::test]
+async fn failed_read_leaves_the_buffer_alone() -> io::Result<()> {
+    let file = File::options().write(true).open("/dev/null").await?;
+    let mut buf = Vec::with_capacity(32);
+    buf.extend_from_slice(b"keep");
+    let (result, buf) = file.read(buf).await;
+    assert!(result.is_err());
+    assert_eq!(buf, b"keep");
+    Ok(())
+}
