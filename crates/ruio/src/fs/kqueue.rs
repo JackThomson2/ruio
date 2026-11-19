@@ -63,6 +63,28 @@ impl File {
         self.read_inner(buf, Some(offset)).await
     }
 
+    /// Fills the spare capacity of `buf` from `offset`, preserving its
+    /// initialized prefix and the file's position. On error, including
+    /// `UnexpectedEof`, the returned buffer holds the bytes read so far.
+    pub async fn read_exact_at<B: IoBufMut>(&self, mut buf: B, offset: u64) -> BufResult<(), B> {
+        let start = buf.bytes_init();
+        while buf.bytes_init() < buf.bytes_total() {
+            let filled = buf.bytes_init();
+            let Some(at) = offset.checked_add((filled - start) as u64) else {
+                return (Err(io::ErrorKind::InvalidInput.into()), buf);
+            };
+            let (read, rest) = self.read_at(buf.slice(filled..), at).await;
+            buf = rest.into_inner();
+            match read {
+                Ok(0) => return (Err(io::ErrorKind::UnexpectedEof.into()), buf),
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return (Err(err), buf),
+                Ok(_) => {}
+            }
+        }
+        (Ok(()), buf)
+    }
+
     /// Reads into `buf` at the file position and advances it.
     pub async fn read<B: IoBufMut>(&self, buf: B) -> BufResult<usize, B> {
         self.read_inner(buf, None).await
@@ -106,6 +128,34 @@ impl File {
     /// file position. The write may be short.
     pub async fn write_at<B: IoBuf>(&self, buf: B, offset: u64) -> BufResult<usize, B> {
         self.write_inner(buf, Some(offset)).await
+    }
+
+    /// Writes all initialized bytes from `offset`, returning the original
+    /// buffer even on error. Once submitted, the worker can finish the
+    /// entire write after the future is dropped.
+    pub async fn write_all_at<B: IoBuf>(&self, buf: B, offset: u64) -> BufResult<(), B> {
+        if buf.bytes_init() == 0 {
+            return (Ok(()), buf);
+        }
+        let file = self.0.clone();
+        let bytes = pool_path::staged(&buf);
+        let result = pooled(move || {
+            let mut done = 0;
+            while done < bytes.len() {
+                let at = offset
+                    .checked_add(done as u64)
+                    .ok_or(io::ErrorKind::InvalidInput)?;
+                match file.write_at(&bytes[done..], at) {
+                    Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                    Ok(n) => done += n,
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err) => return Err(err),
+                }
+            }
+            Ok(())
+        })
+        .await;
+        (result, buf)
     }
 
     /// Writes `buf`'s initialized bytes at the file position and advances it.

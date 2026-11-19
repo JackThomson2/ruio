@@ -79,6 +79,46 @@ async fn failed_read_leaves_the_buffer_alone() -> io::Result<()> {
     Ok(())
 }
 
+#[ruio::test]
+async fn exact_io_preserves_local_buffers_and_partial_reads() -> io::Result<()> {
+    let path = std::env::temp_dir().join(format!("ruio-fs-exact-{}", std::process::id()));
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .await?;
+    std::fs::remove_file(path)?;
+
+    let input = Local(b"abcd".to_vec(), PhantomData).slice(1..3);
+    let (written, input) = file.write_all_at(input, 1).await;
+    written?;
+    assert_eq!(input.into_inner().0, b"abcd");
+
+    let mut prefix = Vec::with_capacity(8);
+    prefix.extend_from_slice(b"pre");
+    let buf = Local(prefix, PhantomData).slice(..8);
+    let (result, buf) = file.read_exact_at(buf, 1).await;
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+    assert_eq!(buf.into_inner().0, b"prebc");
+    let (n, bytes) = file.read(Vec::with_capacity(3).slice(..3)).await;
+    assert_eq!(n?, 3);
+    assert_eq!(bytes.into_inner(), b"\0bc");
+
+    // No work is needed, even at an unusable offset on a read-only file.
+    let readonly = File::open("/dev/null").await?;
+    let (ok, full) = readonly
+        .read_exact_at(vec![42].into_boxed_slice(), u64::MAX)
+        .await;
+    ok?;
+    assert_eq!(&*full, &[42]);
+    readonly.write_all_at("", u64::MAX).await.0?;
+    let (err, input) = readonly.write_all_at("data", 0).await;
+    assert!(err.is_err());
+    assert_eq!(input, "data");
+    Ok(())
+}
+
 #[test]
 fn path_work_needs_no_runtime_and_resize_uses_the_open_handle() -> io::Result<()> {
     futures_executor::block_on(async {
