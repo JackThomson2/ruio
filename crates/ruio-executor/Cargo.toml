@@ -27,6 +27,10 @@ ruio-driver.workspace = true
 [target.'cfg(all(windows, not(ruio_engine = "park")))'.dependencies]
 ruio-iocp.workspace = true
 
+# The kqueue engine on macOS, selected as `cfg(ruio_kqueue)` by build.rs.
+[target.'cfg(all(target_os = "macos", not(ruio_engine = "park")))'.dependencies]
+ruio-kqueue.workspace = true
+
 # For pinning threads to CPUs on Linux. On Windows the executor declares
 # the two calls it pins with itself.
 [target.'cfg(target_os = "linux")'.dependencies]
