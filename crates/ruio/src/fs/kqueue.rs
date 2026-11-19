@@ -8,6 +8,7 @@
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read, Write};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, IntoRawFd, RawFd};
 use std::os::unix::fs::{DirEntryExt, FileExt, FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -24,6 +25,17 @@ pub use pool_dir::{ReadDir, read_dir};
 #[path = "pool_path.rs"]
 mod pool_path;
 pub use pool_path::*;
+
+/// Owned-buffer file I/O that can move between threads. On macOS regular
+/// files are not registered with a kqueue: this module re-exports
+/// [`crate::fs::File`]. Untimed operations need no ruio runtime.
+/// Operation futures are `Send` when their inputs are; buffers used only
+/// on one thread need not be `Send`.
+///
+/// This module does not provide the poll-based read, write and seek API.
+pub mod portable {
+    pub use super::{File, SetLen, SyncAll, SyncData};
+}
 
 async fn pooled<R: Send + 'static>(
     f: impl FnOnce() -> io::Result<R> + Send + 'static,
@@ -55,6 +67,17 @@ impl File {
     /// Options for opening a file.
     pub fn options() -> OpenOptions {
         OpenOptions::new()
+    }
+
+    /// Takes ownership of a standard file without reopening it or seeking.
+    pub fn from_std(file: fs::File) -> Self {
+        Self(Arc::new(file))
+    }
+
+    /// Borrows the standard file. Its sequential operations share the
+    /// position with this handle and with any outstanding pool jobs.
+    pub fn as_std(&self) -> io::Result<&fs::File> {
+        Ok(&self.0)
     }
 
     /// Reads from `offset` into the start of `buf`, up to its capacity,
@@ -200,6 +223,38 @@ impl File {
         let file = self.0.clone();
         pooled(move || file.set_permissions(perm)).await
     }
+
+    /// Releases this file on the blocking pool. If no job holds it,
+    /// reports the result of `close(2)`. A job left by a dropped future
+    /// keeps the descriptor open until it finishes; this does not wait
+    /// for such jobs or report their errors. Use [`Self::sync_all`] to
+    /// request durability before closing.
+    pub async fn close(self) -> io::Result<()> {
+        pooled(move || {
+            if let Some(file) = Arc::into_inner(self.0) {
+                let fd = file.into_raw_fd();
+                // SAFETY: ownership of the descriptor was transferred out
+                // of File, and no job holds it. Close it exactly once.
+                if unsafe { libc::close(fd) } == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        })
+        .await
+    }
+}
+
+impl AsFd for File {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+}
+
+impl AsRawFd for File {
+    fn as_raw_fd(&self) -> RawFd {
+        self.0.as_raw_fd()
+    }
 }
 
 /// Options for opening a file with [`OpenOptions::open`].
@@ -258,7 +313,13 @@ impl OpenOptions {
     pub async fn open(&self, path: impl AsRef<Path>) -> io::Result<File> {
         let options = self.0.clone();
         let path = path.as_ref().to_owned();
-        pooled(move || options.open(path).map(|file| File(Arc::new(file)))).await
+        pooled(move || options.open(path).map(File::from_std)).await
+    }
+
+    /// Opens a [`portable::File`] with these options. On macOS this is
+    /// the same as [`open`](Self::open).
+    pub async fn open_portable(&self, path: impl AsRef<Path>) -> io::Result<portable::File> {
+        self.open(path).await
     }
 }
 

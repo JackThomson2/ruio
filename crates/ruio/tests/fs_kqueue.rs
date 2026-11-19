@@ -119,6 +119,34 @@ async fn exact_io_preserves_local_buffers_and_partial_reads() -> io::Result<()> 
     Ok(())
 }
 
+#[ruio::test]
+async fn close_releases_the_handle_but_not_a_pending_workers_descriptor() -> io::Result<()> {
+    use std::io::{Read as _, Write as _};
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::task::{Context, Waker};
+    use std::time::Duration;
+
+    let (reader, mut writer) = UnixStream::pair()?;
+    let file = File::from_std(OwnedFd::from(reader).into());
+    {
+        let mut read = std::pin::pin!(file.read(Vec::with_capacity(1)));
+        assert!(
+            read.as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+    }
+    ruio::time::timeout(Duration::from_secs(5), file.close())
+        .await
+        .expect("close need not drain the read")?;
+    // The worker can still read the byte. Its descriptor closes afterwards.
+    writer.write_all(b"x")?;
+    writer.set_read_timeout(Some(Duration::from_secs(5)))?;
+    assert_eq!(writer.read(&mut [0])?, 0);
+    Ok(())
+}
+
 #[test]
 fn path_work_needs_no_runtime_and_resize_uses_the_open_handle() -> io::Result<()> {
     futures_executor::block_on(async {

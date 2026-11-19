@@ -4,16 +4,11 @@
 
 mod support;
 
-#[cfg(any(ruio_uring, ruio_iocp))]
-use std::io::Write as _;
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Write as _};
 use std::path::PathBuf;
 
-#[cfg(any(ruio_uring, ruio_iocp))]
 use ruio::buf::IoBuf;
-#[cfg(any(ruio_uring, ruio_iocp))]
-use ruio::fs::OpenOptions;
-use ruio::fs::{self, File};
+use ruio::fs::{self, File, OpenOptions};
 
 use support::within;
 
@@ -40,7 +35,6 @@ impl Drop for Scratch {
     }
 }
 
-#[cfg(any(ruio_uring, ruio_iocp))]
 #[ruio::test]
 async fn what_is_written_at_offsets_reads_back() -> io::Result<()> {
     let scratch = Scratch::new("offsets");
@@ -74,7 +68,6 @@ async fn what_is_written_at_offsets_reads_back() -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(any(ruio_uring, ruio_iocp))]
 #[ruio::test]
 async fn reads_and_writes_at_the_position_move_it_on() -> io::Result<()> {
     let scratch = Scratch::new("position");
@@ -100,7 +93,6 @@ async fn reads_and_writes_at_the_position_move_it_on() -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(any(ruio_uring, ruio_iocp))]
 #[ruio::test]
 async fn files_open_as_their_options_say() -> io::Result<()> {
     let scratch = Scratch::new("options");
@@ -128,7 +120,6 @@ async fn files_open_as_their_options_say() -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(any(ruio_uring, ruio_iocp))]
 #[ruio::test]
 async fn an_append_at_the_position_leaves_it_at_the_end() -> io::Result<()> {
     let scratch = Scratch::new("append-position");
@@ -214,7 +205,6 @@ async fn room_is_made_for_a_range_of_a_file() -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(any(ruio_uring, ruio_iocp))]
 #[ruio::test]
 async fn an_open_files_permissions_are_set() -> io::Result<()> {
     let scratch = Scratch::new("permissions");

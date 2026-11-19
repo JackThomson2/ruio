@@ -66,10 +66,11 @@ and returns the supplied buffer, including on error or timeout.
 `ruio::fs` runs file I/O, metadata, resizing and path operations on the
 blocking pool. Paths can be read, written, renamed, copied, linked and
 removed. Use `fs::read_dir` and `next_entry` to list a directory in batches,
-or consume it as a `Stream` with the `futures` feature. Files use staging
-buffers: dropping a future does not cancel a submitted job. macOS has no
-Unix socket facade, multishot I/O, buffer pool, portable I/O or
-`ruio-compat` adapter.
+or consume it as a `Stream` with the `futures` feature. `fs::portable::File`
+supports owned-buffer I/O across threads, including `read_exact_at` and
+`write_all_at`, without a ruio runtime. Dropping a future does not cancel
+a submitted job. macOS has no poll-based file I/O, portable sockets, Unix
+socket facade, multishot I/O, buffer pool or `ruio-compat` adapter.
 On any target, building with `RUSTFLAGS='--cfg ruio_engine="park"'` selects
 the executor and shared buffer types, but no `ruio::net`, `io` or `fs`.
 
