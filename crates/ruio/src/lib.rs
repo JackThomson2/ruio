@@ -1,6 +1,6 @@
 //! A thread-per-core async runtime.
 //!
-//! On Linux each thread runs its own [`Runtime`] around its own io_uring ring. Tasks
+//! On the Linux io_uring build each thread runs its own [`Runtime`] around its own ring. Tasks
 //! spawned with [`spawn`] stay on their thread, so their futures need not be
 //! `Send`, and the I/O they start reaches the kernel in batches: one system
 //! call per turn of the runtime's loop, however many operations are queued.
@@ -46,8 +46,8 @@ entries.
 "#
 )]
 //!
-//! Thread per core: [`Cores`] runs a runtime on each of several CPUs, on a
-//! thread pinned to it, as `#[ruio::main(cores = "all")]` runs `main`.
+//! Thread per core: [`Cores`] starts a runtime thread for each selected CPU,
+//! pinned to it on Linux and Windows, as `#[ruio::main(cores = "all")]` runs `main`.
 //! [`spawn_on`] spawns a `Send` future from one core onto another, and the
 //! channels of [`sync`] carry values between cores.
 #![cfg_attr(
@@ -117,7 +117,26 @@ channels' receivers and intervals implement the `Stream` and
 )]
 #![cfg_attr(
     ruio_kqueue,
-    doc = "On macOS, [`net`] offers local TCP and [`io::AsyncFd`] waits for descriptor readiness on the runtime's kqueue."
+    doc = r#"On macOS, [`net::TcpListener`] and [`net::TcpStream`] take numeric socket
+addresses and use the local runtime's kqueue to retry nonblocking operations.
+[`io::AsyncFd`] offers readiness waits, not completed reads or writes.
+[`fs::File`] and [`fs::OpenOptions`] use the blocking pool, not kqueue:
+reads and writes stage bytes and dropping the future does not cancel a
+submitted job. For example, read a prefix without changing the file position:
+
+```no_run
+#[ruio::main]
+async fn main() -> std::io::Result<()> {
+    let file = ruio::fs::File::open("input.txt").await?;
+    let (n, buf) = file.read_at(Vec::with_capacity(256), 0).await;
+    println!("{:?}", &buf[..n?]);
+    Ok(())
+}
+```
+
+This subset has no buffer pools, multishot operations, portable sockets or
+`ruio-compat` adapters. Building with `--cfg ruio_engine="park"` disables
+the macOS I/O modules."#
 )]
 #![cfg_attr(
     not(any(ruio_uring, ruio_iocp, ruio_kqueue)),
@@ -129,10 +148,8 @@ runs no I/O. That is runtimes, tasks, timers, the channels and locks of
 [`sync`], the blocking pool and [`Cores`], whose threads are pinned on
 Linux and Windows alone, and the buffer traits of [`buf`], which every
 engine shares.
-The I/O and io_uring's own API, `net`, `fs`, `io`, `process`, `signal`,
-the pools and registered buffers of `buf`, `uring` and `driver`, come with
-an engine that offers them: io_uring, and for part of `net`, `fs`, `io`,
-`process` and `signal` the I/O completion port of Windows. With the
+This build has no `net`, `fs`, `io`, `process`, `signal`, buffer pools,
+registered buffers, `uring` or `driver`. With the
 `futures` feature, the channels' receivers and intervals implement the
 `Stream` and `FusedStream` of futures-core."#
 )]

@@ -39,7 +39,7 @@ the executor, buffers, networking, files, thread per core, and adapters
 for the ecosystem's I/O traits. The crates are not published yet, as no
 license has been chosen.
 
-ruio needs Linux 6.10 or later, which it checks by capability rather than
+The io_uring build needs Linux 6.10 or later, which it checks by capability rather than
 by version, and the Rust toolchain that `rust-toolchain.toml` pins
 (1.97.1). On Windows ruio runs on an I/O completion port, a proof of
 concept: `ruio::net` has TCP and UDP sockets, with the futures'
@@ -55,10 +55,34 @@ another, and a listener on each core shares an address with
 `TcpListener::bind_reuseport`; and `ruio-compat` adapts the streams and
 files, its portable adapter, client and tokio's reactor included, so
 that hyper and rustls run there. The rest of the I/O is io_uring's so
-far: what only a ring has, and `UdpSocket::bind_reuseport`. On macOS,
-and with `--cfg ruio_engine="park"`, ruio builds with its executor
-alone, on the park engine: runtimes, tasks, timers, channels and locks,
-and no I/O.
+far: what only a ring has, and `UdpSocket::bind_reuseport`.
+
+On macOS the default engine is kqueue. `ruio::net` offers thread-local
+TCP with numeric `SocketAddr`s; `ruio::io::AsyncFd` waits for readiness
+on nonblocking descriptors. `ruio::fs::{File, OpenOptions}` provides
+sequential and positioned reads and writes and data/file sync on the
+blocking pool. Files use staging buffers: dropping a future does not
+cancel a submitted job. There is no UDP or Unix socket facade, DNS,
+multishot I/O, buffer pool, portable I/O or `ruio-compat` adapter on macOS.
+On any target, building with `RUSTFLAGS='--cfg ruio_engine="park"'` selects
+the executor and shared buffer types, but no `ruio::net`, `io` or `fs`.
+
+On macOS, to accept one TCP connection and echo one chunk:
+
+```rust
+use ruio::net::TcpListener;
+
+#[ruio::main]
+async fn main() -> std::io::Result<()> {
+    let listener = TcpListener::bind(([127, 0, 0, 1], 7878).into())?;
+    let (stream, _) = listener.accept().await?;
+    let (n, buf) = stream.read(Vec::with_capacity(4096)).await;
+    if n? != 0 {
+        stream.write_all(buf).await.0?;
+    }
+    Ok(())
+}
+```
 
 ## Crates
 
@@ -66,7 +90,8 @@ and no I/O.
 |---|---|
 | [`ruio`](crates/ruio) | The runtime: `Runtime`, `Cores`, `spawn`, `spawn_on`, `spawn_blocking`, `JoinSet`, which holds tasks of other cores too, `time`, `sync`, `net` and `fs`, whose I/O runs on the thread's ring, links, allocation, range syncs and advice included, `io`, the owned-buffer traits they share, with `copy`, `splice` and `AsyncFd` for any other descriptor, `signal`, and `process`, which spawns child processes and waits for them on the ring; the path functions of `fs`, `read_dir` among them, everything in `process`, the sockets of `net::portable`, the file of `fs::portable`, which also reads, writes and seeks through poll methods as tokio's file does, and `io::portable::AsyncFd`, shaped as tokio's, are `Send`, running on the ring of whichever thread polls them, and where no runtime runs, on a tokio worker say, on the foreign ring `uring::set_foreign_ring` sets, failing with `Unsupported` if none is set, while the portable sockets and a child's pipes wait there on the executor's own reactor once `io::set_foreign_reactor` sets one, as `ruio-compat`'s `TokioReactor`; with the `futures` feature, every stream implements futures-core's `Stream`; on Windows, `net`, `fs` and `io` but for what only a ring or Unix has and `UdpSocket::bind_reuseport`, with the portable sockets and file and the foreign reactor, `process`, `signal`, which delivers the console's control events, and `buf`'s pool of buffers, on the I/O completion port, under the same names and signatures |
 | [`ruio-compat`](crates/ruio-compat) | `Compat`, which gives ruio's streams, files and `AsyncFd`s the `AsyncRead`, `AsyncBufRead` and `AsyncWrite` of `tokio::io` and of futures-io, and hyper's own I/O traits, for hyper, rustls and the rest of the ecosystem; `Executor`, which runs hyper's HTTP/2 on ruio's tasks; `Timer`, which gives hyper ruio's timers for its timeouts; `PortableCompat`, which gives the portable streams and a child's pipes those traits with no buffers of its own, and the portable file them and `AsyncSeek`; and, with the `client` feature, a connector that runs hyper-util's client on them; on Windows, a `Compat` for TCP streams and files, built on the traits of `io`, with `Executor` and `Timer`, and `PortableCompat`, the client and `TokioReactor` as on Linux |
-| [`ruio-executor`](crates/ruio-executor) | The per-thread scheduler, tasks, timers and the thread-per-core builder, over the I/O engine chosen when the program is built: io_uring on Linux, an I/O completion port on Windows, and the park engine, which runs no I/O, elsewhere |
+| [`ruio-executor`](crates/ruio-executor) | The per-thread scheduler, tasks, timers and the thread-per-core builder, over the engine chosen at build time: io_uring on Linux, kqueue on macOS, IOCP on Windows, park elsewhere or when forced |
+| [`ruio-kqueue`](crates/ruio-kqueue) | The macOS engine and its descriptor readiness registrations |
 | [`ruio-engine`](crates/ruio-engine) | The contract between the executor and its I/O engine, a check that an engine keeps it, and the park engine |
 | [`ruio-iocp`](crates/ruio-iocp) | The I/O completion port engine of Windows, files, named pipes and TCP and UDP sockets that read and write through it with owned buffers, operations that time out, streams that move from one engine's port to another's, and a pool of buffers that streams, UDP sockets and files read into; and, in `portable`, waits for handles and sockets that any thread may hold and poll, and the sockets, pipes and file reads and writes that any thread makes: a proof of concept |
 | [`ruio-buf`](crates/ruio-buf) | The buffers an operation takes and hands back, shared by every engine: `IoBuf`, `IoBufMut`, `IoBufs`, slices and aligned buffers |

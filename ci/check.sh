@@ -11,7 +11,7 @@ cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo test --workspace --all-features --locked
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked
 
-# The executor and ruio on the park engine, the one engine besides io_uring,
+# The executor and ruio on Linux with the park engine instead of io_uring,
 # which shows that the executor needs nothing of an engine but the contract,
 # and that ruio offers its runtime without io_uring. The cfg changes every
 # unit's flags, so it builds in a target directory of its own.
@@ -31,8 +31,8 @@ generic=(env RUSTFLAGS='--cfg ruio_compat="generic"' CARGO_TARGET_DIR=target/gen
 "${generic[@]}" cargo test -p ruio-compat --doc --all-features --locked
 "${generic[@]}" RUSTDOCFLAGS="-D warnings" cargo doc -p ruio-compat --all-features --no-deps --locked
 
-# The executor, ruio and ruio-compat off Linux: the park engine on macOS,
-# which has no I/O engine yet, and the I/O completion port engine of
+# The executor, ruio and ruio-compat off Linux: kqueue on macOS
+# and the I/O completion port engine of
 # ruio-iocp on Windows, built, not run, for want of the systems. Of
 # ruio-compat it is the library that is built: its tests need a C compiler
 # for the target, for the cryptography TLS is tested with. A target that is
@@ -48,7 +48,11 @@ for target in aarch64-apple-darwin x86_64-pc-windows-msvc; do
         echo "skipped: the $target target is not installed" >&2
         continue
     fi
-    CARGO_TARGET_DIR=target/cross cargo clippy -p ruio-executor -p ruio -p ruio-iocp --all-targets \
+    case "$target" in
+        aarch64-apple-darwin) engine=ruio-kqueue ;;
+        x86_64-pc-windows-msvc) engine=ruio-iocp ;;
+    esac
+    CARGO_TARGET_DIR=target/cross cargo clippy -p ruio-executor -p ruio -p "$engine" --all-targets \
         --all-features --locked --target "$target" -- -D warnings
     CARGO_TARGET_DIR=target/cross cargo clippy -p ruio-compat --lib --all-features --locked \
         --target "$target" -- -D warnings

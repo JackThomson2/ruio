@@ -5,7 +5,7 @@ the fastest way to do network and file I/O from Rust on current kernels, with
 an API that still reads like ordinary async Rust.
 Other systems get engines of their own, chosen when a program is built and
 at no cost to io_uring: Windows has a proof of concept on I/O completion
-ports, and macOS is to have kqueue (see [Engines](#engines)).
+ports, and macOS uses kqueue for descriptor readiness (see [Engines](#engines)).
 
 ## Goals
 
@@ -33,7 +33,7 @@ ports, and macOS is to have kqueue (see [Engines](#engines)).
 | Topic | Decision | Reason |
 |---|---|---|
 | Execution model | Thread-per-core: one ring and one executor per thread; spawned tasks need not be `Send`. | `SINGLE_ISSUER` and `DEFER_TASKRUN` assume one submitting thread, registered files and buffers belong to a single ring, and the hot path needs no atomics or locks. |
-| Engines | One I/O engine per build, chosen when the binary is built: io_uring on Linux; an I/O completion port on Windows, a proof of concept; elsewhere, until a system has one of its own, and on Linux or Windows with `--cfg ruio_engine="park"`, the park engine, which runs no I/O. The executor drives its engine through the contract of `ruio-engine`, by type. See [Engines](#engines). | The io_uring build must cost nothing for the others: no dispatch, wrapper or field, and the calls compile to the driver's own. Features unify, so a feature would let any dependency move a whole binary off io_uring; a `--cfg` belongs to the binary. |
+| Engines | One engine per build: io_uring on Linux, kqueue on macOS, an I/O completion port on Windows, and park (no I/O) elsewhere or with `--cfg ruio_engine="park"`. The executor drives its engine through the contract of `ruio-engine`, by type. See [Engines](#engines). | The io_uring build must cost nothing for the others: no dispatch, wrapper or field, and the calls compile to the driver's own. Features unify, so a feature would let any dependency move a whole binary off io_uring; a `--cfg` belongs to the binary. |
 | Work stealing | Not in the first release, but kept possible (see [Keeping work stealing possible](#keeping-work-stealing-possible)). | It fights per-ring state, but some workloads want it. |
 | Send I/O | Portable operations (`PortableOp`, and `PortableFd` for a descriptor) run on the ring of the thread that polls them, and where no driver is current, on another executor's thread, on the foreign ring the embedder sets, or fail with `ENOSYS` (`Unsupported`) if none is set; `fs::portable`'s file runs its operations as portable ones, and `net::portable`'s sockets and a child's pipes are plain nonblocking descriptors whose reads and writes are system calls made at once, which wait on the polling thread's ring only when there is nothing to read or no room, and on another executor's thread on that executor's reactor, once the embedder sets it as the foreign one (`ruio_compat::TokioReactor` is tokio's); the sockets and files of `net` and `fs` stay with their ring. | Futures that must be `Send`, as `async_trait`'s, hyper-util's client and those spawned onto another core are, could hold no I/O of the ring; a portable operation costs a comparison a poll while it stays on its thread, and a portable socket makes the system calls tokio's does, and on tokio's threads waits as tokio's does. |
 | Minimum kernel | Linux 6.10. Detected by capability, not by version string. | 6.1, the oldest LTS with `DEFER_TASKRUN`, had everything the core needs, but 6.10 adds bundles, which send and receive several provided buffers per request: the network path needs them to beat epoll on large messages (see [Benchmarks](#benchmarks)). It also brings `NO_SQARRAY` (6.6), multishot read (6.7) and socket options through `URING_CMD` (6.7). Distribution kernels backport features, so version numbers mislead. |
@@ -51,6 +51,7 @@ crates/
   ruio-engine/    the contract between the executor and its I/O engine; the park engine
   ruio-buf/       the buffers every engine shares: IoBuf, IoBufMut, IoBufs, Slice, AlignedBuf
   ruio-iocp/      the I/O completion port engine of Windows; files, named pipes, TCP and UDP sockets, a pool of buffers; a proof of concept
+  ruio-kqueue/    the macOS engine and descriptor readiness waits
   ruio-driver/    one ring: setup, SQ/CQ, operation table, Op<T> futures, pools,
                   registered buffers and files, capability probe; the io_uring engine
   ruio-executor/  per-thread scheduler, tasks, timer wheel, thread-per-core builder
@@ -1042,26 +1043,26 @@ baseline are used only when probed.
 
 An engine is a thread's source of events, which the executor turns
 between its tasks and parks on while none is ready: io_uring's ring on
-Linux, an I/O completion port on Windows, and in time kqueue on macOS.
+Linux, an I/O completion port on Windows, and kqueue on macOS.
 io_uring stays the engine ruio is measured by, and the others must cost it
 nothing. `ruio` builds on any engine. Its I/O runs in full on io_uring;
 on Windows a part of `net`, `fs` and `io`, with their portable sockets
 and file, and `process` and `signal` run on the completion port, a
 proof of concept, and `ruio-compat` adapts its streams and files, so
-that hyper and rustls run there; elsewhere it has the executor's API
-alone.
+that hyper and rustls run there. On macOS it offers the local TCP,
+descriptor and file I/O described below. Park runs no I/O.
 
 - **One engine per build.** The engine is chosen when a binary is built,
   never at run time: io_uring on Linux; an I/O completion port on
-  Windows; the park engine of `ruio-engine` elsewhere, until a system has
-  an engine of its own, and on Linux and Windows too with
+  Windows; kqueue on macOS; the park engine of `ruio-engine` elsewhere
+  and on any target with
   `--cfg ruio_engine="park"`, in `RUSTFLAGS` or the binary's
   `.cargo/config.toml`. A Cargo feature would not do: features unify
   across the dependency graph, so a library that enabled one would move
   every binary using it off io_uring. The `build.rs` of `ruio-executor`
-  turns the rule into `cfg(ruio_uring)` and `cfg(ruio_iocp)`, `ruio`'s
-  repeats it, and their `Cargo.toml`s depend on
-  `ruio-driver` and `ruio-iocp` by it, so a build for one engine does not
+  turns the rule into `cfg(ruio_uring)`, `cfg(ruio_iocp)` or `cfg(ruio_kqueue)`,
+  `ruio`'s repeats it, and their `Cargo.toml`s select the matching engine
+  dependency by it, so a build for one engine does not
   compile the others at all. Cargo evaluates a `--cfg` of `RUSTFLAGS` in
   target-specific dependency tables, and a build with another gets a
   build-script output of its own, so switching never reuses a stale
@@ -1109,16 +1110,31 @@ alone.
   locks, blocking pool and `Cores` work wherever the standard library
   does, though `Cores` pins its threads on Linux and Windows alone. It is
   the smallest engine that keeps the contract, the one to start a new engine
-  from, and the one besides io_uring that CI runs the executor's tests
-  on, 279 of the 299, the others running io_uring operations, and builds
-  the executor and its tests on for macOS. `ruio` builds on it with the
-  executor's API alone, and CI runs its macro tests there and builds it
-  for macOS too.
+  from. CI runs executor and facade tests with park forced on Linux
+  and macOS; the facade has shared buffers but no I/O modules in that build.
 - **Checking an engine.** `ruio_engine::conformance::check` turns an
   engine through the contract alone and fails where it breaks the
   contract in a way a test with no I/O can see: unparks lost or adding
   up, a timeout or a timer that ends a park early or never. The tests of
-  the driver, of the park engine and of the completion port run it.
+  the driver, park, kqueue and the completion port run it.
+- **macOS: readiness, not completion.** Each runtime has its own kqueue.
+  `kevent` waits for descriptor readiness, a timeout bounded by the next
+  timer deadline, or an unpark via `EVFILT_USER`. `ruio::io::AsyncFd`
+  registers a nonblocking descriptor. One read wait and one write wait
+  can coexist; a second pending wait in the same direction fails with
+  `AlreadyExists`. Dropping the wait disarms it. Readiness is a hint to
+  retry a syscall, including at EOF, not a byte count.
+  `net::TcpListener` binds a `SocketAddr`, reports its local address and
+  accepts one stream at a time per `accept` call. `net::TcpStream` offers
+  connect, owned-buffer read, write and write_all, and shutdown. The sockets
+  stay with their runtime; there is no name resolution or multishot stream.
+  `fs::File` and `OpenOptions` open files on the blocking pool. Reads and
+  writes at the shared position or an explicit offset stage bytes so the
+  worker never touches the caller's buffer. A submitted job may still
+  write or advance the position after its future is dropped. `sync_all`
+  and `sync_data` also run on the pool, not on kqueue.
+  CI's `macos` job runs kqueue conformance and readiness tests and the
+  `ruio` TCP, descriptor and file tests natively.
 - **Windows: an I/O completion port, a proof of concept.** The
   executor runs on `ruio_iocp::Iocp` on Windows. A park waits on the port
   with `GetQueuedCompletionStatusEx` until the earlier of its timeout and
@@ -1471,8 +1487,8 @@ Adding an engine takes:
 1. A crate of its own, depending on `ruio-engine` and on its system's
    API, whose engine implements `Engine`, `Build` and `Unpark`, and whose
    tests run `conformance::check`.
-2. A module beside `engine/uring.rs`, `engine/iocp.rs` and
-   `engine/park.rs` in `ruio-executor`, which names the engine `Native`,
+2. A module beside `engine/uring.rs`, `engine/iocp.rs`, `engine/kqueue.rs`
+   and `engine/park.rs` in `ruio-executor`, which names the engine `Native`,
    defines `Remote`, what a runtime's shared part keeps of the engine for
    other threads,
    and `public`, if the engine has API of its own for the crate root to
@@ -1516,6 +1532,10 @@ and stays out of the other engines' builds, so that code using it fails
 to compile there rather than doing something else; the third depends on
 the system, not the engine.
 
+The first column is a roadmap for kqueue, not its current API. Only the
+macOS subset described above exists; it does not include pools, portable
+I/O, `process`, `signal` or `ruio-compat`.
+
 | Module | Every engine with I/O | io_uring's own | By the system |
 |---|---|---|---|
 | `buf` | `BufPool::new`, `BufLease`, `BufBundle`, each engine's own types with io_uring's API; and on every engine, I/O or none, `ruio-buf`'s `IoBuf`, `IoBufMut`, `IoBufs`, `Slice`, `BufResult`, `AlignedBuf` | `BufPool::with_driver`; registered buffers: `FixedBuffers`, `FixedBuf`, `FixedIoBuf` | |
@@ -1550,9 +1570,8 @@ What is left, in order:
    port now has; the large bodies that hyper echoes over the portable
    adapter under ruio's own runtime, which hang at times on the port; and
    a turn that costs no call to the port while an operation is in flight.
-2. A kqueue engine for macOS, with owned-buffer I/O. kqueue reports
-   readiness, so a read waits for its socket to be readable and then reads
-   into the caller's buffer itself, and files go to the blocking pool.
+2. Extending macOS beyond its current TCP, descriptor readiness and file
+   subset, for example to datagrams and path operations.
 3. Pinning `Cores`' threads on macOS, which offers only affinity hints.
 
 
@@ -3855,10 +3874,9 @@ Since M7:
   rest), and pools go on the thread's current driver
   (`BufPool::new(count, size)`), so that no signature an engine is to
   offer names an operation of io_uring's (see [Engines](#engines)).
-- `ruio` builds on any engine. Built without io_uring, as on macOS and
-  Windows, it has the executor's API alone; its I/O and io_uring's own API
-  come with io_uring. The API another engine's I/O is to offer, and what
-  stays io_uring's, are set out (see [Engines](#engines)).
+- `ruio` builds on any engine. On macOS it offers local TCP, descriptor
+  readiness and blocking-pool file I/O. See [Engines](#engines) for the
+  current subset and the roadmap.
 - The buffer traits, slices and aligned buffers moved out of the driver
   into `ruio-buf`, which every engine shares, and `ruio::buf` has them on
   every engine; pools stay each engine's own (see [Engines](#engines)).

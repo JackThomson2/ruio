@@ -65,6 +65,26 @@ jobs:
         shell: bash
         run: ci/annotate.sh failures "What failed under AddressSanitizer" asan.log
 
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    env:
+      RUST_BACKTRACE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Lint the macOS engine and runtime
+        run: cargo clippy -p ruio-engine -p ruio-buf -p ruio-kqueue -p ruio-executor -p ruio --all-targets --all-features --locked -- -D warnings
+      - name: Test kqueue conformance, readiness and the runtime facade
+        run: cargo test -p ruio-engine -p ruio-buf -p ruio-kqueue -p ruio-executor -p ruio --all-features --locked --no-fail-fast
+      - name: Test the runtime without kqueue
+        env:
+          RUSTFLAGS: '--cfg ruio_engine="park"'
+          CARGO_TARGET_DIR: target/park
+        run: cargo test -p ruio-executor -p ruio --all-features --locked --no-fail-fast
+
   windows:
     runs-on: windows-latest
     # A hung engine would otherwise hold the runner for six hours.
