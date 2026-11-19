@@ -119,6 +119,8 @@ channels' receivers and intervals implement the `Stream` and
     ruio_kqueue,
     doc = r#"On macOS, [`net::TcpListener`] and [`net::TcpStream`] take numeric socket
 addresses and use the local runtime's kqueue to retry nonblocking operations.
+[`net::UdpSocket`] sends and receives individual datagrams with owned buffers
+through `send_to` and `recv_from`; it does not support connected UDP.
 [`io::AsyncFd`] offers readiness waits, not completed reads or writes.
 [`fs::File`] and [`fs::OpenOptions`] use the blocking pool, not kqueue:
 reads and writes stage bytes and dropping the future does not cancel a

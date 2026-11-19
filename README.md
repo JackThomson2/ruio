@@ -58,12 +58,15 @@ that hyper and rustls run there. The rest of the I/O is io_uring's so
 far: what only a ring has, and `UdpSocket::bind_reuseport`.
 
 On macOS the default engine is kqueue. `ruio::net` offers thread-local
-TCP with numeric `SocketAddr`s; `ruio::io::AsyncFd` waits for readiness
-on nonblocking descriptors. `ruio::fs::{File, OpenOptions}` provides
-sequential and positioned reads and writes and data/file sync on the
-blocking pool. Files use staging buffers: dropping a future does not
-cancel a submitted job. There is no UDP or Unix socket facade, DNS,
-multishot I/O, buffer pool, portable I/O or `ruio-compat` adapter on macOS.
+TCP with numeric `SocketAddr`s and unconnected UDP. `UdpSocket::bind`
+accepts standard socket addresses; `send_to` and `recv_from` transfer one
+datagram and return the supplied buffer, including on error or timeout.
+`ruio::io::AsyncFd` waits for readiness on nonblocking descriptors.
+`ruio::fs::{File, OpenOptions}` provides sequential and positioned reads
+and writes and data/file sync on the blocking pool. Files use staging
+buffers: dropping a future does not cancel a submitted job. macOS has no
+connected UDP operations, Unix socket facade, multishot I/O, buffer pool,
+portable I/O or `ruio-compat` adapter.
 On any target, building with `RUSTFLAGS='--cfg ruio_engine="park"'` selects
 the executor and shared buffer types, but no `ruio::net`, `io` or `fs`.
 

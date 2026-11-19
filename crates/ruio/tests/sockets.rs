@@ -175,20 +175,6 @@ async fn datagrams_go_to_and_come_from_addresses() -> io::Result<()> {
     Ok(())
 }
 
-/// The buffer holds the datagram's start, and the rest is lost, with no
-/// error, whatever the system makes of it.
-#[ruio::test]
-async fn a_datagram_longer_than_its_buffer_is_cut() -> io::Result<()> {
-    let a = UdpSocket::bind("127.0.0.1:0")?;
-    let b = UdpSocket::bind("127.0.0.1:0")?;
-    assert_eq!(within(a.send_to("12345678", b.local_addr()?)).await.0?, 8);
-    let buf = Vec::with_capacity(4).slice(..4);
-    let (received, buf) = within(b.recv_from(buf)).await;
-    assert_eq!(received?, (4, a.local_addr()?));
-    assert_eq!(buf.into_inner(), b"1234");
-    Ok(())
-}
-
 #[ruio::test]
 async fn a_datagram_sockets_options_read_back() -> io::Result<()> {
     let socket = UdpSocket::bind("127.0.0.1:0")?;

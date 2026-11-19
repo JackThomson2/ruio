@@ -1049,7 +1049,7 @@ nothing. `ruio` builds on any engine. Its I/O runs in full on io_uring;
 on Windows a part of `net`, `fs` and `io`, with their portable sockets
 and file, and `process` and `signal` run on the completion port, a
 proof of concept, and `ruio-compat` adapts its streams and files, so
-that hyper and rustls run there. On macOS it offers the local TCP,
+that hyper and rustls run there. On macOS it offers the local TCP, UDP,
 descriptor and file I/O described below. Park runs no I/O.
 
 - **One engine per build.** The engine is chosen when a binary is built,
@@ -1127,14 +1127,19 @@ descriptor and file I/O described below. Park runs no I/O.
   `net::TcpListener` binds a `SocketAddr`, reports its local address and
   accepts one stream at a time per `accept` call. `net::TcpStream` offers
   connect, owned-buffer read, write and write_all, and shutdown. The sockets
-  stay with their runtime; there is no name resolution or multishot stream.
+  stay with their runtime; TCP has no name resolution or multishot stream.
+  `net::UdpSocket` binds standard socket addresses and reports its local
+  address. `send_to` and `recv_from` transfer one datagram, including an
+  empty one; a receive reports the sender and the number of bytes copied,
+  discarding any tail that did not fit. Both operations return the owned
+  buffer on success, error or timeout. Connected UDP is not implemented.
   `fs::File` and `OpenOptions` open files on the blocking pool. Reads and
   writes at the shared position or an explicit offset stage bytes so the
   worker never touches the caller's buffer. A submitted job may still
   write or advance the position after its future is dropped. `sync_all`
   and `sync_data` also run on the pool, not on kqueue.
   CI's `macos` job runs kqueue conformance and readiness tests and the
-  `ruio` TCP, descriptor and file tests natively.
+  `ruio` TCP, UDP, descriptor and file tests natively.
 - **Windows: an I/O completion port, a proof of concept.** The
   executor runs on `ruio_iocp::Iocp` on Windows. A park waits on the port
   with `GetQueuedCompletionStatusEx` until the earlier of its timeout and
@@ -1570,8 +1575,8 @@ What is left, in order:
    port now has; the large bodies that hyper echoes over the portable
    adapter under ruio's own runtime, which hang at times on the port; and
    a turn that costs no call to the port while an operation is in flight.
-2. Extending macOS beyond its current TCP, descriptor readiness and file
-   subset, for example to datagrams and path operations.
+2. Extending macOS beyond its current TCP, unconnected UDP, descriptor
+   readiness and file subset, for example to connected UDP and path operations.
 3. Pinning `Cores`' threads on macOS, which offers only affinity hints.
 
 
@@ -3874,7 +3879,7 @@ Since M7:
   rest), and pools go on the thread's current driver
   (`BufPool::new(count, size)`), so that no signature an engine is to
   offer names an operation of io_uring's (see [Engines](#engines)).
-- `ruio` builds on any engine. On macOS it offers local TCP, descriptor
+- `ruio` builds on any engine. On macOS it offers local TCP and UDP, descriptor
   readiness and blocking-pool file I/O. See [Engines](#engines) for the
   current subset and the roadmap.
 - The buffer traits, slices and aligned buffers moved out of the driver
