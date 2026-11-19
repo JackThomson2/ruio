@@ -31,6 +31,38 @@ impl UdpSocket {
         inet(SockRef::from(&self.0).local_addr()?)
     }
 
+    /// Returns the connected peer, or [`io::ErrorKind::NotConnected`] if none is set.
+    pub fn peer_addr(&self) -> io::Result<SocketAddr> {
+        inet(SockRef::from(&self.0).peer_addr()?)
+    }
+
+    /// Selects the peer for [`send`](Self::send) and filters incoming datagrams
+    /// to that peer. There is no handshake. Host names are resolved on the
+    /// calling thread, and the first address that works is used.
+    pub fn connect(&self, addr: impl net::ToSocketAddrs) -> io::Result<()> {
+        let socket = SockRef::from(&self.0);
+        let mut last = None;
+        for peer in addr.to_socket_addrs()? {
+            match socket.connect(&peer.into()) {
+                Ok(()) => return Ok(()),
+                Err(e) => last = Some(e),
+            }
+        }
+        Err(last.unwrap_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no peer address")))
+    }
+
+    /// Sends the initialized bytes as one datagram to the connected peer,
+    /// even when `buf` is empty.
+    pub fn send<B: IoBuf>(&self, buf: B) -> Write<'_, B> {
+        Write(DatagramOp::new(&self.0, buf))
+    }
+
+    /// Receives one datagram, from the selected peer on a connected socket.
+    /// Returns the number of bytes copied, discarding any tail that did not fit.
+    pub fn recv<B: IoBufMut>(&self, buf: B) -> Read<'_, B> {
+        Read(DatagramOp::new(&self.0, buf))
+    }
+
     /// Sends the initialized bytes as one datagram, even when `buf` is empty.
     pub fn send_to<B: IoBuf>(&self, buf: B, addr: SocketAddr) -> SendTo<'_, B> {
         SendTo {
@@ -110,6 +142,79 @@ impl<'a, B: IoBuf> DatagramOp<'a, B> {
     }
 }
 
+/// Both forms consume one whole datagram, even when the caller has no room.
+/// The callback selects recv or recv_from; its count is used to initialize `buf`.
+///
+/// # Safety
+/// On success `recv` must have initialized the first `n` bytes of its slice,
+/// where `n` is the returned count and cannot exceed the slice length.
+unsafe fn receive<B: IoBufMut, A>(
+    buf: &mut B,
+    recv: impl FnOnce(&mut [MaybeUninit<u8>]) -> io::Result<(usize, A)>,
+) -> io::Result<(usize, A)> {
+    let dst = writable(buf);
+    if dst.is_empty() {
+        // Consume the packet even with no room for payload. Do not count
+        // the scratch byte as part of the caller's buffer.
+        let (_, addr) = recv(&mut [MaybeUninit::uninit()])?;
+        return Ok((0, addr));
+    }
+    let (n, addr) = recv(dst)?;
+    // SAFETY: the callback guarantees that these n bytes were initialized.
+    unsafe { buf.set_init(n) };
+    Ok((n, addr))
+}
+
+/// The future of [`UdpSocket::send`]. Returns the original buffer on success or error.
+#[must_use = "futures do nothing unless polled"]
+#[derive(Debug)]
+pub struct Write<'a, B>(DatagramOp<'a, B>);
+
+impl<B: IoBuf> Write<'_, B> {
+    /// Bounds the send from its first poll, returning `TimedOut` and the buffer.
+    /// Has no effect once the send has started.
+    pub fn timeout(mut self, duration: Duration) -> Self {
+        self.0.timeout(duration);
+        self
+    }
+}
+
+impl<B: IoBuf> Future for Write<'_, B> {
+    type Output = BufResult<usize, B>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.0.poll_with(cx, Registration::writable, |socket, buf| {
+            socket.send(initialized(buf))
+        })
+    }
+}
+
+/// The future of [`UdpSocket::recv`]. Returns the original buffer on success or error.
+#[must_use = "futures do nothing unless polled"]
+#[derive(Debug)]
+pub struct Read<'a, B>(DatagramOp<'a, B>);
+
+impl<B: IoBufMut> Read<'_, B> {
+    /// Bounds the receive from its first poll, returning `TimedOut` and the buffer.
+    /// Has no effect once the receive has started.
+    pub fn timeout(mut self, duration: Duration) -> Self {
+        self.0.timeout(duration);
+        self
+    }
+}
+
+impl<B: IoBufMut> Future for Read<'_, B> {
+    type Output = BufResult<usize, B>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.0.poll_with(cx, Registration::readable, |socket, buf| {
+            // SAFETY: recv without MSG_TRUNC reports the number of bytes copied.
+            let (n, ()) = unsafe { receive(buf, |dst| Ok((socket.recv(dst)?, ())))? };
+            Ok(n)
+        })
+    }
+}
+
 /// The future of [`UdpSocket::send_to`]. Returns the original buffer on
 /// success or error. Dropping a pending send cancels its readiness wait.
 #[must_use = "futures do nothing unless polled"]
@@ -159,18 +264,8 @@ impl<B: IoBufMut> Future for RecvFrom<'_, B> {
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         self.0.poll_with(cx, Registration::readable, |socket, buf| {
-            let dst = writable(buf);
-            let (n, from) = if dst.is_empty() {
-                // Consume one datagram and collect its address even with no
-                // room for payload. Never expose the byte used to discard it.
-                let (_, from) = socket.recv_from(&mut [MaybeUninit::uninit()])?;
-                (0, from)
-            } else {
-                socket.recv_from(dst)?
-            };
-            // SAFETY: recv_from, without MSG_TRUNC, initialized the n bytes
-            // copied into dst. In the discard case n is zero.
-            unsafe { buf.set_init(n) };
+            // SAFETY: recv_from without MSG_TRUNC reports the number of bytes copied.
+            let (n, from) = unsafe { receive(buf, |dst| socket.recv_from(dst))? };
             Ok((n, inet(from)?))
         })
     }

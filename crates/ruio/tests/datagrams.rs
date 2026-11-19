@@ -1,14 +1,15 @@
-//! Unconnected UDP through the public API shared by all three I/O engines.
+//! UDP through the public API shared by all three I/O engines.
 #![cfg(any(ruio_uring, ruio_iocp, ruio_kqueue))]
 
 mod support;
 
 use std::io;
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use futures_util::FutureExt;
 use ruio::buf::IoBuf;
-use ruio::net::{RecvFrom, SendTo, UdpSocket};
+use ruio::net::{Read, RecvFrom, SendTo, UdpSocket, Write};
 use support::within;
 
 /// Poll the replacement receive before sending, so it must wake up, not
@@ -98,5 +99,79 @@ async fn a_datagram_too_large_to_send_returns_its_buffer() -> io::Result<()> {
     assert!(sent.is_err());
     assert_eq!(packet.as_ptr(), ptr);
     assert_eq!(packet.len(), 65_536);
+    Ok(())
+}
+
+#[ruio::test]
+async fn connected_sockets_only_receive_from_their_peer() -> io::Result<()> {
+    let a = UdpSocket::bind("127.0.0.1:0")?;
+    let b = UdpSocket::bind("127.0.0.1:0")?;
+    let other = UdpSocket::bind("127.0.0.1:0")?;
+    assert_eq!(
+        a.peer_addr().unwrap_err().kind(),
+        io::ErrorKind::NotConnected
+    );
+    let empty: &[SocketAddr] = &[];
+    assert_eq!(
+        a.connect(empty).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+
+    // The first address cannot be a peer of this IPv4 socket.
+    let peers = [
+        SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, b.local_addr()?.port())),
+        b.local_addr()?,
+    ];
+    a.connect(&peers[..])?;
+    b.connect(a.local_addr()?)?;
+    assert_eq!(a.peer_addr()?, b.local_addr()?);
+    assert_eq!(b.peer_addr()?, a.local_addr()?);
+
+    let mut cancelled = Box::pin(a.recv(Vec::with_capacity(8)));
+    assert!(cancelled.as_mut().now_or_never().is_none());
+    drop(cancelled);
+    let receive: Read<'_, _> = a.recv(Vec::with_capacity(8));
+    let mut receive = Box::pin(receive);
+    assert!(receive.as_mut().now_or_never().is_none());
+    within(other.send_to("other", a.local_addr()?)).await.0?;
+    let send: Write<'_, _> = b.send("peer");
+    let (sent, original) = within(send.timeout(support::PATIENCE)).await;
+    assert_eq!(sent?, 4);
+    assert_eq!(original, "peer");
+    let (received, buf) = within(receive).await;
+    assert_eq!(received?, 4);
+    assert_eq!(buf, b"peer");
+    assert_eq!(within(a.send(buf)).await.0?, 4);
+    let (received, reply) = within(b.recv(Vec::with_capacity(4))).await;
+    assert_eq!(received?, 4);
+    assert_eq!(reply, b"peer");
+    Ok(())
+}
+
+#[ruio::test]
+async fn connected_udp_preserves_packet_boundaries_after_a_timeout() -> io::Result<()> {
+    let a = UdpSocket::bind("[::1]:0")?;
+    let b = UdpSocket::bind("[::1]:0")?;
+    a.connect(b.local_addr()?)?;
+    b.connect(a.local_addr()?)?;
+
+    let original = b"unchanged".to_vec();
+    let ptr = original.as_ptr();
+    let (received, buf) = within(b.recv(original).timeout(Duration::from_millis(10))).await;
+    assert_eq!(received.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    assert_eq!(buf.as_ptr(), ptr);
+    assert_eq!(buf, b"unchanged");
+
+    for (packet, capacity, expected) in [
+        ("", 8, ""),
+        ("discard", 0, ""),
+        ("12345678", 4, "1234"),
+        ("last", 8, "last"),
+    ] {
+        assert_eq!(within(a.send(packet)).await.0?, packet.len());
+        let (received, buf) = within(b.recv(Vec::with_capacity(capacity).slice(..capacity))).await;
+        assert_eq!(received?, expected.len());
+        assert_eq!(buf.into_inner(), expected.as_bytes());
+    }
     Ok(())
 }

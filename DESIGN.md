@@ -1129,10 +1129,11 @@ descriptor and file I/O described below. Park runs no I/O.
   connect, owned-buffer read, write and write_all, and shutdown. The sockets
   stay with their runtime; TCP has no name resolution or multishot stream.
   `net::UdpSocket` binds standard socket addresses and reports its local
-  address. `send_to` and `recv_from` transfer one datagram, including an
-  empty one; a receive reports the sender and the number of bytes copied,
-  discarding any tail that did not fit. Both operations return the owned
-  buffer on success, error or timeout. Connected UDP is not implemented.
+  address. `send_to` and `recv_from` take or return the peer address for
+  each datagram. `connect` selects the peer for `send` and `recv` and
+  `peer_addr` reports it. Each send or receive transfers one datagram,
+  including an empty one, and returns the owned buffer on success, error
+  or timeout. A receive counts the bytes copied and discards any tail.
   `fs::File` and `OpenOptions` open files on the blocking pool. Reads and
   writes at the shared position or an explicit offset stage bytes so the
   worker never touches the caller's buffer. A submitted job may still
@@ -1575,8 +1576,8 @@ What is left, in order:
    port now has; the large bodies that hyper echoes over the portable
    adapter under ruio's own runtime, which hang at times on the port; and
    a turn that costs no call to the port while an operation is in flight.
-2. Extending macOS beyond its current TCP, unconnected UDP, descriptor
-   readiness and file subset, for example to connected UDP and path operations.
+2. Extending macOS beyond its current TCP, UDP, descriptor readiness and
+   file subset, for example to filesystem path operations.
 3. Pinning `Cores`' threads on macOS, which offers only affinity hints.
 
 

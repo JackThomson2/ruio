@@ -1,5 +1,5 @@
 //! Thread-local TCP and UDP sockets on macOS. TCP takes numeric IP socket
-//! addresses; UDP bind accepts standard socket addresses. Operations use
+//! addresses; UDP bind and connect accept standard socket addresses. Operations use
 //! nonblocking system calls and wait on the socket's original runtime.
 //! One read-side and one write-side wait may be pending per socket;
 //! competing waits in the same direction fail with `AlreadyExists`.
@@ -20,7 +20,7 @@ use crate::io::current;
 
 #[path = "kqueue/udp.rs"]
 mod udp;
-pub use udp::{RecvFrom, SendTo, UdpSocket};
+pub use udp::{Read, RecvFrom, SendTo, UdpSocket, Write};
 
 fn socket(addr: SocketAddr) -> io::Result<Socket> {
     // Socket::new sets SO_NOSIGPIPE on Darwin. Accepted sockets inherit it.
