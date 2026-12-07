@@ -89,12 +89,13 @@
 //! });
 //! ```
 
+use std::cell::Cell;
 use std::fmt;
 use std::future::{Future, poll_fn};
 use std::io;
 use std::marker::PhantomData;
 use std::mem;
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -139,6 +140,9 @@ pub struct File {
     /// The file's slot in the polled ring's table, if its reads and writes
     /// are polled; see [`OpenOptions::polled`].
     polled: Option<PolledFd>,
+    /// `None` until splice checks the file type; `Some(false)` also covers
+    /// failed checks. The type cannot change while the descriptor is owned.
+    splice_regular: Cell<Option<bool>>,
     _thread: ThreadBound,
 }
 
@@ -177,6 +181,7 @@ impl File {
         Self {
             sock: Sock::from_std(file),
             polled: None,
+            splice_regular: Cell::new(None),
             _thread: PhantomData,
         }
     }
@@ -195,6 +200,34 @@ impl File {
     /// The descriptor, for operations on the thread's ring.
     pub fn fd(&self) -> Fd {
         self.sock.fd()
+    }
+
+    /// Whether splice can omit a readiness poll. Only an unchecked direct
+    /// descriptor needs an asynchronous probe.
+    pub(crate) fn splice_regular(&self) -> Option<bool> {
+        if let Some(regular) = self.splice_regular.get() {
+            return Some(regular);
+        }
+        let Desc::Plain(file) = self.sock.desc() else {
+            return None;
+        };
+        let regular = is_regular(file);
+        self.splice_regular.set(Some(regular));
+        Some(regular)
+    }
+
+    /// Checks a direct file through a temporary plain descriptor. If it
+    /// cannot be installed or checked, splice keeps its readiness poll.
+    pub(crate) async fn probe_splice_regular(&self) -> bool {
+        let regular = self
+            .sock
+            .with_plain(|file| Ok(is_regular(file)))
+            .await
+            .unwrap_or(false);
+        // Another splice may have checked the type while installation waited.
+        let regular = self.splice_regular.get().unwrap_or(regular);
+        self.splice_regular.set(Some(regular));
+        regular
     }
 
     /// The standard library's file, which a direct descriptor has not;
@@ -450,6 +483,7 @@ impl File {
         Ok(Self {
             sock: self.sock.into_plain().await?,
             polled: self.polled,
+            splice_regular: self.splice_regular,
             _thread: PhantomData,
         })
     }
@@ -1103,6 +1137,7 @@ impl OpenOptions {
         Ok(File {
             sock: Sock::new(descriptor),
             polled,
+            splice_regular: Cell::new(None),
             _thread: PhantomData,
         })
     }
@@ -1529,31 +1564,36 @@ fn cached_size(file: &PortableFd) -> usize {
 }
 
 /// The size of the open `file` as the status the kernel has cached for it
-/// says, or 0 if it says none: one `statx(2)`, which asks no file server
-/// (`AT_STATX_DONT_SYNC`), so that it never waits on one.
+/// says, or 0 if it says none.
 fn status_size(file: &PortableFd) -> usize {
+    cached_status(file.as_raw_fd(), libc::STATX_SIZE, |stat| {
+        usize::try_from(stat.stx_size).unwrap_or(usize::MAX)
+    })
+    .unwrap_or(0)
+}
+
+/// Confirms the type on the opened descriptor, not the path it came from.
+fn is_regular(file: &std::fs::File) -> bool {
+    cached_status(file.as_raw_fd(), libc::STATX_TYPE, |stat| {
+        u32::from(stat.stx_mode) & libc::S_IFMT == libc::S_IFREG
+    })
+    .unwrap_or(false)
+}
+
+/// Looks up `mask` on an open descriptor without asking the filesystem to
+/// sync its attributes.
+fn cached_status<T>(fd: RawFd, mask: u32, read: impl FnOnce(&libc::statx) -> T) -> Option<T> {
     let mut status = mem::MaybeUninit::<libc::statx>::uninit();
     let flags = libc::AT_EMPTY_PATH | libc::AT_STATX_DONT_SYNC;
     // SAFETY: statx(2) reads the empty path, which is nul-terminated, and
     // writes at most one `statx` into `status`, which has room for it.
-    let done = unsafe {
-        libc::statx(
-            file.as_raw_fd(),
-            c"".as_ptr(),
-            flags,
-            libc::STATX_SIZE,
-            status.as_mut_ptr(),
-        )
-    };
+    let done = unsafe { libc::statx(fd, c"".as_ptr(), flags, mask, status.as_mut_ptr()) };
     if done != 0 {
-        return 0;
+        return None;
     }
     // SAFETY: the call succeeded, and the kernel writes the whole structure.
     let status = unsafe { status.assume_init() };
-    if status.stx_mask & libc::STATX_SIZE == 0 {
-        return 0;
-    }
-    usize::try_from(status.stx_size).unwrap_or(usize::MAX)
+    (status.stx_mask & mask == mask).then(|| read(&status))
 }
 
 /// Reads `file`, which the kernel says holds `size` bytes, into `data`,

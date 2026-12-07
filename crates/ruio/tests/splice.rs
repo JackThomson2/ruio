@@ -5,8 +5,9 @@
 
 mod support;
 
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Write};
 use std::net::Shutdown;
+use std::os::fd::OwnedFd;
 use std::time::Duration;
 
 use ruio::fs::{File, OpenOptions};
@@ -175,6 +176,68 @@ fn a_socket_splices_into_a_file_at_its_position_or_an_offset() {
     assert_eq!(&written[..data.len()], &data[..]);
     assert_eq!(&written[data.len()..data.len() + 100], &[0; 100]);
     assert_eq!(&written[data.len() + 100..], b"tail");
+}
+
+#[test]
+fn regular_files_splice_without_readiness_polls() {
+    let scratch = Scratch::new("regular");
+    let data = b"one!two!";
+    std::fs::write(scratch.path("source"), data).unwrap();
+    ruio::Runtime::new().unwrap().block_on(async {
+        for direct in [false, true] {
+            let source = OpenOptions::new()
+                .read(true)
+                .direct_descriptor(direct)
+                .open(scratch.path("source"))
+                .await
+                .unwrap();
+            let target = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .direct_descriptor(direct)
+                .open(scratch.path("target"))
+                .await
+                .unwrap();
+            let driver = ruio::driver();
+            within(async {
+                for first in [true, false] {
+                    let before = driver.stats();
+                    assert_eq!(splice(&source, &target).limit(4).await.unwrap(), 4);
+                    let after = driver.stats();
+                    // One splice per leg. Only the first direct splice
+                    // also installs one plain descriptor per leg.
+                    let expected = if direct && first { 4 } else { 2 };
+                    assert_eq!(after.operations - before.operations, expected);
+                    assert_eq!(after.completions - before.completions, expected);
+                }
+            })
+            .await;
+            assert_eq!(std::fs::read(scratch.path("target")).unwrap(), data);
+            source.close().await.unwrap();
+            target.close().await.unwrap();
+        }
+    });
+}
+
+#[test]
+fn a_pipe_wrapped_in_a_file_keeps_its_readiness_poll() {
+    let scratch = Scratch::new("pipe");
+    let (read, mut write) = io::pipe().unwrap();
+    let source = File::from_std(std::fs::File::from(OwnedFd::from(read)));
+    write.write_all(b"pipe").unwrap();
+    ruio::Runtime::new().unwrap().block_on(async {
+        let target = File::create(scratch.path("target")).await.unwrap();
+        let driver = ruio::driver();
+        within(async {
+            let before = driver.stats();
+            assert_eq!(splice(&source, &target).limit(4).await.unwrap(), 4);
+            // Two splices and a readiness poll only on the pipe leg.
+            assert_eq!(driver.stats().operations - before.operations, 3);
+        })
+        .await;
+    });
+    assert_eq!(std::fs::read(scratch.path("target")).unwrap(), b"pipe");
 }
 
 #[test]

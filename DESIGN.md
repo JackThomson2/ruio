@@ -1778,13 +1778,16 @@ What is left, in order:
   The pipe is the thread's, kept from one splice for the next and grown to
   a megabyte; a splice in and a splice out are in flight at once, with the
   bytes in the pipe counted so that neither asks for more than the pipe
-  has or has room for. The kernel runs a splice in an io-wq worker and
-  looks its descriptors up there, so each is linked behind a poll of its
-  socket (`IORING_OP_POLL_ADD`), which the ring waits on itself, and a
-  worker runs only when there is something to do: a proxy with many idle
-  connections holds none; a pipe whose slots are full, as it is when the
-  data comes in small pieces, refuses more with `SPLICE_F_NONBLOCK` rather
-  than hold the worker. The splice operation owns a reference to the pipe,
+  has or has room for. The kernel runs a splice in an io-wq worker. Each
+  leg on a socket, pipe, device or unknown descriptor is linked behind a
+  readiness poll (`IORING_OP_POLL_ADD`), which the ring waits on itself:
+  a proxy with many idle connections holds no worker. A leg on a confirmed
+  regular file needs no poll. A `File` checks the type on its opened
+  descriptor on first use by splice, then caches the result. A direct
+  descriptor installs a temporary plain descriptor for that check only.
+  A pipe whose slots are full, as it is when the data comes in small
+  pieces, refuses more with `SPLICE_F_NONBLOCK` rather than hold the
+  worker. The splice operation owns a reference to the pipe,
   so a `Splice` dropped with a splice still queued leaves the pipe open
   until the kernel is done with it, and no worker can splice into a
   descriptor closed and reused meanwhile. In `ruio-bench micro` a relay

@@ -17,21 +17,20 @@
 //! and the bytes in the pipe are counted so that neither asks for more than
 //! the pipe has, or has room for. The kernel runs each splice in an io-wq
 //! worker, and would hold the worker while a source has nothing to read or a
-//! destination no room to write; so each is linked behind a poll of its
-//! socket, which the ring waits on itself, and the worker runs only when
-//! there is something to do. A pipe whose slots are full, as it can be when
-//! the source's data comes in many small pieces, refuses more rather than
-//! hold the worker, and the splice in waits for the next splice out.
+//! destination no room to write; so each leg except one on a confirmed
+//! regular file is linked behind a readiness poll, which the ring waits on
+//! itself. A pipe whose slots are full, as it can be when the source's data
+//! comes in many small pieces, refuses more rather than hold the worker,
+//! and the splice in waits for the next splice out.
 
 use std::cell::RefCell;
 use std::fmt;
 use std::future::Future;
 use std::io;
-use std::marker::PhantomData;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::pin::Pin;
 use std::rc::Rc;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 
 use ruio_driver::ops::{self, PollAdd};
 use ruio_driver::{Completion, Driver, Fd, Link, Op, Operation};
@@ -125,8 +124,66 @@ unsafe impl Operation for PipeSplice {
     }
 }
 
-/// A poll of a socket or a file, and the splice that runs once it is ready.
-type Gated = Link<Op<PollAdd>, Op<PipeSplice>>;
+/// A splice on a regular file, or a splice waiting for readiness first.
+enum Leg {
+    Regular(Op<PipeSplice>),
+    Gated(Link<Op<PollAdd>, Op<PipeSplice>>),
+}
+
+impl Leg {
+    /// `None` means splice (not the readiness poll) returned `EAGAIN`.
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Option<u32>>> {
+        let spliced = match self {
+            Self::Regular(splice) => ready!(Pin::new(splice).poll(cx)),
+            Self::Gated(chain) => {
+                let (polled, spliced) = ready!(Pin::new(chain).poll(cx));
+                polled?;
+                spliced
+            }
+        };
+        Poll::Ready(match spliced {
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => Ok(None),
+            result => result.map(Some),
+        })
+    }
+}
+
+/// An endpoint's readiness policy, resolved on its first use.
+enum Gate<'a> {
+    File(&'a File),
+    Probe(Pin<Box<dyn Future<Output = bool> + 'a>>),
+    Ready { regular: bool },
+}
+
+/// The descriptor and readiness policy of a splice endpoint.
+struct Endpoint<'a> {
+    fd: Fd,
+    gate: Gate<'a>,
+}
+
+impl<'a> Endpoint<'a> {
+    fn new((fd, file): (Fd, Option<&'a File>)) -> Self {
+        Self {
+            fd,
+            gate: file.map_or(Gate::Ready { regular: false }, Gate::File),
+        }
+    }
+
+    fn poll_regular(&mut self, cx: &mut Context<'_>) -> Poll<bool> {
+        loop {
+            self.gate = match &mut self.gate {
+                Gate::File(file) => match file.splice_regular() {
+                    Some(regular) => Gate::Ready { regular },
+                    None => Gate::Probe(Box::pin(file.probe_splice_regular())),
+                },
+                Gate::Probe(probe) => Gate::Ready {
+                    regular: ready!(probe.as_mut().poll(cx)),
+                },
+                Gate::Ready { regular } => return Poll::Ready(*regular),
+            };
+        }
+    }
+}
 
 /// What a [`splice`] moves bytes from or to: a stream socket, or a file,
 /// whose descriptor the kernel splices through a pipe. A reference to one,
@@ -150,45 +207,45 @@ mod sealed {
     use crate::fs::File;
     use crate::net::{TcpStream, UnixStream};
 
-    /// The descriptor a splice moves bytes from or to.
+    /// The endpoint a splice moves bytes from or to.
     pub trait Spliceable {
-        /// The descriptor, for the thread's ring.
-        fn splice_fd(&self) -> Fd;
+        /// The descriptor and, for a file, where its type can be learned.
+        fn splice_endpoint(&self) -> (Fd, Option<&File>);
     }
 
     impl Spliceable for TcpStream {
-        fn splice_fd(&self) -> Fd {
-            self.fd()
+        fn splice_endpoint(&self) -> (Fd, Option<&File>) {
+            (self.fd(), None)
         }
     }
 
     impl Spliceable for UnixStream {
-        fn splice_fd(&self) -> Fd {
-            self.fd()
+        fn splice_endpoint(&self) -> (Fd, Option<&File>) {
+            (self.fd(), None)
         }
     }
 
     impl Spliceable for File {
-        fn splice_fd(&self) -> Fd {
-            self.fd()
+        fn splice_endpoint(&self) -> (Fd, Option<&File>) {
+            (self.fd(), Some(self))
         }
     }
 
     impl<T: Spliceable + ?Sized> Spliceable for &T {
-        fn splice_fd(&self) -> Fd {
-            T::splice_fd(self)
+        fn splice_endpoint(&self) -> (Fd, Option<&File>) {
+            T::splice_endpoint(self)
         }
     }
 
     impl<T: Spliceable + ?Sized> Spliceable for Rc<T> {
-        fn splice_fd(&self) -> Fd {
-            T::splice_fd(self)
+        fn splice_endpoint(&self) -> (Fd, Option<&File>) {
+            T::splice_endpoint(self)
         }
     }
 
     impl<T: Spliceable + ?Sized> Spliceable for Box<T> {
-        fn splice_fd(&self) -> Fd {
-            T::splice_fd(self)
+        fn splice_endpoint(&self) -> (Fd, Option<&File>) {
+            T::splice_endpoint(self)
         }
     }
 }
@@ -223,8 +280,8 @@ pub fn splice<'a, R: Spliceable + ?Sized, W: Spliceable + ?Sized>(
 ) -> Splice<'a> {
     Splice {
         driver: crate::driver(),
-        from: from.splice_fd(),
-        to: to.splice_fd(),
+        from: Endpoint::new(from.splice_endpoint()),
+        to: Endpoint::new(to.splice_endpoint()),
         offset_in: None,
         offset_out: None,
         left: None,
@@ -235,7 +292,6 @@ pub fn splice<'a, R: Spliceable + ?Sized, W: Spliceable + ?Sized>(
         full: false,
         ended: false,
         moved: 0,
-        _ends: PhantomData,
     }
 }
 
@@ -248,8 +304,8 @@ pub fn splice<'a, R: Spliceable + ?Sized, W: Spliceable + ?Sized>(
 #[must_use = "a splice does nothing until polled"]
 pub struct Splice<'a> {
     driver: Driver,
-    from: Fd,
-    to: Fd,
+    from: Endpoint<'a>,
+    to: Endpoint<'a>,
     /// Where the next splice in reads a file from, if not at its position.
     offset_in: Option<u64>,
     /// Where the next splice out writes a file at, if not at its position.
@@ -258,9 +314,9 @@ pub struct Splice<'a> {
     left: Option<u64>,
     pipe: Option<Rc<Pipe>>,
     /// The splice in, from the source into the pipe, in flight.
-    fill: Option<Gated>,
+    fill: Option<Leg>,
     /// The splice out, from the pipe into the destination, in flight.
-    drain: Option<Gated>,
+    drain: Option<Leg>,
     /// How many bytes the pipe holds.
     in_pipe: u64,
     /// Whether the pipe refused more: its slots are full, until a splice
@@ -270,7 +326,6 @@ pub struct Splice<'a> {
     ended: bool,
     /// How many bytes have reached the destination.
     moved: u64,
-    _ends: PhantomData<&'a ()>,
 }
 
 impl Splice<'_> {
@@ -304,52 +359,60 @@ impl Splice<'_> {
         Ok(self.pipe.as_ref().expect("the pipe was just made"))
     }
 
-    /// A poll of `fd` for `events`, and `op` once it is ready.
-    fn gated(&self, fd: Fd, events: i16, op: ops::Splice, pipe: &Rc<Pipe>) -> Gated {
-        let poll = self
-            .driver
-            .op(PollAdd::new(fd, events.cast_unsigned().into()));
-        let splice = self.driver.op(PipeSplice {
-            op,
-            _pipe: Rc::clone(pipe),
-        });
-        poll.link(splice)
+    /// Splices immediately on a regular file, or after a readiness poll.
+    fn leg(&self, op: ops::Splice, pipe: Rc<Pipe>, fd: Fd, events: i16, regular: bool) -> Leg {
+        let splice = self.driver.op(PipeSplice { op, _pipe: pipe });
+        if regular {
+            Leg::Regular(splice)
+        } else {
+            let poll = self
+                .driver
+                .op(PollAdd::new(fd, events.cast_unsigned().into()));
+            Leg::Gated(poll.link(splice))
+        }
     }
 
     /// Starts the splice in: as much as the pipe has room for, of what is
     /// left to move.
-    fn start_fill(&mut self) -> io::Result<()> {
+    fn start_fill(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
+        let Poll::Ready(regular) = self.from.poll_regular(cx) else {
+            return Ok(());
+        };
         let pipe = Rc::clone(self.pipe()?);
         let room = u64::from(pipe.size) - self.in_pipe;
         let len = self.left.map_or(room, |left| left.min(room));
         let len = u32::try_from(len).unwrap_or(u32::MAX);
+        let from = self.from.fd;
         let mut op =
-            ops::Splice::new(self.from, pipe.write.as_raw_fd(), len).flags(libc::SPLICE_F_NONBLOCK);
+            ops::Splice::new(from, pipe.write.as_raw_fd(), len).flags(libc::SPLICE_F_NONBLOCK);
         if let Some(offset) = self.offset_in {
             op = op.offset_in(offset);
         }
-        self.fill = Some(self.gated(self.from, libc::POLLIN, op, &pipe));
+        self.fill = Some(self.leg(op, pipe, from, libc::POLLIN, regular));
         Ok(())
     }
 
     /// Starts the splice out: everything the pipe holds.
-    fn start_drain(&mut self) {
+    fn start_drain(&mut self, cx: &mut Context<'_>) {
+        let Poll::Ready(regular) = self.to.poll_regular(cx) else {
+            return;
+        };
         let pipe = Rc::clone(self.pipe.as_ref().expect("a pipe with bytes in it"));
         let len = u32::try_from(self.in_pipe).unwrap_or(u32::MAX);
+        let to = self.to.fd;
         let mut op =
-            ops::Splice::new(pipe.read.as_raw_fd(), self.to, len).flags(libc::SPLICE_F_NONBLOCK);
+            ops::Splice::new(pipe.read.as_raw_fd(), to, len).flags(libc::SPLICE_F_NONBLOCK);
         if let Some(offset) = self.offset_out {
             op = op.offset_out(offset);
         }
-        self.drain = Some(self.gated(self.to, libc::POLLOUT, op, &pipe));
+        self.drain = Some(self.leg(op, pipe, to, libc::POLLOUT, regular));
     }
 
     /// Takes in what a splice in did.
-    fn filled(&mut self, (polled, spliced): (io::Result<u32>, io::Result<u32>)) -> io::Result<()> {
-        polled?;
+    fn filled(&mut self, spliced: Option<u32>) {
         match spliced {
-            Ok(0) => self.ended = true,
-            Ok(read) => {
+            Some(0) => self.ended = true,
+            Some(read) => {
                 let read = u64::from(read);
                 self.in_pipe += read;
                 if let Some(offset) = &mut self.offset_in {
@@ -363,23 +426,17 @@ impl Splice<'_> {
                 }
             }
             // The pipe's slots are full: the next splice out frees some.
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock && self.in_pipe > 0 => {
-                self.full = true;
-            }
-            // Nothing in the pipe to wait for: the source said it was
-            // ready and then was not, so it is asked again.
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
-            Err(err) => return Err(err),
+            None if self.in_pipe > 0 => self.full = true,
+            // Nothing in the pipe to wait for: try the source again.
+            None => {}
         }
-        Ok(())
     }
 
     /// Takes in what a splice out did.
-    fn drained(&mut self, (polled, spliced): (io::Result<u32>, io::Result<u32>)) -> io::Result<()> {
-        polled?;
+    fn drained(&mut self, spliced: Option<u32>) -> io::Result<()> {
         match spliced {
-            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-            Ok(written) => {
+            Some(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Some(written) => {
                 let written = u64::from(written);
                 self.in_pipe -= written;
                 self.moved += written;
@@ -388,10 +445,8 @@ impl Splice<'_> {
                     *offset += written;
                 }
             }
-            // The destination said it had room and then had not: it is
-            // asked again.
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
-            Err(err) => return Err(err),
+            // The destination had no room: try it again.
+            None => {}
         }
         Ok(())
     }
@@ -421,28 +476,28 @@ impl Future for Splice<'_> {
                 return Poll::Ready(Ok(this.finish()));
             }
             if this.drain.is_none() && this.in_pipe > 0 {
-                this.start_drain();
+                this.start_drain(cx);
             }
             if this.fill.is_none()
                 && !this.ended
                 && !this.full
                 && this.in_pipe < u64::from(this.pipe()?.size)
             {
-                this.start_fill()?;
+                this.start_fill(cx)?;
             }
             let mut progressed = false;
             if let Some(drain) = &mut this.drain
-                && let Poll::Ready(outputs) = Pin::new(drain).poll(cx)
+                && let Poll::Ready(result) = drain.poll(cx)
             {
                 this.drain = None;
-                this.drained(outputs)?;
+                this.drained(result?)?;
                 progressed = true;
             }
             if let Some(fill) = &mut this.fill
-                && let Poll::Ready(outputs) = Pin::new(fill).poll(cx)
+                && let Poll::Ready(result) = fill.poll(cx)
             {
                 this.fill = None;
-                this.filled(outputs)?;
+                this.filled(result?);
                 progressed = true;
             }
             if !progressed {
@@ -455,8 +510,8 @@ impl Future for Splice<'_> {
 impl fmt::Debug for Splice<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Splice")
-            .field("from", &self.from)
-            .field("to", &self.to)
+            .field("from", &self.from.fd)
+            .field("to", &self.to.fd)
             .field("moved", &self.moved)
             .field("in_pipe", &self.in_pipe)
             .field("ended", &self.ended)
