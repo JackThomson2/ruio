@@ -1142,6 +1142,9 @@ descriptor and file I/O described below. Park runs no I/O.
   `peer_addr` reports it. Each send or receive transfers one datagram,
   including an empty one, and returns the owned buffer on success, error
   or timeout. A receive counts the bytes copied and discards any tail.
+  `net::UnixDatagram` shares that behavior, for connected pairs and
+  pathname sockets. `recv_from` can return an unnamed source; use a bound
+  pathname when the receiver needs to reply with `send_to_addr`.
   `fs::File` and `OpenOptions` open files on the blocking pool. Reads and
   writes at the shared position or an explicit offset stage bytes so the
   worker never touches the caller's buffer. A submitted job may still
@@ -1156,9 +1159,15 @@ descriptor and file I/O described below. Park runs no I/O.
   threads neither reopens it nor resets its cursor. `read_exact_at` fills
   only spare capacity and returns partial data at EOF. `write_all_at`
   stages its bytes once for the whole write. Neither moves the cursor.
+  The poll API keeps at most one blocking-pool transfer in flight and
+  stages up to 2 MiB. The reader's position is the descriptor's position
+  minus unread staged bytes. A seek or a change from reading to writing
+  accounts for those bytes. `poll_flush` and `close` wait for accepted
+  writes; dropping the file lets the worker finish. `PortableCompat<File>`
+  uses these methods on any polling thread, without a foreign reactor.
   CI's `macos` job runs kqueue conformance and readiness tests and the
-  `ruio` TCP, UDP, Unix stream, descriptor and file tests and loopback HTTP
-  through the local TCP adapter natively.
+  `ruio` TCP, UDP, Unix socket, descriptor and file tests, plus loopback
+  HTTP and portable-file adapter tests natively.
 - **Windows: an I/O completion port, a proof of concept.** The
   executor runs on `ruio_iocp::Iocp` on Windows. A park waits on the port
   with `GetQueuedCompletionStatusEx` until the earlier of its timeout and
@@ -1558,7 +1567,7 @@ the system, not the engine.
 
 The first column is a roadmap for kqueue, not its current API. Only the
 macOS subset described above exists; it does not include pools, portable
-sockets, `process`, `signal` or the portable `ruio-compat` adapter.
+sockets, `process` or `signal`.
 
 | Module | Every engine with I/O | io_uring's own | By the system |
 |---|---|---|---|
@@ -1595,7 +1604,7 @@ What is left, in order:
    adapter under ruio's own runtime, which hang at times on the port; and
    a turn that costs no call to the port while an operation is in flight.
 2. Extending macOS beyond its current socket, descriptor readiness and file
-   subset, for example to the portable file's poll and seek methods.
+   subset, for example to portable sockets.
 3. Pinning `Cores`' threads on macOS, which offers only affinity hints.
 
 

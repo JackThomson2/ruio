@@ -63,7 +63,9 @@ Use `send_to` and `recv_from` for individual addresses, or `connect` to
 select a peer for `send` and `recv`. Each operation transfers one datagram
 and returns the supplied buffer, including on error or timeout.
 `UnixListener` and `UnixStream` support pathname connections and connected
-pairs, with owned-buffer reads, writes and half-close.
+pairs, with owned-buffer reads, writes and half-close. `UnixDatagram`
+supports connected pairs and pathname-addressed messages. An empty packet
+is one message, not EOF; dropping a pending receive leaves the packet queued.
 `ruio::io::AsyncFd` waits for readiness on nonblocking descriptors.
 `ruio::fs` runs file I/O, metadata, resizing and path operations on the
 blocking pool. Paths can be read, written, renamed, copied, linked and
@@ -71,10 +73,11 @@ removed. Use `fs::read_dir` and `next_entry` to list a directory in batches,
 or consume it as a `Stream` with the `futures` feature. `fs::portable::File`
 supports owned-buffer I/O across threads, including `read_exact_at` and
 `write_all_at`, without a ruio runtime. Dropping a future does not cancel
-a submitted job. `ruio_compat::Compat` provides Tokio, futures-io and Hyper
-I/O for local TCP and Unix streams, with buffered reads and direct
-nonblocking writes. macOS has no poll-based file I/O, portable sockets,
-Unix datagrams, multishot I/O or buffer pool.
+a submitted job. For poll-based reads, writes and seeks, use
+`ruio_compat::PortableCompat::new(file)` with Tokio or futures-io. Flush
+waits for an accepted write; use `sync_all` after flushing for durability.
+`ruio_compat::Compat` provides Tokio, futures-io and Hyper I/O for local
+TCP and Unix streams. macOS has no portable sockets, multishot I/O or buffer pool.
 On any target, building with `RUSTFLAGS='--cfg ruio_engine="park"'` selects
 the executor and shared buffer types, but no `ruio::net`, `io` or `fs`.
 

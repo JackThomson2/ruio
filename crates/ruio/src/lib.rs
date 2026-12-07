@@ -123,7 +123,8 @@ addresses and use the local runtime's kqueue to retry nonblocking operations.
 and connected pairs with the same owned-buffer I/O and half-close as TCP.
 [`net::UdpSocket`] sends and receives individual datagrams with owned buffers
 through `send_to` and `recv_from`, or `send` and `recv` after selecting a
-peer with [`connect`](net::UdpSocket::connect).
+peer with [`connect`](net::UdpSocket::connect). [`net::UnixDatagram`] supports
+the same operations with pathnames and connected pairs, including empty messages.
 [`io::AsyncFd`] offers readiness waits, not completed reads or writes.
 [`fs::File`] and [`fs::OpenOptions`] use the blocking pool, as do file
 resizing, metadata and path operations such as [`fs::rename`]. Reads and
@@ -131,6 +132,8 @@ writes stage bytes and dropping the future does not cancel a submitted job.
 [`fs::portable::File`] offers the same owned-buffer operations across threads,
 including [`read_exact_at`](fs::File::read_exact_at) and
 [`write_all_at`](fs::File::write_all_at). Untimed calls need no ruio runtime.
+It also reads, writes and seeks through poll methods, as Tokio's file does.
+[`poll_flush`](fs::File::poll_flush) waits for writes; it does not sync to disk.
 [`fs::read_dir`] reads entries in batches; dropping a pending wait on a
 reader does not skip entries.
 For example, read a prefix without changing the file position:
@@ -146,6 +149,7 @@ async fn main() -> std::io::Result<()> {
 ```
 
 `ruio-compat` adapts local TCP and Unix streams to Tokio, futures-io and Hyper I/O.
+Its `PortableCompat` also gives the portable file Tokio and futures-io seeking.
 This subset has no buffer pools, multishot operations or portable sockets.
 Building with `--cfg ruio_engine="park"` disables
 the macOS I/O modules."#
