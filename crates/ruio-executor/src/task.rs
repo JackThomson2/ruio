@@ -775,6 +775,21 @@ impl Main {
         Self { task }
     }
 
+    /// Ready for a new `block_on` only if this local reference is the
+    /// last. Another local registration shares its atomic reference; an
+    /// escaped waker or a pending remote wake has one of its own.
+    #[inline]
+    pub(crate) fn into_idle(self) -> Option<Self> {
+        let header = self.task.header();
+        if header.local.get() != 1 || header.strong.load(Ordering::Acquire) != 1 {
+            return None;
+        }
+        // With no other reference, nobody can take one for the old future.
+        header.woken.store(false, Ordering::Relaxed);
+        header.queued.set(true);
+        Some(self)
+    }
+
     /// Whether the future has been woken since this was last asked, and so
     /// is to be polled; a wake during the poll marks it again.
     #[inline]

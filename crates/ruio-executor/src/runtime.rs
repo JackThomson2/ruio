@@ -1,5 +1,6 @@
 //! The runtime: a scheduler, its ring, and the loop of `block_on`.
 
+use std::cell::Cell;
 use std::fmt;
 use std::future::Future;
 use std::io;
@@ -69,6 +70,7 @@ impl Builder {
     pub fn build(&self) -> io::Result<Runtime> {
         let engine = Build::build(&self.engine)?;
         Ok(Runtime {
+            idle_main: Cell::new(None),
             scheduler: Rc::new(Scheduler::new(engine, self.spin)),
         })
     }
@@ -87,6 +89,8 @@ impl Builder {
 /// assert_send::<ruio_executor::Runtime>();
 /// ```
 pub struct Runtime {
+    /// A main header that no waker or registration from its call can reach.
+    idle_main: Cell<Option<Main>>,
     pub(crate) scheduler: Rc<Scheduler>,
 }
 
@@ -118,7 +122,18 @@ impl Runtime {
         let _current = Engine::enter(self.scheduler.engine());
         // Wakers of the future name it as a task's name the task, so that
         // waking it on this thread takes no atomic operation.
-        let main = Main::new(&self.scheduler);
+        let main = self
+            .idle_main
+            .take()
+            .unwrap_or_else(|| Main::new(&self.scheduler));
+        let output = self.run_main(&main, future);
+        self.idle_main.set(main.into_idle());
+        output
+    }
+
+    /// Drops the pinned future, including any waker it kept, before the
+    /// caller decides whether the header can be reused.
+    fn run_main<F: Future>(&self, main: &Main, future: F) -> F::Output {
         let mut future = pin!(future);
         loop {
             if main.take_wake()
@@ -127,7 +142,7 @@ impl Runtime {
             {
                 return output;
             }
-            self.scheduler.tick(&main);
+            self.scheduler.tick(main);
         }
     }
 

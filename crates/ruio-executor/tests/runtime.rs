@@ -209,6 +209,52 @@ fn block_on_returns_the_output() {
     runtime.block_on(ops::nop());
 }
 
+#[test]
+fn a_waker_held_past_block_on_does_not_name_the_next_call() {
+    let runtime = Runtime::new().unwrap();
+    runtime.block_on(async {});
+    let mut task = runtime.spawn(std::future::pending::<()>());
+    let registered = runtime.block_on(poll_fn(|cx| {
+        assert!(std::pin::Pin::new(&mut task).poll(cx).is_pending());
+        // The join holds the waker locally. Record just the address: a
+        // clone here would mask the case where only local references remain.
+        Poll::Ready(cx.waker().data())
+    }));
+    let escaped = runtime.block_on(poll_fn(|cx| {
+        assert_ne!(registered, cx.waker().data(), "the join can still wake");
+        Poll::Ready(cx.waker().clone())
+    }));
+    runtime.block_on(poll_fn(|cx| {
+        assert!(!escaped.will_wake(cx.waker()), "the clone can still wake");
+        Poll::Ready(())
+    }));
+}
+
+#[test]
+fn a_queued_wake_survives_a_main_future_unwinding() {
+    let runtime = Runtime::new().unwrap();
+    runtime.block_on(async {});
+    let queued = Cell::new(None);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        runtime.block_on(poll_fn::<(), _>(|cx| {
+            let waker = cx.waker().clone();
+            thread::spawn(move || waker.wake()).join().unwrap();
+            queued.set(Some(cx.waker().data()));
+            panic!("main future panicked");
+        }));
+    }));
+    assert!(result.is_err());
+    let queued = queued.get().expect("the remote wake was queued");
+    runtime.block_on(async {
+        poll_fn(|cx| {
+            assert_ne!(cx.waker().data(), queued);
+            Poll::Ready(())
+        })
+        .await;
+        yield_now().await;
+    });
+}
+
 /// Records, when dropped, the ID of the driver the thread finds then.
 #[cfg(ruio_uring)]
 struct FindsDriver(Rc<Cell<Option<u64>>>);

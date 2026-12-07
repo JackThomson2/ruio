@@ -778,8 +778,10 @@ baseline are used only when probed.
   polls the future when it finds the flag set, and the scheduler does not
   park while it is. A wake from another thread goes through the remote
   queue, as a task's does, and the scheduler sets the flag as it takes
-  it. The header frees itself after its last reference, which a waker kept
-  past `block_on` may hold.
+  it. If the runtime's reference is the last on return, it keeps the
+  header for its next `block_on`. Otherwise the surviving wakers, queue
+  entries or local registrations still name the old future, and the last
+  reference frees its header.
 - Each loop pass runs up to 64 ready tasks, fires due timers, then turns the
   ring: it submits without waiting if anything is runnable, and otherwise
   parks until a completion, a wake or the next timer. A task woken by the
