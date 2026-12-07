@@ -93,14 +93,13 @@ impl<S: StreamSocket> PollStream<S> {
         cx: &mut Context<'_>,
         bufs: &[IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        let Some(first) = bufs.iter().position(|buf| !buf.is_empty()) else {
+        let bufs = super::iov_batch(bufs);
+        if bufs.is_empty() {
             return Poll::Ready(Ok(0));
-        };
+        }
         if self.write_closed {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
-        let bufs = &bufs[first..];
-        let bufs = &bufs[..bufs.len().min(libc::IOV_MAX as usize)];
         let reg = self.stream.registration();
         poll_retry(cx, &mut self.write, reg, Registration::writable, || {
             SockRef::from(reg).send_vectored_with_flags(bufs, libc::MSG_NOSIGNAL)

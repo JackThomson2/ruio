@@ -1,9 +1,16 @@
-//! Descriptor readiness on the local runtime's kqueue.
+//! Descriptor readiness and the owned-buffer I/O traits on macOS.
 
 use std::io;
 use std::os::fd::{AsFd, AsRawFd};
 
 use ruio_kqueue::{Handle, Registration};
+
+#[path = "traits.rs"]
+mod traits;
+pub use crate::net::portable::{
+    PortableRead, PortableReadExact, PortableWrite, PortableWriteAll, PortableWriteAllVectored,
+};
+pub use traits::{AsyncRead, AsyncWrite, Copy, ReadExact, ReadToEnd, WriteAll, copy};
 
 /// Unix descriptor readiness.
 pub mod unix {

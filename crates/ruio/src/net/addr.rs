@@ -16,7 +16,7 @@ use ruio_executor::blocking::BlockingHandle;
 use self::sealed::{Internal, Sealed};
 
 /// An address, or a host name and port, that resolves to socket addresses:
-/// what [`TcpStream::connect`](super::TcpStream::connect) and
+/// what [`portable::TcpStream::connect`](super::portable::TcpStream::connect) and
 /// [`lookup_host`] take.
 ///
 /// It is implemented for what the standard library's
@@ -45,16 +45,16 @@ pub(crate) fn resolve<T: ToSocketAddrs + ?Sized>(addr: &T) -> T::Future {
 }
 
 /// Resolves `host` to its socket addresses, as
-/// [`TcpStream::connect`](super::TcpStream::connect) resolves what it is
+/// [`portable::TcpStream::connect`](super::portable::TcpStream::connect) resolves what it is
 /// given: an address, or a string that parses as one, resolves at once, and
 /// a host name resolves with `getaddrinfo(3)` on the blocking pool, so that
 /// the thread's tasks run meanwhile. A bind that must not block resolves
 /// its name here and binds the addresses, where
-/// [`TcpListener::bind`](super::TcpListener::bind) would resolve on the
+/// [`portable::TcpListener::bind`](super::portable::TcpListener::bind) would resolve on the
 /// thread:
 ///
 /// ```
-/// use ruio::net::{TcpListener, lookup_host};
+/// use ruio::net::{portable::TcpListener, lookup_host};
 ///
 /// # ruio::Runtime::new()?.block_on(async {
 /// let addrs: Vec<_> = lookup_host("localhost:0").await?.collect();

@@ -6,7 +6,7 @@
 //! No direct descriptors, multishot operations, or buffer pools are offered.
 
 use std::ffi::{CStr, OsStr};
-use std::io;
+use std::io::{self, IoSlice};
 use std::mem::{MaybeUninit, offset_of};
 use std::net::{Shutdown, SocketAddr};
 use std::os::unix::ffi::OsStrExt;
@@ -22,12 +22,17 @@ use socket2::{Domain, SockAddr, SockRef, Socket, Type};
 use crate::buf::{BufResult, IoBuf, IoBufMut};
 use crate::io::current;
 
+#[path = "addr.rs"]
+mod addr;
+pub use addr::{ToSocketAddrs, lookup_host};
 #[path = "kqueue/datagram.rs"]
 mod datagram;
 pub use datagram::{Read, RecvFrom, SendTo, Write};
 #[path = "kqueue/poll.rs"]
 mod poll;
 pub use poll::{PollStream, StreamSocket};
+#[path = "kqueue/portable.rs"]
+pub mod portable;
 #[path = "kqueue/udp.rs"]
 mod udp;
 pub use udp::UdpSocket;
@@ -130,6 +135,16 @@ fn writable<B: IoBufMut>(buf: &mut B) -> &mut [MaybeUninit<u8>] {
     }
 }
 
+/// One sendmsg batch. Skip leading empty slices before applying IOV_MAX
+/// so a nonempty write never reports zero solely because of that limit.
+fn iov_batch<'a, 'b>(bufs: &'a [IoSlice<'b>]) -> &'a [IoSlice<'b>] {
+    let first = bufs
+        .iter()
+        .position(|buf| !buf.is_empty())
+        .unwrap_or(bufs.len());
+    &bufs[first..][..(bufs.len() - first).min(libc::IOV_MAX as usize)]
+}
+
 fn listen(addr: SockAddr) -> io::Result<Registration> {
     let handle = current()?;
     let socket = socket(addr.domain())?;
@@ -195,20 +210,35 @@ impl UnixListener {
     }
 }
 
-async fn connect(addr: SockAddr, pending: impl Fn(&io::Error) -> bool) -> io::Result<Registration> {
-    let handle = current()?;
-    let reg = handle.register_owned(socket(addr.domain())?.into())?;
-    let socket = SockRef::from(&reg);
-    match socket.connect(&addr) {
+async fn finish_connect(
+    socket: &Socket,
+    addr: &SockAddr,
+    pending: impl Fn(&io::Error) -> bool,
+    writable: impl Future<Output = io::Result<()>>,
+) -> io::Result<()> {
+    match socket.connect(addr) {
         Ok(()) => {}
         Err(e) if pending(&e) => {
-            reg.writable().await?;
+            writable.await?;
             if let Some(error) = socket.take_error()? {
                 return Err(error);
             }
         }
         Err(e) => return Err(e),
     }
+    Ok(())
+}
+
+fn tcp_pending(e: &io::Error) -> bool {
+    // An interrupted TCP connect continues asynchronously.
+    matches!(e.raw_os_error(), Some(libc::EINPROGRESS | libc::EINTR))
+        || e.kind() == io::ErrorKind::WouldBlock
+}
+
+async fn connect(addr: SockAddr, pending: impl Fn(&io::Error) -> bool) -> io::Result<Registration> {
+    let handle = current()?;
+    let reg = handle.register_owned(socket(addr.domain())?.into())?;
+    finish_connect(&SockRef::from(&reg), &addr, pending, reg.writable()).await?;
     Ok(reg)
 }
 
@@ -219,13 +249,7 @@ pub struct TcpStream(Registration);
 impl TcpStream {
     /// Connects without blocking the runtime thread.
     pub async fn connect(addr: SocketAddr) -> io::Result<Self> {
-        // An interrupted TCP connect continues asynchronously.
-        connect(addr.into(), |e| {
-            matches!(e.raw_os_error(), Some(libc::EINPROGRESS | libc::EINTR))
-                || e.kind() == io::ErrorKind::WouldBlock
-        })
-        .await
-        .map(Self)
+        connect(addr.into(), tcp_pending).await.map(Self)
     }
 }
 

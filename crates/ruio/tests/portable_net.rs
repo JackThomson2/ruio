@@ -1,7 +1,7 @@
 //! The portable sockets: `Send` and `Sync` streams and listeners, read and
 //! written with system calls made at once on whichever thread polls them.
 
-#![cfg(any(ruio_uring, ruio_iocp))]
+#![cfg(any(ruio_uring, ruio_iocp, ruio_kqueue))]
 
 mod support;
 
@@ -9,7 +9,7 @@ use std::future::{Future, poll_fn};
 use std::io::{self, ErrorKind, IoSlice, Read as _, Write as _};
 use std::mem::MaybeUninit;
 use std::net::{Shutdown, SocketAddr};
-#[cfg(ruio_uring)]
+#[cfg(any(ruio_uring, ruio_kqueue))]
 use std::os::fd::AsRawFd;
 #[cfg(ruio_uring)]
 use std::os::linux::net::SocketAddrExt;
@@ -402,8 +402,13 @@ fn a_read_moved_to_another_core_mid_wait_completes_there() {
             };
             let mut reading = reading;
             assert!(pending_once(&mut reading).await, "waiting here");
-            let far = ruio::spawn_on(1, reading);
-            ruio::time::sleep(Duration::from_millis(5)).await;
+            let (armed, waiting) = ruio::sync::oneshot::channel();
+            let far = ruio::spawn_on(1, async move {
+                assert!(pending_once(&mut reading).await, "waiting on the new core");
+                armed.send(()).unwrap();
+                reading.await
+            });
+            within(waiting).await.unwrap();
             client.write_all("moved").await.0.unwrap();
             Some(within(far).await.unwrap())
         })
@@ -417,7 +422,7 @@ fn a_read_moved_to_another_core_mid_wait_completes_there() {
 #[ruio::test]
 async fn a_stream_dropped_on_another_thread_closes() -> io::Result<()> {
     let (client, server) = tcp_pair().await?;
-    #[cfg(ruio_uring)]
+    #[cfg(any(ruio_uring, ruio_kqueue))]
     assert!(client.as_raw_fd() >= 0);
     #[cfg(ruio_iocp)]
     assert_ne!(client.as_raw_socket(), u64::MAX);

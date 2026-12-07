@@ -410,13 +410,12 @@ impl<W: AsyncWrite + ?Sized, B: IoBuf> fmt::Debug for WriteAll<'_, W, B> {
 /// [`struct@Copy`].
 ///
 /// ```no_run
-/// use ruio::fs::File;
-/// use ruio::net::TcpStream;
+/// use ruio::net::portable::TcpStream;
 ///
 /// # ruio::Runtime::new().unwrap().block_on(async {
-/// let file = File::open("page.html").await?;
-/// let stream = TcpStream::connect("127.0.0.1:8080").await?;
-/// let sent = ruio::io::copy(&file, &stream).await?;
+/// let source = TcpStream::connect("127.0.0.1:7070").await?;
+/// let sink = TcpStream::connect("127.0.0.1:8080").await?;
+/// let sent = ruio::io::copy(&source, &sink).await?;
 /// println!("{sent} bytes");
 /// # Ok::<(), std::io::Error>(())
 /// # }).unwrap();
