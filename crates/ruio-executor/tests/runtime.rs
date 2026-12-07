@@ -466,7 +466,14 @@ fn wakes_from_another_thread_are_never_lost() {
                 }
                 signalled.store(round, Ordering::Release);
                 if let Some(waker) = slot.lock().unwrap().take() {
-                    waker.wake();
+                    if round % 2 == 0 {
+                        // The queue needs its own reference, even if the
+                        // second wake coalesces and this waker goes away.
+                        waker.wake_by_ref();
+                        waker.wake_by_ref();
+                    } else {
+                        waker.wake();
+                    }
                 }
             }
         })
@@ -597,6 +604,21 @@ fn wakes_after_the_runtime_is_gone_are_harmless() {
     runtime.block_on(yield_now());
     drop(runtime);
     thread::spawn(move || slot.send(1)).join().unwrap();
+}
+
+/// The closed queue refuses the borrowed wake's entry; the original
+/// waker is still the last reference to both the task and its owner.
+#[test]
+fn a_borrowed_wake_can_be_refused_after_shutdown() {
+    let waker = Runtime::new()
+        .unwrap()
+        .block_on(poll_fn(|cx| Poll::Ready(cx.waker().clone())));
+    thread::spawn(move || {
+        waker.wake_by_ref();
+        waker.wake();
+    })
+    .join()
+    .unwrap();
 }
 
 /// Join handles can outlive their runtime: the tasks, one finished and one

@@ -139,6 +139,13 @@ impl Header {
         !self.queued.replace(true)
     }
 
+    /// Claims an entry in the remote queue. Even a wake that finds the
+    /// flag set publishes what it woke for to the poll that clears it.
+    #[inline]
+    fn claim_remote(&self) -> bool {
+        !self.woken.swap(true, Ordering::SeqCst)
+    }
+
     /// Whether the scheduler runs the task from its queue once it is marked
     /// queued: neither the future given to `block_on`, which its loop polls
     /// then, nor a task spawned from another thread that the scheduler has
@@ -262,8 +269,8 @@ impl LocalRef {
             }
         });
         if let Some(task) = task {
-            // SAFETY: the local reference keeps the task alive.
-            unsafe { RemoteRef::retain(task.as_ptr()) }.wake_remote();
+            // SAFETY: the local reference keeps the task alive for the call.
+            unsafe { RemoteRef::wake_remote_by_ref(task.as_ptr()) };
         }
     }
 
@@ -417,7 +424,7 @@ impl RemoteRef {
     /// Queues the task on its scheduler's remote queue, unless it is there
     /// already, and wakes the scheduler.
     fn wake_remote(self) {
-        if self.header().woken.swap(true, Ordering::SeqCst) {
+        if !self.header().claim_remote() {
             return;
         }
         // The shared part is kept alive for the call: the queue, if it has
@@ -430,6 +437,26 @@ impl RemoteRef {
         // SAFETY: the reference just counted.
         let shared = unsafe { Arc::from_raw(owner) };
         shared.schedule_remote(self);
+    }
+
+    /// Wakes a task from elsewhere without consuming the caller's reference.
+    /// Kept out of the hot path for wakes on the task's own thread.
+    ///
+    /// # Safety
+    ///
+    /// The caller must keep the task at `header` alive throughout the call.
+    #[cold]
+    #[inline(never)]
+    unsafe fn wake_remote_by_ref(header: *const Header) {
+        // SAFETY: the caller keeps the task alive.
+        let task = unsafe { &*header };
+        if task.claim_remote() {
+            // SAFETY: the caller's reference, not the queue's, keeps the
+            // task and thus its owner alive even if the queue is closed.
+            let shared = unsafe { task.shared.as_ref() };
+            // SAFETY: the task is alive; the queue takes its own reference.
+            shared.schedule_remote(unsafe { Self::retain(header) });
+        }
     }
 }
 
@@ -539,7 +566,7 @@ fn hold_owner(scheduler: &Scheduler) -> NonNull<Shared> {
 ///
 /// # Safety
 ///
-/// `header` must be the header of a live task.
+/// The caller must keep the task at `header` alive throughout the call.
 #[inline]
 unsafe fn wake_by_ref(header: *const Header) {
     // SAFETY: the task is alive.
@@ -551,8 +578,8 @@ unsafe fn wake_by_ref(header: *const Header) {
         }
     });
     if on_owner.is_none() {
-        // SAFETY: the task is alive.
-        unsafe { RemoteRef::retain(header) }.wake_remote();
+        // SAFETY: the caller keeps the task alive for the wake.
+        unsafe { RemoteRef::wake_remote_by_ref(header) };
     }
 }
 
