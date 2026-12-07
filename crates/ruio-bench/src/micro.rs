@@ -13,7 +13,10 @@
 //! - `spawn`: spawn a task that does nothing, and await it.
 //! - `join set`: spawn a task that does nothing into a join set, and take
 //!   its output from the set.
-//! - `yield`: yield to the scheduler, which runs the task again.
+//! - `yield`: the future passed to `block_on` yields and is polled again.
+//! - `task yield 1`, `task yield 64`: one or 64 spawned tasks yield
+//!   continuously while the main future sleeps. The rate counts completed
+//!   yields across all the tasks, not polls of the main future.
 //! - `channel`: a value sent to another task through a channel, and one
 //!   back: two wakes and two runs.
 //! - `local channel`: the same through the channels of one thread, which
@@ -295,6 +298,16 @@ pub(crate) const ALL: &[Micro] = &[
         tokio: Some(tokio_yield),
     },
     Micro {
+        name: "task yield 1",
+        ruio: |load| ruio_task_rate(load, 1, ruio::yield_now),
+        tokio: Some(|load| tokio_task_rate(load, 1, tokio::task::yield_now)),
+    },
+    Micro {
+        name: "task yield 64",
+        ruio: |load| ruio_task_rate(load, 64, ruio::yield_now),
+        tokio: Some(|load| tokio_task_rate(load, 64, tokio::task::yield_now)),
+    },
+    Micro {
         name: "channel",
         ruio: ruio_channel,
         tokio: Some(tokio_channel),
@@ -516,8 +529,8 @@ pub(crate) const ALL: &[Micro] = &[
     },
     Micro {
         name: "sleep",
-        ruio: ruio_sleep,
-        tokio: Some(tokio_sleep),
+        ruio: |load| ruio_task_rate(load, SLEEPERS, || ruio::time::sleep(SLEEP_STEP)),
+        tokio: Some(|load| tokio_task_rate(load, SLEEPERS, || tokio::time::sleep(SLEEP_STEP))),
     },
     Micro {
         name: "mutex",
@@ -599,6 +612,9 @@ pub(crate) const ALL: &[Micro] = &[
 /// How many tasks `sleep` runs.
 const SLEEPERS: usize = 1000;
 
+/// How long each `sleep` step waits.
+const SLEEP_STEP: Duration = Duration::from_millis(1);
+
 /// Runs `step` again and again for `duration`, and returns how many times a
 /// second it ran. The clock is read once every 64 steps, so that reading it
 /// is not what is measured.
@@ -618,7 +634,10 @@ async fn rate(duration: Duration, mut step: impl AsyncFnMut()) -> f64 {
 }
 
 /// Counts how many times `step` ran, until `stop` is set.
-async fn count_until(stop: impl Fn() -> bool, mut step: impl AsyncFnMut()) -> u64 {
+async fn count_until<F: Future<Output = ()>>(
+    stop: impl Fn() -> bool,
+    mut step: impl FnMut() -> F,
+) -> u64 {
     let mut count = 0;
     while !stop() {
         step().await;
@@ -649,6 +668,64 @@ fn tokio_runtime() -> io::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
+}
+
+/// Aggregate steps per second, from the start of the wait that stops the
+/// workers until all their final steps have been counted.
+async fn task_rate<H, E>(tasks: Vec<H>, stop: impl Future<Output = ()>) -> io::Result<f64>
+where
+    H: Future<Output = Result<u64, E>>,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    let start = Instant::now();
+    stop.await;
+    let mut total = 0;
+    for task in tasks {
+        total += task.await.map_err(io::Error::other)?;
+    }
+    Ok(total as f64 / start.elapsed().as_secs_f64())
+}
+
+fn ruio_task_rate<F: Future<Output = ()> + 'static>(
+    load: &Load,
+    depth: usize,
+    step: impl Fn() -> F + Copy + 'static,
+) -> io::Result<f64> {
+    ruio_runtime()?.block_on(async {
+        let stop = Rc::new(Cell::new(false));
+        let tasks = (0..depth)
+            .map(|_| {
+                let stop = Rc::clone(&stop);
+                ruio::spawn(count_until(move || stop.get(), step))
+            })
+            .collect();
+        task_rate(tasks, async {
+            ruio::time::sleep(load.measure).await;
+            stop.set(true);
+        })
+        .await
+    })
+}
+
+fn tokio_task_rate<F: Future<Output = ()> + Send + 'static>(
+    load: &Load,
+    depth: usize,
+    step: impl Fn() -> F + Copy + Send + 'static,
+) -> io::Result<f64> {
+    tokio_runtime()?.block_on(async {
+        let stop = Arc::new(AtomicBool::new(false));
+        let tasks = (0..depth)
+            .map(|_| {
+                let stop = Arc::clone(&stop);
+                tokio::spawn(count_until(move || stop.load(Ordering::Relaxed), step))
+            })
+            .collect();
+        task_rate(tasks, async {
+            tokio::time::sleep(load.measure).await;
+            stop.store(true, Ordering::Relaxed);
+        })
+        .await
+    })
 }
 
 /// `depth` tasks each awaiting no-ops one at a time, for `load.measure`.
@@ -2202,61 +2279,6 @@ fn tokio_timer(load: &Load) -> io::Result<f64> {
             arm_and_drop(tokio::time::sleep(Duration::from_secs(1))).await;
         })
         .await)
-    })
-}
-
-/// [`SLEEPERS`] tasks each sleeping a millisecond at a time.
-fn ruio_sleep(load: &Load) -> io::Result<f64> {
-    let measure = load.measure;
-    ruio_runtime()?.block_on(async move {
-        let stop = Rc::new(Cell::new(false));
-        let tasks: Vec<_> = (0..SLEEPERS)
-            .map(|_| {
-                let stop = Rc::clone(&stop);
-                ruio::spawn(async move {
-                    count_until(
-                        || stop.get(),
-                        || ruio::time::sleep(Duration::from_millis(1)),
-                    )
-                    .await
-                })
-            })
-            .collect();
-        let start = Instant::now();
-        ruio::time::sleep(measure).await;
-        stop.set(true);
-        let mut total = 0;
-        for task in tasks {
-            total += task.await.map_err(io::Error::other)?;
-        }
-        Ok(total as f64 / start.elapsed().as_secs_f64())
-    })
-}
-
-fn tokio_sleep(load: &Load) -> io::Result<f64> {
-    let measure = load.measure;
-    tokio_runtime()?.block_on(async move {
-        let stop = Arc::new(AtomicBool::new(false));
-        let tasks: Vec<_> = (0..SLEEPERS)
-            .map(|_| {
-                let stop = Arc::clone(&stop);
-                tokio::spawn(async move {
-                    count_until(
-                        || stop.load(Ordering::Relaxed),
-                        || tokio::time::sleep(Duration::from_millis(1)),
-                    )
-                    .await
-                })
-            })
-            .collect();
-        let start = Instant::now();
-        tokio::time::sleep(measure).await;
-        stop.store(true, Ordering::Relaxed);
-        let mut total = 0;
-        for task in tasks {
-            total += task.await.map_err(io::Error::other)?;
-        }
-        Ok(total as f64 / start.elapsed().as_secs_f64())
     })
 }
 
