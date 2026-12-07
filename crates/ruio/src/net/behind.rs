@@ -1,6 +1,6 @@
 //! Writes that do not wait for the kernel: a stream's `write_behind`.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::fmt;
 use std::future::{Future, poll_fn};
 use std::io;
@@ -36,6 +36,13 @@ const MAX_SEGMENTS: usize = 4;
 /// Below Linux's page-rounded `MAX_RW_COUNT`, even with 64 KiB pages.
 const MAX_SEND: usize = 1 << 30;
 
+/// A stream's gate. Futures borrow the gate, not the current contents of
+/// the cell: the first detached write may start before they are polled.
+#[derive(Debug, Default)]
+pub(crate) struct Behind {
+    shared: OnceCell<Rc<WriteState>>,
+}
+
 /// The writes behind a stream: how many sends of the one in flight are
 /// still to finish, and the error the first to fail failed with.
 ///
@@ -44,7 +51,7 @@ const MAX_SEND: usize = 1 << 30;
 /// stream, so every write after it fails with its error, as a stream's
 /// writes do once it has broken.
 #[derive(Default)]
-pub(crate) struct Behind {
+struct WriteState {
     /// The sends of the write behind in flight that have not finished.
     in_flight: Cell<usize>,
     /// The error, as an errno: the writes it fails report it as the kernel
@@ -63,22 +70,30 @@ pub(crate) struct Behind {
 impl Behind {
     /// Ready once no write behind is in flight: `Ok`, unless one failed.
     pub(crate) fn poll_done(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.in_flight.get() > 0 {
-            let mut waiters = self.waiters.borrow_mut();
+        let Some(state) = self.shared.get() else {
+            return Poll::Ready(Ok(()));
+        };
+        if state.in_flight.get() > 0 {
+            let mut waiters = state.waiters.borrow_mut();
             if !waiters.iter().any(|waiter| waiter.will_wake(cx.waker())) {
                 waiters.push(cx.waker().clone());
             }
             return Poll::Pending;
         }
-        Poll::Ready(self.outcome())
+        Poll::Ready(state.outcome())
     }
 
     /// How the writes behind went, if none is in flight, without arranging
     /// to be told when one finishes: `None` while one is.
     pub(crate) fn status(&self) -> Option<io::Result<()>> {
-        (self.in_flight.get() == 0).then(|| self.outcome())
+        let Some(state) = self.shared.get() else {
+            return Some(Ok(()));
+        };
+        (state.in_flight.get() == 0).then(|| state.outcome())
     }
+}
 
+impl WriteState {
     /// `Ok`, unless a write behind failed.
     fn outcome(&self) -> io::Result<()> {
         match self.error.get() {
@@ -114,9 +129,9 @@ impl Behind {
     }
 }
 
-impl fmt::Debug for Behind {
+impl fmt::Debug for WriteState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Behind")
+        f.debug_struct("WriteState")
             .field("in_flight", &self.in_flight.get())
             .field("error", &self.error.get())
             .finish_non_exhaustive()
@@ -128,14 +143,14 @@ impl fmt::Debug for Behind {
 #[derive(Debug)]
 pub(super) struct StreamSock<S: Into<OwnedFd>> {
     sock: Option<Sock<S>>,
-    pub(super) behind: Rc<Behind>,
+    pub(super) behind: Behind,
 }
 
 impl<S: Into<OwnedFd>> StreamSock<S> {
     pub(super) fn new(sock: Sock<S>) -> Self {
         Self {
             sock: Some(sock),
-            behind: Rc::default(),
+            behind: Behind::default(),
         }
     }
 
@@ -176,12 +191,14 @@ impl<S: Into<OwnedFd>> Deref for StreamSock<S> {
 
 impl<S: Into<OwnedFd>> Drop for StreamSock<S> {
     fn drop(&mut self) {
-        if self.behind.in_flight.get() != 0 {
+        if let Some(state) = self.behind.shared.take()
+            && state.in_flight.get() != 0
+        {
             let desc = match self.take().into_desc() {
                 Desc::Plain(sock) => Desc::Plain(Plain::new(sock.into_inner().into())),
                 Desc::Direct(slot) => Desc::Direct(slot),
             };
-            self.behind.closing.set(Some(desc));
+            state.closing.set(Some(desc));
         }
     }
 }
@@ -192,7 +209,7 @@ struct SendBehind<V> {
     send: SendVectored<V>,
     /// Whether it has a linked timeout.
     timed: bool,
-    behind: Rc<Behind>,
+    behind: Rc<WriteState>,
 }
 
 /// The rest of a write that did not fit in one chain. Each send hands
@@ -205,7 +222,7 @@ struct Tail {
 }
 
 impl Tail {
-    fn resume<V: IoBufs>(mut self: Box<Self>, behind: &Rc<Behind>, bufs: V) {
+    fn resume<V: IoBufs>(mut self: Box<Self>, behind: &Rc<WriteState>, bufs: V) {
         let Some(span) = self.cursor.next_send(&bufs, MAX_SEND) else {
             return behind.finish(None);
         };
@@ -226,7 +243,7 @@ impl<V: IoBufs> SendBehind<V> {
     /// The planned `send` with the stream's `timeout`, ready to detach.
     fn op(
         driver: &Driver,
-        behind: &Rc<Behind>,
+        behind: &Rc<WriteState>,
         send: SendVectored<V>,
         timeout: Option<Duration>,
     ) -> Op<Self> {
@@ -293,7 +310,7 @@ unsafe impl<V: IoBufs> Operation for SendBehind<V> {
 /// case it waits and reports any error that write failed with.
 #[must_use = "a write does nothing until polled"]
 pub struct WriteBehind<'a, V: IoBufs> {
-    behind: &'a Rc<Behind>,
+    behind: &'a Behind,
     driver: Driver,
     fd: Fd,
     bufs: Option<V>,
@@ -301,7 +318,7 @@ pub struct WriteBehind<'a, V: IoBufs> {
 }
 
 impl<'a, V: IoBufs> WriteBehind<'a, V> {
-    pub(crate) fn new(behind: &'a Rc<Behind>, (driver, fd): (Driver, Fd), bufs: V) -> Self {
+    pub(crate) fn new(behind: &'a Behind, (driver, fd): (Driver, Fd), bufs: V) -> Self {
         Self {
             behind,
             driver,
@@ -335,6 +352,7 @@ impl<V: IoBufs> Future for WriteBehind<'_, V> {
         if len == 0 {
             return Poll::Ready(Ok(()));
         }
+        let behind = this.behind.shared.get_or_init(Rc::default);
         // A chain needs room in the submission queue for all of its entries,
         // each send's and its timeout's.
         let entries = if this.timeout.is_some() { 2 } else { 1 };
@@ -347,9 +365,9 @@ impl<V: IoBufs> Future for WriteBehind<'_, V> {
         let mut cursor = Cursor::default();
         let count = bufs.buf_count();
         if segments == 1 && count <= SendVectored::<V>::MAX_BUFFERS && len <= MAX_SEND {
-            this.behind.in_flight.set(1);
+            behind.in_flight.set(1);
             let send = cursor.send(this.fd, bufs).limit_span(len, count);
-            SendBehind::op(&this.driver, this.behind, send, this.timeout).detach();
+            SendBehind::op(&this.driver, behind, send, this.timeout).detach();
             return Poll::Ready(Ok(()));
         }
         // Every send of the chain holds the buffers, and the last to finish
@@ -365,21 +383,21 @@ impl<V: IoBufs> Future for WriteBehind<'_, V> {
                 let span = cursor.next_send(&bufs, limit)?;
                 Some(SendBehind::op(
                     &this.driver,
-                    this.behind,
+                    behind,
                     span.send(this.fd, Rc::clone(&bufs)),
                     this.timeout,
                 ))
             })
             .collect();
         if !cursor.at_end(&bufs) {
-            this.behind.tail.set(Some(Box::new(Tail {
+            behind.tail.set(Some(Box::new(Tail {
                 ring: this.driver.downgrade(),
                 fd: this.fd,
                 cursor,
                 timeout: this.timeout,
             })));
         }
-        this.behind.in_flight.set(sends.len());
+        behind.in_flight.set(sends.len());
         sends.detach(&this.driver);
         Poll::Ready(Ok(()))
     }

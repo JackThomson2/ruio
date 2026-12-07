@@ -265,12 +265,15 @@ async fn writes_wait_for_the_write_behind_in_flight() -> io::Result<()> {
 #[ruio::test]
 async fn a_failed_write_behind_fails_what_comes_after() -> io::Result<()> {
     let (client, _server) = pair().await?;
+    // Both futures must observe the gate at poll time, not construction.
+    let after = client.write_all(b"after".to_vec());
+    let flush = client.flush();
     let bufs = vec![vec![7; 64 << 20]];
     within(client.write_behind(bufs).timeout(Duration::from_millis(50))).await?;
-    let err = within(client.flush()).await.unwrap_err();
+    let err = within(flush).await.unwrap_err();
     assert_eq!(err.kind(), ErrorKind::TimedOut);
 
-    let (written, buf) = within(client.write_all(b"after".to_vec())).await;
+    let (written, buf) = within(after).await;
     assert_eq!(written.unwrap_err().kind(), ErrorKind::TimedOut);
     assert_eq!(buf, b"after");
     let (written, buf) = within(client.write(b"after".to_vec())).await;

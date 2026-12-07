@@ -21,8 +21,6 @@ use ruio_driver::ops::{
 };
 use ruio_driver::{Completion, Descriptor, DirectFd, Driver, Fd, Op, Operation, SentFd, SockAddr};
 
-use std::rc::Rc;
-
 use super::behind::{Behind, WriteBehind};
 use super::vectored::Cursor;
 
@@ -516,7 +514,7 @@ impl<S: AsRawFd + Into<OwnedFd>> Sock<S> {
 
     pub(crate) fn write_behind<'a, V: IoBufs>(
         &self,
-        behind: &'a Rc<Behind>,
+        behind: &'a Behind,
         bufs: V,
     ) -> WriteBehind<'a, V> {
         WriteBehind::new(behind, self.target(), bufs)
