@@ -2,7 +2,7 @@
 //! submits them and delivers their completions; and a second ring, which
 //! polls its devices for completions, for the operations that ask for it.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, RefCell, RefMut};
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::fmt;
@@ -593,7 +593,13 @@ impl Driver {
     /// completions were lost (`EBADR`).
     #[inline]
     pub fn submit(&self) -> io::Result<()> {
-        self.turn(0, None, false)
+        let mut inner = self.inner.state.borrow_mut();
+        if inner.submit_is_idle() {
+            inner.last_turn = 0;
+            return Ok(());
+        }
+        let entered = inner.enter(0, None, None);
+        self.finish_turn(inner, entered)
     }
 
     /// Whether a [`park`](Driver::park) would return at once: the kernel has
@@ -628,9 +634,17 @@ impl Driver {
     pub fn park(&self, timeout: Option<Duration>) -> io::Result<()> {
         let notify = &self.inner.notify;
         if !notify.begin_park() {
-            return self.turn(0, None, false);
+            return self.submit();
         }
-        let result = self.turn(1, timeout, true);
+        let mut inner = self.inner.state.borrow_mut();
+        let entered = inner.arm_wake(notify.eventfd()).and_then(|()| {
+            let park = Park {
+                notify,
+                timer_armed: self.inner.timer.armed.get().is_some(),
+            };
+            inner.enter(1, timeout, Some(&park))
+        });
+        let result = self.finish_turn(inner, entered);
         notify.end_park();
         result
     }
@@ -954,29 +968,16 @@ impl Driver {
         Ok(registered)
     }
 
-    /// Turns the ring: submits what is queued, and enters the kernel to wait
-    /// for `min_complete` completions or until `timeout`, with the poll on
-    /// the unparkers' eventfd armed first for a turn that `parks`; then
-    /// takes the completions. The driver is borrowed once for all of it,
-    /// unless the completions have wakers other than the executor's to
-    /// wake, orphans to finish or streams to hand over to, which run code
-    /// that may use the driver, and so run once it is released.
-    fn turn(&self, min_complete: u32, timeout: Option<Duration>, parks: bool) -> io::Result<()> {
+    /// Takes completions even if the entry failed, then reports the error.
+    /// The entry's borrow lasts through the reap, unless there are wakers,
+    /// orphans or streams to deliver to outside the driver.
+    fn finish_turn<'a>(
+        &'a self,
+        mut inner: RefMut<'a, Inner>,
+        entered: io::Result<()>,
+    ) -> io::Result<()> {
         let shared = &*self.inner;
-        let mut inner = shared.state.borrow_mut();
         let before = inner.stats.completions;
-        let mut result = if parks {
-            inner.arm_wake(shared.notify.eventfd())
-        } else {
-            Ok(())
-        };
-        if result.is_ok() {
-            let park = Park {
-                notify: &shared.notify,
-                timer_armed: shared.timer.armed.get().is_some(),
-            };
-            result = inner.enter(min_complete, timeout, Some(&park));
-        }
         loop {
             inner.reap(&shared.timer);
             if inner.has_deliveries() {
@@ -992,7 +993,7 @@ impl Driver {
             inner.enter(0, None, None)?;
         }
         inner.last_turn = usize::try_from(inner.stats.completions - before).unwrap_or(usize::MAX);
-        result
+        entered
     }
 
     /// Wakes the wakers, finishes the orphans and hands the streams the
@@ -1622,6 +1623,20 @@ impl Inner {
             self.enter_main(0, None)?;
         }
         Ok(())
+    }
+
+    /// A nonblocking turn needs neither an entry nor a reap if nothing
+    /// needs submitting or delivering. An unpark alone is for the next
+    /// park to consume. A polled ring takes the full path: it may need a
+    /// kernel entry to produce a completion, even when none is posted.
+    #[inline]
+    fn submit_is_idle(&self) -> bool {
+        self.ring.queued() == 0
+            && self.polled.is_none()
+            && self.cancels.is_empty()
+            && !self.remote.is_pending()
+            && !self.has_deliveries()
+            && !self.has_completions(None)
     }
 
     /// Whether a turn that waits has something to deliver: completions

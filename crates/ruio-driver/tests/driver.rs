@@ -37,6 +37,7 @@ fn queued_operations_share_one_system_call() {
     assert_eq!(stats.enters, 1);
     assert_eq!(stats.operations, 100);
     assert_eq!(stats.completions, 100);
+    assert_eq!(driver.completions_last_turn(), 100);
     for op in &mut ops {
         assert!(matches!(poll_once(op), Poll::Ready(Ok(()))));
     }
@@ -44,6 +45,7 @@ fn queued_operations_share_one_system_call() {
     // With nothing queued or pending, submitting needs no system call.
     driver.submit().unwrap();
     assert_eq!(driver.stats().enters, 1);
+    assert_eq!(driver.completions_last_turn(), 0);
 }
 
 /// With four submission and sixteen completion slots, queueing a hundred
