@@ -119,6 +119,8 @@ channels' receivers and intervals implement the `Stream` and
     ruio_kqueue,
     doc = r#"On macOS, [`net::TcpListener`] and [`net::TcpStream`] take numeric socket
 addresses and use the local runtime's kqueue to retry nonblocking operations.
+[`net::UnixListener`] and [`net::UnixStream`] offer pathname connections
+and connected pairs with the same owned-buffer I/O and half-close as TCP.
 [`net::UdpSocket`] sends and receives individual datagrams with owned buffers
 through `send_to` and `recv_from`, or `send` and `recv` after selecting a
 peer with [`connect`](net::UdpSocket::connect).
@@ -143,7 +145,7 @@ async fn main() -> std::io::Result<()> {
 }
 ```
 
-`ruio-compat` adapts local TCP streams to Tokio, futures-io and Hyper I/O.
+`ruio-compat` adapts local TCP and Unix streams to Tokio, futures-io and Hyper I/O.
 This subset has no buffer pools, multishot operations or portable sockets.
 Building with `--cfg ruio_engine="park"` disables
 the macOS I/O modules."#

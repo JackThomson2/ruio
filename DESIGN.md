@@ -1128,7 +1128,11 @@ descriptor and file I/O described below. Park runs no I/O.
   accepts one stream at a time per `accept` call. `net::TcpStream` offers
   connect, owned-buffer read, write and write_all, and shutdown. The sockets
   stay with their runtime; TCP has no name resolution or multishot stream.
-  `ruio_compat::Compat<TcpStream>` buffers reads for `AsyncBufRead` but
+  `net::UnixListener` binds a pathname and accepts one connection at a time.
+  A `net::UnixStream` connects by pathname or comes from a socket pair;
+  both use the same owned-buffer I/O and shutdown as TCP. The listener
+  never unlinks its pathname.
+  `ruio_compat::Compat` on either stream buffers reads for `AsyncBufRead` but
   sends directly from the caller's slices. A short write reports what the
   socket took; after `WouldBlock` only a readiness wait survives the poll.
   Nothing needs to drive the write after it has reported success.
@@ -1153,8 +1157,8 @@ descriptor and file I/O described below. Park runs no I/O.
   only spare capacity and returns partial data at EOF. `write_all_at`
   stages its bytes once for the whole write. Neither moves the cursor.
   CI's `macos` job runs kqueue conformance and readiness tests and the
-  `ruio` TCP, UDP, descriptor and file tests and loopback HTTP through the
-  local TCP adapter natively.
+  `ruio` TCP, UDP, Unix stream, descriptor and file tests and loopback HTTP
+  through the local TCP adapter natively.
 - **Windows: an I/O completion port, a proof of concept.** The
   executor runs on `ruio_iocp::Iocp` on Windows. A park waits on the port
   with `GetQueuedCompletionStatusEx` until the earlier of its timeout and
@@ -1590,8 +1594,8 @@ What is left, in order:
    port now has; the large bodies that hyper echoes over the portable
    adapter under ruio's own runtime, which hang at times on the port; and
    a turn that costs no call to the port while an operation is in flight.
-2. Extending macOS beyond its current TCP, UDP, descriptor readiness and
-   file subset, for example to the portable file's poll and seek methods.
+2. Extending macOS beyond its current socket, descriptor readiness and file
+   subset, for example to the portable file's poll and seek methods.
 3. Pinning `Cores`' threads on macOS, which offers only affinity hints.
 
 

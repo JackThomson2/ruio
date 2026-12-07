@@ -1,6 +1,6 @@
-//! Thread-local TCP and UDP sockets on macOS. TCP takes numeric IP socket
-//! addresses; UDP bind and connect accept standard socket addresses. Operations use
-//! nonblocking system calls and wait on the socket's original runtime.
+//! Thread-local TCP, UDP and Unix stream sockets on macOS. TCP takes numeric
+//! IP socket addresses; Unix streams use pathnames or connected pairs.
+//! Operations use nonblocking system calls and wait on the socket's runtime.
 //! One read-side and one write-side wait may be pending per socket;
 //! competing waits in the same direction fail with `AlreadyExists`.
 //! No direct descriptors, multishot operations, or buffer pools are offered.
@@ -8,6 +8,9 @@
 use std::io;
 use std::mem::MaybeUninit;
 use std::net::{Shutdown, SocketAddr};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::net::{SocketAddr as UnixAddr, UnixStream as StdUnixStream};
+use std::path::Path;
 use std::pin::Pin;
 use std::slice;
 use std::task::{Context, Poll, ready};
@@ -25,9 +28,8 @@ pub use poll::{PollStream, StreamSocket};
 mod udp;
 pub use udp::{Read, RecvFrom, SendTo, UdpSocket, Write};
 
-fn socket(addr: SocketAddr) -> io::Result<Socket> {
-    // Socket::new sets SO_NOSIGPIPE on Darwin. Accepted sockets inherit it.
-    let socket = Socket::new(Domain::for_address(addr), Type::STREAM, None)?;
+fn socket(domain: Domain) -> io::Result<Socket> {
+    let socket = Socket::new(domain, Type::STREAM, None)?;
     socket.set_nonblocking(true)?;
     Ok(socket)
 }
@@ -35,6 +37,30 @@ fn socket(addr: SocketAddr) -> io::Result<Socket> {
 fn inet(addr: SockAddr) -> io::Result<SocketAddr> {
     addr.as_socket()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "not an IP socket address"))
+}
+
+fn pathname(path: &Path) -> io::Result<SockAddr> {
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.is_empty() || bytes.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid Unix socket pathname",
+        ));
+    }
+    SockAddr::unix(path)
+}
+
+fn unix_addr(addr: SockAddr) -> io::Result<UnixAddr> {
+    if addr.is_unnamed() {
+        UnixAddr::from_pathname("")
+    } else if let Some(path) = addr.as_pathname() {
+        UnixAddr::from_pathname(path)
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not a Unix socket address",
+        ))
+    }
 }
 
 fn poll_retry<T>(
@@ -87,6 +113,26 @@ fn writable<B: IoBufMut>(buf: &mut B) -> &mut [MaybeUninit<u8>] {
     }
 }
 
+fn listen(addr: SockAddr) -> io::Result<Registration> {
+    let handle = current()?;
+    let socket = socket(addr.domain())?;
+    if !addr.is_unix() {
+        socket.set_reuse_address(true)?;
+    }
+    socket.bind(&addr)?;
+    socket.listen(128)?;
+    handle.register_owned(socket.into())
+}
+
+async fn accept(listener: &Registration) -> io::Result<(Registration, SockAddr)> {
+    let (socket, peer) = retry(listener, Registration::readable, || {
+        SockRef::from(listener).accept()
+    })
+    .await?;
+    socket.set_nonblocking(true)?;
+    Ok((current()?.register_owned(socket.into())?, peer))
+}
+
 /// A nonblocking TCP listener bound to the local kqueue.
 #[derive(Debug)]
 pub struct TcpListener(Registration);
@@ -94,12 +140,7 @@ pub struct TcpListener(Registration);
 impl TcpListener {
     /// Binds and listens on `addr` in the current runtime.
     pub fn bind(addr: SocketAddr) -> io::Result<Self> {
-        let handle = current()?;
-        let socket = socket(addr)?;
-        socket.set_reuse_address(true)?;
-        socket.bind(&addr.into())?;
-        socket.listen(128)?;
-        Ok(Self(handle.register_owned(socket.into())?))
+        listen(addr.into()).map(Self)
     }
 
     /// Returns the bound IP address and port.
@@ -109,14 +150,49 @@ impl TcpListener {
 
     /// Accepts one connection and returns its peer address.
     pub async fn accept(&self) -> io::Result<(TcpStream, SocketAddr)> {
-        let listener = SockRef::from(&self.0);
-        let (socket, peer) = retry(&self.0, Registration::readable, || listener.accept()).await?;
-        socket.set_nonblocking(true)?;
-        Ok((
-            TcpStream(current()?.register_owned(socket.into())?),
-            inet(peer)?,
-        ))
+        let (stream, peer) = accept(&self.0).await?;
+        Ok((TcpStream(stream), inet(peer)?))
     }
+}
+
+/// A pathname Unix listener bound to the local kqueue.
+#[derive(Debug)]
+pub struct UnixListener(Registration);
+
+impl UnixListener {
+    /// Binds a new socket at `path`. An existing entry is not replaced, and
+    /// the caller is responsible for removing the pathname after use.
+    pub fn bind(path: impl AsRef<Path>) -> io::Result<Self> {
+        listen(pathname(path.as_ref())?).map(Self)
+    }
+
+    /// Returns the address this listener is bound to.
+    pub fn local_addr(&self) -> io::Result<UnixAddr> {
+        unix_addr(SockRef::from(&self.0).local_addr()?)
+    }
+
+    /// Accepts one connection and its peer address, usually unnamed.
+    pub async fn accept(&self) -> io::Result<(UnixStream, UnixAddr)> {
+        let (stream, peer) = accept(&self.0).await?;
+        Ok((UnixStream(stream), unix_addr(peer)?))
+    }
+}
+
+async fn connect(addr: SockAddr, pending: impl Fn(&io::Error) -> bool) -> io::Result<Registration> {
+    let handle = current()?;
+    let reg = handle.register_owned(socket(addr.domain())?.into())?;
+    let socket = SockRef::from(&reg);
+    match socket.connect(&addr) {
+        Ok(()) => {}
+        Err(e) if pending(&e) => {
+            reg.writable().await?;
+            if let Some(error) = socket.take_error()? {
+                return Err(error);
+            }
+        }
+        Err(e) => return Err(e),
+    }
+    Ok(reg)
 }
 
 /// A nonblocking TCP stream bound to the local kqueue.
@@ -126,74 +202,100 @@ pub struct TcpStream(Registration);
 impl TcpStream {
     /// Connects without blocking the runtime thread.
     pub async fn connect(addr: SocketAddr) -> io::Result<Self> {
-        let handle = current()?;
-        let socket = socket(addr)?;
-        let registration = handle.register_owned(socket.into())?;
-        let socket = SockRef::from(&registration);
-        match socket.connect(&addr.into()) {
-            Ok(()) => {}
-            // An interrupted connect continues asynchronously: don't start
-            // another connect on the same descriptor.
-            Err(e)
-                if matches!(e.raw_os_error(), Some(libc::EINPROGRESS | libc::EINTR))
-                    || e.kind() == io::ErrorKind::WouldBlock =>
-            {
-                registration.writable().await?;
-                if let Some(error) = socket.take_error()? {
-                    return Err(error);
-                }
-            }
-            Err(e) => return Err(e),
-        }
-        Ok(Self(registration))
-    }
-
-    /// Reads into `buf` from its start up to its capacity. Returns the
-    /// number read (zero at EOF) and the original buffer, including on error.
-    pub async fn read<B: IoBufMut>(&self, mut buf: B) -> BufResult<usize, B> {
-        let mut wait = None;
-        let result =
-            std::future::poll_fn(|cx| poll::recv(&self.0, &mut wait, cx, writable(&mut buf))).await;
-        if let Ok(n) = result {
-            // SAFETY: recv initialized the first n bytes (or n is zero).
-            unsafe { buf.set_init(n) };
-        }
-        (result, buf)
-    }
-
-    async fn write_from<B: IoBuf>(&self, buf: &B, offset: usize) -> io::Result<usize> {
-        let socket = SockRef::from(&self.0);
-        retry(&self.0, Registration::writable, || {
-            let src = initialized(buf);
-            if src.is_empty() {
-                return Ok(0);
-            }
-            socket.send(&src[offset..])
+        // An interrupted TCP connect continues asynchronously.
+        connect(addr.into(), |e| {
+            matches!(e.raw_os_error(), Some(libc::EINPROGRESS | libc::EINTR))
+                || e.kind() == io::ErrorKind::WouldBlock
         })
         .await
-    }
-
-    /// Writes as much of the initialized data as the socket accepts.
-    pub async fn write<B: IoBuf>(&self, buf: B) -> BufResult<usize, B> {
-        (self.write_from(&buf, 0).await, buf)
-    }
-
-    /// Writes every initialized byte. Cancellation or error does not undo
-    /// earlier partial writes.
-    pub async fn write_all<B: IoBuf>(&self, buf: B) -> BufResult<(), B> {
-        let mut offset = 0;
-        while offset < buf.bytes_init() {
-            match self.write_from(&buf, offset).await {
-                Ok(0) => return (Err(io::ErrorKind::WriteZero.into()), buf),
-                Ok(n) => offset += n,
-                Err(e) => return (Err(e), buf),
-            }
-        }
-        (Ok(()), buf)
-    }
-
-    /// Shuts down one or both halves of the connection.
-    pub async fn shutdown(&self, how: Shutdown) -> io::Result<()> {
-        SockRef::from(&self.0).shutdown(how)
+        .map(Self)
     }
 }
+
+/// A nonblocking Unix stream bound to the local kqueue.
+#[derive(Debug)]
+pub struct UnixStream(Registration);
+
+impl UnixStream {
+    /// Connects to the listener at `path`.
+    pub async fn connect(path: impl AsRef<Path>) -> io::Result<Self> {
+        // A pathname lookup may itself be interrupted before a connection
+        // starts. Only EINPROGRESS promises an asynchronous result.
+        connect(pathname(path.as_ref())?, |e| {
+            e.raw_os_error() == Some(libc::EINPROGRESS)
+        })
+        .await
+        .map(Self)
+    }
+
+    /// Makes two connected, unnamed streams on the current runtime.
+    pub fn pair() -> io::Result<(Self, Self)> {
+        let handle = current()?;
+        let (a, b) = StdUnixStream::pair()?;
+        a.set_nonblocking(true)?;
+        b.set_nonblocking(true)?;
+        Ok((
+            Self(handle.register_owned(a.into())?),
+            Self(handle.register_owned(b.into())?),
+        ))
+    }
+}
+
+async fn send(reg: &Registration, src: &[u8]) -> io::Result<usize> {
+    if src.is_empty() {
+        return Ok(0);
+    }
+    retry(reg, Registration::writable, || {
+        SockRef::from(reg).send_with_flags(src, libc::MSG_NOSIGNAL)
+    })
+    .await
+}
+
+/// The address family affects setup, not byte-stream I/O.
+macro_rules! stream_io {
+    ($stream:ty) => {
+        impl $stream {
+            /// Reads into `buf` up to its capacity. Returns the byte count
+            /// (zero at EOF) and the original buffer, including on error.
+            pub async fn read<B: IoBufMut>(&self, mut buf: B) -> BufResult<usize, B> {
+                let mut wait = None;
+                let result = std::future::poll_fn(|cx| {
+                    poll::recv(&self.0, &mut wait, cx, writable(&mut buf))
+                })
+                .await;
+                if let Ok(n) = result {
+                    // SAFETY: recv initialized the first n bytes.
+                    unsafe { buf.set_init(n) };
+                }
+                (result, buf)
+            }
+
+            /// Writes as much of the initialized data as the socket accepts.
+            pub async fn write<B: IoBuf>(&self, buf: B) -> BufResult<usize, B> {
+                (send(&self.0, initialized(&buf)).await, buf)
+            }
+
+            /// Writes every initialized byte. Cancellation or error does not
+            /// undo earlier partial writes.
+            pub async fn write_all<B: IoBuf>(&self, buf: B) -> BufResult<(), B> {
+                let mut rest = initialized(&buf);
+                while !rest.is_empty() {
+                    match send(&self.0, rest).await {
+                        Ok(0) => return (Err(io::ErrorKind::WriteZero.into()), buf),
+                        Ok(n) => rest = &rest[n..],
+                        Err(e) => return (Err(e), buf),
+                    }
+                }
+                (Ok(()), buf)
+            }
+
+            /// Shuts down one or both halves of the connection.
+            pub async fn shutdown(&self, how: Shutdown) -> io::Result<()> {
+                SockRef::from(&self.0).shutdown(how)
+            }
+        }
+    };
+}
+
+stream_io!(TcpStream);
+stream_io!(UnixStream);

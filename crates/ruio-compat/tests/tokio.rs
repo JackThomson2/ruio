@@ -1,6 +1,6 @@
 //! The adapters, through the traits of `tokio::io`.
 
-#![cfg(all(feature = "tokio", ruio_uring))]
+#![cfg(all(feature = "tokio", any(ruio_uring, ruio_kqueue)))]
 
 mod support;
 
@@ -10,12 +10,12 @@ use ruio::net::UnixStream;
 use ruio_compat::Compat;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use support::{Reads, pair, pattern, within};
+use support::{Reads, connected, pattern, within};
 
 /// More than a read buffer holds and a write takes goes one way, and a reply
 /// the other, each side shutting down after it.
 async fn cross_both_ways(reads: Reads) -> io::Result<()> {
-    let (client, server) = pair(false).await?;
+    let (client, server) = connected().await?;
     let (mut client, mut server) = (Compat::new(client), reads.adapt(server));
     let message = pattern(1 << 20, 7);
     let expected = message.clone();
@@ -69,7 +69,10 @@ async fn vectored_writes_gather_their_buffers() -> io::Result<()> {
         io::Result::Ok(received)
     });
     let written = within(writer.write_vectored(&large)).await?;
+    #[cfg(ruio_uring)]
     assert_eq!(written, 256 << 10, "a write takes 256 KiB at most");
+    #[cfg(ruio_kqueue)]
+    assert!((1..=first.len() + second.len()).contains(&written));
     within(writer.write_all(&expected[12 + written..])).await?;
     within(writer.shutdown()).await?;
     assert!(receiver.await.unwrap()? == expected);

@@ -1,16 +1,18 @@
-//! Public TCP and descriptor readiness on the macOS engine.
+//! Local stream sockets and descriptor readiness on the macOS engine.
 #![cfg(ruio_kqueue)]
 
 mod support;
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr};
-use std::os::unix::net::UnixStream;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::net::UnixStream as StdUnixStream;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use futures_util::FutureExt;
 use ruio::io::unix::AsyncFd;
-use ruio::net::{TcpListener, TcpStream};
+use ruio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use socket2::{Domain, Socket, Type};
 use support::within;
 
@@ -73,9 +75,74 @@ async fn connect_reports_refusal() -> io::Result<()> {
 }
 
 #[ruio::test]
+async fn unix_listener_accepts_after_cancellation() -> io::Result<()> {
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    // Darwin temp directories can be longer than a Unix socket pathname.
+    let dir = Path::new("/tmp").join(format!("ruio-uds-{}", std::process::id()));
+    std::fs::create_dir(&dir)?;
+    let scratch = Scratch(dir);
+    let path = scratch
+        .0
+        .join(std::ffi::OsStr::from_bytes(b"listener-\xff"));
+    let listener = UnixListener::bind(&path)?;
+    assert_eq!(listener.local_addr()?.as_pathname(), Some(path.as_path()));
+    assert!(UnixListener::bind(&path).is_err());
+    assert!(listener.accept().now_or_never().is_none());
+
+    // An embedded NUL must not silently connect to the existing pathname.
+    let mut invalid = path.clone().into_os_string();
+    invalid.push("\0tail");
+    let err = within(UnixStream::connect(invalid)).await.unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    let client = within(UnixStream::connect(&path)).await?;
+    let (server, peer) = within(listener.accept()).await?;
+    assert!(peer.is_unnamed());
+    assert_eq!(within(client.write("!")).await.0?, 1);
+    let (n, buf) = within(server.read(Vec::with_capacity(1))).await;
+    assert_eq!(n?, 1);
+    assert_eq!(buf, b"!");
+    Ok(())
+}
+
+#[ruio::test]
+async fn unix_pair_drains_before_eof_and_still_accepts_a_reply() -> io::Result<()> {
+    within(async {
+        let (writer, reader) = UnixStream::pair()?;
+        assert!(reader.read(Vec::with_capacity(1)).now_or_never().is_none());
+        writer.write_all("before EOF").await.0?;
+        writer.shutdown(Shutdown::Write).await?;
+        let (result, buf) = writer.write("too late").await;
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(buf, "too late");
+
+        let mut received = Vec::new();
+        loop {
+            let (n, buf) = reader.read(Vec::with_capacity(3)).await;
+            if n? == 0 {
+                break;
+            }
+            received.extend(buf);
+        }
+        assert_eq!(received, b"before EOF");
+        assert_eq!(reader.write("?").await.0?, 1);
+        let (n, ack) = writer.read(Vec::with_capacity(1)).await;
+        assert_eq!(n?, 1);
+        assert_eq!(ack, b"?");
+        Ok(())
+    })
+    .await
+}
+
+#[ruio::test]
 async fn descriptor_wait_is_cancellable_and_reusable() -> io::Result<()> {
     within(async {
-        let (reader, mut peer) = UnixStream::pair()?;
+        let (reader, mut peer) = StdUnixStream::pair()?;
         let err = AsyncFd::new(reader.try_clone()?).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         reader.set_nonblocking(true)?;

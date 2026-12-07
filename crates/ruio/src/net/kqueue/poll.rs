@@ -6,7 +6,7 @@ use std::task::{Context, Poll};
 use ruio_kqueue::{Readiness, Registration};
 use socket2::SockRef;
 
-use super::{TcpStream, poll_retry};
+use super::{TcpStream, UnixStream, poll_retry};
 
 mod sealed {
     use super::*;
@@ -20,6 +20,12 @@ mod sealed {
             &self.0
         }
     }
+
+    impl Socket for UnixStream {
+        fn registration(&self) -> &Registration {
+            &self.0
+        }
+    }
 }
 
 /// A local stream socket that can be polled with borrowed buffers.
@@ -27,6 +33,7 @@ mod sealed {
 pub trait StreamSocket: sealed::Socket + Unpin {}
 
 impl StreamSocket for TcpStream {}
+impl StreamSocket for UnixStream {}
 
 /// Borrowed-buffer I/O on a local stream. Each direction keeps only its
 /// readiness wait across `Pending`, never the caller's buffer. Dropping the
@@ -96,7 +103,7 @@ impl<S: StreamSocket> PollStream<S> {
         let bufs = &bufs[..bufs.len().min(libc::IOV_MAX as usize)];
         let reg = self.stream.registration();
         poll_retry(cx, &mut self.write, reg, Registration::writable, || {
-            SockRef::from(reg).send_vectored(bufs)
+            SockRef::from(reg).send_vectored_with_flags(bufs, libc::MSG_NOSIGNAL)
         })
     }
 

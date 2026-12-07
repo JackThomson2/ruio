@@ -85,8 +85,9 @@ it adapts a `UnixStream` too."#
 #![cfg_attr(
     ruio_kqueue,
     doc = r#"
-On macOS, [`Compat`] adapts a local [`ruio::net::TcpStream`]. Reads fill
-the adapter's buffer, which `AsyncBufRead` can lend out. Writes send the
+On macOS, [`Compat`] adapts a local [`ruio::net::TcpStream`] or
+[`ruio::net::UnixStream`]. Reads fill the adapter's buffer, which
+`AsyncBufRead` can lend out. Writes send the
 caller's slices directly and report only the bytes accepted by the socket.
 If it would block, the adapter waits on the stream's kqueue; it retains no
 unsent bytes. Flush therefore has nothing to do, and close shuts down just
