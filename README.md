@@ -77,7 +77,12 @@ a submitted job. For poll-based reads, writes and seeks, use
 `ruio_compat::PortableCompat::new(file)` with Tokio or futures-io. Flush
 waits for an accepted write; use `sync_all` after flushing for durability.
 `ruio_compat::Compat` provides Tokio, futures-io and Hyper I/O for local
-TCP and Unix streams. macOS has no portable sockets, multishot I/O or buffer pool.
+TCP and Unix streams. To move a TCP connection or listener between cores,
+use `ruio::net::portable::{TcpStream, TcpListener}` and, for poll-based
+traits, `ruio_compat::PortableCompat::new(stream)`. Reads, writes and
+accepts can move even while pending: they wait on the polling runtime's
+kqueue. Without a ruio runtime, I/O that would have to wait returns
+`Unsupported`. Portable Unix sockets, multishot I/O and buffer pools are not available.
 On any target, building with `RUSTFLAGS='--cfg ruio_engine="park"'` selects
 the executor and shared buffer types, but no `ruio::net`, `io` or `fs`.
 

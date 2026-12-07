@@ -88,22 +88,16 @@ mod sealed {
 
     reader!(File);
 
-    #[cfg(any(ruio_uring, ruio_iocp))]
     mod sockets_and_pipes {
         use super::*;
         use ruio::net::portable::TcpStream;
         #[cfg(ruio_uring)]
         use ruio::net::portable::UnixStream;
-        use ruio::process::{ChildStderr, ChildStdin, ChildStdout};
         use std::net::Shutdown;
 
         impl Sealed for TcpStream {}
         #[cfg(ruio_uring)]
         impl Sealed for UnixStream {}
-        impl Sealed for ChildStdin {}
-        impl Sealed for ChildStdout {}
-        impl Sealed for ChildStderr {}
-
         /// The writing poll methods of `$writer`, which hold nothing back, and
         /// `$shutdown`, which shuts its writing half down with the writer bound
         /// to `$this`.
@@ -147,15 +141,25 @@ mod sealed {
             };
         }
 
-        reader!(TcpStream, ChildStdout, ChildStderr);
+        reader!(TcpStream);
         #[cfg(ruio_uring)]
         reader!(UnixStream);
         writer!(TcpStream, stream => stream.shutdown(Shutdown::Write));
         #[cfg(ruio_uring)]
         writer!(UnixStream, stream => stream.shutdown(Shutdown::Write));
-        // Closed as it is dropped, which the child reads as the end of its
-        // input: shutting down has nothing to do before then.
-        writer!(ChildStdin, _ => Ok(()));
+        #[cfg(any(ruio_uring, ruio_iocp))]
+        mod pipes {
+            use super::*;
+            use ruio::process::{ChildStderr, ChildStdin, ChildStdout};
+
+            impl Sealed for ChildStdin {}
+            impl Sealed for ChildStdout {}
+            impl Sealed for ChildStderr {}
+
+            reader!(ChildStdout, ChildStderr);
+            // Dropping the pipe closes it; there is no writing half to shut.
+            writer!(ChildStdin, _ => Ok(()));
+        }
     }
 
     /// A file writes one buffer at a time, through its own buffer, and
@@ -273,12 +277,13 @@ it: whichever thread polls it next waits on its own port.
 )]
 #[cfg_attr(
     ruio_kqueue,
-    doc = "On macOS the portable adapter supports files only. Reads and writes
-use the file's blocking-pool staging buffer. Flush or shutdown waits for an
-accepted write; neither closes the file nor makes its contents durable."
+    doc = "On macOS the adapter reads and writes a portable TCP stream directly
+on the thread that polls it. A pending wait moves to that thread's kqueue.
+There is no foreign socket reactor. For files, reads and writes use the
+blocking-pool staging buffer; flush or shutdown waits for an accepted write."
 )]
 #[cfg_attr(
-    all(feature = "tokio", any(ruio_uring, ruio_iocp)),
+    feature = "tokio",
     doc = r#"
 ```no_run
 use ruio::net::portable::TcpStream;
@@ -296,8 +301,11 @@ let mut reply = Vec::new();
 stream.read_to_end(&mut reply).await?;
 # Ok::<(), std::io::Error>(())
 # }).unwrap();
-```
-
+```"#
+)]
+#[cfg_attr(
+    all(feature = "tokio", any(ruio_uring, ruio_iocp)),
+    doc = r#"
 A child's pipes, with tokio's traits:
 
 ```no_run

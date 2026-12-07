@@ -7,7 +7,7 @@
     feature = "hyper",
     feature = "tokio",
     feature = "futures-io",
-    any(ruio_uring, ruio_iocp)
+    any(ruio_uring, ruio_iocp, ruio_kqueue)
 ))]
 
 mod support;

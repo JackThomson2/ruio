@@ -1127,7 +1127,15 @@ descriptor and file I/O described below. Park runs no I/O.
   `net::TcpListener` binds a `SocketAddr`, reports its local address and
   accepts one stream at a time per `accept` call. `net::TcpStream` offers
   connect, owned-buffer read, write and write_all, and shutdown. The sockets
-  stay with their runtime; TCP has no name resolution or multishot stream.
+  stay with their runtime; local TCP has no name resolution or multishot stream.
+  `net::portable::{TcpListener, TcpStream}` instead own nonblocking TCP
+  sockets independent of a runtime. Connect resolves hostnames on the blocking
+  pool. A transfer attempts the syscall first; if it must wait, the polling
+  thread registers a one-shot kqueue filter. A pending wait owns its own
+  descriptor and ticket, so moving or cancelling it cannot remove a sibling
+  wait, and an old buffered event cannot wake a replacement. Repolling on a
+  new engine rearms there without requiring the old engine to turn. Immediate
+  I/O needs no runtime; a wait without one returns `Unsupported`.
   `net::UnixListener` binds a pathname and accepts one connection at a time.
   A `net::UnixStream` connects by pathname or comes from a socket pair;
   both use the same owned-buffer I/O and shutdown as TCP. The listener
@@ -1567,7 +1575,7 @@ the system, not the engine.
 
 The first column is a roadmap for kqueue, not its current API. Only the
 macOS subset described above exists; it does not include pools, portable
-sockets, `process` or `signal`.
+Unix sockets, a foreign reactor, `process` or `signal`.
 
 | Module | Every engine with I/O | io_uring's own | By the system |
 |---|---|---|---|
@@ -1604,7 +1612,7 @@ What is left, in order:
    adapter under ruio's own runtime, which hang at times on the port; and
    a turn that costs no call to the port while an operation is in flight.
 2. Extending macOS beyond its current socket, descriptor readiness and file
-   subset, for example to portable sockets.
+   subset, for example to portable Unix sockets.
 3. Pinning `Cores`' threads on macOS, which offers only affinity hints.
 
 
