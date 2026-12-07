@@ -11,12 +11,13 @@ use std::os::unix::net::{SocketAddr, UnixDatagram};
 use std::process;
 use std::task::Context;
 use std::thread;
+use std::time::Instant;
 
 use ruio_driver::Driver;
 use ruio_driver::buf::BufPool;
 use ruio_driver::ops::{RecvFromMulti, RecvFromStream, SendTo};
 
-use support::{Counter, block_on, settle};
+use support::{Counter, PATIENCE, block_on, settle};
 
 /// An IPv4 UDP socket on a port of its own of the loopback address.
 fn udp() -> UdpSocket {
@@ -335,20 +336,40 @@ fn a_dropped_stream_returns_every_buffer() {
     let socket = udp();
     let sender = udp();
     let to = socket.local_addr().unwrap();
-    sender.send_to(b"kept", to).unwrap();
-    let mut stream =
-        RecvFromStream::new(&driver, socket.as_raw_fd(), &pool, libc::AF_INET).unwrap();
-    let kept = block_on(&driver, stream.next()).unwrap().unwrap();
-    for _ in 0..3 {
-        sender.send_to(b"left", to).unwrap();
-    }
-    let completions = driver.stats().completions;
-    driver.submit().unwrap();
-    assert!(driver.stats().completions > completions);
+    let receive =
+        || RecvFromStream::new(&driver, socket.as_raw_fd(), &pool, libc::AF_INET).unwrap();
+    for unread in [1, 3] {
+        sender.send_to(b"kept", to).unwrap();
+        let mut stream = receive();
+        let kept = block_on(&driver, stream.next()).unwrap().unwrap();
+        let completions = driver.stats().completions;
+        for _ in 0..unread {
+            sender.send_to(b"left", to).unwrap();
+        }
+        let deadline = Instant::now() + PATIENCE;
+        while driver.stats().completions - completions < unread {
+            let now = Instant::now();
+            assert!(now < deadline, "the datagrams did not reach the queue");
+            driver.park(Some(deadline - now)).unwrap();
+        }
 
-    drop(stream);
-    settle(&driver);
-    assert_eq!(pool.available(), 3);
-    drop(kept);
-    assert_eq!(pool.available(), 4);
+        drop(stream);
+        settle(&driver);
+
+        // A lost CQE can leave its buffer unavailable to the kernel even
+        // though the pool never counted it as leased. Lease all the
+        // remaining buffers again to check that they were really returned.
+        let mut stream = receive();
+        for index in 0..3 {
+            sender.send_to(&[index], to).unwrap();
+        }
+        let leases: [_; 3] = std::array::from_fn(|index| {
+            let datagram = block_on(&driver, stream.next()).unwrap().unwrap();
+            assert_eq!(*datagram, [index as u8]);
+            datagram
+        });
+        drop((stream, leases, kept));
+        settle(&driver);
+        assert_eq!(pool.available(), 4);
+    }
 }

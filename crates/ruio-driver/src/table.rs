@@ -78,16 +78,78 @@ pub(crate) enum Wake {
 }
 
 struct Stream {
-    completions: VecDeque<Completion>,
+    completions: StreamQueue,
     waker: Wake,
     /// Whether the last completion, without `IORING_CQE_F_MORE`, arrived.
     ended: bool,
 }
 
+/// The first unread completion fits inline. A second spills both to a
+/// deque, which the live stream keeps even when drained for the next burst.
+#[derive(Default)]
+pub(crate) enum StreamQueue {
+    #[default]
+    Empty,
+    One(Completion),
+    Spilled(VecDeque<Completion>),
+}
+
+impl StreamQueue {
+    /// Queues `completion` and returns whether the queue was empty.
+    #[inline]
+    fn push_back(&mut self, completion: Completion) -> bool {
+        match self {
+            Self::Empty => {
+                *self = Self::One(completion);
+                true
+            }
+            Self::One(first) => {
+                *self = Self::spill(*first, completion);
+                false
+            }
+            Self::Spilled(queue) => {
+                let was_empty = queue.is_empty();
+                queue.push_back(completion);
+                was_empty
+            }
+        }
+    }
+
+    #[cold]
+    fn spill(first: Completion, second: Completion) -> Self {
+        // Leave room for a small burst without growing again.
+        let mut queue = VecDeque::with_capacity(4);
+        queue.push_back(first);
+        queue.push_back(second);
+        Self::Spilled(queue)
+    }
+
+    #[inline]
+    pub(crate) fn pop_front(&mut self) -> Option<Completion> {
+        match self {
+            Self::Empty => None,
+            Self::One(completion) => {
+                let completion = *completion;
+                *self = Self::Empty;
+                Some(completion)
+            }
+            Self::Spilled(queue) => queue.pop_front(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Empty => true,
+            Self::One(_) => false,
+            Self::Spilled(queue) => queue.is_empty(),
+        }
+    }
+}
+
 struct OrphanStream<P> {
     /// Absent while the driver hands it completions.
     payload: Option<P>,
-    completions: VecDeque<Completion>,
+    completions: StreamQueue,
     ended: bool,
 }
 
@@ -114,7 +176,7 @@ pub(crate) struct Abandoned {
     /// The stream's waker, for the caller to drop after releasing the table.
     pub(crate) waker: Option<Waker>,
     /// Completions the stream had not taken, for its payload.
-    pub(crate) completions: VecDeque<Completion>,
+    pub(crate) completions: StreamQueue,
     /// Whether the request had ended; if so the slot is freed.
     pub(crate) ended: bool,
 }
@@ -267,7 +329,7 @@ impl<P> Table<P> {
         let index = self.occupy();
         let slot = &mut self.slots[index as usize];
         let stream = State::Streaming(Stream {
-            completions: VecDeque::new(),
+            completions: StreamQueue::Empty,
             waker,
             ended: false,
         });
@@ -418,7 +480,7 @@ impl<P> Table<P> {
         } else {
             self.slots[index as usize].state = State::OrphanedStream(Box::new(OrphanStream {
                 payload: None,
-                completions: VecDeque::new(),
+                completions: StreamQueue::Empty,
                 ended: false,
             }));
         }
@@ -444,10 +506,7 @@ impl<P> Table<P> {
     /// Takes an orphaned stream's payload and the completions queued for it,
     /// freeing the slot if the last has arrived. The payload goes back with
     /// [`Table::adopt`] unless the request has ended.
-    pub(crate) fn take_deliveries(
-        &mut self,
-        user_data: u64,
-    ) -> Option<(P, VecDeque<Completion>, bool)> {
+    pub(crate) fn take_deliveries(&mut self, user_data: u64) -> Option<(P, StreamQueue, bool)> {
         let index = self.index(user_data)?;
         let orphan = self.orphan_stream(user_data)?;
         if orphan.completions.is_empty() {
@@ -533,8 +592,7 @@ impl<P> Table<P> {
                     stream.ended = true;
                     self.in_flight -= 1;
                 }
-                let was_empty = stream.completions.is_empty();
-                stream.completions.push_back(completion);
+                let was_empty = stream.completions.push_back(completion);
                 // The retained local waker was already notified if the
                 // queue was nonempty. A poll only registers a waker when
                 // there is nothing to take, and either way of draining the
@@ -742,6 +800,7 @@ mod tests {
     use std::task::{RawWaker, RawWakerVTable, Wake};
 
     use super::*;
+    use crate::orphan::Payload;
 
     #[derive(Default)]
     struct Count(AtomicUsize);
@@ -809,6 +868,13 @@ mod tests {
     }
 
     const DONE: Completion = Completion::new(5, 0);
+
+    #[test]
+    fn a_slot_is_sized_by_its_inline_payload() {
+        // Only the state tag and generation (with padding) should add to
+        // the payload's size.
+        assert!(size_of::<Slot<Payload>>() <= size_of::<Payload>() + 2 * align_of::<Payload>());
+    }
 
     #[test]
     fn a_local_stream_wakes_on_the_first_completion_until_drained() {

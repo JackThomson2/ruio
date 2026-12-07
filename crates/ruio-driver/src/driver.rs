@@ -3,7 +3,6 @@
 //! polls its devices for completions, for the operations that ask for it.
 
 use std::cell::{Cell, RefCell, RefMut};
-use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::fmt;
 use std::io;
@@ -30,7 +29,7 @@ use crate::portable;
 use crate::remote::{Remote, RemoteRing, Request};
 use crate::ring::Ring;
 use crate::stream::{MultiOp, Multishot, Stranded};
-use crate::table::{IGNORED, Outcome, Table, Wake};
+use crate::table::{IGNORED, Outcome, StreamQueue, Table, Wake};
 use crate::unpark::{Notify, Unparker};
 
 /// The `user_data` of the poll on the eventfd that unparkers write to.
@@ -1256,9 +1255,9 @@ pub(crate) enum Waiter<'a> {
 /// Hands a payload its completions, in order. Returns `false` if it panicked,
 /// in which case the payload must not be freed: the kernel may still use
 /// memory it owns.
-fn hand_over(payload: &mut Payload, completions: VecDeque<Completion>) -> bool {
+fn hand_over(payload: &mut Payload, mut completions: StreamQueue) -> bool {
     panic::catch_unwind(AssertUnwindSafe(|| {
-        for completion in completions {
+        while let Some(completion) = completions.pop_front() {
             payload.deliver(completion);
         }
     }))
