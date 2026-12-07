@@ -31,7 +31,7 @@ use std::fmt;
 use std::future::Future;
 use std::panic::{self, AssertUnwindSafe};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::task::{Context, Poll, Waker, ready};
 use std::thread;
@@ -158,7 +158,7 @@ impl Builder {
                     closed: false,
                 }),
                 condvar: Condvar::new(),
-                queued: AtomicUsize::new(0),
+                spin_ready: AtomicBool::new(false),
                 limit: self.threads,
                 keep_alive: self.keep_alive,
                 spin: self.spin,
@@ -202,9 +202,10 @@ struct Inner {
     shared: Mutex<Shared>,
     /// Waited on by workers with nothing to do.
     condvar: Condvar,
-    /// How many jobs wait in the queue: what spinning workers look at,
-    /// without the lock.
-    queued: AtomicUsize,
+    /// Tells spinners to take the lock again. Cleared only under the lock
+    /// when the queue is open and empty; the lock, not the hint, publishes
+    /// the jobs and the close.
+    spin_ready: AtomicBool,
     /// How many threads the pool may have.
     limit: usize,
     /// How long an idle thread waits for a job before it goes.
@@ -261,11 +262,9 @@ impl Inner {
         let (notify, make) = {
             let mut shared = lock(&self.shared);
             shared.queue.push_back(job);
-            // Release: a spinner that sees the count sees the job, which the
-            // lock publishes to it in any case.
-            self.queued.fetch_add(1, Ordering::Release);
             if shared.queue.len() <= shared.spinning {
-                // A spinning thread takes it.
+                // The first job queued while any thread spins gets here.
+                self.spin_ready.store(true, Ordering::Relaxed);
                 (false, false)
             } else if shared.idle > 0 {
                 shared.idle -= 1;
@@ -323,9 +322,6 @@ impl Inner {
         let mut shared = lock(&self.shared);
         loop {
             if let Some(job) = shared.queue.pop_front() {
-                // Relaxed: the lock publishes the queue; the count only tells
-                // spinners whether to take it.
-                self.queued.fetch_sub(1, Ordering::Relaxed);
                 return Some(job);
             }
             if shared.closed {
@@ -334,6 +330,7 @@ impl Inner {
             }
             if !self.spin.is_zero() {
                 shared.spinning += 1;
+                self.spin_ready.store(false, Ordering::Relaxed);
                 drop(shared);
                 self.spin_for_job();
                 shared = lock(&self.shared);
@@ -361,15 +358,13 @@ impl Inner {
         }
     }
 
-    /// Spins until a job is seen or the budget is spent.
+    /// Spins until a push or close is seen, or the budget is spent.
     #[cold]
     fn spin_for_job(&self) {
         let start = Instant::now();
         loop {
             for _ in 0..64 {
-                // Acquire: the job seen is taken under the lock, which
-                // orders it in any case.
-                if self.queued.load(Ordering::Acquire) > 0 {
+                if self.spin_ready.load(Ordering::Relaxed) {
                     return;
                 }
                 std::hint::spin_loop();
@@ -434,6 +429,7 @@ impl Drop for Pool {
         {
             let mut shared = lock(&self.inner.shared);
             shared.closed = true;
+            self.inner.spin_ready.store(true, Ordering::Relaxed);
         }
         self.inner.condvar.notify_all();
     }

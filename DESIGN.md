@@ -909,10 +909,10 @@ baseline are used only when probed.
   threads as tokio's pool does, or makes a thread if none is idle or
   spinning and the limit allows, so that no job waits for a thread that is
   not coming and none is made for a job a thread is coming for. Workers
-  may spin for a budget before they wait, looking at the count of queued
-  jobs without the lock, so that a job that comes within it is taken
-  without a system call; off unless set, as a spinning thread takes its
-  core from a runtime pinned there. In `ruio-bench micro` a job that does
+  may spin for a budget before they wait, looking at a flag set by a push
+  that counts on a spinner or by a close. A job that comes within the
+  budget is taken without a system call. Spinning is off unless set: it
+  occupies the worker's core. In `ruio-bench micro` a job that does
   nothing goes to a thread and its output comes back 409k times a second,
   2.9× tokio's `spawn_blocking`, each a wake through the kernel both ways,
   and 858k times with the pool and the runtime spinning, no system call on
