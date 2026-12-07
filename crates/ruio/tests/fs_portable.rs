@@ -5,12 +5,9 @@
 mod support;
 
 use std::future::Future;
-#[cfg(any(ruio_uring, ruio_iocp))]
 use std::future::poll_fn;
-#[cfg(any(ruio_uring, ruio_iocp))]
 use std::io::SeekFrom;
 use std::io::{self, ErrorKind};
-#[cfg(any(ruio_uring, ruio_iocp))]
 use std::mem::MaybeUninit;
 #[cfg(ruio_uring)]
 use std::os::fd::AsFd;
@@ -18,7 +15,6 @@ use std::path::PathBuf;
 use std::pin::Pin;
 #[cfg(ruio_uring)]
 use std::task::Poll;
-#[cfg(any(ruio_uring, ruio_iocp))]
 use std::time::{Duration, Instant};
 
 use ruio::fs::OpenOptions;
@@ -26,9 +22,7 @@ use ruio::fs::portable::File;
 #[cfg(any(ruio_uring, ruio_iocp))]
 use ruio::io::{AsyncRead, AsyncWrite};
 
-#[cfg(any(ruio_uring, ruio_iocp))]
-use support::PATIENCE;
-use support::within;
+use support::{PATIENCE, within};
 
 /// A directory of the test's own, removed when dropped.
 struct Scratch(PathBuf);
@@ -454,7 +448,6 @@ fn a_file_dropped_after_its_runtime_closes_at_once() {
 }
 
 /// Writes all of `data` through the file's poll methods, and flushes.
-#[cfg(any(ruio_uring, ruio_iocp))]
 async fn poll_write_all(file: &mut File, data: &[u8]) -> io::Result<()> {
     let mut done = 0;
     while done < data.len() {
@@ -467,7 +460,6 @@ async fn poll_write_all(file: &mut File, data: &[u8]) -> io::Result<()> {
 
 /// Reads everything left through the file's poll methods, `chunk` bytes at
 /// a time.
-#[cfg(any(ruio_uring, ruio_iocp))]
 async fn poll_read_to_end(file: &mut File, chunk: usize) -> io::Result<Vec<u8>> {
     let mut data = Vec::new();
     let mut buf = vec![MaybeUninit::uninit(); chunk];
@@ -482,7 +474,6 @@ async fn poll_read_to_end(file: &mut File, chunk: usize) -> io::Result<Vec<u8>> 
 }
 
 /// Seeks through the file's poll methods.
-#[cfg(any(ruio_uring, ruio_iocp))]
 async fn seek(file: &mut File, pos: SeekFrom) -> io::Result<u64> {
     file.start_seek(pos)?;
     poll_fn(|cx| file.poll_seek(cx)).await
@@ -490,7 +481,6 @@ async fn seek(file: &mut File, pos: SeekFrom) -> io::Result<u64> {
 
 /// More than one write of the poll methods takes, written and read back
 /// through them, in chunks as a buffered reader asks for them.
-#[cfg(any(ruio_uring, ruio_iocp))]
 #[ruio::test]
 async fn the_poll_methods_write_and_read_a_file() -> io::Result<()> {
     let scratch = Scratch::new("poll");
@@ -512,7 +502,6 @@ async fn the_poll_methods_write_and_read_a_file() -> io::Result<()> {
 
 /// A write goes behind: done at once as far as the caller can tell, with
 /// the bytes in the file once the flush, which waits for it, says so.
-#[cfg(any(ruio_uring, ruio_iocp))]
 #[ruio::test]
 async fn a_write_goes_behind_and_a_flush_waits_for_it() -> io::Result<()> {
     let scratch = Scratch::new("behind");
@@ -530,7 +519,6 @@ async fn a_write_goes_behind_and_a_flush_waits_for_it() -> io::Result<()> {
 /// Seeks move where the poll methods read and write, from the start, from
 /// where the reader is and from the end; with none asked, the position is
 /// where the reader is.
-#[cfg(any(ruio_uring, ruio_iocp))]
 #[ruio::test]
 async fn seeks_move_where_the_poll_methods_read_and_write() -> io::Result<()> {
     let scratch = Scratch::new("seek");
@@ -591,7 +579,6 @@ async fn a_write_after_a_read_ahead_goes_where_the_reader_is() -> io::Result<()>
 
 /// A file dropped with a write in flight lets it finish, and closes after
 /// it; one closed waits for it.
-#[cfg(any(ruio_uring, ruio_iocp))]
 #[ruio::test]
 async fn a_write_in_flight_finishes_as_the_file_is_dropped_or_closed() -> io::Result<()> {
     let scratch = Scratch::new("dropped-write");
@@ -612,8 +599,8 @@ async fn a_write_in_flight_finishes_as_the_file_is_dropped_or_closed() -> io::Re
     Ok(())
 }
 
-#[cfg(ruio_uring)]
 /// A write gone behind that fails reports at the next call.
+#[cfg(any(ruio_uring, ruio_kqueue))]
 #[ruio::test]
 async fn a_write_that_fails_behind_reports_at_the_next_call() -> io::Result<()> {
     let scratch = Scratch::new("failed");

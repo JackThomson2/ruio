@@ -6,6 +6,7 @@
 //! bytes; it never accesses the caller's buffer.
 
 use std::ffi::OsString;
+use std::fmt;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, IntoRawFd, RawFd};
@@ -25,14 +26,19 @@ pub use pool_dir::{ReadDir, read_dir};
 #[path = "pool_path.rs"]
 mod pool_path;
 pub use pool_path::*;
+#[path = "pool_poll.rs"]
+mod pool_poll;
+use pool_poll::Polling;
 
-/// Owned-buffer file I/O that can move between threads. On macOS regular
+/// File I/O that can move between threads. On macOS regular
 /// files are not registered with a kqueue: this module re-exports
 /// [`crate::fs::File`]. Untimed operations need no ruio runtime.
 /// Operation futures are `Send` when their inputs are; buffers used only
 /// on one thread need not be `Send`.
 ///
-/// This module does not provide the poll-based read, write and seek API.
+/// Poll-based reads, writes and seeks share the open file's cursor. Finish
+/// pending operations and seek to the logical position before switching
+/// from buffered reads to sequential I/O through another interface.
 pub mod portable {
     pub use super::{File, SetLen, SyncAll, SyncData};
 }
@@ -45,8 +51,18 @@ async fn pooled<R: Send + 'static>(
 
 /// An open file. Sequential operations share its position; await each in
 /// turn if their order matters.
-#[derive(Debug)]
-pub struct File(Arc<fs::File>);
+pub struct File {
+    inner: Arc<fs::File>,
+    polling: Polling,
+}
+
+impl fmt::Debug for File {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("File")
+            .field("inner", &self.inner)
+            .finish_non_exhaustive()
+    }
+}
 
 impl File {
     /// Opens an existing file for reading.
@@ -71,13 +87,16 @@ impl File {
 
     /// Takes ownership of a standard file without reopening it or seeking.
     pub fn from_std(file: fs::File) -> Self {
-        Self(Arc::new(file))
+        Self {
+            inner: Arc::new(file),
+            polling: Polling::default(),
+        }
     }
 
     /// Borrows the standard file. Its sequential operations share the
     /// position with this handle and with any outstanding pool jobs.
     pub fn as_std(&self) -> io::Result<&fs::File> {
-        Ok(&self.0)
+        Ok(&self.inner)
     }
 
     /// Reads from `offset` into the start of `buf`, up to its capacity,
@@ -118,7 +137,7 @@ impl File {
         mut buf: B,
         offset: Option<u64>,
     ) -> BufResult<usize, B> {
-        let file = self.0.clone();
+        let file = self.inner.clone();
         let len = buf.bytes_total();
         let result = pooled(move || {
             let mut bytes = vec![0; len];
@@ -160,7 +179,7 @@ impl File {
         if buf.bytes_init() == 0 {
             return (Ok(()), buf);
         }
-        let file = self.0.clone();
+        let file = self.inner.clone();
         let bytes = pool_path::staged(&buf);
         let result = pooled(move || {
             let mut done = 0;
@@ -187,7 +206,7 @@ impl File {
     }
 
     async fn write_inner<B: IoBuf>(&self, buf: B, offset: Option<u64>) -> BufResult<usize, B> {
-        let file = self.0.clone();
+        let file = self.inner.clone();
         let bytes = pool_path::staged(&buf);
         let result = pooled(move || match offset {
             Some(offset) => file.write_at(&bytes, offset),
@@ -199,39 +218,39 @@ impl File {
 
     /// Flushes the file's data and metadata to its device.
     pub fn sync_all(&self) -> SyncAll<'_> {
-        FileCall::new(self.0.clone(), Call::SyncAll)
+        FileCall::new(self.inner.clone(), Call::SyncAll)
     }
 
     /// Flushes the file's data and the metadata needed to retrieve it.
     pub fn sync_data(&self) -> SyncData<'_> {
-        FileCall::new(self.0.clone(), Call::SyncData)
+        FileCall::new(self.inner.clone(), Call::SyncData)
     }
 
     /// Truncates or extends this file without changing its position.
     pub fn set_len(&self, len: u64) -> SetLen<'_> {
-        FileCall::new(self.0.clone(), Call::SetLen(len))
+        FileCall::new(self.inner.clone(), Call::SetLen(len))
     }
 
     /// Returns metadata for this open file, even after it is renamed or unlinked.
     pub async fn metadata(&self) -> io::Result<Metadata> {
-        let file = self.0.clone();
+        let file = self.inner.clone();
         pooled(move || file.metadata().map(Metadata)).await
     }
 
     /// Changes the permissions of this open file.
     pub async fn set_permissions(&self, perm: fs::Permissions) -> io::Result<()> {
-        let file = self.0.clone();
+        let file = self.inner.clone();
         pooled(move || file.set_permissions(perm)).await
     }
 
-    /// Releases this file on the blocking pool. If no job holds it,
-    /// reports the result of `close(2)`. A job left by a dropped future
-    /// keeps the descriptor open until it finishes; this does not wait
-    /// for such jobs or report their errors. Use [`Self::sync_all`] to
-    /// request durability before closing.
-    pub async fn close(self) -> io::Result<()> {
-        pooled(move || {
-            if let Some(file) = Arc::into_inner(self.0) {
+    /// Waits for poll I/O and releases the file on the blocking pool. Reports
+    /// a deferred write failure or, if no other job holds it, a `close(2)`
+    /// error. Jobs left by dropped owned-buffer futures are not awaited.
+    /// Flush before [`Self::sync_all`] to request durability for poll writes.
+    pub async fn close(mut self) -> io::Result<()> {
+        let flushed = std::future::poll_fn(|cx| self.poll_flush(cx)).await;
+        let closed = pooled(move || {
+            if let Some(file) = Arc::into_inner(self.inner) {
                 let fd = file.into_raw_fd();
                 // SAFETY: ownership of the descriptor was transferred out
                 // of File, and no job holds it. Close it exactly once.
@@ -241,19 +260,20 @@ impl File {
             }
             Ok(())
         })
-        .await
+        .await;
+        flushed.and(closed)
     }
 }
 
 impl AsFd for File {
     fn as_fd(&self) -> BorrowedFd<'_> {
-        self.0.as_fd()
+        self.inner.as_fd()
     }
 }
 
 impl AsRawFd for File {
     fn as_raw_fd(&self) -> RawFd {
-        self.0.as_raw_fd()
+        self.inner.as_raw_fd()
     }
 }
 
