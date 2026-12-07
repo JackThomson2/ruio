@@ -18,6 +18,9 @@ use socket2::{Domain, SockAddr, SockRef, Socket, Type};
 use crate::buf::{BufResult, IoBuf, IoBufMut};
 use crate::io::current;
 
+#[path = "kqueue/poll.rs"]
+mod poll;
+pub use poll::{PollStream, StreamSocket};
 #[path = "kqueue/udp.rs"]
 mod udp;
 pub use udp::{Read, RecvFrom, SendTo, UdpSocket, Write};
@@ -148,15 +151,9 @@ impl TcpStream {
     /// Reads into `buf` from its start up to its capacity. Returns the
     /// number read (zero at EOF) and the original buffer, including on error.
     pub async fn read<B: IoBufMut>(&self, mut buf: B) -> BufResult<usize, B> {
-        let socket = SockRef::from(&self.0);
-        let result = retry(&self.0, Registration::readable, || {
-            let dst = writable(&mut buf);
-            if dst.is_empty() {
-                return Ok(0);
-            }
-            socket.recv(dst)
-        })
-        .await;
+        let mut wait = None;
+        let result =
+            std::future::poll_fn(|cx| poll::recv(&self.0, &mut wait, cx, writable(&mut buf))).await;
         if let Ok(n) = result {
             // SAFETY: recv initialized the first n bytes (or n is zero).
             unsafe { buf.set_init(n) };

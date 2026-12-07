@@ -5,10 +5,9 @@
 //! `futures-io` feature. Both are on by default. tokio's traits need none of
 //! its runtime, which ruio's takes the place of.
 //!
-//! ruio's I/O is completion-based: an operation takes a buffer of its own,
-//! the kernel fills or sends it, and the operation hands it back. The
-//! poll-based traits lend the caller's buffer for one call instead, which
-//! the kernel cannot use once the call returns.
+//! ruio's native stream operations take a buffer of their own and hand it
+//! back with the result. The poll-based traits lend the caller's buffer
+//! for one call instead; it cannot be used once the call returns.
 #![cfg_attr(
     ruio_compat_ring,
     doc = r#"
@@ -78,11 +77,20 @@ with [`get_ref`](Compat::get_ref), and has no way to hand it back. Like
 the streams, an adapter belongs to its thread, whose runtime runs its
 I/O.
 
-This is the adapter of every engine but io_uring, which has one built on
-the ring's own operations, with nothing shared and a pool to receive
-into. A build for io_uring has this one instead when it asks for it with
+This is the adapter of the Windows completion port. A build for
+io_uring has this one instead of the ring's when it asks for it with
 `--cfg ruio_compat="generic"`, as the tests of this adapter do, and then
 it adapts a `UnixStream` too."#
+)]
+#![cfg_attr(
+    ruio_kqueue,
+    doc = r#"
+On macOS, [`Compat`] adapts a local [`ruio::net::TcpStream`]. Reads fill
+the adapter's buffer, which `AsyncBufRead` can lend out. Writes send the
+caller's slices directly and report only the bytes accepted by the socket.
+If it would block, the adapter waits on the stream's kqueue; it retains no
+unsent bytes. Flush therefore has nothing to do, and close shuts down just
+the writing half. The adapter does not move the stream to a Tokio reactor."#
 )]
 #![cfg_attr(
     any(ruio_uring, ruio_iocp),
@@ -120,7 +128,7 @@ have no port to wait on. A child's pipes wait on a port alone, and so
 only where a runtime of ruio's runs: the foreign reactor takes sockets."#
 )]
 #![cfg_attr(
-    not(any(ruio_uring, ruio_iocp)),
+    not(any(ruio_uring, ruio_iocp, ruio_kqueue)),
     doc = r#"
 Built for an engine ruio offers no I/O on, as the park engine is, the
 crate has no stream to adapt: it has what asks nothing of an engine,
@@ -135,7 +143,7 @@ nothing."#
 //! gives hyper ruio's timers, which its timeouts need: that for reading a
 //! request's head, say.
 #![cfg_attr(
-    any(ruio_compat_ring, ruio_compat_generic),
+    all(feature = "tokio", any(ruio_uring, ruio_iocp, ruio_kqueue)),
     doc = r#"
 ```no_run
 use ruio::net::TcpStream;
@@ -144,7 +152,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[ruio::main]
 async fn main() -> std::io::Result<()> {
-    let mut stream = Compat::new(TcpStream::connect("127.0.0.1:7878").await?);
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 7878));
+    let mut stream = Compat::new(TcpStream::connect(addr).await?);
     stream.write_all(b"hello").await?;
     stream.shutdown().await?;
     let mut reply = Vec::new();
@@ -165,19 +174,26 @@ family's, or call through the trait, as in
 pub mod client;
 #[cfg(feature = "hyper")]
 mod executor;
-#[cfg(all(feature = "futures-io", any(ruio_compat_ring, ruio_compat_generic)))]
+#[cfg(all(feature = "futures-io", any(ruio_uring, ruio_iocp, ruio_kqueue)))]
 mod futures_impls;
 #[cfg(ruio_compat_generic)]
 mod generic;
-#[cfg(all(feature = "hyper", any(ruio_compat_ring, ruio_compat_generic)))]
+#[cfg(all(feature = "hyper", any(ruio_uring, ruio_iocp, ruio_kqueue)))]
 mod hyper_impls;
+#[cfg(ruio_kqueue)]
+mod kqueue;
 #[cfg(any(ruio_uring, ruio_iocp))]
 mod portable;
 #[cfg(ruio_compat_ring)]
 mod ring;
+#[cfg(all(
+    any(ruio_compat_generic, ruio_kqueue),
+    any(feature = "futures-io", feature = "hyper", feature = "tokio")
+))]
+mod single_buffer;
 #[cfg(feature = "hyper")]
 mod timer;
-#[cfg(all(feature = "tokio", any(ruio_compat_ring, ruio_compat_generic)))]
+#[cfg(all(feature = "tokio", any(ruio_uring, ruio_iocp, ruio_kqueue)))]
 mod tokio_impls;
 #[cfg(all(feature = "tokio-reactor", any(ruio_uring, ruio_iocp)))]
 mod tokio_reactor;
@@ -188,6 +204,8 @@ mod write_buf;
 pub use executor::Executor;
 #[cfg(ruio_compat_generic)]
 pub use generic::{Adaptable, Compat};
+#[cfg(ruio_kqueue)]
+pub use kqueue::{Adaptable, Compat};
 #[cfg(any(ruio_uring, ruio_iocp))]
 pub use portable::{PortableCompat, PortableReader, PortableStream, PortableWriter};
 #[cfg(ruio_compat_ring)]

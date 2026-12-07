@@ -3,8 +3,8 @@
 //! `ruio::io` give, and a stream socket's own `write_all`. These are the
 //! stream's own futures, which borrow the stream where the ring's
 //! operations take a descriptor, so the adapter keeps the stream in an `Rc`
-//! and lends it to them from there. It is the adapter wherever the engine
-//! is not io_uring, and on io_uring when the build asks for it with
+//! and lends it to them from there. It is the adapter on Windows,
+//! and on io_uring when the build asks for it with
 //! `--cfg ruio_compat="generic"`, which is how it is tested there.
 
 use std::fmt;
@@ -251,35 +251,6 @@ impl<S: Adaptable> Compat<S> {
     /// gave.
     pub(crate) fn consume(&mut self, amount: usize) {
         self.pos = (self.pos + amount).min(self.buf.len());
-    }
-
-    /// Hands `put` as much of the data read as `room` bytes take, waiting
-    /// for some if there is none.
-    pub(crate) fn poll_copy(
-        &mut self,
-        cx: &mut Context<'_>,
-        room: usize,
-        mut put: impl FnMut(&[u8]),
-    ) -> Poll<io::Result<usize>> {
-        if room == 0 {
-            return Poll::Ready(Ok(0));
-        }
-        let data = ready!(self.poll_fill_buf(cx))?;
-        let len = data.len().min(room);
-        put(&data[..len]);
-        self.consume(len);
-        Poll::Ready(Ok(len))
-    }
-
-    /// Reads into `dst`, as much of the data read as it takes.
-    pub(crate) fn poll_read(
-        &mut self,
-        cx: &mut Context<'_>,
-        dst: &mut [u8],
-    ) -> Poll<io::Result<usize>> {
-        self.poll_copy(cx, dst.len(), |data| {
-            dst[..data.len()].copy_from_slice(data);
-        })
     }
 
     /// Writes as many of the bytes of `bufs`, one after another, as one

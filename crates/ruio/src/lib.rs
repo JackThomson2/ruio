@@ -143,8 +143,9 @@ async fn main() -> std::io::Result<()> {
 }
 ```
 
-This subset has no buffer pools, multishot operations, portable sockets or
-`ruio-compat` adapters. Building with `--cfg ruio_engine="park"` disables
+`ruio-compat` adapts local TCP streams to Tokio, futures-io and Hyper I/O.
+This subset has no buffer pools, multishot operations or portable sockets.
+Building with `--cfg ruio_engine="park"` disables
 the macOS I/O modules."#
 )]
 #![cfg_attr(

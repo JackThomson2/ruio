@@ -50,8 +50,7 @@ impl<S: Adaptable> AsyncWrite for Compat<S> {
         self.get_mut().poll_write(cx, bufs)
     }
 
-    /// Yes: a write copies all the buffers it is given, up to what it
-    /// takes at once, and sends them together.
+    /// Yes: a write can send several buffers together.
     fn is_write_vectored(&self) -> bool {
         true
     }

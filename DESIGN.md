@@ -1128,6 +1128,10 @@ descriptor and file I/O described below. Park runs no I/O.
   accepts one stream at a time per `accept` call. `net::TcpStream` offers
   connect, owned-buffer read, write and write_all, and shutdown. The sockets
   stay with their runtime; TCP has no name resolution or multishot stream.
+  `ruio_compat::Compat<TcpStream>` buffers reads for `AsyncBufRead` but
+  sends directly from the caller's slices. A short write reports what the
+  socket took; after `WouldBlock` only a readiness wait survives the poll.
+  Nothing needs to drive the write after it has reported success.
   `net::UdpSocket` binds standard socket addresses and reports its local
   address. `send_to` and `recv_from` take or return the peer address for
   each datagram. `connect` selects the peer for `send` and `recv` and
@@ -1149,7 +1153,8 @@ descriptor and file I/O described below. Park runs no I/O.
   only spare capacity and returns partial data at EOF. `write_all_at`
   stages its bytes once for the whole write. Neither moves the cursor.
   CI's `macos` job runs kqueue conformance and readiness tests and the
-  `ruio` TCP, UDP, descriptor and file tests natively.
+  `ruio` TCP, UDP, descriptor and file tests and loopback HTTP through the
+  local TCP adapter natively.
 - **Windows: an I/O completion port, a proof of concept.** The
   executor runs on `ruio_iocp::Iocp` on Windows. A park waits on the port
   with `GetQueuedCompletionStatusEx` until the earlier of its timeout and
@@ -1549,7 +1554,7 @@ the system, not the engine.
 
 The first column is a roadmap for kqueue, not its current API. Only the
 macOS subset described above exists; it does not include pools, portable
-I/O, `process`, `signal` or `ruio-compat`.
+sockets, `process`, `signal` or the portable `ruio-compat` adapter.
 
 | Module | Every engine with I/O | io_uring's own | By the system |
 |---|---|---|---|

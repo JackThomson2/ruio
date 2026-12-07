@@ -69,8 +69,10 @@ removed. Use `fs::read_dir` and `next_entry` to list a directory in batches,
 or consume it as a `Stream` with the `futures` feature. `fs::portable::File`
 supports owned-buffer I/O across threads, including `read_exact_at` and
 `write_all_at`, without a ruio runtime. Dropping a future does not cancel
-a submitted job. macOS has no poll-based file I/O, portable sockets, Unix
-socket facade, multishot I/O, buffer pool or `ruio-compat` adapter.
+a submitted job. `ruio_compat::Compat<TcpStream>` provides Tokio, futures-io
+and Hyper I/O on the local runtime, with buffered reads and direct
+nonblocking writes. macOS has no poll-based file I/O, portable sockets,
+Unix socket facade, multishot I/O or buffer pool.
 On any target, building with `RUSTFLAGS='--cfg ruio_engine="park"'` selects
 the executor and shared buffer types, but no `ruio::net`, `io` or `fs`.
 

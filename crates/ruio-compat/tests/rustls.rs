@@ -2,7 +2,7 @@
 //! to hyper's client over tokio-rustls on ruio too, and to a blocking
 //! client of rustls's own.
 
-#![cfg(all(feature = "tokio", any(ruio_compat_ring, ruio_compat_generic)))]
+#![cfg(all(feature = "tokio", any(ruio_uring, ruio_iocp, ruio_kqueue)))]
 
 mod support;
 
@@ -22,7 +22,7 @@ use rustls::pki_types::{PrivatePkcs8KeyDer, ServerName};
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
-use support::{PATIENCE, Reads, pattern, within};
+use support::{PATIENCE, Reads, loopback, pattern, within};
 
 /// A server's configuration and a client's: the server's certificate is
 /// for `localhost`, signed by its own key, and the client trusts it.
@@ -58,7 +58,7 @@ fn serve_one(
     config: Arc<ServerConfig>,
     reads: Reads,
 ) -> io::Result<(SocketAddr, ruio::JoinHandle<io::Result<()>>)> {
-    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let listener = TcpListener::bind(loopback())?;
     let addr = listener.local_addr()?;
     let server = ruio::spawn(async move {
         let (stream, _) = listener.accept().await?;

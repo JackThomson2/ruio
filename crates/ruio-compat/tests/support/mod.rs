@@ -4,12 +4,13 @@
 
 use std::future::Future;
 use std::io;
+use std::net::SocketAddr;
 use std::time::Duration;
 
 #[cfg(ruio_compat_ring)]
 use ruio::buf::BufPool;
 use ruio::net::{TcpListener, TcpStream};
-#[cfg(ruio_compat_generic)]
+#[cfg(any(ruio_compat_generic, ruio_kqueue))]
 use ruio_compat::Adaptable;
 use ruio_compat::Compat;
 #[cfg(ruio_compat_ring)]
@@ -26,10 +27,15 @@ pub(crate) async fn within<F: Future>(future: F) -> F::Output {
         .expect("still waiting after PATIENCE")
 }
 
+/// An ephemeral loopback port, without name resolution.
+pub(crate) fn loopback() -> SocketAddr {
+    ([127, 0, 0, 1], 0).into()
+}
+
 /// A connected pair of streams on the loopback interface, the client's and
 /// the server's, made with what every engine's `net` has.
 pub(crate) async fn connected() -> io::Result<(TcpStream, TcpStream)> {
-    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let listener = TcpListener::bind(loopback())?;
     let addr = listener.local_addr()?;
     let client = ruio::spawn(TcpStream::connect(addr));
     let (server, _) = within(listener.accept()).await?;
@@ -74,7 +80,7 @@ impl Reads {
     }
 
     /// Adapts `stream` to read so.
-    #[cfg(ruio_compat_generic)]
+    #[cfg(any(ruio_compat_generic, ruio_kqueue))]
     pub(crate) fn adapt<S: Adaptable>(self, stream: S) -> Compat<S> {
         let Reads::Buffer(capacity) = self;
         Compat::with_capacity(capacity, stream)

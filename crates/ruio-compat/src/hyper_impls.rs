@@ -43,9 +43,7 @@ impl<S: Adaptable> Write for Compat<S> {
         self.get_mut().poll_write(cx, bufs)
     }
 
-    /// Yes: a write copies all the buffers it is given, up to what it
-    /// takes at once, and sends them together, so hyper hands a response's
-    /// head and body over at once.
+    /// Yes: hyper can hand a response's head and body over at once.
     fn is_write_vectored(&self) -> bool {
         true
     }
