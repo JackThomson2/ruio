@@ -69,6 +69,99 @@ pub(crate) mod private {
 
 use private::Linkable;
 
+/// Scratch for one submission. Only the initialized prefix is visited;
+/// `Option` keeps unwinding during construction as safe as for a vector.
+pub(crate) enum Staged<T, const N: usize> {
+    Inline([Option<T>; N], usize),
+    Heap(Vec<Option<T>>),
+}
+
+impl<T, const N: usize> FromIterator<T> for Staged<T, N> {
+    fn from_iter<I: IntoIterator<Item = T>>(items: I) -> Self {
+        let mut items = items.into_iter();
+        if items.size_hint().0 > N {
+            return Self::Heap(items.map(Some).collect());
+        }
+        let mut slots = [const { None }; N];
+        for (i, slot) in slots.iter_mut().enumerate() {
+            let Some(item) = items.next() else {
+                return Self::Inline(slots, i);
+            };
+            *slot = Some(item);
+        }
+        match items.next() {
+            None => Self::Inline(slots, N),
+            Some(next) => Self::Heap(
+                slots
+                    .into_iter()
+                    .chain([Some(next)])
+                    .chain(items.map(Some))
+                    .collect(),
+            ),
+        }
+    }
+}
+
+impl<T, const N: usize> Staged<T, N> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Inline(_, len) => *len,
+            Self::Heap(slots) => slots.len(),
+        }
+    }
+
+    pub(crate) fn slots(&mut self) -> &mut [Option<T>] {
+        match self {
+            Self::Inline(slots, len) => &mut slots[..*len],
+            Self::Heap(slots) => slots,
+        }
+    }
+}
+
+/// A homogeneous chain collected for [`detach`](Self::detach). Up to `N`
+/// operations are held inline; longer chains use a vector. For operations
+/// already in a vector, use [`Driver::detach_chain`] directly.
+#[must_use = "a collected chain does nothing until detached"]
+pub struct DetachedChain<T: Operation, const N: usize>(Staged<Op<T>, N>);
+
+impl<T: Operation, const N: usize> FromIterator<Op<T>> for DetachedChain<T, N> {
+    fn from_iter<I: IntoIterator<Item = Op<T>>>(ops: I) -> Self {
+        Self(ops.into_iter().collect())
+    }
+}
+
+impl<T: Operation, const N: usize> DetachedChain<T, N> {
+    /// How many operations were collected.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Whether there are no operations to submit.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Submits the chain as [`Driver::detach_chain`] does, with the same
+    /// requirements on its operations.
+    pub fn detach(mut self, driver: &Driver) {
+        let slots = self.0.slots();
+        driver.queue_detached(slots, |slot| {
+            slot.as_mut().expect("initialized chain member")
+        });
+        for op in slots.iter_mut().filter_map(Option::take) {
+            op.detach();
+        }
+    }
+}
+
+impl<T: Operation, const N: usize> fmt::Debug for DetachedChain<T, N> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DetachedChain")
+            .field("len", &self.len())
+            .finish_non_exhaustive()
+    }
+}
+
 /// What can be part of a chain of linked operations: an [`Op`] that has not
 /// been submitted, or a [`Link`] of them. Only this crate implements it.
 pub trait Chain: Linkable {}

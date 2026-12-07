@@ -8,7 +8,7 @@ use std::panic::{self, AssertUnwindSafe};
 use std::time::{Duration, Instant};
 
 use ruio_driver::ops::{Nop, Read, Write};
-use ruio_driver::{Completion, Driver, Operation};
+use ruio_driver::{Completion, DetachedChain, Driver, Operation};
 use ruio_sys as sys;
 
 use support::{block_on, poll_once, settle};
@@ -257,6 +257,24 @@ fn a_detached_chain_runs_in_order() {
     feed.write_all(b"data").unwrap();
     settle(&driver);
     assert_eq!(driver.stats().operations, 3);
+}
+
+/// A chain of unknown length keeps its inline members in order when it
+/// spills to the heap.
+#[test]
+fn a_collected_chain_keeps_its_prefix_on_spill() {
+    let driver = Driver::new().unwrap();
+    let (mut reader, writer) = io::pipe().unwrap();
+    let chain: DetachedChain<_, 4> = (0..14u8)
+        .filter(|n| n % 2 != 0)
+        .map(|n| driver.op(Write::new(writer.as_raw_fd(), vec![n])))
+        .collect();
+    chain.detach(&driver);
+    settle(&driver);
+    drop(writer);
+    let mut data = Vec::new();
+    reader.read_to_end(&mut data).unwrap();
+    assert_eq!(data, [1, 3, 5, 7, 9, 11, 13]);
 }
 
 /// A write padded past what a table slot holds in place, so that the

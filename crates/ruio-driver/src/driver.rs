@@ -21,6 +21,7 @@ use ruio_sys as sys;
 
 use crate::Probe;
 use crate::foreign::{Relayed, Ticket};
+use crate::link::Staged;
 use crate::link::private::{Linkable, Member};
 use crate::op::{Completion, Op, Operation, Orphan};
 use crate::ops::InstallPolled;
@@ -29,7 +30,7 @@ use crate::portable;
 use crate::remote::{Remote, RemoteRing, Request};
 use crate::ring::Ring;
 use crate::stream::{MultiOp, Multishot, Stranded};
-use crate::table::{IGNORED, Outcome, StreamQueue, Table, Wake};
+use crate::table::{IGNORED, Outcome, StreamQueue, Table};
 use crate::unpark::{Notify, Unparker};
 
 /// The `user_data` of the poll on the eventfd that unparkers write to.
@@ -560,27 +561,33 @@ impl Driver {
     ///
     /// If an operation has been submitted, or is on another ring.
     pub fn detach_chain<T: Operation>(&self, mut operations: Vec<Op<T>>) {
+        self.queue_detached(&mut operations, |op| op);
+        // On refusal each member still has its error to complete with.
+        for op in operations {
+            op.detach();
+        }
+    }
+
+    pub(crate) fn queue_detached<T: Operation, M>(
+        &self,
+        members: &mut [M],
+        op: impl Fn(&mut M) -> &mut Op<T>,
+    ) {
         assert!(
-            operations.iter().all(Op::unsubmitted),
+            members.iter_mut().all(|member| op(member).unsubmitted()),
             "an operation can be linked only before it is submitted"
         );
         assert!(
-            operations.iter().all(|op| self.same_ring(op.driver())),
+            members
+                .iter_mut()
+                .all(|member| self.same_ring(op(member).driver())),
             "linked operations must be on the same ring"
         );
-        if operations.is_empty() {
-            return;
-        }
-        let mut members: Vec<&mut dyn Member> = operations
-            .iter_mut()
-            .map(|op| op as &mut dyn Member)
-            .collect();
-        self.queue_chain(&mut members, Waiter::Nobody);
-        // Each operation went into its slot as it was queued, leaving
-        // nothing to detach; unless the chain was refused, when this
-        // completes each with the error.
-        for op in operations {
-            op.detach();
+        if !members.is_empty() {
+            self.inner
+                .state
+                .borrow_mut()
+                .queue_chain(members, |member| op(member), Waiter::Nobody);
         }
     }
 
@@ -1115,7 +1122,10 @@ impl Driver {
     /// `waiter`, and records in each its `user_data`, or, if the chain
     /// cannot be queued, the error; see [`Link`](crate::Link).
     pub(crate) fn queue_chain(&self, members: &mut [&mut dyn Member], waiter: Waiter<'_>) {
-        self.inner.state.borrow_mut().queue_chain(members, waiter);
+        self.inner
+            .state
+            .borrow_mut()
+            .queue_chain(members, |member| &mut **member, waiter);
     }
 
     /// Whether `other` drives the same ring.
@@ -1477,44 +1487,53 @@ impl Inner {
     /// prepared, and every wake taken, before any reaches the queue, so
     /// that a panic in an operation's `prepare`, or a waker's `clone`,
     /// leaves nothing queued that points to memory the panic frees.
-    fn queue_chain(&mut self, members: &mut [&mut dyn Member], waiter: Waiter<'_>) {
+    fn queue_chain<M>(
+        &mut self,
+        members: &mut [M],
+        member: impl Fn(&mut M) -> &mut dyn Member,
+        waiter: Waiter<'_>,
+    ) {
         // The kernel links nothing to a polled operation's entry: the
         // polled ring takes no timeout, and a chain cannot span rings.
-        if members.iter().any(|member| member.polled()) {
+        if members.iter_mut().any(|m| member(m).polled()) {
             let err = io::Error::from_raw_os_error(libc::EOPNOTSUPP);
-            for member in members {
-                member.refused(&err);
+            for m in members {
+                member(m).refused(&err);
             }
             return;
         }
         let needed = members
-            .iter()
-            .map(|member| if member.timeout().is_some() { 2 } else { 1 })
+            .iter_mut()
+            .map(|m| if member(m).timeout().is_some() { 2 } else { 1 })
             .sum();
         if self.ring.sq_space() < needed
             && let Err(err) = self.submit_queued(needed, false)
         {
-            for member in members {
-                member.refused(&err);
+            for m in members {
+                member(m).refused(&err);
             }
             return;
         }
-        let entries: Vec<(sys::io_uring_sqe, Option<Wake>)> = members
+        let mut entries: Staged<_, 4> = members
             .iter_mut()
-            .map(|member| {
+            .map(|m| {
                 let mut sqe = sys::io_uring_sqe::default();
-                member.prepare(&mut sqe);
+                member(m).prepare(&mut sqe);
                 debug_assert_eq!(sqe.flags & FORBIDDEN_SQE_FLAGS, 0);
                 sqe.flags &= !FORBIDDEN_SQE_FLAGS;
-                let wake = match waiter {
-                    Waiter::Task(waker) => Some(self.table.wake_of(waker)),
-                    Waiter::Nobody => None,
-                };
-                (sqe, wake)
+                (sqe, None)
             })
             .collect();
+        let entries = entries.slots();
+        if let Waiter::Task(waker) = waiter {
+            for (_, wake) in entries.iter_mut().flatten() {
+                *wake = Some(self.table.wake_of(waker));
+            }
+        }
         let last = members.len() - 1;
-        for (index, (member, (entry, wake))) in members.iter_mut().zip(entries).enumerate() {
+        for (index, (m, prepared)) in members.iter_mut().zip(entries).enumerate() {
+            let (entry, wake) = prepared.take().expect("prepared chain entry");
+            let member = member(m);
             let timeout = member.timeout();
             // The room was made above, and nothing has taken it since.
             let sqe = self.ring.next_sqe().expect("no room for a linked entry");

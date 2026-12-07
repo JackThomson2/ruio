@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use ruio_driver::buf::IoBufs;
 use ruio_driver::ops::SendVectored;
-use ruio_driver::{Completion, Driver, Fd, Op, Operation, WeakDriver};
+use ruio_driver::{Completion, DetachedChain, Driver, Fd, Op, Operation, WeakDriver};
 use ruio_sys as sys;
 
 use super::socket::{Desc, Plain, Sent, Sock};
@@ -356,25 +356,24 @@ impl<V: IoBufs> Future for WriteBehind<'_, V> {
         // Every send of the chain holds the buffers, and the last to finish
         // drops them.
         let bufs = Rc::new(bufs);
-        let mut sends = Vec::with_capacity(segments);
-        while sends.len() < room {
-            let limit = if sends.len() + 1 < segments {
-                SEGMENT
-            } else {
-                MAX_SEND
-            };
-            let Some((start, len)) = cursor.next_send(&bufs, limit) else {
-                break;
-            };
-            sends.push(SendBehind::op(
-                target,
-                this.behind,
-                Rc::clone(&bufs),
-                start,
-                len,
-                this.timeout,
-            ));
-        }
+        let sends: DetachedChain<_, MAX_SEGMENTS> = (0..room)
+            .map_while(|index| {
+                let limit = if index + 1 < segments {
+                    SEGMENT
+                } else {
+                    MAX_SEND
+                };
+                let (start, len) = cursor.next_send(&bufs, limit)?;
+                Some(SendBehind::op(
+                    target,
+                    this.behind,
+                    Rc::clone(&bufs),
+                    start,
+                    len,
+                    this.timeout,
+                ))
+            })
+            .collect();
         if !cursor.at_end(&bufs) {
             this.behind.tail.set(Some(Box::new(Tail {
                 ring: this.driver.downgrade(),
@@ -384,7 +383,7 @@ impl<V: IoBufs> Future for WriteBehind<'_, V> {
             })));
         }
         this.behind.in_flight.set(sends.len());
-        this.driver.detach_chain(sends);
+        sends.detach(&this.driver);
         Poll::Ready(Ok(()))
     }
 }
