@@ -1,7 +1,7 @@
 //! The blocking pool: jobs on threads of their own, their outputs awaited.
 
 use std::future::Future;
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, mpsc};
 use std::task::{Context, Poll, Wake, Waker};
@@ -142,6 +142,31 @@ fn dropping_the_handle_leaves_the_job_to_run_and_drops_its_output() {
         assert!(ran.load(Ordering::Relaxed));
         assert_eq!(drops.load(Ordering::Relaxed), 1);
     });
+}
+
+#[test]
+fn dropping_a_pending_handle_retracts_its_wake() {
+    struct Woken(AtomicBool);
+
+    impl Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    let pool = Pool::builder().threads(1).build();
+    let (release, held) = mpsc::channel::<()>();
+    let mut job = pool.spawn(move || held.recv().unwrap());
+    let woken = Arc::new(Woken(AtomicBool::new(false)));
+    let waker = Waker::from(woken.clone());
+    let mut cx = Context::from_waker(&waker);
+    assert!(Pin::new(&mut job).poll(&mut cx).is_pending());
+    drop(job);
+    release.send(()).unwrap();
+
+    // The same worker has finished the first job, including its wake.
+    block_on_this_thread(pool.spawn(|| ())).unwrap();
+    assert!(!woken.0.load(Ordering::Relaxed));
 }
 
 /// Polls a future on this thread, parked between polls, with no runtime.

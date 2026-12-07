@@ -13,10 +13,10 @@
 //! A job is one allocation: the closure, its output and the waker of the
 //! task awaiting it, with one word of state they are handed over through,
 //! as the halves of a [`oneshot`](crate::sync::oneshot) channel hand over
-//! their value. The worker that runs the job writes the output and finds the
-//! waker with one read-modify-write of the state, and the handle registers
-//! its waker and takes the output with one each. The queue of jobs waiting
-//! for a thread is behind a mutex, which a job takes once to go in and a
+//! their value. The worker publishes the output and finds the waker with
+//! one read-modify-write. Once the job is complete, the handle can take
+//! the output and be dropped without writing the state. The queue is
+//! behind a mutex, which a job takes once to go in and a
 //! worker once to come out; a worker with nothing to do waits on a condition
 //! variable, and a job wakes one worker, if one waits, or makes a thread if
 //! none does and the limit allows, so that no job waits for a thread that
@@ -48,8 +48,6 @@ const CANCELLED: usize = 1;
 const COMPLETE: usize = 2;
 /// The handle's waker is registered, to be woken as the job completes.
 const RX_TASK: usize = 4;
-/// The handle is gone.
-const RX_CLOSED: usize = 8;
 
 /// Runs `f` on a thread of the process's pool of threads for blocking work,
 /// and gives a handle that awaits its output; see [`Pool::spawn`].
@@ -446,7 +444,7 @@ impl fmt::Debug for Pool {
 /// A job: its closure, until a worker takes it; its output, once the worker
 /// is done; and the waker of the task awaiting it.
 struct Job<F, R> {
-    /// The [`CANCELLED`], [`COMPLETE`], [`RX_TASK`] and [`RX_CLOSED`] bits.
+    /// The [`CANCELLED`], [`COMPLETE`] and [`RX_TASK`] bits.
     state: AtomicUsize,
     /// Accessed only by the worker that took the job from the queue.
     closure: UnsafeCell<Option<F>>,
@@ -507,7 +505,7 @@ where
         // Release: the handle that sees `COMPLETE` sees the output. Acquire:
         // the waker read is the one registered.
         let state = self.state.fetch_or(COMPLETE, Ordering::AcqRel);
-        if state & (RX_TASK | RX_CLOSED) == RX_TASK {
+        if state & RX_TASK != 0 {
             // SAFETY: with `COMPLETE` set the handle no longer writes the
             // waker, and `RX_TASK` says it wrote one.
             let waker = unsafe { &*self.waker.get() };
@@ -617,9 +615,13 @@ impl<R> Future for BlockingHandle<R> {
 
 impl<R> Drop for BlockingHandle<R> {
     fn drop(&mut self) {
-        // Relaxed: the worker that sees the bit leaves the waker alone, and
-        // the output goes with the job's last reference, wherever that is.
-        self.job.state().fetch_or(RX_CLOSED, Ordering::Relaxed);
+        let state = self.job.state();
+        // Only the handle registers a waker. If none is registered, or
+        // completion already decided the wake, there is nothing to undo.
+        if state.load(Ordering::Relaxed) & (RX_TASK | COMPLETE) == RX_TASK {
+            // Relaxed: retract the wake, without touching the waker itself.
+            state.fetch_and(!RX_TASK, Ordering::Relaxed);
+        }
     }
 }
 
