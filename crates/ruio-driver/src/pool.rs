@@ -262,9 +262,12 @@ impl BufPool {
             return None;
         }
         if self.pool.incremental {
-            let mut leases = self.pool.take_incremental(flags, len);
-            assert!(leases.len() <= 1, "the kernel read into several buffers");
-            return leases.pop();
+            let bundle = self.pool.take_incremental(flags, len)?;
+            assert!(
+                bundle.rest.is_empty(),
+                "the kernel read into several buffers"
+            );
+            return Some(bundle.first);
         }
         let bid = (flags >> sys::IORING_CQE_BUFFER_SHIFT) as u16;
         self.pool.take(bid);
@@ -286,11 +289,7 @@ impl BufPool {
         }
         if self.pool.incremental {
             let total = usize::try_from(res).unwrap_or(0);
-            let mut leases = self.pool.take_incremental(flags, total).into_iter();
-            return leases.next().map(|first| BufBundle {
-                first,
-                rest: leases.collect(),
-            });
+            return self.pool.take_incremental(flags, total);
         }
         let pool = &self.pool;
         let first = (flags >> sys::IORING_CQE_BUFFER_SHIFT) as u16;
@@ -406,7 +405,7 @@ impl Pool {
     ///
     /// If the data does not fit the buffers in the ring from the first one
     /// on, or the kernel keeps a buffer it filled.
-    fn take_incremental(self: &Rc<Self>, flags: u32, total: usize) -> Vec<BufLease> {
+    fn take_incremental(self: &Rc<Self>, flags: u32, total: usize) -> Option<BufBundle> {
         let first = (flags >> sys::IORING_CQE_BUFFER_SHIFT) as u16;
         assert!(
             first < self.count && self.in_ring[usize::from(first)].get(),
@@ -414,16 +413,23 @@ impl Pool {
         );
         let kept = flags & sys::IORING_CQE_F_BUF_MORE != 0;
         let size = self.size as usize;
+        let start = self.positions[usize::from(first)].get();
+        let part = |position, left: &mut usize| {
+            let bid = self.slots[self.slot(position)].get();
+            let filled = self.filled[usize::from(bid)].get() as usize;
+            let len = (*left).min(size - filled);
+            *left -= len;
+            (bid, filled, len)
+        };
         // The first walk works out what of each buffer the data fills, and
         // checks that each slot still holds what the kernel took from it, a
         // buffer in the ring put there at that position, and that only the
         // first, which the kernel's head is at, was begun.
-        let start = self.positions[usize::from(first)].get();
-        let mut parts: Vec<(u16, usize, usize)> = Vec::new();
+        let mut count = 0;
         let mut left = total;
         loop {
-            let position = start.wrapping_add(parts.len() as u16);
-            let bid = self.slots[self.slot(position)].get();
+            let position = start.wrapping_add(count);
+            let (bid, filled, len) = part(position, &mut left);
             let in_ring = self.in_ring[usize::from(bid)].get()
                 && self.positions[usize::from(bid)].get() == position;
             assert!(
@@ -431,40 +437,46 @@ impl Pool {
                 "the kernel reported {total} bytes from buffer {first}, more than its buffers \
                  after it in the ring hold"
             );
-            let filled = self.filled[usize::from(bid)].get() as usize;
             assert!(
-                parts.is_empty() || filled == 0,
+                count == 0 || filled == 0,
                 "the kernel filled on into buffer {bid}, which it had begun"
             );
-            let len = left.min(size - filled);
-            left -= len;
-            parts.push((bid, filled, len));
+            count += 1;
             if left == 0 {
+                assert!(
+                    !kept || filled + len < size,
+                    "the kernel kept buffer {bid}, which it filled"
+                );
                 break;
             }
         }
-        let &(last, filled, len) = parts.last().expect("the walk takes a buffer");
-        assert!(
-            !kept || filled + len < size,
-            "the kernel kept buffer {last}, which it filled"
-        );
-        // The second walk takes them. Taking puts spare buffers only in the
-        // slot of the tail, as for a bundle, which is none of these.
-        let count = parts.len();
-        let mut leases = Vec::with_capacity(count);
-        for (index, (bid, filled, len)) in parts.into_iter().enumerate() {
+        // Only now take the parts. Returning buffers to the ring can only
+        // reuse slots already reported taken, not those of the parts ahead.
+        let mut left = total;
+        let mut bundle: Option<BufBundle> = None;
+        for index in 0..count {
+            let (bid, filled, len) = part(start.wrapping_add(index), &mut left);
             let buffer = usize::from(bid);
             self.filled[buffer].set((filled + len) as u32);
             if len > 0 {
                 self.shares[buffer].set(self.shares[buffer].get() + 1);
-                leases.push(BufLease {
+                let lease = BufLease {
                     pool: Rc::clone(self),
                     bid,
                     start: filled,
                     len,
                     // The kernel may fill on past the data.
                     room: len,
-                });
+                };
+                match &mut bundle {
+                    Some(bundle) => bundle.rest.push(lease),
+                    None => {
+                        bundle = Some(BufBundle {
+                            first: lease,
+                            rest: Vec::with_capacity(usize::from(count - index - 1)),
+                        });
+                    }
+                }
             }
             if index + 1 < count || !kept {
                 self.take(bid);
@@ -473,7 +485,7 @@ impl Pool {
                 }
             }
         }
-        leases
+        bundle
     }
 
     /// Lets go of a lease of part of buffer `bid`, in incremental mode: the
@@ -880,6 +892,8 @@ impl fmt::Debug for BufBundle {
 /// these tests make up.
 #[cfg(test)]
 mod tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
     use super::*;
 
     /// The flags of a completion that names buffer `bid`.
@@ -1049,6 +1063,32 @@ mod tests {
         assert_eq!(pool.available(), 3);
         drop(first);
         assert_eq!(pool.available(), 4);
+    }
+
+    /// A bad last part must not consume any of the earlier parts.
+    #[test]
+    fn an_invalid_incremental_bundle_leaves_the_pool_untouched() {
+        let Some((_driver, pool)) = incremental(2, 8) else {
+            return;
+        };
+        let first = pool.lease(kept(0), 3).unwrap();
+        // The first completion runs past the tail, the second keeps a full
+        // buffer. Both are invalid only after the first part.
+        for (flags, len) in [(buffer(0), 14), (kept(0), 13)] {
+            let result = catch_unwind(AssertUnwindSafe(|| pool.bundle(flags, len)));
+            assert!(result.is_err());
+            assert_eq!(pool.available(), 2);
+        }
+
+        let bundle = pool.bundle(buffer(0), 13).unwrap();
+        assert_eq!(bids(&bundle), [0, 1]);
+        assert_eq!((bundle.first.start, bundle.first.len()), (3, 5));
+        assert_eq!(bundle.rest[0].len(), 8);
+        assert_eq!(pool.available(), 0);
+        drop(bundle);
+        assert_eq!(pool.available(), 1, "the first part is still leased");
+        drop(first);
+        assert_eq!(pool.available(), 2);
     }
 
     /// Without data, a completion that leaves the kernel its buffer takes
