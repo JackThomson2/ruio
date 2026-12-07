@@ -278,17 +278,82 @@ impl Tasks {
     }
 }
 
+/// Ready tasks. The FIFO is `head` followed by `tail`, which is empty
+/// whenever `head` is absent. A lone FIFO task needs no backing buffer.
+#[derive(Default)]
+struct ReadyQueue {
+    head: Option<LocalRef>,
+    tail: VecDeque<LocalRef>,
+    /// The task most recently woken by the running task.
+    lifo: Option<LocalRef>,
+    /// How many tasks in a row came from the LIFO slot.
+    lifo_streak: u32,
+}
+
+impl ReadyQueue {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.head.is_none() && self.lifo.is_none()
+    }
+
+    #[inline]
+    fn push_back(&mut self, task: LocalRef) {
+        if self.head.is_none() {
+            self.head = Some(task);
+        } else {
+            self.tail.push_back(task);
+        }
+    }
+
+    #[inline]
+    fn push_lifo(&mut self, task: LocalRef) {
+        if let Some(displaced) = self.lifo.replace(task) {
+            self.push_back(displaced);
+        }
+    }
+
+    fn extend(&mut self, mut tasks: impl Iterator<Item = LocalRef>) {
+        if self.head.is_none() {
+            let Some(head) = tasks.next() else { return };
+            self.head = Some(head);
+        }
+        self.tail.extend(tasks);
+    }
+
+    /// Give the FIFO its turn, ending the streak even if no task is waiting.
+    #[inline]
+    fn pop_fifo(&mut self) -> Option<LocalRef> {
+        self.lifo_streak = 0;
+        self.head.as_ref()?;
+        mem::replace(&mut self.head, self.tail.pop_front())
+    }
+
+    /// Prefer the LIFO slot for at most `LIFO_LIMIT` consecutive turns.
+    #[inline]
+    fn pop(&mut self) -> Option<LocalRef> {
+        let Some(task) = self.lifo.take() else {
+            return self.pop_fifo();
+        };
+        if self.lifo_streak < LIFO_LIMIT {
+            self.lifo_streak += 1;
+            return Some(task);
+        }
+        // Pop before appending a deferred task, so yielding the slot to
+        // a full FIFO need not grow it.
+        let Some(first) = self.pop_fifo() else {
+            return Some(task);
+        };
+        self.push_back(task);
+        Some(first)
+    }
+}
+
 /// Runs the tasks of one thread, and its engine.
 pub(crate) struct Scheduler {
     engine: Native,
     shared: Arc<Shared>,
-    /// Tasks ready to run, in the order they were woken.
-    queue: RefCell<VecDeque<LocalRef>>,
-    /// The task most recently woken by the running task. It runs next, while
-    /// what the running task produced for it is likely still in the cache.
-    lifo: RefCell<Option<LocalRef>>,
-    /// How many tasks in a row came from the LIFO slot.
-    lifo_streak: Cell<u32>,
+    /// Borrowed to enqueue or dequeue, never across a task's poll.
+    queue: RefCell<ReadyQueue>,
     /// The task being polled, if any, as a thin pointer.
     running: Cell<*const ()>,
     /// Every task whose future has not been dropped; this is what keeps a
@@ -341,9 +406,7 @@ impl Scheduler {
         Self {
             engine,
             shared,
-            queue: RefCell::new(VecDeque::new()),
-            lifo: RefCell::new(None),
-            lifo_streak: Cell::new(0),
+            queue: RefCell::default(),
             running: Cell::new(ptr::null()),
             tasks: RefCell::new(Tasks::default()),
             timers: Timers::new(),
@@ -449,15 +512,12 @@ impl Scheduler {
     #[inline]
     pub(crate) fn schedule(&self, task: LocalRef) {
         let running = self.running.get();
-        let task = if !running.is_null() && !ptr::eq(task.as_ptr().cast::<()>(), running) {
-            match self.lifo.borrow_mut().replace(task) {
-                Some(displaced) => displaced,
-                None => return,
-            }
+        let mut queue = self.queue.borrow_mut();
+        if !running.is_null() && !ptr::eq(task.as_ptr().cast::<()>(), running) {
+            queue.push_lifo(task);
         } else {
-            task
-        };
-        self.queue.borrow_mut().push_back(task);
+            queue.push_back(task);
+        }
     }
 
     /// Queues a new task, at the back of the queue.
@@ -466,24 +526,9 @@ impl Scheduler {
         self.queue.borrow_mut().push_back(task);
     }
 
-    /// The next task to run: the LIFO slot's, unless it has had its share.
-    #[inline]
-    fn next_task(&self) -> Option<LocalRef> {
-        let lifo = self.lifo.borrow_mut().take();
-        if let Some(task) = lifo {
-            if self.lifo_streak.get() < LIFO_LIMIT {
-                self.lifo_streak.set(self.lifo_streak.get() + 1);
-                return Some(task);
-            }
-            self.queue.borrow_mut().push_back(task);
-        }
-        self.lifo_streak.set(0);
-        self.queue.borrow_mut().pop_front()
-    }
-
     #[inline]
     fn has_ready_tasks(&self) -> bool {
-        !self.queue.borrow().is_empty() || self.lifo.borrow().is_some()
+        !self.queue.borrow().is_empty()
     }
 
     /// Runs up to [`BUDGET`] ready tasks and fires the due timers, then turns
@@ -496,7 +541,7 @@ impl Scheduler {
     /// If the engine fails, which means events were lost.
     pub(crate) fn tick(&self, main: &Main) {
         for _ in 0..BUDGET {
-            let Some(task) = self.next_task() else {
+            let Some(task) = self.queue.borrow_mut().pop() else {
                 break;
             };
             self.running.set(task.as_ptr().cast());
@@ -650,9 +695,7 @@ impl Scheduler {
                 task.cancel();
             }
         }
-        let queued = mem::take(&mut *self.queue.borrow_mut());
-        let lifo = self.lifo.borrow_mut().take();
-        drop((queued, lifo));
+        drop(self.queue.take());
     }
 }
 
