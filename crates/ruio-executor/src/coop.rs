@@ -45,11 +45,15 @@ use std::cell::Cell;
 use std::task::{Context, Poll};
 
 /// How many steps one poll may take.
-const BUDGET: u32 = 128;
+const BUDGET: u8 = 128;
+
+const UNLIMITED: u8 = 0;
+const SPENT: u8 = 1;
 
 thread_local! {
-    /// The steps left to the poll the thread is running, if it has a budget.
-    static LEFT: Cell<Option<u32>> = const { Cell::new(None) };
+    /// `UNLIMITED` outside a budget, otherwise `SPENT` plus the steps left.
+    /// Neither sentinel moves when a previously obtained step is spent.
+    static LEFT: Cell<u8> = const { Cell::new(UNLIMITED) };
 }
 
 /// Runs `poll`, a poll of a task or of the future given to `block_on`,
@@ -57,7 +61,7 @@ thread_local! {
 #[inline]
 pub(crate) fn budgeted<R>(poll: impl FnOnce() -> R) -> R {
     /// Restores the budget before, even if the poll panics.
-    struct Restore(Option<u32>);
+    struct Restore(u8);
 
     impl Drop for Restore {
         #[inline]
@@ -66,8 +70,10 @@ pub(crate) fn budgeted<R>(poll: impl FnOnce() -> R) -> R {
         }
     }
 
-    let before = LEFT.try_with(|left| left.replace(Some(BUDGET)));
-    let _restore = Restore(before.ok().flatten());
+    let before = LEFT
+        .try_with(|left| left.replace(SPENT + BUDGET))
+        .unwrap_or(UNLIMITED);
+    let _restore = Restore(before);
     poll()
 }
 
@@ -81,7 +87,8 @@ pub(crate) fn budgeted<R>(poll: impl FnOnce() -> R) -> R {
 /// costs the budget nothing. Outside a runtime it is always ready.
 #[inline]
 pub fn poll_proceed(cx: &mut Context<'_>) -> Poll<Proceed> {
-    if LEFT.try_with(Cell::get).ok().flatten() == Some(0) {
+    if let Ok(SPENT) = LEFT.try_with(Cell::get) {
+        std::hint::cold_path();
         cx.waker().wake_by_ref();
         return Poll::Pending;
     }
@@ -98,9 +105,47 @@ impl Proceed {
     #[inline]
     pub fn made_progress(self) {
         let _ = LEFT.try_with(|left| {
-            if let Some(steps) = left.get() {
-                left.set(Some(steps.saturating_sub(1)));
+            let encoded = left.get();
+            if encoded > SPENT {
+                left.set(encoded - 1);
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::task::Waker;
+
+    use super::*;
+
+    fn spend_up_to(limit: u8) -> u8 {
+        let mut cx = Context::from_waker(Waker::noop());
+        for spent in 0..limit {
+            let Poll::Ready(step) = poll_proceed(&mut cx) else {
+                return spent;
+            };
+            step.made_progress();
+        }
+        limit
+    }
+
+    #[test]
+    fn unwinding_a_nested_poll_restores_its_callers_remaining_steps() {
+        budgeted(|| {
+            assert_eq!(spend_up_to(1), 1);
+            let mut inner = None;
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                budgeted(|| {
+                    inner = Some(spend_up_to(BUDGET + 1));
+                    panic!("inner poll panicked");
+                });
+            }));
+            assert!(result.is_err());
+            assert_eq!(inner, Some(BUDGET));
+            assert_eq!(spend_up_to(BUDGET), BUDGET - 1);
+        });
+        assert_eq!(spend_up_to(BUDGET + 1), BUDGET + 1);
     }
 }

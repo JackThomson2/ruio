@@ -65,11 +65,16 @@ fn a_poll_takes_its_budget_of_steps_and_unspent_steps_cost_nothing() {
                 // Asked and not spent.
                 assert!(coop::poll_proceed(cx).is_ready());
             }
+            let Poll::Ready(delayed) = coop::poll_proceed(cx) else {
+                panic!("no steps have been spent");
+            };
             let mut steps = 0;
             while let Poll::Ready(proceed) = coop::poll_proceed(cx) {
                 proceed.made_progress();
                 steps += 1;
             }
+            // Spending an older step must leave the budget exhausted.
+            delayed.made_progress();
             Poll::Ready(steps)
         })
         .await;
