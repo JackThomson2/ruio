@@ -34,6 +34,9 @@
 //!   nothing if the row reads as `unbounded channel` does.
 //! - `drain`: a thousand values sent into an unbounded channel and taken out
 //!   with `recv`, one after another.
+//! - `local drain`: the same batch in a bounded channel on one thread.
+//!   The batch fits, so the sends do not wait and the receives find data
+//!   ready each time their cooperative budget lets them run.
 //! - `stream fold`: the same thousand, taken out through
 //!   `StreamExt::take(1000).fold`: the combinators over the trait against
 //!   the loop over the method.
@@ -349,6 +352,11 @@ pub(crate) const ALL: &[Micro] = &[
         name: "drain",
         ruio: ruio_drain,
         tokio: Some(tokio_drain),
+    },
+    Micro {
+        name: "local drain",
+        ruio: ruio_local_drain,
+        tokio: None,
     },
     Micro {
         name: "stream fold",
@@ -2478,49 +2486,59 @@ fn tokio_stream_next(load: &Load) -> io::Result<f64> {
     })
 }
 
-/// How many values `drain` and `stream fold` send and take in a step.
+/// How many values the drain and stream fold rows send and take in a step.
 const DRAINED: u32 = 1000;
 
-/// A thousand values sent into an unbounded channel and taken out with
-/// `recv`, one after another.
+/// Batches per second, with all the values queued before receiving.
+async fn channel_drain_rate<E: fmt::Debug>(
+    measure: Duration,
+    send: impl Fn(u32) -> Result<(), E>,
+    mut recv: impl AsyncFnMut() -> Option<u32>,
+) -> f64 {
+    rate(measure, async || {
+        for value in 0..DRAINED {
+            send(value).expect("the batch fits in the channel");
+        }
+        let mut sum = 0;
+        for _ in 0..DRAINED {
+            sum += recv().await.expect("the values are there");
+        }
+        assert_eq!(sum, DRAINED * (DRAINED - 1) / 2);
+    })
+    .await
+}
+
 fn ruio_drain(load: &Load) -> io::Result<f64> {
     use ruio::sync::mpsc;
 
-    let measure = load.measure;
-    ruio_runtime()?.block_on(async move {
-        let (tx, mut rx) = mpsc::unbounded_channel::<u32>();
-        Ok(rate(measure, async || {
-            for value in 0..DRAINED {
-                tx.send(value).expect("the receiver is here");
-            }
-            let mut sum = 0;
-            for _ in 0..DRAINED {
-                sum += rx.recv().await.expect("the values are there");
-            }
-            assert_eq!(sum, DRAINED * (DRAINED - 1) / 2);
-        })
-        .await)
-    })
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    Ok(ruio_runtime()?.block_on(channel_drain_rate(
+        load.measure,
+        |v| tx.send(v),
+        async || rx.recv().await,
+    )))
+}
+
+fn ruio_local_drain(load: &Load) -> io::Result<f64> {
+    use ruio::sync::local::mpsc;
+
+    let (tx, mut rx) = mpsc::channel(DRAINED as usize);
+    Ok(ruio_runtime()?.block_on(channel_drain_rate(
+        load.measure,
+        |v| tx.try_send(v),
+        async || rx.recv().await,
+    )))
 }
 
 fn tokio_drain(load: &Load) -> io::Result<f64> {
     use tokio::sync::mpsc;
 
-    let measure = load.measure;
-    tokio_runtime()?.block_on(async move {
-        let (tx, mut rx) = mpsc::unbounded_channel::<u32>();
-        Ok(rate(measure, async || {
-            for value in 0..DRAINED {
-                tx.send(value).expect("the receiver is here");
-            }
-            let mut sum = 0;
-            for _ in 0..DRAINED {
-                sum += rx.recv().await.expect("the values are there");
-            }
-            assert_eq!(sum, DRAINED * (DRAINED - 1) / 2);
-        })
-        .await)
-    })
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    Ok(tokio_runtime()?.block_on(channel_drain_rate(
+        load.measure,
+        |v| tx.send(v),
+        async || rx.recv().await,
+    )))
 }
 
 /// The same thousand values, taken out through `StreamExt::take(1000).fold`.
