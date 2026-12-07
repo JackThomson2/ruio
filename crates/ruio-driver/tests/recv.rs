@@ -224,14 +224,13 @@ fn the_stream_rearms_once_an_exhausted_pool_has_a_buffer() {
     assert_eq!(woken.count(), starved);
 
     let mut received = bundle.to_vec();
-    let mut leases = bundle.into_iter();
-    drop(leases.next());
+    drop(bundle);
+    assert_eq!(pool.available(), 2, "both buffers return immediately");
     assert_eq!(
         woken.count(),
         starved + 1,
-        "returning a buffer wakes the stream"
+        "returning the bundle wakes the waiting stream once"
     );
-    drop(leases);
     while received.len() < sent.len() {
         let bundle = block_on(&driver, stream.next()).unwrap().unwrap();
         received.extend(bundle.to_vec());

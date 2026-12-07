@@ -262,12 +262,12 @@ impl BufPool {
             return None;
         }
         if self.pool.incremental {
-            let bundle = self.pool.take_incremental(flags, len)?;
+            let mut bundle = self.pool.take_incremental(flags, len)?;
             assert!(
                 bundle.rest.is_empty(),
                 "the kernel read into several buffers"
             );
-            return Some(bundle.first);
+            return bundle.first.take();
         }
         let bid = (flags >> sys::IORING_CQE_BUFFER_SHIFT) as u16;
         self.pool.take(bid);
@@ -341,7 +341,10 @@ impl BufPool {
         } else {
             Vec::new()
         };
-        Some(BufBundle { first, rest })
+        Some(BufBundle {
+            first: Some(first),
+            rest,
+        })
     }
 }
 
@@ -357,6 +360,18 @@ impl Pool {
     #[inline]
     fn slot(&self, position: u16) -> usize {
         usize::from(position & (self.count - 1))
+    }
+
+    #[inline]
+    fn ring_tail(&self) -> &AtomicU16 {
+        let tail = self
+            .ring
+            .ptr()
+            .wrapping_byte_add(offset_of!(sys::io_uring_buf_ring, tail))
+            .cast::<u16>();
+        // SAFETY: the tail lies in the ring mapping, aligned. Userspace
+        // accesses it atomically and the kernel only reads it.
+        unsafe { AtomicU16::from_ptr(tail) }
     }
 
     /// The length the entry at `position` gives its buffer, which the kernel
@@ -472,7 +487,7 @@ impl Pool {
                     Some(bundle) => bundle.rest.push(lease),
                     None => {
                         bundle = Some(BufBundle {
-                            first: lease,
+                            first: Some(lease),
                             rest: Vec::with_capacity(usize::from(count - index - 1)),
                         });
                     }
@@ -524,42 +539,53 @@ impl Pool {
             low = low.wrapping_add(1);
         }
         self.low.set(low);
-        let mut published = 0;
-        while self.has_free_slot() {
+        let start = self.tail.get();
+        let mut tail = start;
+        let end = low.wrapping_add(self.count);
+        while tail != end {
             let Some(bid) = self.spare.borrow_mut().pop() else {
                 break;
             };
-            self.publish(bid);
-            published += 1;
+            self.write_entry(tail, bid);
+            tail = tail.wrapping_add(1);
         }
-        self.wake_waiters(published);
-    }
-
-    /// Whether the slot of the tail can take a buffer: its last buffer has
-    /// been reported taken.
-    #[inline]
-    fn has_free_slot(&self) -> bool {
-        self.tail.get().wrapping_sub(self.low.get()) < self.count
+        self.publish(start, tail);
     }
 
     /// Puts buffer `bid` in the ring for the kernel to pick, or keeps it
     /// spare until a slot is free.
     #[inline]
     fn put(&self, bid: u16) {
-        if !self.has_free_slot() {
+        let tail = self.tail.get();
+        if tail == self.low.get().wrapping_add(self.count) {
             self.spare.borrow_mut().push(bid);
             return;
         }
-        self.publish(bid);
-        self.wake_waiters(1);
+        self.write_entry(tail, bid);
+        self.publish(tail, tail.wrapping_add(1));
     }
 
-    /// Puts buffer `bid` in the slot of the tail, which must be free, and
-    /// publishes it.
+    /// Returns the buffers in order. Only the prefix that fits is published;
+    /// the rest remain spare until earlier takes are reported.
+    fn put_many(&self, bids: impl Iterator<Item = u16>) {
+        let start = self.tail.get();
+        let mut tail = start;
+        let end = self.low.get().wrapping_add(self.count);
+        for bid in bids {
+            if tail == end {
+                self.spare.borrow_mut().push(bid);
+            } else {
+                self.write_entry(tail, bid);
+                tail = tail.wrapping_add(1);
+            }
+        }
+        self.publish(start, tail);
+    }
+
+    /// Stages buffer `bid` at `tail`, which must name a free slot.
     #[inline]
-    fn publish(&self, bid: u16) {
-        debug_assert!(self.has_free_slot(), "no slot is free");
-        let tail = self.tail.get();
+    fn write_entry(&self, tail: u16, bid: u16) {
+        debug_assert!(tail.wrapping_sub(self.low.get()) < self.count);
         let slot = self.slot(tail);
         self.slots[slot].set(bid);
         self.positions[usize::from(bid)].set(tail);
@@ -586,18 +612,20 @@ impl Pool {
         unsafe { len.cast::<u32>().write(self.size) };
         // SAFETY: as above.
         unsafe { bid_field.cast::<u16>().write(bid) };
-        let tail = tail.wrapping_add(1);
+    }
+
+    /// Makes all the staged entries visible before calling any wakers.
+    #[inline]
+    fn publish(&self, start: u16, tail: u16) {
+        let count = usize::from(tail.wrapping_sub(start));
+        if count == 0 {
+            return;
+        }
         self.tail.set(tail);
-        let tail_field = self
-            .ring
-            .ptr()
-            .wrapping_byte_add(offset_of!(sys::io_uring_buf_ring, tail))
-            .cast::<u16>();
-        // SAFETY: the tail lies in the ring mapping, aligned, and the kernel
-        // only reads it, with an acquire load, which this release store
-        // pairs with to publish the entry.
-        unsafe { AtomicU16::from_ptr(tail_field) }.store(tail, Ordering::Release);
-        self.available.set(self.available.get() + 1);
+        // Pairs with the kernel's acquire load to publish the entries.
+        self.ring_tail().store(tail, Ordering::Release);
+        self.available.set(self.available.get() + count);
+        self.wake_waiters(count);
     }
 
     /// Wakes the first `count` tasks waiting for a buffer, one for each
@@ -666,6 +694,9 @@ pub struct BufLease {
 }
 
 impl BufLease {
+    /// A bid no pool can issue, used only while dropping a bundle.
+    const RETURNED: u16 = u16::MAX;
+
     /// How many bytes of data the lease holds.
     #[inline]
     pub fn len(&self) -> usize {
@@ -762,6 +793,9 @@ unsafe impl IoBufMut for BufLease {
 impl Drop for BufLease {
     #[inline]
     fn drop(&mut self) {
+        if self.bid == Self::RETURNED {
+            return;
+        }
         if self.pool.incremental {
             self.pool.release(self.bid);
         } else {
@@ -787,7 +821,8 @@ impl fmt::Debug for BufLease {
 /// one holds (a bundle, `IORING_RECVSEND_BUNDLE`). The leases return their
 /// buffers to the pool when dropped, whether together or apart.
 pub struct BufBundle {
-    first: BufLease,
+    // Absent only after the first lease has been moved out of the bundle.
+    first: Option<BufLease>,
     rest: Vec<BufLease>,
 }
 
@@ -813,7 +848,7 @@ impl BufBundle {
     /// The leases, in order.
     #[inline]
     pub fn iter(&self) -> impl Iterator<Item = &BufLease> {
-        iter::once(&self.first).chain(&self.rest)
+        self.first.iter().chain(&self.rest)
     }
 
     /// Lease `index`, counting from 0.
@@ -824,7 +859,7 @@ impl BufBundle {
     #[inline]
     pub(crate) fn lease(&self, index: usize) -> &BufLease {
         match index {
-            0 => &self.first,
+            0 => self.first.as_ref().unwrap(),
             _ => &self.rest[index - 1],
         }
     }
@@ -832,10 +867,10 @@ impl BufBundle {
     /// Adds `other`'s leases after this bundle's, as for data that arrived
     /// after it.
     #[inline]
-    pub fn append(&mut self, other: BufBundle) {
+    pub fn append(&mut self, mut other: BufBundle) {
         self.rest.reserve(other.buffers());
-        self.rest.push(other.first);
-        self.rest.extend(other.rest);
+        self.rest.push(other.first.take().unwrap());
+        self.rest.append(&mut other.rest);
     }
 
     /// The data, copied out into one vector.
@@ -845,6 +880,32 @@ impl BufBundle {
             data.extend_from_slice(lease);
         }
         data
+    }
+}
+
+impl Drop for BufBundle {
+    #[inline]
+    fn drop(&mut self) {
+        // One-buffer bundles and incremental shares return through their
+        // lease destructors.
+        if self.rest.is_empty() {
+            return;
+        }
+        let first = self.first.as_mut().unwrap();
+        let pool = &first.pool;
+        if pool.incremental {
+            return;
+        }
+        // Disarm the same-pool prefix before publication can call any waker.
+        // A different pool appended to the bundle ends the batch; the rest
+        // return in order through their lease destructors.
+        let first = std::mem::replace(&mut first.bid, BufLease::RETURNED);
+        let rest = self
+            .rest
+            .iter_mut()
+            .take_while(|lease| Rc::ptr_eq(pool, &lease.pool))
+            .map(|lease| std::mem::replace(&mut lease.bid, BufLease::RETURNED));
+        pool.put_many(iter::once(first).chain(rest));
     }
 }
 
@@ -867,8 +928,8 @@ impl IntoIterator for BufBundle {
     type Item = BufLease;
     type IntoIter = iter::Chain<iter::Once<BufLease>, vec::IntoIter<BufLease>>;
 
-    fn into_iter(self) -> Self::IntoIter {
-        iter::once(self.first).chain(self.rest)
+    fn into_iter(mut self) -> Self::IntoIter {
+        iter::once(self.first.take().unwrap()).chain(std::mem::take(&mut self.rest))
     }
 }
 
@@ -877,7 +938,7 @@ impl<'a> IntoIterator for &'a BufBundle {
     type IntoIter = iter::Chain<iter::Once<&'a BufLease>, slice::Iter<'a, BufLease>>;
 
     fn into_iter(self) -> Self::IntoIter {
-        iter::once(&self.first).chain(&self.rest)
+        iter::once(self.lease(0)).chain(&self.rest)
     }
 }
 
@@ -893,6 +954,8 @@ impl fmt::Debug for BufBundle {
 #[cfg(test)]
 mod tests {
     use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::Arc;
+    use std::task::Wake;
 
     use super::*;
 
@@ -939,6 +1002,80 @@ mod tests {
         assert_eq!(pool.available(), 4);
     }
 
+    #[test]
+    fn a_bundle_only_refills_slots_whose_takes_are_known() {
+        let driver = Driver::new().unwrap();
+        let pool = BufPool::with_driver(&driver, 4, 8).unwrap();
+        let state = &*pool.pool;
+        let first = pool.lease(buffer(0), 8).unwrap();
+
+        // Only position 0 is reusable; the take of position 1 hasn't arrived.
+        drop(pool.bundle(buffer(2), 16).unwrap());
+        assert_eq!(state.tail.get(), 5);
+        assert_eq!(state.positions[2].get(), 4);
+        assert_eq!(*state.spare.borrow(), [3]);
+        assert_eq!(pool.available(), 2);
+
+        let second = pool.lease(buffer(1), 8).unwrap();
+        let wrap = pool.bundle(buffer(2), 16).unwrap();
+        assert_eq!(bids(&wrap), [2, 3]);
+        drop((wrap, first, second));
+        assert_eq!(pool.available(), 4);
+    }
+
+    #[test]
+    fn a_bundle_publishes_before_waking_waiters_in_order() {
+        struct Trace {
+            pool: BufPool,
+            reentrant: Option<BufLease>,
+            wakes: Vec<(usize, u16, usize)>,
+        }
+        thread_local! {
+            static TRACE: RefCell<Option<Trace>> = const { RefCell::new(None) };
+        }
+        struct Inspect(usize);
+        impl Wake for Inspect {
+            fn wake(self: Arc<Self>) {
+                let reentrant = TRACE.with_borrow_mut(|trace| {
+                    let trace = trace.as_mut().unwrap();
+                    let tail = trace.pool.pool.ring_tail().load(Ordering::Acquire);
+                    trace.wakes.push((self.0, tail, trace.pool.available()));
+                    trace.reentrant.take()
+                });
+                drop(reentrant);
+            }
+        }
+
+        let driver = Driver::new().unwrap();
+        let pool = BufPool::with_driver(&driver, 4, 8).unwrap();
+        // End two entries before the 16-bit tail wraps.
+        for _ in 0..(u16::MAX / 4 - 1) {
+            drop(pool.bundle(buffer(0), 32).unwrap());
+        }
+        drop(pool.bundle(buffer(0), 16).unwrap());
+        let bundle = pool.bundle(buffer(2), 16).unwrap();
+        let reentrant = pool.lease(buffer(0), 8).unwrap();
+        let last = pool.lease(buffer(1), 8).unwrap();
+        for index in 0..4 {
+            let waker = Waker::from(Arc::new(Inspect(index)));
+            assert!(
+                pool.poll_available(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+        }
+        TRACE.replace(Some(Trace {
+            pool,
+            reentrant: Some(reentrant),
+            wakes: Vec::new(),
+        }));
+        drop(bundle);
+        let after_bundle = TRACE.with_borrow(|trace| trace.as_ref().unwrap().wakes.len());
+        drop(last);
+        let trace = TRACE.take().unwrap();
+        assert_eq!(after_bundle, 3, "two returns and one reentrant return");
+        assert_eq!(trace.wakes, [(0, 0, 2), (1, 1, 3), (2, 1, 3), (3, 2, 4)]);
+    }
+
     /// The kernel shortens the last buffer it maps for a receive in its
     /// entry. Were the receive to get less data, that buffer would stay in
     /// the ring shortened, and the next bundle, starting at it, would fill it
@@ -971,6 +1108,18 @@ mod tests {
         let lens: Vec<usize> = data.iter().map(BufLease::len).collect();
         assert_eq!(lens, [8, 4, 5]);
         assert_eq!((data.len(), data.buffers()), (17, 3));
+    }
+
+    #[test]
+    fn appended_leases_each_return_to_their_own_pool() {
+        let driver = Driver::new().unwrap();
+        let first = BufPool::with_driver(&driver, 2, 8).unwrap();
+        let second = BufPool::with_driver(&driver, 2, 8).unwrap();
+        let mut bundle = first.bundle(buffer(0), 16).unwrap();
+        bundle.append(second.bundle(buffer(0), 16).unwrap());
+        drop(bundle);
+        assert_eq!(first.available(), 2);
+        assert_eq!(second.available(), 2);
     }
 
     #[test]
@@ -1082,7 +1231,8 @@ mod tests {
 
         let bundle = pool.bundle(buffer(0), 13).unwrap();
         assert_eq!(bids(&bundle), [0, 1]);
-        assert_eq!((bundle.first.start, bundle.first.len()), (3, 5));
+        let part = bundle.lease(0);
+        assert_eq!((part.start, part.len()), (3, 5));
         assert_eq!(bundle.rest[0].len(), 8);
         assert_eq!(pool.available(), 0);
         drop(bundle);
