@@ -201,39 +201,6 @@ impl Nonblocking {
         self.write_iovecs(bufs.as_ptr().cast(), bufs.len())
     }
 
-    /// Writes the initialized bytes of `bufs` past the first `skip`, of up
-    /// to [`OWNED_IOVECS`] buffers, one after the other, with one system
-    /// call, made at once.
-    fn try_write_bufs<V: IoBufs>(&self, bufs: &V, skip: usize) -> io::Result<usize> {
-        let empty = libc::iovec {
-            iov_base: std::ptr::null_mut(),
-            iov_len: 0,
-        };
-        let mut iovecs = [empty; OWNED_IOVECS];
-        let mut count = 0;
-        let mut skip = skip;
-        for index in 0..bufs.buf_count() {
-            if count == OWNED_IOVECS {
-                break;
-            }
-            let (start, len) = bufs.buf(index);
-            if skip >= len {
-                skip -= len;
-                continue;
-            }
-            iovecs[count] = libc::iovec {
-                // SAFETY: `skip` is less than `len`, so the pointer stays in
-                // the buffer's initialized bytes.
-                iov_base: unsafe { start.add(skip) }.cast_mut().cast(),
-                iov_len: len - skip,
-            };
-            skip = 0;
-            count += 1;
-        }
-        // The buffers keep their bytes in place while `bufs` is borrowed.
-        self.write_iovecs(iovecs.as_ptr(), count)
-    }
-
     /// Writes the `count` `iovec`s at `iovecs`, one after the other, with
     /// one `writev(2)` or `sendmsg(2)`, made at once. Each must name bytes
     /// that stay readable for the call.
@@ -529,7 +496,7 @@ impl Nonblocking {
         PortableWriteAllVectored {
             io: self,
             bufs: Some(bufs),
-            done: 0,
+            cursor: WriteCursor::default(),
             wait: ReadyWait::new(),
         }
     }
@@ -555,27 +522,64 @@ fn set_nonblocking(fd: &OwnedFd, nonblocking: bool) -> io::Result<()> {
     Ok(())
 }
 
-/// How many bytes of `bufs` past the first `skip` one write of
-/// [`Nonblocking::try_write_bufs`] offers: those of up to [`OWNED_IOVECS`]
-/// buffers.
-fn offered<V: IoBufs>(bufs: &V, skip: usize) -> usize {
-    let mut skip = skip;
-    let mut count = 0;
-    let mut total = 0;
-    for index in 0..bufs.buf_count() {
-        if count == OWNED_IOVECS {
-            break;
+/// The next fragment to write (possibly empty), or one past the last.
+/// A nonzero offset is inside that fragment, never at its end.
+#[derive(Clone, Copy, Debug, Default)]
+struct WriteCursor {
+    index: usize,
+    offset: usize,
+}
+
+struct WriteBatch {
+    count: usize,
+    len: usize,
+    end: WriteCursor,
+}
+
+impl WriteCursor {
+    /// Initializes the iovecs for one write and counts the bytes they offer.
+    fn gather(
+        self,
+        bufs: &impl IoBufs,
+        iovecs: &mut [MaybeUninit<libc::iovec>; OWNED_IOVECS],
+    ) -> WriteBatch {
+        let mut end = self;
+        let mut count = 0;
+        let mut len = 0usize;
+        let limit = bufs.buf_count();
+        while end.index < limit && count < iovecs.len() {
+            let (start, size) = bufs.buf(end.index);
+            if size != 0 {
+                let remaining = size - end.offset;
+                iovecs[count].write(libc::iovec {
+                    // SAFETY: the cursor's offset is inside the initialized
+                    // bytes of this nonempty fragment.
+                    iov_base: unsafe { start.add(end.offset) }.cast_mut().cast(),
+                    iov_len: remaining,
+                });
+                end.offset = 0;
+                count += 1;
+                // Any successful write of an overflowing sum is short.
+                len = len.saturating_add(remaining);
+            }
+            end.index += 1;
         }
-        let (_, len) = bufs.buf(index);
-        if skip >= len {
-            skip -= len;
-            continue;
-        }
-        total += len - skip;
-        skip = 0;
-        count += 1;
+        WriteBatch { count, len, end }
     }
-    total
+
+    /// Advances by the bytes accepted by a short write of this batch.
+    fn advance(&mut self, bufs: &impl IoBufs, mut written: usize) {
+        while written != 0 {
+            let remaining = bufs.buf(self.index).1 - self.offset;
+            if written < remaining {
+                self.offset += written;
+                break;
+            }
+            written -= remaining;
+            self.index += 1;
+            self.offset = 0;
+        }
+    }
 }
 
 /// What a system call that moved bytes returned: how many, or the error it
@@ -912,8 +916,7 @@ pub struct PortableWriteAllVectored<'a, V> {
     io: &'a Nonblocking,
     /// Taken as the write completes.
     bufs: Option<V>,
-    /// How many bytes have been written.
-    done: usize,
+    cursor: WriteCursor,
     /// The wait for the descriptor to be writable, once it was found full.
     wait: ReadyWait,
 }
@@ -927,39 +930,31 @@ impl<V: IoBufs> Future for PortableWriteAllVectored<'_, V> {
             .bufs
             .as_ref()
             .expect("`PortableWriteAllVectored` polled after it completed");
-        let total = bufs.bytes_init();
-        while this.done < total {
-            let done = this.done;
-            let len = offered(bufs, done);
-            let written = ready!(
-                this.io
-                    .poll_transfer(cx, WRITABLE, &mut this.wait, len, |io| {
-                        io.try_write_bufs(bufs, done)
-                    })
-            );
-            match written {
-                Ok(0) => {
-                    let bufs = this
-                        .bufs
-                        .take()
-                        .expect("taken once, as the write completes");
-                    return Poll::Ready((Err(io::ErrorKind::WriteZero.into()), bufs));
-                }
-                Ok(written) => this.done += written,
-                Err(err) => {
-                    let bufs = this
-                        .bufs
-                        .take()
-                        .expect("taken once, as the write completes");
-                    return Poll::Ready((Err(err), bufs));
-                }
+        let mut iovecs = [MaybeUninit::uninit(); OWNED_IOVECS];
+        let result = loop {
+            let batch = this.cursor.gather(bufs, &mut iovecs);
+            if batch.count == 0 {
+                break Ok(());
             }
-        }
+            let transfer = this
+                .io
+                .poll_transfer(cx, WRITABLE, &mut this.wait, batch.len, |io| {
+                    // The first `batch.count` entries are initialized.
+                    // Their buffers stay in place for the call.
+                    io.write_iovecs(iovecs.as_ptr().cast(), batch.count)
+                });
+            match ready!(transfer) {
+                Ok(0) => break Err(io::ErrorKind::WriteZero.into()),
+                Ok(written) if written == batch.len => this.cursor = batch.end,
+                Ok(written) => this.cursor.advance(bufs, written),
+                Err(err) => break Err(err),
+            }
+        };
         let bufs = this
             .bufs
             .take()
             .expect("taken once, as the write completes");
-        Poll::Ready((Ok(()), bufs))
+        Poll::Ready((result, bufs))
     }
 }
 
@@ -970,7 +965,7 @@ impl<V> fmt::Debug for PortableWriteAllVectored<'_, V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PortableWriteAllVectored")
             .field("io", &self.io)
-            .field("done", &self.done)
+            .field("cursor", &self.cursor)
             .field("wait", &self.wait)
             .finish_non_exhaustive()
     }
@@ -1197,7 +1192,7 @@ mod tests {
 
     /// A socket's writes go with `send`, and fail with `EPIPE` once the peer
     /// has gone; its vectored writes write every buffer in order, borrowed
-    /// or owned, past a part already written.
+    /// or owned.
     #[test]
     fn a_socket_is_written_whole_and_reports_a_peer_gone() {
         use std::os::unix::net::UnixStream;
@@ -1211,40 +1206,78 @@ mod tests {
             let written =
                 std::future::poll_fn(|cx| ours.poll_write_vectored(cx, &bufs, &mut wait)).await;
             assert_eq!(written.unwrap(), 7);
-            assert_eq!(ours.try_write_bufs(&vec!["ab", "cd", "ef"], 3).unwrap(), 3);
             let owned = vec![" three", " four"];
             let write = ours.write_all_vectored(owned);
             assert_send_sync(&write);
             let (written, _) = write.await;
             written.unwrap();
             let (read, buf) = theirs.read(Vec::with_capacity(64)).await;
-            assert_eq!(&buf[..read.unwrap()], b"one twodef three four");
+            assert_eq!(&buf[..read.unwrap()], b"one two three four");
             drop(theirs);
             let (written, _) = ours.write("gone").await;
             assert_eq!(written.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
         });
     }
 
-    /// An owned vector of more buffers than one write takes is written with
-    /// as many writes as it takes, through a socket a thread drains.
+    /// A short write through a pipe stops inside a fragment. Resuming
+    /// writes the rest across batches without looking at the written prefix.
     #[test]
-    fn an_owned_vector_of_many_buffers_is_written_whole() {
-        use std::os::unix::net::UnixStream;
+    fn an_owned_vector_resumes_inside_a_fragment() {
+        struct Counted {
+            bufs: Vec<Vec<u8>>,
+            first: Cell<usize>,
+        }
+
+        // SAFETY: the vector keeps the buffers in place just as before;
+        // the counter is independent of their contents.
+        unsafe impl IoBufs for Counted {
+            fn buf_count(&self) -> usize {
+                self.bufs.buf_count()
+            }
+
+            fn buf(&self, index: usize) -> (*const u8, usize) {
+                if index == 1 {
+                    self.first.set(self.first.get() + 1);
+                }
+                self.bufs.buf(index)
+            }
+        }
 
         run(async {
-            let (ours, mut theirs) = UnixStream::pair().unwrap();
-            let ours = Nonblocking::new(ours.into(), Kind::Socket).unwrap();
-            let bufs: Vec<Vec<u8>> = (0..200u32).map(|index| vec![index as u8; 3000]).collect();
+            let (mut reader, writer) = writing();
+            // SAFETY: F_GETPIPE_SZ reads the pipe capacity and touches no memory.
+            let capacity = unsafe { libc::fcntl(writer.fd().as_raw_fd(), libc::F_GETPIPE_SZ) };
+            assert!(capacity > 0);
+            // The first write fills the pipe partway through fragment 3:
+            // nothing can drain it until after the first poll.
+            let large = (0..capacity).map(|byte| (byte % 251) as u8).collect();
+            let mut bufs = vec![Vec::new(), vec![7], Vec::new(), large];
+            bufs.extend((0..200u8).flat_map(|index| [vec![index; 32], Vec::new()]));
             let expected: Vec<u8> = bufs.concat();
             let total = expected.len();
+
+            let mut write = writer.write_all_vectored(Counted {
+                bufs: bufs.clone(),
+                first: Cell::new(0),
+            });
+            let pending =
+                poll_fn(|cx| Poll::Ready(Pin::new(&mut write).poll(cx).is_pending())).await;
+            assert!(pending);
+            assert!(write.wait.is_waiting(), "the pipe has filled");
+            assert_eq!(write.cursor.index, 3);
+            assert_ne!(write.cursor.offset, 0);
+            let before = write.bufs.as_ref().unwrap().first.get();
+
             let reading = std::thread::spawn(move || {
                 let mut got = vec![0; total];
-                theirs.read_exact(&mut got).unwrap();
+                reader.read_exact(&mut got).unwrap();
                 got
             });
-            let (written, _) = ours.write_all_vectored(bufs).await;
+            let (written, returned) = write.await;
             written.unwrap();
             assert!(reading.join().unwrap() == expected);
+            assert_eq!(returned.first.get(), before, "the first fragment was sent");
+            assert!(returned.bufs == bufs);
         });
     }
 
