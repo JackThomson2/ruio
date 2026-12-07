@@ -7,7 +7,6 @@ use std::io;
 use std::marker::PhantomData;
 use std::net::{self, Shutdown, SocketAddr};
 use std::os::fd::{AsRawFd, RawFd};
-use std::rc::Rc;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
@@ -16,7 +15,7 @@ use ruio_driver::ops::{self, AcceptMulti, AcceptStream, Connect, Socket};
 use ruio_driver::{Descriptor, Driver, Fd};
 
 use super::addr::{ToSocketAddrs, resolve};
-use super::behind::{Behind, Flush, WriteBehind};
+use super::behind::{Flush, StreamSock, WriteBehind};
 use super::socket::{
     Accept, Plain, Read, ReadExact, RecvStream, SendZc, Sent, Sock, SocketOp, ThreadBound, Write,
     WriteAll, WriteAllVectored, bind_reuseport,
@@ -241,22 +240,19 @@ impl<S> fmt::Debug for Incoming<'_, S> {
 /// [`write_behind`](TcpStream::write_behind) writes without waiting for the
 /// kernel.
 pub struct TcpStream {
-    sock: Sock<net::TcpStream>,
+    sock: StreamSock<net::TcpStream>,
     /// The peer's address, where the kernel told it as the stream connected
     /// or was accepted, which spares [`peer_addr`](TcpStream::peer_addr) the
     /// asking.
     peer: Option<SocketAddr>,
-    /// The writes behind the stream, which every write waits for.
-    behind: Rc<Behind>,
     _thread: ThreadBound,
 }
 
 impl TcpStream {
     pub(crate) fn new(descriptor: Descriptor, peer: Option<SocketAddr>) -> Self {
         Self {
-            sock: Sock::new(descriptor),
+            sock: StreamSock::new(Sock::new(descriptor)),
             peer,
-            behind: Rc::default(),
             _thread: PhantomData,
         }
     }
@@ -303,9 +299,8 @@ impl TcpStream {
     /// Wraps a connected socket from the standard library.
     pub fn from_std(stream: net::TcpStream) -> Self {
         Self {
-            sock: Sock::from_std(stream),
+            sock: StreamSock::new(Sock::from_std(stream)),
             peer: None,
-            behind: Rc::default(),
             _thread: PhantomData,
         }
     }
@@ -456,13 +451,9 @@ impl TcpStream {
     /// What installing the descriptor reports: `EMFILE` if the process has
     /// no descriptor left.
     pub async fn into_plain(self) -> io::Result<Self> {
-        // The error, if one failed, waits for the next write to report it.
-        let _ = poll_fn(|cx| self.behind.poll_done(cx)).await;
         Ok(Self {
             sock: self.sock.into_plain().await?,
-            peer: self.peer,
-            behind: self.behind,
-            _thread: PhantomData,
+            ..self
         })
     }
 
@@ -494,18 +485,18 @@ impl TcpStream {
     /// Like every write, it waits for a [`write_behind`](Self::write_behind)
     /// in flight, and fails if one failed.
     pub fn write<B: IoBuf>(&self, buf: B) -> Write<'_, B> {
-        self.sock.write(buf).behind(&self.behind)
+        self.sock.write(buf).behind(&self.sock.behind)
     }
 
     /// Writes all of `buf`'s initialized bytes; see [`WriteAll`].
     pub fn write_all<B: IoBuf>(&self, buf: B) -> WriteAll<'_, B> {
-        self.sock.write_all(buf).behind(&self.behind)
+        self.sock.write_all(buf).behind(&self.sock.behind)
     }
 
     /// Writes all of the initialized bytes of `bufs`, one buffer after
     /// another, such as a bundle received; see [`WriteAllVectored`].
     pub fn write_all_vectored<V: IoBufs>(&self, bufs: V) -> WriteAllVectored<'_, V> {
-        self.sock.write_all_vectored(bufs).behind(&self.behind)
+        self.sock.write_all_vectored(bufs).behind(&self.sock.behind)
     }
 
     /// Writes all of the initialized bytes of `bufs` without waiting for the
@@ -516,13 +507,13 @@ impl TcpStream {
     /// fails the next write, [`flush`](Self::flush) or
     /// [`shutdown`](Self::shutdown), and every one after it.
     pub fn write_behind<V: IoBufs>(&self, bufs: V) -> WriteBehind<'_, V> {
-        self.sock.write_behind(&self.behind, bufs)
+        self.sock.write_behind(&self.sock.behind, bufs)
     }
 
     /// Waits for a [`write_behind`](Self::write_behind) in flight to finish,
     /// and reports whether one failed; see [`Flush`].
     pub fn flush(&self) -> Flush<'_> {
-        Flush::new(&self.behind)
+        Flush::new(&self.sock.behind)
     }
 
     /// Reports whether a [`write_behind`](Self::write_behind) failed, if
@@ -531,13 +522,13 @@ impl TcpStream {
     /// arranges for nothing to be woken, so a task that only wants to know
     /// what is known so far costs the stream nothing.
     pub fn try_flush(&self) -> Option<io::Result<()>> {
-        self.behind.status()
+        self.sock.behind.status()
     }
 
     /// Writes all of `buf`'s initialized bytes without copying them; see
     /// [`ops::SendZc`].
     pub fn send_zc<B: IoBuf>(&self, buf: B) -> SendZc<'_, B> {
-        self.sock.send_zc(buf).behind(&self.behind)
+        self.sock.send_zc(buf).behind(&self.sock.behind)
     }
 
     /// The data arriving on the connection, received into `pool`, which
@@ -564,7 +555,7 @@ impl TcpStream {
     /// Shuts down the reading or writing half of the connection, or both,
     /// once a [`write_behind`](Self::write_behind) in flight has finished.
     pub fn shutdown(&self, how: Shutdown) -> impl Future<Output = io::Result<()>> {
-        self.sock.shutdown(how).behind(&self.behind)
+        self.sock.shutdown(how).behind(&self.sock.behind)
     }
 
     /// Sends the stream to core `core` of the thread's run, for a task there
@@ -586,26 +577,12 @@ impl TcpStream {
     ///
     /// [`DirectFd::send_to`]: crate::uring::DirectFd::send_to
     pub async fn send_to(self, core: usize) -> Result<SentTcpStream, (io::Error, TcpStream)> {
-        if let Err(err) = self.flush().await {
-            return Err((err, self));
-        }
-        let TcpStream {
-            sock,
-            peer,
-            behind,
-            _thread,
-        } = self;
-        match sock.send_to(core).await {
-            Ok(sock) => Ok(SentTcpStream { sock, peer }),
-            Err((err, sock)) => Err((
-                err,
-                TcpStream {
-                    sock,
-                    peer,
-                    behind,
-                    _thread,
-                },
-            )),
+        match self.sock.send_to(core).await {
+            Ok(sock) => Ok(SentTcpStream {
+                sock,
+                peer: self.peer,
+            }),
+            Err((err, sock)) => Err((err, Self { sock, ..self })),
         }
     }
 }
@@ -629,9 +606,8 @@ impl SentTcpStream {
     /// that core's ring holds.
     pub fn receive(self) -> TcpStream {
         TcpStream {
-            sock: self.sock.receive(),
+            sock: StreamSock::new(self.sock.receive()),
             peer: self.peer,
-            behind: Rc::default(),
             _thread: PhantomData,
         }
     }

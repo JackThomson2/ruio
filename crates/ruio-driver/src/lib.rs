@@ -84,7 +84,7 @@ mod unpark;
 
 pub use ruio_engine::LocalWaker;
 
-pub use driver::{Builder, Driver, Entered, Stats, monotonic_now};
+pub use driver::{Builder, Driver, Entered, Stats, WeakDriver, monotonic_now};
 pub use fd::{Descriptor, DirectFd, Fd, PolledFd};
 pub use foreign::{clear_foreign_ring, foreign_ring, set_foreign_ring};
 pub use link::{Chain, Link};

@@ -2,20 +2,18 @@
 
 use std::cell::Cell;
 use std::fmt;
-use std::future::poll_fn;
 use std::io;
 use std::marker::PhantomData;
 use std::net::Shutdown;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::{self, SocketAddr};
 use std::path::Path;
-use std::rc::Rc;
 
 use ruio_driver::buf::{BufPool, IoBuf, IoBufMut, IoBufs};
 use ruio_driver::ops::{self, Connect, Socket};
 use ruio_driver::{Descriptor, Fd, SockAddr};
 
-use super::behind::{Behind, Flush, WriteBehind};
+use super::behind::{Flush, StreamSock, WriteBehind};
 use super::socket::{
     Accept, Desc, Plain, Read, ReadExact, RecvFrom, RecvStream, SendTo, Sock, SocketOp,
     ThreadBound, Write, WriteAll, WriteAllVectored,
@@ -111,17 +109,14 @@ impl fmt::Debug for UnixListener {
 /// It reads and writes like a [`TcpStream`](super::TcpStream), except that
 /// it cannot send zero-copy.
 pub struct UnixStream {
-    sock: Sock<net::UnixStream>,
-    /// The writes behind the stream, which every write waits for.
-    behind: Rc<Behind>,
+    sock: StreamSock<net::UnixStream>,
     _thread: ThreadBound,
 }
 
 impl UnixStream {
     fn new(descriptor: Descriptor) -> Self {
         Self {
-            sock: Sock::new(descriptor),
-            behind: Rc::default(),
+            sock: StreamSock::new(Sock::new(descriptor)),
             _thread: PhantomData,
         }
     }
@@ -155,8 +150,7 @@ impl UnixStream {
     /// Wraps a connected socket from the standard library.
     pub fn from_std(stream: net::UnixStream) -> Self {
         Self {
-            sock: Sock::from_std(stream),
-            behind: Rc::default(),
+            sock: StreamSock::new(Sock::from_std(stream)),
             _thread: PhantomData,
         }
     }
@@ -206,11 +200,8 @@ impl UnixStream {
     ///
     /// What installing the descriptor reports.
     pub async fn into_plain(self) -> io::Result<Self> {
-        // The error, if one failed, waits for the next write to report it.
-        let _ = poll_fn(|cx| self.behind.poll_done(cx)).await;
         Ok(Self {
             sock: self.sock.into_plain().await?,
-            behind: self.behind,
             _thread: PhantomData,
         })
     }
@@ -239,38 +230,38 @@ impl UnixStream {
 
     /// Writes `buf`'s initialized bytes, or as many as the socket takes.
     pub fn write<B: IoBuf>(&self, buf: B) -> Write<'_, B> {
-        self.sock.write(buf).behind(&self.behind)
+        self.sock.write(buf).behind(&self.sock.behind)
     }
 
     /// Writes all of `buf`'s initialized bytes; see [`WriteAll`].
     pub fn write_all<B: IoBuf>(&self, buf: B) -> WriteAll<'_, B> {
-        self.sock.write_all(buf).behind(&self.behind)
+        self.sock.write_all(buf).behind(&self.sock.behind)
     }
 
     /// Writes all of the initialized bytes of `bufs`, one buffer after
     /// another, such as a bundle received; see [`WriteAllVectored`].
     pub fn write_all_vectored<V: IoBufs>(&self, bufs: V) -> WriteAllVectored<'_, V> {
-        self.sock.write_all_vectored(bufs).behind(&self.behind)
+        self.sock.write_all_vectored(bufs).behind(&self.sock.behind)
     }
 
     /// Writes all of the initialized bytes of `bufs` without waiting for the
     /// kernel to be done with them; see
     /// [`TcpStream::write_behind`](super::TcpStream::write_behind).
     pub fn write_behind<V: IoBufs>(&self, bufs: V) -> WriteBehind<'_, V> {
-        self.sock.write_behind(&self.behind, bufs)
+        self.sock.write_behind(&self.sock.behind, bufs)
     }
 
     /// Waits for a [`write_behind`](Self::write_behind) in flight to finish,
     /// and reports whether one failed; see [`Flush`].
     pub fn flush(&self) -> Flush<'_> {
-        Flush::new(&self.behind)
+        Flush::new(&self.sock.behind)
     }
 
     /// Reports whether a [`write_behind`](Self::write_behind) failed, if
     /// none is in flight, without waiting for one that is; see
     /// [`TcpStream::try_flush`](super::TcpStream::try_flush).
     pub fn try_flush(&self) -> Option<io::Result<()>> {
-        self.behind.status()
+        self.sock.behind.status()
     }
 
     /// The data arriving on the connection, received into `pool`, which
@@ -293,7 +284,7 @@ impl UnixStream {
 
     /// Shuts down the reading or writing half of the connection, or both.
     pub fn shutdown(&self, how: Shutdown) -> impl Future<Output = io::Result<()>> {
-        self.sock.shutdown(how).behind(&self.behind)
+        self.sock.shutdown(how).behind(&self.sock.behind)
     }
 }
 

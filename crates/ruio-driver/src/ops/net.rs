@@ -336,6 +336,7 @@ fn prepare_send<B: IoBuf>(sqe: &mut sys::io_uring_sqe, fd: Fd, buf: &B, flags: i
 pub struct SendVectored<V> {
     fd: Fd,
     bufs: V,
+    first: usize,
     skip: usize,
     /// The most bytes to send, after those skipped.
     limit: usize,
@@ -354,6 +355,7 @@ impl<V: std::fmt::Debug> std::fmt::Debug for SendVectored<V> {
         f.debug_struct("SendVectored")
             .field("fd", &self.fd)
             .field("bufs", &self.bufs)
+            .field("first", &self.first)
             .field("skip", &self.skip)
             .field("limit", &self.limit)
             .field("flags", &self.flags)
@@ -361,15 +363,16 @@ impl<V: std::fmt::Debug> std::fmt::Debug for SendVectored<V> {
     }
 }
 
-/// The most buffers one `sendmsg` takes.
-const IOV_MAX: usize = 1024;
-
 impl<V: IoBufs> SendVectored<V> {
+    /// The most buffers a single send can name (`IOV_MAX`).
+    pub const MAX_BUFFERS: usize = libc::UIO_MAXIOV as usize;
+
     /// Sends `bufs` on `fd`.
     pub fn new(fd: impl Into<Fd>, bufs: V) -> Self {
         Self {
             fd: fd.into(),
             bufs,
+            first: 0,
             skip: 0,
             limit: usize::MAX,
             flags: 0,
@@ -379,8 +382,15 @@ impl<V: IoBufs> SendVectored<V> {
     }
 
     /// Leaves out the first `bytes` bytes, sent before.
-    pub fn skip(mut self, bytes: usize) -> Self {
-        self.skip = bytes;
+    pub fn skip(self, bytes: usize) -> Self {
+        self.from_buffer(0, bytes)
+    }
+
+    /// Starts at `index`, skipping `offset` bytes from there. A write that
+    /// resumes here need not visit the buffers it has already sent.
+    pub fn from_buffer(mut self, index: usize, offset: usize) -> Self {
+        self.first = index;
+        self.skip = offset;
         self
     }
 
@@ -389,6 +399,11 @@ impl<V: IoBufs> SendVectored<V> {
     pub fn limit(mut self, bytes: usize) -> Self {
         self.limit = bytes;
         self
+    }
+
+    /// The byte limit set for this send, or `usize::MAX` if none was set.
+    pub fn byte_limit(&self) -> usize {
+        self.limit
     }
 
     /// Sets the `sendmsg(2)` flags; see [`Send::flags`].
@@ -415,7 +430,7 @@ unsafe impl<V: IoBufs> Operation for SendVectored<V> {
         let bufs = &self.bufs;
         let count = bufs.buf_count();
         // Where the data left starts: a buffer, and an offset in it.
-        let mut first = 0;
+        let mut first = self.first.min(count);
         let mut offset = self.skip;
         while first < count && offset >= bufs.buf(first).1 {
             offset -= bufs.buf(first).1;
@@ -428,16 +443,17 @@ unsafe impl<V: IoBufs> Operation for SendVectored<V> {
             _ => (ptr::null(), 0),
         };
         let len = (len - offset.min(len)).min(self.limit);
-        if first + 1 >= count || len == self.limit {
+        if count - first <= 1 || len == self.limit {
             sqe.opcode = sys::IORING_OP_SEND;
             sqe.addr = start.wrapping_add(offset).expose_provenance() as u64;
             sqe.len = u32::try_from(len).unwrap_or(u32::MAX);
             return;
         }
         self.iovecs.clear();
-        self.iovecs.reserve((count - first).min(IOV_MAX));
+        let buffers = (count - first).min(Self::MAX_BUFFERS);
+        self.iovecs.reserve(buffers);
         let mut left = self.limit;
-        for index in first..count.min(first + IOV_MAX) {
+        for index in first..first + buffers {
             let (start, len) = bufs.buf(index);
             let skip = if index == first { offset } else { 0 };
             let len = (len - skip).min(left);

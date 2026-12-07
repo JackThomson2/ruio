@@ -7,9 +7,9 @@ use std::ptr;
 
 use crate::op::{Completion, Operation, Orphan};
 
-/// How many bytes of an operation a slot holds in place. A write behind's
-/// send with a bundle of leased buffers, the largest payload the runtime
-/// detaches on a hot path, takes 136.
+/// How many bytes of an operation a slot holds in place. This includes a
+/// write behind's send with a bundle of leased buffers, the largest
+/// payload the runtime detaches on a hot path.
 const INLINE: usize = 160;
 
 /// The payload of a request whose future was dropped, or that was detached:

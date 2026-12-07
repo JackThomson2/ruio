@@ -24,6 +24,7 @@ use ruio_driver::{Completion, Descriptor, DirectFd, Driver, Fd, Op, Operation, S
 use std::rc::Rc;
 
 use super::behind::{Behind, WriteBehind};
+use super::vectored::Cursor;
 
 /// Waits for the writes behind the stream, if the write has a gate still:
 /// ready once none is in flight, with the error one failed with. The gate is
@@ -670,23 +671,23 @@ pub type RecvFrom<'a, B, A = net::SocketAddr> =
 /// Each operation asks the kernel to carry on through short transfers
 /// itself (`MSG_WAITALL`). What it still leaves undone goes in another
 /// operation, which also makes the kernel report why it stopped.
-struct Transfer<T: Operation, B> {
+struct Transfer<T: Operation, B, P = usize> {
     driver: Driver,
     fd: Fd,
-    state: TransferState<T, B>,
+    state: TransferState<T, B, P>,
     timeout: Option<Duration>,
     /// When the time [`Transfer::timeout`] allows is up, from the first
     /// operation on.
     deadline: Option<Instant>,
 }
 
-enum TransferState<T: Operation, B> {
+enum TransferState<T: Operation, B, P> {
     Start(B),
-    Moving { op: Op<T>, done: usize },
+    Moving { op: Op<T>, done: P },
     Finished,
 }
 
-impl<T: Operation, B> Transfer<T, B> {
+impl<T: Operation, B, P> Transfer<T, B, P> {
     fn new(driver: Driver, fd: Fd, buf: B) -> Self {
         Self {
             driver,
@@ -701,7 +702,7 @@ impl<T: Operation, B> Transfer<T, B> {
     /// with the time left, if the transfer has a timeout. When none is left
     /// the linked timeout fires at once, unless the kernel completes the
     /// operation straight away.
-    fn start(&mut self, buf: B, done: usize, make: impl FnOnce(Fd, B) -> T) {
+    fn start(&mut self, buf: B, done: P, make: impl FnOnce(Fd, B) -> T) {
         let mut op = self.driver.op(make(self.fd, buf));
         if let Some(timeout) = self.timeout {
             let now = Instant::now();
@@ -816,7 +817,7 @@ impl<B: IoBuf> fmt::Debug for WriteAll<'_, B> {
 /// are sent, or the error that stopped the write.
 #[must_use = "a write does nothing until polled"]
 pub struct WriteAllVectored<'a, V: IoBufs> {
-    transfer: Transfer<SendVectored<V>, V>,
+    transfer: Transfer<SendVectored<V>, V, Cursor>,
     /// The writes behind the stream, which the write waits for.
     gate: Option<&'a Behind>,
 }
@@ -845,39 +846,33 @@ impl<V: IoBufs> Future for WriteAllVectored<'_, V> {
             return Poll::Ready((Err(err), this.transfer.unstarted()));
         }
         let transfer = &mut this.transfer;
-        let send = |fd, bufs, done| {
-            SendVectored::new(fd, bufs)
-                .skip(done)
-                .flags(libc::MSG_WAITALL)
-        };
         loop {
-            match mem::replace(&mut transfer.state, TransferState::Finished) {
-                TransferState::Start(bufs) if bufs.bytes_init() == 0 => {
-                    return Poll::Ready((Ok(()), bufs));
-                }
-                TransferState::Start(bufs) => transfer.start(bufs, 0, |fd, bufs| send(fd, bufs, 0)),
-                TransferState::Moving { mut op, done } => {
-                    let Poll::Ready((sent, bufs)) = Pin::new(&mut op).poll(cx) else {
-                        transfer.state = TransferState::Moving { op, done };
-                        return Poll::Pending;
-                    };
-                    let done = match sent {
-                        Ok(0) => {
-                            let err = io::ErrorKind::WriteZero.into();
-                            return Poll::Ready((Err(err), bufs));
+            let (bufs, mut cursor, sent) =
+                match mem::replace(&mut transfer.state, TransferState::Finished) {
+                    TransferState::Start(bufs) => (bufs, Cursor::default(), 0),
+                    TransferState::Moving { mut op, done } => {
+                        let Poll::Ready((sent, bufs)) = Pin::new(&mut op).poll(cx) else {
+                            transfer.state = TransferState::Moving { op, done };
+                            return Poll::Pending;
+                        };
+                        match sent {
+                            Ok(0) => {
+                                let err = io::ErrorKind::WriteZero.into();
+                                return Poll::Ready((Err(err), bufs));
+                            }
+                            Ok(sent) => (bufs, done, sent),
+                            Err(err) => return Poll::Ready((Err(err), bufs)),
                         }
-                        Ok(sent) => done + sent,
-                        Err(err) => return Poll::Ready((Err(err), bufs)),
-                    };
-                    if done >= bufs.bytes_init() {
-                        return Poll::Ready((Ok(()), bufs));
                     }
-                    transfer.start(bufs, done, |fd, bufs| send(fd, bufs, done));
-                }
-                TransferState::Finished => {
-                    panic!("`WriteAllVectored` polled after it completed")
-                }
+                    TransferState::Finished => {
+                        panic!("`WriteAllVectored` polled after it completed")
+                    }
+                };
+            cursor.take(&bufs, sent, usize::MAX);
+            if cursor.at_end(&bufs) {
+                return Poll::Ready((Ok(()), bufs));
             }
+            transfer.start(bufs, cursor, |fd, bufs| cursor.send(fd, bufs));
         }
     }
 }

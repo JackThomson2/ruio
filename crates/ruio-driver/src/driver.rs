@@ -319,13 +319,14 @@ pub struct Driver {
 /// outlive their use of the ring, such as registered memory, and would
 /// otherwise keep the ring alive in a cycle through operations that hold
 /// them.
-#[derive(Clone)]
-pub(crate) struct WeakDriver {
+#[derive(Clone, Debug)]
+pub struct WeakDriver {
     inner: Weak<Shared>,
 }
 
 impl WeakDriver {
-    pub(crate) fn upgrade(&self) -> Option<Driver> {
+    /// The driver, unless its last strong handle has gone.
+    pub fn upgrade(&self) -> Option<Driver> {
         self.inner.upgrade().map(|inner| Driver { inner })
     }
 }
@@ -932,7 +933,9 @@ impl Driver {
         group
     }
 
-    pub(crate) fn downgrade(&self) -> WeakDriver {
+    /// A handle for resources and completions that must not keep their own
+    /// ring alive.
+    pub fn downgrade(&self) -> WeakDriver {
         WeakDriver {
             inner: Rc::downgrade(&self.inner),
         }

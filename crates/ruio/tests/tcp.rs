@@ -382,6 +382,85 @@ async fn write_all_vectored_sends_more_buffers_than_one_send_takes() -> io::Resu
     Ok(())
 }
 
+/// Each send of a write behind must fit its iovecs, even when a linked
+/// timeout leaves only one send's worth of room in the ring.
+#[cfg(ruio_uring)]
+#[test]
+fn fragmented_writes_behind_cross_the_iovec_and_ring_limits() -> io::Result<()> {
+    use std::task::{Context, Poll, Waker};
+
+    ruio::Runtime::builder()
+        .entries(2)
+        .build()?
+        .block_on(async {
+            let (client, server) = pair().await?;
+            for count in [1023, 1024, 1025, 3073] {
+                let bufs: Vec<_> = (0..count).map(|i| vec![(i % 251) as u8]).collect();
+                let expected = bufs.concat();
+                let mut write = client.write_behind(bufs).timeout(Duration::from_secs(2));
+                let Poll::Ready(sent) =
+                    std::pin::Pin::new(&mut write).poll(&mut Context::from_waker(Waker::noop()))
+                else {
+                    panic!("even a write longer than the ring is detached");
+                };
+                sent?;
+                within(client.flush()).await?;
+                let (read, received) = within(server.read_exact(Vec::with_capacity(count))).await;
+                read?;
+                assert_eq!(received, expected);
+            }
+            Ok(())
+        })
+}
+
+/// A later link still needs to look up its descriptor, even when the task
+/// has dropped the stream immediately after queuing the write.
+#[cfg(ruio_uring)]
+#[ruio::test]
+async fn a_fragmented_write_behind_outlives_its_stream() -> io::Result<()> {
+    for direct in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        listener.set_direct(direct);
+        let peer = ruio::spawn(TcpStream::connect(listener.local_addr()?));
+        let (writer, _) = within(listener.accept()).await?;
+        let peer = peer.await.unwrap()?;
+        let bufs: Vec<_> = (0..3073)
+            .map(|i| if i % 5 == 0 { "" } else { "xy" })
+            .collect();
+        let expected = bufs.concat();
+        within(writer.write_behind(bufs)).await?;
+        drop(writer);
+        let (read, data) = within(peer.read_exact(Vec::with_capacity(expected.len()))).await;
+        read?;
+        assert_eq!(data, expected.as_bytes());
+    }
+    Ok(())
+}
+
+/// A timeout stops the write without sending its as-yet unqueued suffix.
+#[cfg(ruio_uring)]
+#[test]
+fn a_fragmented_write_behind_that_times_out_fails_its_gate() -> io::Result<()> {
+    ruio::Runtime::builder()
+        .entries(2)
+        .build()?
+        .block_on(async {
+            let (client, _server) = pair().await?;
+            static PAGE: [u8; 16384] = [7; 16384];
+            within(
+                client
+                    .write_behind(vec![&PAGE[..]; 3073])
+                    .timeout(Duration::from_millis(50)),
+            )
+            .await?;
+            let err = within(client.flush()).await.unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::TimedOut);
+            let (written, _) = within(client.write("after")).await;
+            assert_eq!(written.unwrap_err().raw_os_error(), err.raw_os_error());
+            Ok(())
+        })
+}
+
 /// Listeners bound with `SO_REUSEPORT` share an address, which a listener
 /// without it cannot bind, and the kernel spreads the connections among
 /// them. On the completion port, they share one socket.

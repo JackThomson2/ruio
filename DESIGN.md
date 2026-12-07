@@ -1587,14 +1587,14 @@ What is left, in order:
   kernel is done. A task echoing what it receives is so polled once per
   message rather than twice. While the thread waits on one peer at a time,
   as a single connection's does, which the ring's last turn delivering one
-  completion tells (`Driver::completions_last_turn`), a write of more than
-  32 KiB goes as a chain of up to four linked sends, the first of 32 KiB
-  each and the last of the rest, so that the peer receives the first while
-  the kernel still copies the rest, as it would receive the writes of a
-  stream that sends what it has as it goes; a send that fails cancels those
-  after it. Under load a write goes as one send whatever its size: each send
-  costs the kernel a transmit and the peer a wake-up, which pay only while
-  the thread would otherwise wait for the peer (see [TCP echo](#tcp-echo)).
+  completion tells (`Driver::completions_last_turn`), a large write can
+  send up to three leading 32 KiB segments, so the peer receives the first
+  while the kernel copies the rest. Under load it sends as much as fits:
+  each extra send costs a transmit and a wake of the peer (see
+  [TCP echo](#tcp-echo)). Each link is bounded by both `IOV_MAX` and the
+  kernel's byte limit. If the links do not fit in the submission queue
+  together, the last completion continues from the first unsent fragment
+  without waking the writing task.
   The stream's writes stay in order, one at a time: a write behind, every
   other write and `shutdown` first wait for the write behind in flight, all
   of its sends. Nobody waits for a write behind, so its failure
@@ -1620,7 +1620,10 @@ What is left, in order:
   queued before it, and at once only outside a runtime. Closed with
   `close(2)` as it is dropped, a socket would lose what it wrote behind
   just before, the send failing with `EBADF`, or reaching whichever file
-  took the number. Listeners and files close so too.
+  took the number. Listeners and files close so too. For a write behind
+  still in flight, even queuing the close after the sends is too early:
+  a later link looks up the file only when it issues. The write gate then
+  keeps the dropped stream's descriptor until its last send completes.
 - `SocketOp::timeout` sets an operation's linked timeout. `WriteAll` and
   `ReadExact` take one for the whole transfer, each request getting the time
   left. A send cut short part of the way reports the bytes it sent rather

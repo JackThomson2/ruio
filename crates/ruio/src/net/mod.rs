@@ -109,6 +109,7 @@ mod socket;
 mod tcp;
 mod udp;
 mod unix;
+mod vectored;
 
 pub use addr::{ToSocketAddrs, lookup_host};
 pub use behind::{Flush, WriteBehind};

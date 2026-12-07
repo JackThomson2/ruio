@@ -2,9 +2,11 @@
 
 use std::cell::{Cell, RefCell};
 use std::fmt;
-use std::future::Future;
+use std::future::{Future, poll_fn};
 use std::io;
 use std::mem;
+use std::ops::Deref;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker, ready};
@@ -12,22 +14,27 @@ use std::time::Duration;
 
 use ruio_driver::buf::IoBufs;
 use ruio_driver::ops::SendVectored;
-use ruio_driver::{Completion, Driver, Fd, Op, Operation};
+use ruio_driver::{Completion, Driver, Fd, Op, Operation, WeakDriver};
 use ruio_sys as sys;
+
+use super::socket::{Desc, Plain, Sent, Sock};
+use super::vectored::Cursor;
 
 /// The most bytes one send of a write behind takes while the thread waits
 /// on one peer at a time. A larger write then goes as several sends in a
 /// chain, so that the peer gets the first while the kernel is still copying
 /// the rest, as it would get the writes of a stream that sends what it has
-/// as it goes. Under load a write goes as one send whatever its size: each
+/// as it goes. Under load a write goes in as few sends as will fit: each
 /// send costs the kernel a transmit, and the peer a wake-up, which pay only
 /// while the thread would otherwise wait for the peer.
 const SEGMENT: usize = 32 << 10;
 
-/// The most sends a write behind goes as: the first take [`SEGMENT`] bytes
-/// each, and the last the rest. The kernel transmits a large send bit by
-/// bit as it copies it, so past the first few, segments gain nothing.
+/// The most sends made for latency alone. Past the first few, the kernel
+/// transmits a large send bit by bit as it copies it.
 const MAX_SEGMENTS: usize = 4;
+
+/// Below Linux's page-rounded `MAX_RW_COUNT`, even with 64 KiB pages.
+const MAX_SEND: usize = 1 << 30;
 
 /// The writes behind a stream: how many sends of the one in flight are
 /// still to finish, and the error the first to fail failed with.
@@ -45,6 +52,12 @@ pub(crate) struct Behind {
     error: Cell<Option<i32>>,
     /// Tasks waiting for the write in flight to finish.
     waiters: RefCell<Vec<Waker>>,
+    /// Only a chain that fills the SQ has a suffix. Every link holds the
+    /// same buffers, so the last completion can send it.
+    tail: Cell<Option<Box<Tail>>>,
+    /// A dropped stream's descriptor. Later links look up their file when
+    /// they issue, not when the first link is submitted.
+    closing: Cell<Option<Desc<OwnedFd>>>,
 }
 
 impl Behind {
@@ -110,34 +123,117 @@ impl fmt::Debug for Behind {
     }
 }
 
+/// A stream socket and its write gate. On early close the sends keep only
+/// the descriptor, never the socket's cached driver (which owns the sends).
+#[derive(Debug)]
+pub(super) struct StreamSock<S: Into<OwnedFd>> {
+    sock: Option<Sock<S>>,
+    pub(super) behind: Rc<Behind>,
+}
+
+impl<S: Into<OwnedFd>> StreamSock<S> {
+    pub(super) fn new(sock: Sock<S>) -> Self {
+        Self {
+            sock: Some(sock),
+            behind: Rc::default(),
+        }
+    }
+
+    fn take(&mut self) -> Sock<S> {
+        self.sock.take().expect("a stream owns its socket")
+    }
+
+    pub(super) async fn send_to(mut self, core: usize) -> Result<Sent<S>, (io::Error, Self)> {
+        if let Err(err) = poll_fn(|cx| self.behind.poll_done(cx)).await {
+            return Err((err, self));
+        }
+        match self.take().send_to(core).await {
+            Ok(sent) => Ok(sent),
+            Err((err, sock)) => {
+                self.sock = Some(sock);
+                Err((err, self))
+            }
+        }
+    }
+}
+
+impl<S: AsRawFd + From<OwnedFd> + Into<OwnedFd>> StreamSock<S> {
+    pub(super) async fn into_plain(mut self) -> io::Result<Self> {
+        // A failed send's error stays on the gate for the next write.
+        let _ = poll_fn(|cx| self.behind.poll_done(cx)).await;
+        self.sock = Some(self.take().into_plain().await?);
+        Ok(self)
+    }
+}
+
+impl<S: Into<OwnedFd>> Deref for StreamSock<S> {
+    type Target = Sock<S>;
+
+    fn deref(&self) -> &Self::Target {
+        self.sock.as_ref().expect("a stream owns its socket")
+    }
+}
+
+impl<S: Into<OwnedFd>> Drop for StreamSock<S> {
+    fn drop(&mut self) {
+        if self.behind.in_flight.get() != 0 {
+            let desc = match self.take().into_desc() {
+                Desc::Plain(sock) => Desc::Plain(Plain::new(sock.into_inner().into())),
+                Desc::Direct(slot) => Desc::Direct(slot),
+            };
+            self.behind.closing.set(Some(desc));
+        }
+    }
+}
+
 /// A send left to finish behind a stream, which records how it went: a
 /// write behind, or one segment of a large one.
 struct SendBehind<V> {
     send: SendVectored<V>,
-    /// How many bytes it has to send.
-    len: usize,
     /// Whether it has a linked timeout.
     timed: bool,
     behind: Rc<Behind>,
 }
 
+/// The rest of a write that did not fit in one chain. Each send hands
+/// its place in the write gate to the next until the whole write is done.
+struct Tail {
+    ring: WeakDriver,
+    fd: Fd,
+    cursor: Cursor,
+    timeout: Option<Duration>,
+}
+
+impl Tail {
+    fn resume<V: IoBufs>(mut self: Box<Self>, behind: &Rc<Behind>, bufs: V) {
+        let Some((start, len)) = self.cursor.next_send(&bufs, MAX_SEND) else {
+            return behind.finish(None);
+        };
+        let Some(driver) = self.ring.upgrade() else {
+            return behind.finish(Some(libc::ECANCELED));
+        };
+        let target = (&driver, self.fd);
+        let timeout = self.timeout;
+        if !self.cursor.at_end(&bufs) {
+            behind.tail.set(Some(self));
+        }
+        SendBehind::op(target, behind, bufs, start, len, timeout).detach();
+    }
+}
+
 impl<V: IoBufs> SendBehind<V> {
-    /// A send of `len` bytes of `bufs`, after the first `skip`, with the
+    /// A send of `len` bytes of `bufs`, from `start`, with the
     /// stream's `timeout` if it has one, as an operation to detach.
     fn op(
         (driver, fd): (&Driver, Fd),
         behind: &Rc<Behind>,
         bufs: V,
-        skip: usize,
+        start: Cursor,
         len: usize,
         timeout: Option<Duration>,
     ) -> Op<Self> {
         let send = SendBehind {
-            send: SendVectored::new(fd, bufs)
-                .skip(skip)
-                .limit(len)
-                .flags(libc::MSG_WAITALL),
-            len,
+            send: start.send(fd, bufs).limit(len),
             timed: timeout.is_some(),
             behind: Rc::clone(behind),
         };
@@ -159,17 +255,25 @@ unsafe impl<V: IoBufs> Operation for SendBehind<V> {
     }
 
     fn complete(self, completion: Completion) {
+        let len = self.send.byte_limit();
         let (sent, bufs) = self.send.complete(completion);
-        drop(bufs);
         // Asked to carry on through short sends, the kernel stops short only
         // when the send is cancelled, by its timeout, or the connection
         // breaks; either way it reports the bytes sent rather than why.
         let error = match sent {
-            Ok(sent) if sent == self.len => None,
+            Ok(sent) if sent == len => None,
             Ok(_) if self.timed => Some(libc::ETIMEDOUT),
             Ok(_) => Some(libc::EPIPE),
             Err(err) => Some(err.raw_os_error().unwrap_or(libc::EIO)),
         };
+        if self.behind.in_flight.get() == 1
+            && let Some(tail) = self.behind.tail.take()
+            && error.is_none()
+            && self.behind.error.get().is_none()
+        {
+            return tail.resume(&self.behind, bufs);
+        }
+        drop(bufs);
         self.behind.finish(error);
     }
 }
@@ -180,22 +284,20 @@ unsafe impl<V: IoBufs> Operation for SendBehind<V> {
 /// The send goes to the kernel as it is, asking it to carry on through
 /// short sends, and the driver drops the buffers once the kernel is done
 /// with them. While the thread waits on one peer at a time, as a single
-/// connection's does, a write of more than 32 KiB goes as a chain of up to
-/// four sends, the first of 32 KiB each and the last of the rest, which
-/// the kernel runs in order, so that the peer receives the first while the
-/// rest is still being sent; a send that fails cancels those after it.
+/// connection's does, up to three leading 32 KiB segments are sent before
+/// the rest, so the peer receives the first while the rest is still being
+/// sent. The kernel runs the links in order; a failure cancels later links.
 /// Under load, when a turn of the ring brings several completions, a write
-/// goes as one send whatever its size. The future resolves once the send
-/// is on its way: at once, unless an earlier write behind is still in
-/// flight, as writes to a stream go one at a time, in order. It fails with
-/// the error an earlier write behind failed with, dropping the buffers
-/// unsent.
+/// goes as one send if it fits the kernel's byte and iovec limits. A
+/// write too fragmented for one chain continues from its last link's
+/// completion. The future resolves once the write is on its way: at
+/// once unless an earlier write behind is still in flight, in which
+/// case it waits and reports any error that write failed with.
 #[must_use = "a write does nothing until polled"]
 pub struct WriteBehind<'a, V: IoBufs> {
     behind: &'a Rc<Behind>,
     driver: Driver,
     fd: Fd,
-    /// Taken once the send is on its way.
     bufs: Option<V>,
     timeout: Option<Duration>,
 }
@@ -240,28 +342,48 @@ impl<V: IoBufs> Future for WriteBehind<'_, V> {
         // each send's and its timeout's.
         let entries = if this.timeout.is_some() { 2 } else { 1 };
         let room = this.driver.sq_entries() as usize / entries;
-        let segments = len.div_ceil(SEGMENT).min(MAX_SEGMENTS).min(room);
-        if segments <= 1 || this.driver.completions_last_turn() > 1 {
+        let segments = if this.driver.completions_last_turn() > 1 {
+            1
+        } else {
+            len.div_ceil(SEGMENT).min(MAX_SEGMENTS).min(room)
+        };
+        let mut cursor = Cursor::default();
+        if segments == 1 && bufs.buf_count() <= SendVectored::<V>::MAX_BUFFERS && len <= MAX_SEND {
             this.behind.in_flight.set(1);
-            SendBehind::op(target, this.behind, bufs, 0, len, this.timeout).detach();
+            SendBehind::op(target, this.behind, bufs, cursor, len, this.timeout).detach();
             return Poll::Ready(Ok(()));
         }
         // Every send of the chain holds the buffers, and the last to finish
         // drops them.
         let bufs = Rc::new(bufs);
-        this.behind.in_flight.set(segments);
-        let sends = (0..segments)
-            .map(|segment| {
-                let skip = segment * SEGMENT;
-                let len = if segment + 1 < segments {
-                    SEGMENT
-                } else {
-                    len - skip
-                };
-                let bufs = Rc::clone(&bufs);
-                SendBehind::op(target, this.behind, bufs, skip, len, this.timeout)
-            })
-            .collect();
+        let mut sends = Vec::with_capacity(segments);
+        while sends.len() < room {
+            let limit = if sends.len() + 1 < segments {
+                SEGMENT
+            } else {
+                MAX_SEND
+            };
+            let Some((start, len)) = cursor.next_send(&bufs, limit) else {
+                break;
+            };
+            sends.push(SendBehind::op(
+                target,
+                this.behind,
+                Rc::clone(&bufs),
+                start,
+                len,
+                this.timeout,
+            ));
+        }
+        if !cursor.at_end(&bufs) {
+            this.behind.tail.set(Some(Box::new(Tail {
+                ring: this.driver.downgrade(),
+                fd: this.fd,
+                cursor,
+                timeout: this.timeout,
+            })));
+        }
+        this.behind.in_flight.set(sends.len());
         this.driver.detach_chain(sends);
         Poll::Ready(Ok(()))
     }
