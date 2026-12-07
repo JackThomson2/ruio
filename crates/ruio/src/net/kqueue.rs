@@ -145,15 +145,18 @@ fn iov_batch<'a, 'b>(bufs: &'a [IoSlice<'b>]) -> &'a [IoSlice<'b>] {
     &bufs[first..][..(bufs.len() - first).min(libc::IOV_MAX as usize)]
 }
 
-fn listen(addr: SockAddr) -> io::Result<Registration> {
-    let handle = current()?;
+fn listening_socket(addr: &SockAddr) -> io::Result<Socket> {
     let socket = socket(addr.domain())?;
     if !addr.is_unix() {
         socket.set_reuse_address(true)?;
     }
-    socket.bind(&addr)?;
+    socket.bind(addr)?;
     socket.listen(128)?;
-    handle.register_owned(socket.into())
+    Ok(socket)
+}
+
+fn listen(addr: SockAddr) -> io::Result<Registration> {
+    current()?.register_owned(listening_socket(&addr)?.into())
 }
 
 async fn accept(listener: &Registration) -> io::Result<(Registration, SockAddr)> {
@@ -235,6 +238,11 @@ fn tcp_pending(e: &io::Error) -> bool {
         || e.kind() == io::ErrorKind::WouldBlock
 }
 
+fn unix_pending(e: &io::Error) -> bool {
+    // A pathname lookup can be interrupted before a connection starts.
+    e.raw_os_error() == Some(libc::EINPROGRESS)
+}
+
 async fn connect(addr: SockAddr, pending: impl Fn(&io::Error) -> bool) -> io::Result<Registration> {
     let handle = current()?;
     let reg = handle.register_owned(socket(addr.domain())?.into())?;
@@ -260,13 +268,9 @@ pub struct UnixStream(Registration);
 impl UnixStream {
     /// Connects to the listener at `path`.
     pub async fn connect(path: impl AsRef<Path>) -> io::Result<Self> {
-        // A pathname lookup may itself be interrupted before a connection
-        // starts. Only EINPROGRESS promises an asynchronous result.
-        connect(pathname(path.as_ref())?, |e| {
-            e.raw_os_error() == Some(libc::EINPROGRESS)
-        })
-        .await
-        .map(Self)
+        connect(pathname(path.as_ref())?, unix_pending)
+            .await
+            .map(Self)
     }
 
     /// Makes two connected, unnamed streams on the current runtime.

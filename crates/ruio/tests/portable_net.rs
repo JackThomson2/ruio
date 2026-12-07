@@ -20,7 +20,7 @@ use std::task::Poll;
 use std::time::Duration;
 
 use ruio::net::portable::{TcpListener, TcpStream};
-#[cfg(ruio_uring)]
+#[cfg(any(ruio_uring, ruio_kqueue))]
 use ruio::net::portable::{UnixListener, UnixStream};
 
 use support::within;
@@ -61,9 +61,9 @@ fn the_sockets_are_send_and_sync() {
     fn assert_types<T: Send + Sync + Unpin>() {}
     assert_types::<TcpStream>();
     assert_types::<TcpListener>();
-    #[cfg(ruio_uring)]
+    #[cfg(any(ruio_uring, ruio_kqueue))]
     assert_types::<UnixStream>();
-    #[cfg(ruio_uring)]
+    #[cfg(any(ruio_uring, ruio_kqueue))]
     assert_types::<UnixListener>();
 }
 
@@ -307,33 +307,80 @@ async fn listeners_poll_for_connections() -> io::Result<()> {
     Ok(())
 }
 
-/// Unix streams: a pair, a listener at a path and one in the abstract
-/// namespace, with their addresses.
-#[cfg(ruio_uring)]
+/// Unix streams: a pair and a listener at a pathname, with their addresses.
+#[cfg(any(ruio_uring, ruio_kqueue))]
 #[ruio::test]
-async fn unix_streams_connect_by_path_and_by_abstract_name() -> io::Result<()> {
+async fn unix_streams_connect_by_path() -> io::Result<()> {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::net as unix;
+    use std::path::{Path, PathBuf};
+
     let (one, other) = UnixStream::pair()?;
+    let unnamed = one.peer_addr()?;
+    assert!(unnamed.is_unnamed());
     one.write_all("pair").await.0?;
     let (read, buf) = within(other.read_exact(Vec::with_capacity(4))).await;
     read?;
     assert_eq!(buf, b"pair");
 
-    let dir = std::env::temp_dir().join(format!("ruio-portable-unix-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    // The system temp directory on macOS may be too long for sun_path.
+    let dir = Path::new("/tmp").join(format!("ruio-portable-unix-{}", std::process::id()));
     std::fs::create_dir(&dir)?;
-    let path = dir.join("socket");
-    let listener = UnixListener::bind(&path)?;
+    let dir = Scratch(dir);
+    let path = dir.0.join(OsStr::from_bytes(b"socket-\xff"));
+    let addr = unix::SocketAddr::from_pathname(&path)?;
+    let mut listener = UnixListener::bind_addr(&addr)?;
     assert_eq!(listener.local_addr()?.as_pathname(), Some(path.as_path()));
-    let client = within(UnixStream::connect(&path)).await?;
-    let (server, peer) = within(listener.accept()).await?;
+    assert!(UnixListener::bind(&path).is_err());
+    assert!(poll_fn(|cx| Poll::Ready(listener.poll_accept(cx).is_pending())).await);
+    let client = within(UnixStream::connect_addr(&addr)).await?;
+    let (server, peer) = within(poll_fn(|cx| listener.poll_accept(cx))).await?;
     assert!(peer.is_unnamed());
     assert_eq!(client.peer_addr()?.as_pathname(), Some(path.as_path()));
     server.write_all("by path").await.0?;
     let (read, buf) = within(client.read_exact(Vec::with_capacity(7))).await;
     read?;
     assert_eq!(buf, b"by path");
-    std::fs::remove_dir_all(&dir)?;
 
+    drop(listener);
+    assert!(
+        path.exists(),
+        "listener must not unlink the caller's pathname"
+    );
+    let missing = UnixStream::connect(dir.0.join("missing"))
+        .await
+        .unwrap_err();
+    assert_eq!(missing.kind(), ErrorKind::NotFound);
+    #[cfg(ruio_kqueue)]
+    {
+        let mut invalid = path.into_os_string();
+        invalid.push("\0tail");
+        assert_eq!(
+            UnixStream::connect(invalid).await.unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            UnixStream::connect_addr(&unnamed).await.unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            UnixListener::bind_addr(&unnamed).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+    }
+    Ok(())
+}
+
+#[cfg(ruio_uring)]
+#[ruio::test]
+async fn unix_streams_connect_by_abstract_name() -> io::Result<()> {
     let name = format!("ruio-portable-{}", std::process::id());
     let addr = std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes())?;
     let listener = UnixListener::bind_addr(&addr)?;
@@ -343,9 +390,47 @@ async fn unix_streams_connect_by_path_and_by_abstract_name() -> io::Result<()> {
     let (read, buf) = within(server.read_exact(Vec::with_capacity(8))).await;
     read?;
     assert_eq!(buf, b"abstract");
-    let missing = UnixStream::connect(dir.join("missing")).await.unwrap_err();
-    assert_eq!(missing.kind(), ErrorKind::NotFound);
     Ok(())
+}
+
+/// Keep the original runtime alive but completely idle. Only the destination
+/// can deliver the wake after the peer writes and shuts down its writing half.
+#[cfg(ruio_kqueue)]
+#[test]
+fn a_pending_unix_read_drains_through_eof_on_another_runtime() -> io::Result<()> {
+    let origin = ruio::Runtime::new()?;
+    let (reader, peer) = UnixStream::pair()?;
+    let mut reading = Box::pin(async move {
+        let mut bytes = Vec::new();
+        loop {
+            let (n, chunk) = reader.read(Vec::with_capacity(3)).await;
+            if n? == 0 {
+                return io::Result::Ok(bytes);
+            }
+            bytes.extend(chunk);
+        }
+    });
+    assert!(origin.block_on(pending_once(&mut reading)));
+
+    std::thread::spawn(move || {
+        ruio::Runtime::new()?.block_on(async move {
+            let (armed, waiting) = ruio::sync::oneshot::channel();
+            let task = ruio::spawn(async move {
+                assert!(pending_once(&mut reading).await);
+                armed.send(()).unwrap();
+                reading.await
+            });
+            within(waiting).await.unwrap();
+            peer.write_all_vectored([&b"before "[..], &b"EOF"[..]])
+                .await
+                .0?;
+            peer.shutdown(Shutdown::Write)?;
+            assert_eq!(within(task).await.unwrap()?, b"before EOF");
+            Ok(())
+        })
+    })
+    .join()
+    .unwrap()
 }
 
 /// A stream moves to another core, whose ring its waits then run on, and
