@@ -41,18 +41,15 @@ use crate::coop;
 use crate::sync::lock;
 use crate::task::JoinError;
 
-/// A worker has taken the job: to run it, or to drop it if it was cancelled
-/// first.
-const CLAIMED: usize = 1;
-/// The handle asked for the job not to run, which is honoured if it came
-/// before `CLAIMED`.
-const CANCELLED: usize = 2;
+/// The handle asked for the job not to run. The worker checks once before
+/// calling the closure.
+const CANCELLED: usize = 1;
 /// The output is written: the job is over.
-const COMPLETE: usize = 4;
+const COMPLETE: usize = 2;
 /// The handle's waker is registered, to be woken as the job completes.
-const RX_TASK: usize = 8;
+const RX_TASK: usize = 4;
 /// The handle is gone.
-const RX_CLOSED: usize = 16;
+const RX_CLOSED: usize = 8;
 
 /// Runs `f` on a thread of the process's pool of threads for blocking work,
 /// and gives a handle that awaits its output; see [`Pool::spawn`].
@@ -449,10 +446,9 @@ impl fmt::Debug for Pool {
 /// A job: its closure, until a worker takes it; its output, once the worker
 /// is done; and the waker of the task awaiting it.
 struct Job<F, R> {
-    /// The [`CLAIMED`], [`CANCELLED`], [`COMPLETE`], [`RX_TASK`] and
-    /// [`RX_CLOSED`] bits.
+    /// The [`CANCELLED`], [`COMPLETE`], [`RX_TASK`] and [`RX_CLOSED`] bits.
     state: AtomicUsize,
-    /// The worker's alone, from its claim.
+    /// Accessed only by the worker that took the job from the queue.
     closure: UnsafeCell<Option<F>>,
     /// Written by the worker before `COMPLETE`; then the handle's.
     output: UnsafeCell<Option<Result<R, JoinError>>>,
@@ -492,11 +488,10 @@ where
     /// the job with what it returned, or the error, waking the handle's task
     /// if it waits.
     fn run(&self) {
-        // Acquire: a cancellation before the claim is seen. Of the claim and
-        // the cancellation, read-modify-writes of one word, whichever comes
-        // second sees the first.
-        let state = self.state.fetch_or(CLAIMED, Ordering::Acquire);
-        // SAFETY: the claim makes the closure the worker's alone.
+        // This load decides cancellation; an abort after it is too late.
+        // Relaxed: abort publishes only a bit, not the closure.
+        let state = self.state.load(Ordering::Relaxed);
+        // SAFETY: only one worker can remove the job from the queue.
         let closure = unsafe { (*self.closure.get()).take() };
         let closure = closure.expect("a job runs once");
         let result = if state & CANCELLED != 0 {
@@ -562,9 +557,7 @@ impl<R> BlockingHandle<R> {
     /// the handle returns a cancelled [`JoinError`]. A job that has started
     /// runs to its end, as a thread in a blocking call cannot be stopped.
     pub fn abort(&self) {
-        // Relaxed: the bit is all the worker reads, and of this and the
-        // claim, read-modify-writes of one word, whichever comes second sees
-        // the first.
+        // Relaxed: the bit carries no other data.
         self.job.state().fetch_or(CANCELLED, Ordering::Relaxed);
     }
 

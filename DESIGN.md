@@ -899,12 +899,11 @@ baseline are used only when probed.
   threads, 512 unless set, a keep-alive after which an idle thread goes, ten
   seconds unless set, and a spin budget. A job is one allocation, the
   closure, its output and the awaiting task's waker behind one word of
-  state, handed over as a `oneshot`'s value is: the worker claims the job
-  with one read-modify-write, which tells it of an abort that came first,
-  and completes it with one more, which finds the waker; the handle
-  registers and takes with one each. The queue holds a thin pointer and the
-  function that runs the job, behind a mutex a job takes once to go in and
-  a worker once to come out; a worker with nothing to do waits on a
+  state, handed over as a `oneshot`'s value is: the worker that takes the
+  job checks for cancellation with one load, and publishes its output and
+  finds the waker with one read-modify-write. A queue entry is a thin
+  pointer to the job and the function that runs it. The queue mutex is
+  taken once to push and once to pop. An idle worker waits on a
   condition variable, and a job wakes one, counting it out of the idle
   threads as tokio's pool does, or makes a thread if none is idle or
   spinning and the limit allows, so that no job waits for a thread that is
