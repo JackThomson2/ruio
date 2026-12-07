@@ -533,7 +533,15 @@ impl<P> Table<P> {
                     stream.ended = true;
                     self.in_flight -= 1;
                 }
+                let was_empty = stream.completions.is_empty();
                 stream.completions.push_back(completion);
+                // The retained local waker was already notified if the
+                // queue was nonempty. A poll only registers a waker when
+                // there is nothing to take, and either way of draining the
+                // queue makes the next completion notify it again.
+                if !was_empty && matches!(stream.waker, Wake::Local(_)) {
+                    return Outcome::Wake(None);
+                }
                 // A local waker stays, so the stream's next poll finds it
                 // and clones nothing; a foreign one is taken to be woken.
                 let mut wake = mem::replace(&mut stream.waker, Wake::None);
@@ -731,7 +739,7 @@ fn forget_trivial<P>(state: State<P>) {
 mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::task::Wake;
+    use std::task::{RawWaker, RawWakerVTable, Wake};
 
     use super::*;
 
@@ -749,6 +757,50 @@ mod tests {
         (count.clone(), Waker::from(count))
     }
 
+    static LOCAL_WAKER: LocalWaker = LocalWaker {
+        vtable: &RawWakerVTable::new(clone_local, wake_release_local, wake_local, release_local),
+        retain: retain_local,
+        release: release_local,
+        wake: wake_local,
+        wake_release: wake_release_local,
+    };
+
+    fn local_waker() -> (Arc<Count>, Waker) {
+        let count = Arc::new(Count::default());
+        let data = Arc::into_raw(count.clone()).cast();
+        // SAFETY: the waker owns this Arc reference, and the callbacks
+        // below preserve that ownership across clones, wakes and drops.
+        (count, unsafe { Waker::new(data, LOCAL_WAKER.vtable) })
+    }
+
+    unsafe fn clone_local(data: *const ()) -> RawWaker {
+        // SAFETY: the waker being cloned holds an Arc reference.
+        unsafe { retain_local(data) };
+        RawWaker::new(data, LOCAL_WAKER.vtable)
+    }
+
+    unsafe fn retain_local(data: *const ()) -> bool {
+        // SAFETY: data points to a Count kept alive by a waker.
+        unsafe { Arc::increment_strong_count(data.cast::<Count>()) };
+        true
+    }
+
+    unsafe fn release_local(data: *const ()) {
+        // SAFETY: the caller gives back an Arc reference.
+        unsafe { Arc::decrement_strong_count(data.cast::<Count>()) };
+    }
+
+    unsafe fn wake_local(data: *const ()) {
+        // SAFETY: the caller holds an Arc reference for this wake.
+        let count = unsafe { &*data.cast::<Count>() };
+        count.0.fetch_add(1, Ordering::Relaxed);
+    }
+
+    unsafe fn wake_release_local(data: *const ()) {
+        // SAFETY: the caller hands over its Arc reference.
+        unsafe { Arc::from_raw(data.cast::<Count>()) }.wake();
+    }
+
     fn wake(outcome: Outcome<()>) {
         match outcome {
             Outcome::Wake(waker) => waker.expect("a waker").wake(),
@@ -757,6 +809,67 @@ mod tests {
     }
 
     const DONE: Completion = Completion::new(5, 0);
+
+    #[test]
+    fn a_local_stream_wakes_on_the_first_completion_until_drained() {
+        let mut table = Table::<()>::with_capacity(4);
+        table.set_local(LOCAL_WAKER);
+        let (count, waker) = local_waker();
+        let wakes = || count.0.load(Ordering::Relaxed);
+        let stream = table.insert_stream(Some(&waker));
+        let first = Completion::new(1, sys::IORING_CQE_F_MORE);
+        let second = Completion::new(2, sys::IORING_CQE_F_MORE);
+        let third = Completion::new(3, sys::IORING_CQE_F_MORE);
+
+        table.complete(stream, first);
+        assert_eq!(wakes(), 1, "a lone completion wakes immediately");
+        assert_eq!(table.poll_stream(stream, &waker).unwrap(), first);
+
+        table.complete(stream, first);
+        table.complete(stream, second);
+        assert_eq!(wakes(), 2, "a burst wakes once");
+        assert_eq!(table.take_stream(stream), Some(first));
+        table.complete(stream, third);
+        assert_eq!(wakes(), 2, "a partial drain leaves a completion queued");
+        assert_eq!(table.take_stream(stream), Some(second));
+        assert_eq!(table.take_stream(stream), Some(third));
+
+        table.complete(stream, DONE);
+        assert_eq!(wakes(), 3, "a full drain rearms even without a poll");
+        assert_eq!(table.take_stream(stream), Some(DONE));
+        assert_eq!(table.in_flight(), 0);
+    }
+
+    #[test]
+    fn a_drained_stream_wakes_its_new_local_waiter() {
+        let mut table = Table::<()>::with_capacity(4);
+        table.set_local(LOCAL_WAKER);
+        let (first, first_waker) = local_waker();
+        let (second, second_waker) = local_waker();
+        let stream = table.insert_stream(Some(&first_waker));
+        let more = Completion::new(1, sys::IORING_CQE_F_MORE);
+
+        table.complete(stream, more);
+        assert_eq!(table.poll_stream(stream, &second_waker).unwrap(), more);
+        assert!(matches!(
+            table.poll_stream(stream, &second_waker),
+            Err(None)
+        ));
+        assert_eq!(Arc::strong_count(&first), 2, "old waiter was released");
+
+        table.complete(stream, more);
+        assert_eq!(second.0.load(Ordering::Relaxed), 1);
+        table.complete(stream, DONE);
+        assert_eq!(first.0.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            second.0.load(Ordering::Relaxed),
+            1,
+            "the terminal completion adds no wake"
+        );
+        assert_eq!(table.poll_stream(stream, &second_waker).unwrap(), more);
+        assert_eq!(table.take_stream(stream), Some(DONE));
+        assert_eq!(Arc::strong_count(&second), 2, "final waiter was released");
+    }
 
     #[test]
     fn completion_wakes_and_is_collected_once() {
