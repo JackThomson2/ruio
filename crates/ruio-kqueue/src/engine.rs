@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use ruio_engine::{Build, Engine, LocalWaker, Unpark};
 
+use crate::portable::{PORTABLE, PortableWaits};
 use crate::readiness::Waits;
 use crate::sys::{self, Event};
 
@@ -28,7 +29,7 @@ pub struct Kqueue {
 
 pub(crate) struct Inner {
     id: u64,
-    shared: Arc<Shared>,
+    pub(crate) shared: Arc<Shared>,
     pub(crate) waits: Waits,
     /// Undelivered events from a probe or a turn. Nested turns share this queue.
     ready: RefCell<VecDeque<io::Result<Event>>>,
@@ -37,8 +38,9 @@ pub(crate) struct Inner {
 }
 
 #[derive(Debug)]
-struct Shared {
-    queue: OwnedFd,
+pub(crate) struct Shared {
+    pub(crate) queue: OwnedFd,
+    pub(crate) portable: PortableWaits,
     // The permit is consumed by park even when it serves buffered I/O.
     // EVFILT_USER only interrupts kevent; it may arrive after consumption.
     permit: AtomicBool,
@@ -127,7 +129,12 @@ impl Inner {
         for _ in 0..batch {
             let event = self.ready.borrow_mut().pop_front();
             let Some(event) = event else { break };
-            self.waits.deliver(event?);
+            let event = event?;
+            if event.udata & PORTABLE != 0 {
+                self.shared.portable.deliver(event);
+            } else {
+                self.waits.deliver(event);
+            }
         }
         Ok(())
     }
@@ -220,6 +227,7 @@ impl Build for Builder {
                 id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
                 shared: Arc::new(Shared {
                     queue: sys::open()?,
+                    portable: PortableWaits::default(),
                     permit: AtomicBool::new(false),
                 }),
                 waits: Waits::default(),

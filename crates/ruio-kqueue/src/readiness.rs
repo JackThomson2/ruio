@@ -7,6 +7,7 @@ use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
 use crate::Handle;
+use crate::portable::PORTABLE;
 use crate::sys::{self, Event};
 
 impl Handle {
@@ -169,6 +170,7 @@ impl Future for Readiness {
             .last_ticket
             .get()
             .checked_add(1)
+            .filter(|ticket| ticket & PORTABLE == 0)
             .ok_or_else(|| io::Error::other("kqueue readiness tickets exhausted"))?;
         sys::change(
             engine.queue(),

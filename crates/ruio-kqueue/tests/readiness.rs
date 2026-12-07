@@ -13,7 +13,7 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
 use ruio_engine::{Build, Engine, Unpark};
-use ruio_kqueue::{Builder, Kqueue, Readiness};
+use ruio_kqueue::{Builder, Interest, Kqueue, PortableReadiness, Readiness};
 
 const LIMIT: Duration = Duration::from_secs(5);
 
@@ -236,4 +236,76 @@ fn a_waker_can_cancel_and_rearm_during_delivery() {
     peer.write_all(b"x").unwrap();
     engine.park(Some(LIMIT)).unwrap();
     rearmed.assert_released(1);
+}
+
+#[test]
+fn a_portable_wait_moves_without_turning_its_first_queue() {
+    let (origin, socket, mut peer) = setup();
+    let _entered = origin.enter();
+    let mut wait = PortableReadiness::new();
+    let old = Arc::<Count>::default();
+    assert!(
+        wait.poll_ready(
+            &mut Context::from_waker(&old.waker()),
+            socket.as_fd(),
+            Interest::Readable
+        )
+        .is_pending()
+    );
+    peer.write_all(b"x").unwrap();
+    assert!(origin.has_work()); // An old ticket is already in a delivery batch.
+    std::thread::spawn(move || {
+        let dest = Builder::new().build().unwrap();
+        let _entered = dest.enter();
+        let latest = Arc::<Count>::default();
+        assert!(
+            wait.poll_ready(
+                &mut Context::from_waker(&latest.waker()),
+                socket.as_fd(),
+                Interest::Readable
+            )
+            .is_pending()
+        );
+        dest.park(Some(LIMIT)).unwrap();
+        latest.assert_released(1);
+        assert!(matches!(
+            wait.poll_ready(
+                &mut Context::from_waker(Waker::noop()),
+                socket.as_fd(),
+                Interest::Readable
+            ),
+            Poll::Ready(Ok(()))
+        ));
+    })
+    .join()
+    .unwrap();
+    origin.submit().unwrap();
+    old.assert_released(0);
+}
+
+#[test]
+fn portable_waits_cancel_independently_and_release_the_waker_on_shutdown() {
+    let (engine, socket, _peer) = setup();
+    let _entered = engine.enter();
+    let old = Arc::<Count>::default();
+    let waiting = Arc::<Count>::default();
+    let mut a = PortableReadiness::new();
+    let mut b = PortableReadiness::new();
+    for (wait, count) in [(&mut a, &old), (&mut b, &waiting)] {
+        assert!(
+            wait.poll_ready(
+                &mut Context::from_waker(&count.waker()),
+                socket.as_fd(),
+                Interest::Readable
+            )
+            .is_pending()
+        );
+    }
+    std::thread::spawn(move || drop(a)).join().unwrap();
+    old.assert_released(0);
+    drop(engine);
+    waiting.assert_released(1);
+    assert!(matches!(b.poll_ready(
+        &mut Context::from_waker(Waker::noop()), socket.as_fd(), Interest::Readable
+    ), Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Unsupported));
 }
