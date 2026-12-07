@@ -93,8 +93,9 @@ If it would block, the adapter waits on the stream's kqueue; it retains no
 unsent bytes. Flush therefore has nothing to do, and close shuts down just
 the writing half. The adapter does not move the stream to a Tokio reactor.
 
-[`PortableCompat`] adapts [`ruio::net::portable::TcpStream`] for reading
-and writing across ruio runtimes. TCP waits need the polling runtime's
+[`PortableCompat`] adapts [`ruio::net::portable::TcpStream`] and
+[`ruio::net::portable::UnixStream`] for reading and writing across ruio
+runtimes. Socket waits need the polling runtime's
 kqueue. It also adapts [`ruio::fs::portable::File`] for reading, writing
 and seeking; file operations use the blocking pool without a reactor."#
 )]

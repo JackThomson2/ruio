@@ -91,13 +91,14 @@ mod sealed {
     mod sockets_and_pipes {
         use super::*;
         use ruio::net::portable::TcpStream;
-        #[cfg(ruio_uring)]
+        #[cfg(any(ruio_uring, ruio_kqueue))]
         use ruio::net::portable::UnixStream;
         use std::net::Shutdown;
 
         impl Sealed for TcpStream {}
-        #[cfg(ruio_uring)]
+        #[cfg(any(ruio_uring, ruio_kqueue))]
         impl Sealed for UnixStream {}
+
         /// The writing poll methods of `$writer`, which hold nothing back, and
         /// `$shutdown`, which shuts its writing half down with the writer bound
         /// to `$this`.
@@ -142,10 +143,10 @@ mod sealed {
         }
 
         reader!(TcpStream);
-        #[cfg(ruio_uring)]
+        #[cfg(any(ruio_uring, ruio_kqueue))]
         reader!(UnixStream);
         writer!(TcpStream, stream => stream.shutdown(Shutdown::Write));
-        #[cfg(ruio_uring)]
+        #[cfg(any(ruio_uring, ruio_kqueue))]
         writer!(UnixStream, stream => stream.shutdown(Shutdown::Write));
         #[cfg(any(ruio_uring, ruio_iocp))]
         mod pipes {
@@ -277,7 +278,7 @@ it: whichever thread polls it next waits on its own port.
 )]
 #[cfg_attr(
     ruio_kqueue,
-    doc = "On macOS the adapter reads and writes a portable TCP stream directly
+    doc = "On macOS the adapter reads and writes a portable TCP or Unix stream directly
 on the thread that polls it. A pending wait moves to that thread's kqueue.
 There is no foreign socket reactor. For files, reads and writes use the
 blocking-pool staging buffer; flush or shutdown waits for an accepted write."

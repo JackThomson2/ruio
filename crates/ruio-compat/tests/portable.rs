@@ -22,7 +22,7 @@ use hyper::body::{Bytes, Incoming};
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response};
 use hyper_util::rt::TokioIo;
-#[cfg(ruio_uring)]
+#[cfg(any(ruio_uring, ruio_kqueue))]
 use ruio::net::portable::UnixStream;
 use ruio::net::portable::{TcpListener, TcpStream};
 use ruio_compat::{Executor, PortableCompat};
@@ -97,7 +97,7 @@ fn the_adapter_is_send_and_sync_and_has_the_traits() {
     {
     }
     assert_traits::<PortableCompat<TcpStream>>();
-    #[cfg(ruio_uring)]
+    #[cfg(any(ruio_uring, ruio_kqueue))]
     assert_traits::<PortableCompat<UnixStream>>();
 }
 
@@ -129,7 +129,7 @@ async fn tokio_traits_carry_data_both_ways() -> io::Result<()> {
 }
 
 /// futures-io's traits, likewise, over a pair of Unix streams.
-#[cfg(ruio_uring)]
+#[cfg(any(ruio_uring, ruio_kqueue))]
 #[ruio::test]
 async fn futures_io_traits_carry_data_both_ways() -> io::Result<()> {
     use futures_util::{AsyncReadExt, AsyncWriteExt};
@@ -141,6 +141,11 @@ async fn futures_io_traits_carry_data_both_ways() -> io::Result<()> {
     let mut received = Vec::new();
     within(other.read_to_end(&mut received)).await?;
     assert_eq!(received, b"through futures-io");
+    within(other.write_all(b"reply")).await?;
+    within(other.close()).await?;
+    received.clear();
+    within(one.read_to_end(&mut received)).await?;
+    assert_eq!(received, b"reply");
     Ok(())
 }
 
