@@ -206,34 +206,32 @@ struct Tail {
 
 impl Tail {
     fn resume<V: IoBufs>(mut self: Box<Self>, behind: &Rc<Behind>, bufs: V) {
-        let Some((start, len)) = self.cursor.next_send(&bufs, MAX_SEND) else {
+        let Some(span) = self.cursor.next_send(&bufs, MAX_SEND) else {
             return behind.finish(None);
         };
         let Some(driver) = self.ring.upgrade() else {
             return behind.finish(Some(libc::ECANCELED));
         };
-        let target = (&driver, self.fd);
+        let at_end = self.cursor.at_end(&bufs);
+        let send = span.send(self.fd, bufs);
         let timeout = self.timeout;
-        if !self.cursor.at_end(&bufs) {
+        if !at_end {
             behind.tail.set(Some(self));
         }
-        SendBehind::op(target, behind, bufs, start, len, timeout).detach();
+        SendBehind::op(&driver, behind, send, timeout).detach();
     }
 }
 
 impl<V: IoBufs> SendBehind<V> {
-    /// A send of `len` bytes of `bufs`, from `start`, with the
-    /// stream's `timeout` if it has one, as an operation to detach.
+    /// The planned `send` with the stream's `timeout`, ready to detach.
     fn op(
-        (driver, fd): (&Driver, Fd),
+        driver: &Driver,
         behind: &Rc<Behind>,
-        bufs: V,
-        start: Cursor,
-        len: usize,
+        send: SendVectored<V>,
         timeout: Option<Duration>,
     ) -> Op<Self> {
         let send = SendBehind {
-            send: start.send(fd, bufs).limit(len),
+            send,
             timed: timeout.is_some(),
             behind: Rc::clone(behind),
         };
@@ -337,7 +335,6 @@ impl<V: IoBufs> Future for WriteBehind<'_, V> {
         if len == 0 {
             return Poll::Ready(Ok(()));
         }
-        let target = (&this.driver, this.fd);
         // A chain needs room in the submission queue for all of its entries,
         // each send's and its timeout's.
         let entries = if this.timeout.is_some() { 2 } else { 1 };
@@ -348,9 +345,11 @@ impl<V: IoBufs> Future for WriteBehind<'_, V> {
             len.div_ceil(SEGMENT).min(MAX_SEGMENTS).min(room)
         };
         let mut cursor = Cursor::default();
-        if segments == 1 && bufs.buf_count() <= SendVectored::<V>::MAX_BUFFERS && len <= MAX_SEND {
+        let count = bufs.buf_count();
+        if segments == 1 && count <= SendVectored::<V>::MAX_BUFFERS && len <= MAX_SEND {
             this.behind.in_flight.set(1);
-            SendBehind::op(target, this.behind, bufs, cursor, len, this.timeout).detach();
+            let send = cursor.send(this.fd, bufs).limit_span(len, count);
+            SendBehind::op(&this.driver, this.behind, send, this.timeout).detach();
             return Poll::Ready(Ok(()));
         }
         // Every send of the chain holds the buffers, and the last to finish
@@ -363,13 +362,11 @@ impl<V: IoBufs> Future for WriteBehind<'_, V> {
                 } else {
                     MAX_SEND
                 };
-                let (start, len) = cursor.next_send(&bufs, limit)?;
+                let span = cursor.next_send(&bufs, limit)?;
                 Some(SendBehind::op(
-                    target,
+                    &this.driver,
                     this.behind,
-                    Rc::clone(&bufs),
-                    start,
-                    len,
+                    span.send(this.fd, Rc::clone(&bufs)),
                     this.timeout,
                 ))
             })

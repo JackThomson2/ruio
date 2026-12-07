@@ -341,6 +341,8 @@ pub struct SendVectored<V> {
     /// The most bytes to send, after those skipped.
     limit: usize,
     flags: i32,
+    /// A planned window of fragments starting at `first`, before `skip`.
+    span: Option<u16>,
     /// The vector the kernel reads, filled only for a send of more than one
     /// buffer. Its elements live on the heap, and stay put when the
     /// operation moves.
@@ -376,6 +378,7 @@ impl<V: IoBufs> SendVectored<V> {
             skip: 0,
             limit: usize::MAX,
             flags: 0,
+            span: None,
             iovecs: Vec::new(),
             header: None,
         }
@@ -398,6 +401,16 @@ impl<V: IoBufs> SendVectored<V> {
     /// for another send.
     pub fn limit(mut self, bytes: usize) -> Self {
         self.limit = bytes;
+        self
+    }
+
+    /// Caps the send in bytes and in fragments, for a caller that already
+    /// knows the extent of its segment. Considers the first `fragments`
+    /// (up to [`Self::MAX_BUFFERS`]) from the index set by [`Self::from_buffer`],
+    /// skipping the byte offset within that window.
+    pub fn limit_span(mut self, bytes: usize, fragments: usize) -> Self {
+        self.limit = bytes;
+        self.span = Some(fragments.min(Self::MAX_BUFFERS) as u16);
         self
     }
 
@@ -428,7 +441,14 @@ unsafe impl<V: IoBufs> Operation for SendVectored<V> {
     /// gets the `sendmsg`.
     fn prepare(&mut self, sqe: &mut sys::io_uring_sqe) {
         let bufs = &self.bufs;
-        let count = bufs.buf_count();
+        let mut count = bufs.buf_count();
+        if let Some(span) = self.span {
+            count = count.min(self.first.saturating_add(usize::from(span)));
+            // A whole-vector send can include trailing empty fragments.
+            while count.saturating_sub(self.first) > 1 && bufs.buf(count - 1).1 == 0 {
+                count -= 1;
+            }
+        }
         // Where the data left starts: a buffer, and an offset in it.
         let mut first = self.first.min(count);
         let mut offset = self.skip;
@@ -451,21 +471,29 @@ unsafe impl<V: IoBufs> Operation for SendVectored<V> {
         }
         self.iovecs.clear();
         let buffers = (count - first).min(Self::MAX_BUFFERS);
-        self.iovecs.reserve(buffers);
         let mut left = self.limit;
-        for index in first..first + buffers {
+        let parts = (first..first + buffers).map_while(move |index| {
+            if left == 0 {
+                return None;
+            }
             let (start, len) = bufs.buf(index);
             let skip = if index == first { offset } else { 0 };
             let len = (len - skip).min(left);
-            self.iovecs.push(libc::iovec {
+            left -= len;
+            Some(libc::iovec {
                 iov_base: start.wrapping_add(skip).cast_mut().cast(),
                 iov_len: len,
-            });
-            left -= len;
-            if left == 0 {
-                break;
-            }
-        }
+            })
+        });
+        // A byte-only cap can end long before IOV_MAX. A planned window
+        // already bounds the storage, without a second walk.
+        let reserve = if self.span.is_none() && self.limit != usize::MAX {
+            parts.clone().count()
+        } else {
+            buffers
+        };
+        self.iovecs.reserve_exact(reserve);
+        self.iovecs.extend(parts);
         let vectorized = Probe::current().is_ok_and(Probe::supports_vectorized_send);
         if vectorized {
             sqe.opcode = sys::IORING_OP_SEND;

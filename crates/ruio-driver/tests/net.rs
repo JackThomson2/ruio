@@ -165,6 +165,16 @@ fn vectored_sends_send_buffers_one_after_another() {
     peer.read_exact(&mut received).unwrap();
     assert_eq!(&received, b"e two threethree");
 
+    // The fragment limit is relative to the starting index, before the
+    // offset skips empty buffers; it must not admit the following buffer.
+    let send = SendVectored::new(socket.as_raw_fd(), ["prefix", "", "abc", "de", "end"])
+        .from_buffer(1, 1)
+        .limit_span(10, 3);
+    assert_eq!(block_on(&driver, driver.op(send)).0.unwrap(), 4);
+    let mut received = [0; 4];
+    peer.read_exact(&mut received).unwrap();
+    assert_eq!(&received, b"bcde");
+
     let pool = BufPool::with_driver(&driver, 8, 4).unwrap();
     let data: Vec<u8> = (0..20).collect();
     peer.write_all(&data).unwrap();
