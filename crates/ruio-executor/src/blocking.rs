@@ -232,6 +232,16 @@ struct Shared {
     closed: bool,
 }
 
+impl Shared {
+    /// Counts a spinner out under the queue lock and returns whether it
+    /// must retry rather than park. A push or close may have come after
+    /// its last probe.
+    fn finish_spin(&mut self) -> bool {
+        self.spinning -= 1;
+        !self.queue.is_empty() || self.closed
+    }
+}
+
 /// A job as the queue holds it, whatever its closure and output: a pointer
 /// to the job, counting one of its references, and the function that runs
 /// it, which knows the job's type and takes the reference over.
@@ -325,12 +335,9 @@ impl Inner {
             if !self.spin.is_zero() {
                 shared.spinning += 1;
                 drop(shared);
-                let found = self.spin_for_job();
+                self.spin_for_job();
                 shared = lock(&self.shared);
-                shared.spinning -= 1;
-                if found {
-                    // Looked for again under the lock: a job seen may have
-                    // gone to another thread.
+                if shared.finish_spin() {
                     continue;
                 }
             }
@@ -354,21 +361,21 @@ impl Inner {
         }
     }
 
-    /// Spins for the budget, looking for a job; whether one was seen.
+    /// Spins until a job is seen or the budget is spent.
     #[cold]
-    fn spin_for_job(&self) -> bool {
+    fn spin_for_job(&self) {
         let start = Instant::now();
         loop {
             for _ in 0..64 {
                 // Acquire: the job seen is taken under the lock, which
                 // orders it in any case.
                 if self.queued.load(Ordering::Acquire) > 0 {
-                    return true;
+                    return;
                 }
                 std::hint::spin_loop();
             }
             if start.elapsed() >= self.spin {
-                return false;
+                return;
             }
         }
     }
@@ -632,5 +639,35 @@ impl<R> fmt::Debug for BlockingHandle<R> {
         f.debug_struct("BlockingHandle")
             .field("finished", &self.is_finished())
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spinners_do_not_park_over_a_push_or_close() {
+        let pool = Pool::builder()
+            .threads(2)
+            .spin(Duration::from_micros(100))
+            .build();
+        let inner = Arc::clone(&pool.inner);
+        // Both workers have made their last empty probe, but neither has
+        // reacquired the lock. A push counts on one of them to take the job.
+        {
+            let mut shared = lock(&inner.shared);
+            shared.threads = 2;
+            shared.spinning = 2;
+        }
+        let job = pool.spawn(|| ());
+        let saw_job = lock(&inner.shared).finish_spin();
+        drop(pool);
+        inner.work(); // The first worker drains the job and retires.
+        let saw_close = lock(&inner.shared).finish_spin();
+
+        assert!(saw_job, "the first spinner would park with a job queued");
+        assert!(job.is_finished());
+        assert!(saw_close, "the second spinner would park on a closed pool");
     }
 }
