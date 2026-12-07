@@ -10,6 +10,9 @@
 //! - `portable nop 1`, `portable nop 64`: the same through `PortableOp`,
 //!   which finds its ring as the thread's current driver, and whose future
 //!   is `Send`: what the difference from the two above costs.
+//! - `block_on ready`, `block_on yield`: separate calls to `block_on` on
+//!   the same runtime, returning a ready value or yielding once per call.
+//!   Runtime creation and shutdown are outside the timed loop.
 //! - `spawn`: spawn a task that does nothing, and await it.
 //! - `join set`: spawn a task that does nothing into a join set, and take
 //!   its output from the set.
@@ -281,6 +284,16 @@ pub(crate) const ALL: &[Micro] = &[
         name: "portable nop 64",
         ruio: |load| ruio_portable_nop(load, 64),
         tokio: None,
+    },
+    Micro {
+        name: "block_on ready",
+        ruio: |load| ruio_entries(load, ready_value),
+        tokio: Some(|load| tokio_entries(load, ready_value)),
+    },
+    Micro {
+        name: "block_on yield",
+        ruio: |load| ruio_entries(load, ruio::yield_now),
+        tokio: Some(|load| tokio_entries(load, tokio::task::yield_now)),
     },
     Micro {
         name: "spawn",
@@ -668,6 +681,32 @@ fn tokio_runtime() -> io::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
+}
+
+async fn ready_value() -> usize {
+    black_box(1)
+}
+
+/// Each step drives its own future synchronously. A single poll of the
+/// timing loop runs them all, without entering a runtime around the loop.
+fn entry_rate<T>(load: &Load, mut enter: impl FnMut() -> T) -> io::Result<f64> {
+    use futures_util::FutureExt as _;
+
+    rate(load.measure, async || {
+        black_box(enter());
+    })
+    .now_or_never()
+    .ok_or_else(|| io::Error::other("a synchronous benchmark step was pending"))
+}
+
+fn ruio_entries<F: Future>(load: &Load, make: impl Fn() -> F) -> io::Result<f64> {
+    let runtime = ruio_runtime()?;
+    entry_rate(load, || runtime.block_on(make()))
+}
+
+fn tokio_entries<F: Future>(load: &Load, make: impl Fn() -> F) -> io::Result<f64> {
+    let runtime = tokio_runtime()?;
+    entry_rate(load, || runtime.block_on(make()))
 }
 
 /// Aggregate steps per second, from the start of the wait that stops the
