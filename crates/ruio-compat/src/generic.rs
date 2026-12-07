@@ -23,18 +23,11 @@ use ruio::io::{AsyncRead, AsyncWrite};
 use ruio::net::UnixStream;
 use ruio::net::{self, TcpStream};
 
+use crate::write_buf::{MAX_WRITE, WriteBuf};
+
 /// How many bytes a read asks the system for, unless the adapter was made
 /// [`with_capacity`](Compat::with_capacity).
 const DEFAULT_CAPACITY: usize = 16 << 10;
-
-/// The most bytes a write takes at once, and copies: a bound on the memory
-/// a write in flight holds.
-const MAX_WRITE: usize = 256 << 10;
-
-/// The largest write buffer an adapter keeps for its next write, once the
-/// write is done with it, rather than freeing it: what an idle connection
-/// may hold.
-const KEPT_WRITE: usize = 16 << 10;
 
 /// What a [`Compat`] adapts: a [`TcpStream`], or a [`File`], read and
 /// written at its position. Its reads are the type's own, as the traits of
@@ -63,10 +56,10 @@ mod sealed {
         type Read: Future<Output = BufResult<usize, Vec<u8>>> + Unpin + 'static;
         /// The stream's write of the adapter's buffer, which reports how
         /// many bytes it wrote.
-        type Write: Future<Output = BufResult<usize, Vec<u8>>> + Unpin + 'static;
+        type Write: Future<Output = BufResult<usize, WriteBuf>> + Unpin + 'static;
 
         fn read(&'static self, buf: Vec<u8>) -> Self::Read;
-        fn write(&'static self, data: Vec<u8>) -> Self::Write;
+        fn write(&'static self, data: WriteBuf) -> Self::Write;
         /// Shuts down the writing half, as a connection has one; a file
         /// has not.
         fn shutdown(&'static self) -> Option<Shut>;
@@ -74,13 +67,13 @@ mod sealed {
 
     impl Sealed for TcpStream {
         type Read = <TcpStream as AsyncRead>::Read<'static, Vec<u8>>;
-        type Write = Whole<net::WriteAll<'static, Vec<u8>>>;
+        type Write = Whole<net::WriteAll<'static, WriteBuf>>;
 
         fn read(&'static self, buf: Vec<u8>) -> Self::Read {
             AsyncRead::read(self, buf)
         }
 
-        fn write(&'static self, data: Vec<u8>) -> Self::Write {
+        fn write(&'static self, data: WriteBuf) -> Self::Write {
             Whole(TcpStream::write_all(self, data))
         }
 
@@ -92,13 +85,13 @@ mod sealed {
     #[cfg(ruio_uring)]
     impl Sealed for UnixStream {
         type Read = <UnixStream as AsyncRead>::Read<'static, Vec<u8>>;
-        type Write = Whole<net::WriteAll<'static, Vec<u8>>>;
+        type Write = Whole<net::WriteAll<'static, WriteBuf>>;
 
         fn read(&'static self, buf: Vec<u8>) -> Self::Read {
             AsyncRead::read(self, buf)
         }
 
-        fn write(&'static self, data: Vec<u8>) -> Self::Write {
+        fn write(&'static self, data: WriteBuf) -> Self::Write {
             Whole(UnixStream::write_all(self, data))
         }
 
@@ -109,13 +102,13 @@ mod sealed {
 
     impl Sealed for File {
         type Read = <File as AsyncRead>::Read<'static, Vec<u8>>;
-        type Write = <File as AsyncWrite>::Write<'static, Vec<u8>>;
+        type Write = <File as AsyncWrite>::Write<'static, WriteBuf>;
 
         fn read(&'static self, buf: Vec<u8>) -> Self::Read {
             AsyncRead::read(self, buf)
         }
 
-        fn write(&'static self, data: Vec<u8>) -> Self::Write {
+        fn write(&'static self, data: WriteBuf) -> Self::Write {
             AsyncWrite::write(self, data)
         }
 
@@ -139,9 +132,9 @@ mod sealed {
 
     impl<F> Future for Whole<F>
     where
-        F: Future<Output = BufResult<(), Vec<u8>>> + Unpin,
+        F: Future<Output = BufResult<(), WriteBuf>> + Unpin,
     {
-        type Output = BufResult<usize, Vec<u8>>;
+        type Output = BufResult<usize, WriteBuf>;
 
         fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
             let (written, data) = ready!(Pin::new(&mut self.0).poll(cx));
@@ -305,13 +298,7 @@ impl<S: Adaptable> Compat<S> {
         }
         ready!(self.writer.poll_done(self.lent, cx))?;
         let len = total.min(MAX_WRITE);
-        // The last write's buffer is back by now, as the write has finished.
-        let mut data = mem::take(&mut self.writer.spare);
-        data.reserve(len);
-        for buf in bufs {
-            let take = buf.len().min(len - data.len());
-            data.extend_from_slice(&buf[..take]);
-        }
+        let data = WriteBuf::copy_from(&mut self.writer.spare, bufs, len);
         self.writer.start(self.lent, data);
         Poll::Ready(Ok(len))
     }
@@ -417,8 +404,7 @@ struct Writer<S: Adaptable> {
     /// Whether a task waits for the write, having left its waker with it,
     /// which a poll with no waker must not replace.
     waited: bool,
-    /// The buffer of the last write, emptied, once its write is done with
-    /// it, for the next write to fill: a write then allocates nothing.
+    /// A completed small write's buffer, emptied for the next small write.
     spare: Vec<u8>,
     /// What a write failed with: the writes, flushes and closes after it
     /// report it. A write that failed, or wrote nothing, leaves a gap in
@@ -441,7 +427,7 @@ impl<S: Adaptable> Default for Writer<S> {
 
 impl<S: Adaptable> Writer<S> {
     /// Writes `data` to `stream`, with nobody waiting for it.
-    fn start(&mut self, stream: &'static S, mut data: Vec<u8>) {
+    fn start(&mut self, stream: &'static S, mut data: WriteBuf) {
         loop {
             self.len = data.len();
             let mut write = S::write(stream, data);
@@ -493,15 +479,13 @@ impl<S: Adaptable> Writer<S> {
         }
     }
 
-    /// Records how the last write went, and keeps its buffer for the next
-    /// write unless it has grown past what an idle connection should hold;
-    /// or, for a write the system cut short, gives back the rest of the
-    /// buffer, to write next.
-    fn finish(&mut self, written: io::Result<usize>, mut data: Vec<u8>) -> Option<Vec<u8>> {
+    /// Records how the last write went and recycles its buffer, or gives
+    /// back the part left by a short write, to write next.
+    fn finish(&mut self, written: io::Result<usize>, mut data: WriteBuf) -> Option<WriteBuf> {
         let error = match written {
             Ok(written) if written >= self.len => None,
             Ok(written) if written > 0 => {
-                data.drain(..written);
+                data.consume(written);
                 return Some(data);
             }
             Ok(_) => Some(Failure::Kind(io::ErrorKind::WriteZero)),
@@ -510,10 +494,7 @@ impl<S: Adaptable> Writer<S> {
         if self.error.is_none() {
             self.error = error;
         }
-        if data.capacity() <= KEPT_WRITE {
-            data.clear();
-            self.spare = data;
-        }
+        data.keep_small(&mut self.spare);
         None
     }
 
@@ -546,7 +527,7 @@ impl<S: Adaptable> Future for Detached<S> {
             let (written, mut data) = ready!(Pin::new(&mut this.write).poll(cx));
             match written {
                 Ok(written) if written > 0 && written < this.len => {
-                    data.drain(..written);
+                    data.consume(written);
                     this.len = data.len();
                     this.write = S::write(this.lent, data);
                 }

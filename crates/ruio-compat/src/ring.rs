@@ -20,18 +20,11 @@ use ruio::net::{TcpStream, UnixStream};
 use ruio::uring::ops::{self, Read, Recv, Send, Write};
 use ruio::uring::{Driver, Fd, Op, Operation};
 
+use crate::write_buf::{MAX_WRITE, WriteBuf};
+
 /// How many bytes a read asks the kernel for, unless the adapter was made
 /// [`with_capacity`](Compat::with_capacity).
 const DEFAULT_CAPACITY: usize = 16 << 10;
-
-/// The most bytes a write takes at once, and copies: a bound on the memory
-/// a write in flight holds.
-const MAX_WRITE: usize = 256 << 10;
-
-/// The largest write buffer an adapter keeps for its next write, once the
-/// send is done with it, rather than freeing it: what an idle connection
-/// may hold.
-const KEPT_WRITE: usize = 16 << 10;
 
 /// The flags of the adapter's sends: the kernel sends on through a short
 /// send, so one stops short only when the connection breaks.
@@ -71,19 +64,19 @@ mod sealed {
         type Read: Operation<Output = BufResult<usize, Vec<u8>>>;
         /// The operation that writes the adapter's buffer: a send on a
         /// socket, a write at the position of a file.
-        type Write: Operation<Output = BufResult<usize, Vec<u8>>>;
+        type Write: Operation<Output = BufResult<usize, WriteBuf>>;
         /// Whether closing shuts down the writing half, as a connection has
         /// one; a file has not.
         const SHUTDOWN: bool;
 
         fn fd(&self) -> Fd;
         fn read(fd: Fd, buf: Vec<u8>) -> Self::Read;
-        fn write(fd: Fd, data: Vec<u8>) -> Self::Write;
+        fn write(fd: Fd, data: WriteBuf) -> Self::Write;
     }
 
     impl Sealed for TcpStream {
         type Read = Recv<Vec<u8>>;
-        type Write = Send<Vec<u8>>;
+        type Write = Send<WriteBuf>;
         const SHUTDOWN: bool = true;
 
         fn fd(&self) -> Fd {
@@ -94,14 +87,14 @@ mod sealed {
             Recv::new(fd, buf)
         }
 
-        fn write(fd: Fd, data: Vec<u8>) -> Self::Write {
+        fn write(fd: Fd, data: WriteBuf) -> Self::Write {
             Send::new(fd, data).flags(SEND_FLAGS)
         }
     }
 
     impl Sealed for UnixStream {
         type Read = Recv<Vec<u8>>;
-        type Write = Send<Vec<u8>>;
+        type Write = Send<WriteBuf>;
         const SHUTDOWN: bool = true;
 
         fn fd(&self) -> Fd {
@@ -112,14 +105,14 @@ mod sealed {
             Recv::new(fd, buf)
         }
 
-        fn write(fd: Fd, data: Vec<u8>) -> Self::Write {
+        fn write(fd: Fd, data: WriteBuf) -> Self::Write {
             Send::new(fd, data).flags(SEND_FLAGS)
         }
     }
 
     impl Sealed for File {
         type Read = Read<Vec<u8>>;
-        type Write = Write<Vec<u8>>;
+        type Write = Write<WriteBuf>;
         const SHUTDOWN: bool = false;
 
         fn fd(&self) -> Fd {
@@ -130,14 +123,14 @@ mod sealed {
             Read::new(fd, buf)
         }
 
-        fn write(fd: Fd, data: Vec<u8>) -> Self::Write {
+        fn write(fd: Fd, data: WriteBuf) -> Self::Write {
             Write::new(fd, data)
         }
     }
 
     impl<T: AsRawFd> Sealed for AsyncFd<T> {
         type Read = Read<Vec<u8>>;
-        type Write = Write<Vec<u8>>;
+        type Write = Write<WriteBuf>;
         const SHUTDOWN: bool = false;
 
         fn fd(&self) -> Fd {
@@ -148,7 +141,7 @@ mod sealed {
             Read::new(fd, buf)
         }
 
-        fn write(fd: Fd, data: Vec<u8>) -> Self::Write {
+        fn write(fd: Fd, data: WriteBuf) -> Self::Write {
             Write::new(fd, data)
         }
     }
@@ -492,13 +485,7 @@ impl<S: Adaptable> Compat<S> {
         }
         ready!(self.writer.poll_done(cx))?;
         let len = total.min(MAX_WRITE);
-        // The last write's buffer is back by now, as its send has finished.
-        let mut data = mem::take(&mut self.writer.spare);
-        data.reserve(len);
-        for buf in bufs {
-            let take = buf.len().min(len - data.len());
-            data.extend_from_slice(&buf[..take]);
-        }
+        let data = WriteBuf::copy_from(&mut self.writer.spare, bufs, len);
         let (driver, fd) = self.target();
         self.writer.send(driver, fd, data);
         Poll::Ready(Ok(len))
@@ -589,8 +576,7 @@ struct Writer<S: Adaptable> {
     /// Whether a task waits for the write, having left its waker with it,
     /// which a poll with no waker must not replace.
     waited: bool,
-    /// The buffer of the last write, emptied, once its write is done with
-    /// it, for the next write to fill: a write then allocates nothing.
+    /// A completed small write's buffer, emptied for the next small write.
     spare: Vec<u8>,
     /// What a write failed with, as an errno: the writes, flushes and closes
     /// after it report it as the kernel would have. A write that failed, or
@@ -617,7 +603,7 @@ impl<S: Adaptable> Default for Writer<S> {
 
 impl<S: Adaptable> Writer<S> {
     /// Writes `data` on `fd`, with nobody waiting for it.
-    fn send(&mut self, driver: Driver, fd: Fd, data: Vec<u8>) {
+    fn send(&mut self, driver: Driver, fd: Fd, data: WriteBuf) {
         self.len = data.len();
         let mut send = driver.op(S::write(fd, data));
         self.target = Some((driver, fd));
@@ -635,7 +621,7 @@ impl<S: Adaptable> Writer<S> {
     /// Writes `rest`, what a write the kernel cut short left, as the next
     /// write; nobody waits for it either.
     #[cold]
-    fn send_rest(&mut self, rest: Vec<u8>) {
+    fn send_rest(&mut self, rest: WriteBuf) {
         let (driver, fd) = self.target.clone().expect("a write has a target");
         self.send(driver, fd, rest);
     }
@@ -674,18 +660,16 @@ impl<S: Adaptable> Writer<S> {
         }
     }
 
-    /// Records how the last write went, and keeps its buffer for the next
-    /// write unless it has grown past what an idle connection should hold;
-    /// or, for a write the kernel cut short, gives back the rest of the
-    /// buffer, to write next.
-    fn finish(&mut self, sent: io::Result<usize>, mut data: Vec<u8>) -> Option<Vec<u8>> {
+    /// Records how the last write went and recycles its buffer, or gives
+    /// back the part left by a short write, to write next.
+    fn finish(&mut self, sent: io::Result<usize>, mut data: WriteBuf) -> Option<WriteBuf> {
         let error = match sent {
             Ok(sent) if sent == self.len => None,
             // Asked to carry on through short sends, a socket stops short
             // only when the connection breaks; a pipe or a file takes what
             // it has room for, and the rest goes next.
             Ok(sent) if sent > 0 => {
-                data.drain(..sent);
+                data.consume(sent);
                 return Some(data);
             }
             Ok(_) => Some(libc::EPIPE),
@@ -694,10 +678,7 @@ impl<S: Adaptable> Writer<S> {
         if self.error.is_none() {
             self.error = error;
         }
-        if data.capacity() <= KEPT_WRITE {
-            data.clear();
-            self.spare = data;
-        }
+        data.keep_small(&mut self.spare);
         None
     }
 

@@ -2121,10 +2121,11 @@ of tokio's runtime.
   takes it; a write that finds the send before it still in flight leaves the
   task's own waker with it. The next write waits for it, and a failure fails
   the writes, flushes and closes after it, as for the stream's own writes
-  behind. The buffer comes back with the result, for the next write to fill,
-  unless it has grown past 16 KiB, so a connection's writes allocate nothing
-  once it is going, and an idle one holds little. A dropped adapter leaves
-  its send to finish, and the stream closes after it.
+  behind. For writes up to 16 KiB each connection keeps a spare of its own.
+  Larger buffers can return to a cache shared by the thread's writers:
+  at most four spares and 256 KiB of capacity in total, not per connection.
+  A dropped adapter leaves its send to finish; its buffer cannot be reused
+  until the driver releases it.
 - A flush has nothing to wait for, since the adapter holds nothing back: it
   reports a failure if one is known, as a socket's flush would. hyper
   flushes every response, and a flush that waited for the kernel would

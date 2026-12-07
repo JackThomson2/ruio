@@ -181,6 +181,8 @@ mod timer;
 mod tokio_impls;
 #[cfg(all(feature = "tokio-reactor", any(ruio_uring, ruio_iocp)))]
 mod tokio_reactor;
+#[cfg(any(ruio_compat_ring, ruio_compat_generic))]
+mod write_buf;
 
 #[cfg(feature = "hyper")]
 pub use executor::Executor;

@@ -109,6 +109,29 @@ mod tokio_io {
         Ok(())
     }
 
+    /// Large writes on successive connections send only the newly copied
+    /// bytes, even when the next write is shorter than the last.
+    #[ruio::test]
+    async fn large_writes_on_successive_connections() -> io::Result<()> {
+        const CHUNK: usize = 64 << 10;
+        let mut data = vec![0; CHUNK];
+        let mut received = vec![0; CHUNK];
+        for (byte, len) in [CHUNK; 16].into_iter().chain([CHUNK / 2]).enumerate() {
+            let (writer, reader) = connected().await?;
+            let (mut writer, mut reader) = (Compat::new(writer), Compat::new(reader));
+            data[..len].fill(byte as u8 + 1);
+            within(writer.write_all(&data[..len])).await?;
+            within(reader.read_exact(&mut received[..len])).await?;
+            assert!(received[..len] == data[..len]);
+            if byte % 2 == 0 {
+                within(writer.shutdown()).await?;
+            }
+            drop(writer);
+            assert_eq!(within(reader.read(&mut received[..1])).await?, 0);
+        }
+        Ok(())
+    }
+
     /// Lines come out of the adapter's buffer, however they fall across
     /// reads.
     #[ruio::test]
