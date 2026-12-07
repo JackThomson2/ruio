@@ -1,12 +1,13 @@
-//! Thread-local TCP, UDP and Unix stream sockets on macOS. TCP takes numeric
-//! IP socket addresses; Unix streams use pathnames or connected pairs.
+//! Thread-local TCP, UDP and Unix sockets on macOS. TCP takes numeric IP
+//! socket addresses; Unix sockets use pathnames or connected pairs.
 //! Operations use nonblocking system calls and wait on the socket's runtime.
 //! One read-side and one write-side wait may be pending per socket;
 //! competing waits in the same direction fail with `AlreadyExists`.
 //! No direct descriptors, multishot operations, or buffer pools are offered.
 
+use std::ffi::{CStr, OsStr};
 use std::io;
-use std::mem::MaybeUninit;
+use std::mem::{MaybeUninit, offset_of};
 use std::net::{Shutdown, SocketAddr};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::{SocketAddr as UnixAddr, UnixStream as StdUnixStream};
@@ -21,12 +22,18 @@ use socket2::{Domain, SockAddr, SockRef, Socket, Type};
 use crate::buf::{BufResult, IoBuf, IoBufMut};
 use crate::io::current;
 
+#[path = "kqueue/datagram.rs"]
+mod datagram;
+pub use datagram::{Read, RecvFrom, SendTo, Write};
 #[path = "kqueue/poll.rs"]
 mod poll;
 pub use poll::{PollStream, StreamSocket};
 #[path = "kqueue/udp.rs"]
 mod udp;
-pub use udp::{Read, RecvFrom, SendTo, UdpSocket, Write};
+pub use udp::UdpSocket;
+#[path = "kqueue/unix_datagram.rs"]
+mod unix_datagram;
+pub use unix_datagram::UnixDatagram;
 
 fn socket(domain: Domain) -> io::Result<Socket> {
     let socket = Socket::new(domain, Type::STREAM, None)?;
@@ -51,16 +58,26 @@ fn pathname(path: &Path) -> io::Result<SockAddr> {
 }
 
 fn unix_addr(addr: SockAddr) -> io::Result<UnixAddr> {
-    if addr.is_unnamed() {
-        UnixAddr::from_pathname("")
-    } else if let Some(path) = addr.as_pathname() {
-        UnixAddr::from_pathname(path)
-    } else {
-        Err(io::Error::new(
+    let len = addr.len() as usize;
+    if len == 0 {
+        return UnixAddr::from_pathname("");
+    }
+    let offset = offset_of!(libc::sockaddr_un, sun_path);
+    if !addr.is_unix() || !(offset..=size_of::<libc::sockaddr_un>()).contains(&len) {
+        return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "not a Unix socket address",
-        ))
+        ));
     }
+    // SAFETY: the AF_UNIX address occupies len initialized bytes in the
+    // storage; sun_path starts at offset and is made of single-byte chars.
+    let bytes = unsafe { slice::from_raw_parts(addr.as_ptr().cast::<u8>(), len) };
+    // Darwin's unnamed address has a zeroed path, while a caller using
+    // SUN_LEN can bind without including the trailing NUL.
+    let bytes = &bytes[offset..];
+    let path = CStr::from_bytes_until_nul(bytes).map_or(bytes, CStr::to_bytes);
+    UnixAddr::from_pathname(OsStr::from_bytes(path))
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
 fn poll_retry<T>(
