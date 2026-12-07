@@ -2,10 +2,14 @@
 //! reading, writing and seeking over `ruio::fs::portable::File`, as code
 //! written for tokio's file uses them: a file made with `File::create`, or
 //! with `OpenOptions` and `create_new`, and written with `write_all`; under a
-//! ruio runtime, and, on io_uring, from the workers of tokio's runtime, whose
-//! waits go to a ruio runtime's ring set as the foreign one.
+//! ruio runtime, and from Tokio workers on Linux (with a foreign ring) or
+//! macOS (with the blocking pool alone).
 
-#![cfg(all(feature = "tokio", feature = "futures-io", any(ruio_uring, ruio_iocp)))]
+#![cfg(all(
+    feature = "tokio",
+    feature = "futures-io",
+    any(ruio_uring, ruio_iocp, ruio_kqueue)
+))]
 
 mod support;
 
@@ -13,7 +17,7 @@ use std::io::{self, ErrorKind, SeekFrom};
 use std::path::PathBuf;
 #[cfg(ruio_uring)]
 use std::sync::{OnceLock, mpsc};
-#[cfg(ruio_uring)]
+#[cfg(any(ruio_uring, ruio_kqueue))]
 use std::time::Duration;
 
 use ruio::fs::OpenOptions;
@@ -187,13 +191,13 @@ fn foreign() {
 }
 
 /// Code written for tokio's file runs on a tokio worker with ruio's: made
-/// with `File::create` and with `create_new`, written, synced, and read back,
-/// each wait on the foreign ring.
-#[cfg(ruio_uring)]
+/// with `File::create` and with `create_new`, written, synced, and read back.
+#[cfg(any(ruio_uring, ruio_kqueue))]
 #[test]
 fn a_file_is_written_from_a_tokio_worker() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    #[cfg(ruio_uring)]
     foreign();
     let scratch = Scratch::new("tokio-worker");
     let created = scratch.path("created");

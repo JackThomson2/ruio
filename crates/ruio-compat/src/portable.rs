@@ -5,33 +5,13 @@
 use std::fmt;
 use std::io::{self, IoSlice};
 use std::mem::MaybeUninit;
-use std::net::Shutdown;
 use std::task::{Context, Poll};
 
 use ruio::fs::portable::File;
-use ruio::net::portable::TcpStream;
-#[cfg(ruio_uring)]
-use ruio::net::portable::UnixStream;
-use ruio::process::{ChildStderr, ChildStdin, ChildStdout};
 
-#[cfg_attr(
-    ruio_uring,
-    doc = r#"What a [`PortableCompat`] adapts: a portable
-[`TcpStream`](ruio::net::portable::TcpStream) or
-[`UnixStream`](ruio::net::portable::UnixStream), which it reads and writes,"#
-)]
-#[cfg_attr(
-    ruio_iocp,
-    doc = r#"What a [`PortableCompat`] adapts: a portable
-[`TcpStream`](ruio::net::portable::TcpStream), which it reads and writes,"#
-)]
-/// a child's pipe, which it reads, a
-/// [`ChildStdout`](ruio::process::ChildStdout) or a
-/// [`ChildStderr`](ruio::process::ChildStderr), or writes, a
-/// [`ChildStdin`](ruio::process::ChildStdin), or a portable
-/// [`File`](ruio::fs::portable::File), which it reads, writes and seeks,
-/// through the poll methods of its own. [`PortableReader`] and
-/// [`PortableWriter`] say which way.
+/// What [`PortableCompat`] adapts: a portable [`File`], or, on engines
+/// that support them, a portable stream socket or a child's pipe.
+/// [`PortableReader`] and [`PortableWriter`] say which directions it supports.
 ///
 /// The trait is sealed: only this crate's types implement it.
 pub trait PortableStream: sealed::Sealed {}
@@ -50,26 +30,9 @@ pub trait PortableReader: PortableStream + sealed::Read {}
 /// The trait is sealed: only this crate's types implement it.
 pub trait PortableWriter: PortableStream + sealed::Write {}
 
-impl PortableStream for TcpStream {}
-#[cfg(ruio_uring)]
-impl PortableStream for UnixStream {}
-impl PortableStream for ChildStdin {}
-impl PortableStream for ChildStdout {}
-impl PortableStream for ChildStderr {}
-impl PortableStream for File {}
-
-impl PortableReader for TcpStream {}
-#[cfg(ruio_uring)]
-impl PortableReader for UnixStream {}
-impl PortableReader for ChildStdout {}
-impl PortableReader for ChildStderr {}
-impl PortableReader for File {}
-
-impl PortableWriter for TcpStream {}
-#[cfg(ruio_uring)]
-impl PortableWriter for UnixStream {}
-impl PortableWriter for ChildStdin {}
-impl PortableWriter for File {}
+impl<T: sealed::Sealed> PortableStream for T {}
+impl<T: PortableStream + sealed::Read> PortableReader for T {}
+impl<T: PortableStream + sealed::Write> PortableWriter for T {}
 
 mod sealed {
     use super::*;
@@ -105,12 +68,6 @@ mod sealed {
         fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>>;
     }
 
-    impl Sealed for TcpStream {}
-    #[cfg(ruio_uring)]
-    impl Sealed for UnixStream {}
-    impl Sealed for ChildStdin {}
-    impl Sealed for ChildStdout {}
-    impl Sealed for ChildStderr {}
     impl Sealed for File {}
 
     /// The reading poll method of each `$reader`.
@@ -129,58 +86,77 @@ mod sealed {
         )*};
     }
 
-    /// The writing poll methods of `$writer`, which hold nothing back, and
-    /// `$shutdown`, which shuts its writing half down with the writer bound
-    /// to `$this`.
-    macro_rules! writer {
-        ($writer:ty, $this:pat => $shutdown:expr) => {
-            impl Write for $writer {
-                #[inline]
-                fn poll_write(
-                    &mut self,
-                    cx: &mut Context<'_>,
-                    buf: &[u8],
-                ) -> Poll<io::Result<usize>> {
-                    <$writer>::poll_write(self, cx, buf)
-                }
+    reader!(File);
 
-                #[inline]
-                fn poll_write_vectored(
-                    &mut self,
-                    cx: &mut Context<'_>,
-                    bufs: &[IoSlice<'_>],
-                ) -> Poll<io::Result<usize>> {
-                    <$writer>::poll_write_vectored(self, cx, bufs)
-                }
+    #[cfg(any(ruio_uring, ruio_iocp))]
+    mod sockets_and_pipes {
+        use super::*;
+        use ruio::net::portable::TcpStream;
+        #[cfg(ruio_uring)]
+        use ruio::net::portable::UnixStream;
+        use ruio::process::{ChildStderr, ChildStdin, ChildStdout};
+        use std::net::Shutdown;
 
-                #[inline]
-                fn is_write_vectored(&self) -> bool {
-                    true
-                }
+        impl Sealed for TcpStream {}
+        #[cfg(ruio_uring)]
+        impl Sealed for UnixStream {}
+        impl Sealed for ChildStdin {}
+        impl Sealed for ChildStdout {}
+        impl Sealed for ChildStderr {}
 
-                #[inline]
-                fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-                    Poll::Ready(Ok(()))
-                }
+        /// The writing poll methods of `$writer`, which hold nothing back, and
+        /// `$shutdown`, which shuts its writing half down with the writer bound
+        /// to `$this`.
+        macro_rules! writer {
+            ($writer:ty, $this:pat => $shutdown:expr) => {
+                impl Write for $writer {
+                    #[inline]
+                    fn poll_write(
+                        &mut self,
+                        cx: &mut Context<'_>,
+                        buf: &[u8],
+                    ) -> Poll<io::Result<usize>> {
+                        <$writer>::poll_write(self, cx, buf)
+                    }
 
-                #[inline]
-                fn poll_shutdown(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-                    let $this = self;
-                    Poll::Ready($shutdown)
+                    #[inline]
+                    fn poll_write_vectored(
+                        &mut self,
+                        cx: &mut Context<'_>,
+                        bufs: &[IoSlice<'_>],
+                    ) -> Poll<io::Result<usize>> {
+                        <$writer>::poll_write_vectored(self, cx, bufs)
+                    }
+
+                    #[inline]
+                    fn is_write_vectored(&self) -> bool {
+                        true
+                    }
+
+                    #[inline]
+                    fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                        Poll::Ready(Ok(()))
+                    }
+
+                    #[inline]
+                    fn poll_shutdown(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                        let $this = self;
+                        Poll::Ready($shutdown)
+                    }
                 }
-            }
-        };
+            };
+        }
+
+        reader!(TcpStream, ChildStdout, ChildStderr);
+        #[cfg(ruio_uring)]
+        reader!(UnixStream);
+        writer!(TcpStream, stream => stream.shutdown(Shutdown::Write));
+        #[cfg(ruio_uring)]
+        writer!(UnixStream, stream => stream.shutdown(Shutdown::Write));
+        // Closed as it is dropped, which the child reads as the end of its
+        // input: shutting down has nothing to do before then.
+        writer!(ChildStdin, _ => Ok(()));
     }
-
-    reader!(TcpStream, ChildStdout, ChildStderr, File);
-    #[cfg(ruio_uring)]
-    reader!(UnixStream);
-    writer!(TcpStream, stream => stream.shutdown(Shutdown::Write));
-    #[cfg(ruio_uring)]
-    writer!(UnixStream, stream => stream.shutdown(Shutdown::Write));
-    // Closed as it is dropped, which the child reads as the end of its
-    // input: shutting down has nothing to do before then.
-    writer!(ChildStdin, _ => Ok(()));
 
     /// A file writes one buffer at a time, through its own buffer, and
     /// holds a write back until it has finished, which a flush waits for,
@@ -295,36 +271,46 @@ ruio's, and it moves between threads and cores with the task that holds
 it: whichever thread polls it next waits on its own port.
 "#
 )]
-/// ```no_run
-/// use ruio::net::portable::TcpStream;
-/// use ruio_compat::PortableCompat;
-/// use tokio::io::{AsyncReadExt, AsyncWriteExt};
-///
-/// fn assert_send<T: Send + Sync>(_: &T) {}
-///
-/// # ruio::Runtime::new().unwrap().block_on(async {
-/// let mut stream = PortableCompat::new(TcpStream::connect("127.0.0.1:7878").await?);
-/// assert_send(&stream);
-/// stream.write_all(b"hello").await?;
-/// stream.shutdown().await?;
-/// let mut reply = Vec::new();
-/// stream.read_to_end(&mut reply).await?;
-/// # Ok::<(), std::io::Error>(())
-/// # }).unwrap();
-/// ```
-///
-/// A child's pipes, with tokio's traits:
-///
-/// ```no_run
-/// use std::process::Stdio;
-///
-/// use ruio::process::Command;
-/// use ruio_compat::PortableCompat;
-/// use tokio::io::{AsyncReadExt, AsyncWriteExt};
-///
-/// # ruio::Runtime::new().unwrap().block_on(async {
 #[cfg_attr(
-    ruio_uring,
+    ruio_kqueue,
+    doc = "On macOS the portable adapter supports files only. Reads and writes
+use the file's blocking-pool staging buffer. Flush or shutdown waits for an
+accepted write; neither closes the file nor makes its contents durable."
+)]
+#[cfg_attr(
+    all(feature = "tokio", any(ruio_uring, ruio_iocp)),
+    doc = r#"
+```no_run
+use ruio::net::portable::TcpStream;
+use ruio_compat::PortableCompat;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+fn assert_send<T: Send + Sync>(_: &T) {}
+
+# ruio::Runtime::new().unwrap().block_on(async {
+let mut stream = PortableCompat::new(TcpStream::connect("127.0.0.1:7878").await?);
+assert_send(&stream);
+stream.write_all(b"hello").await?;
+stream.shutdown().await?;
+let mut reply = Vec::new();
+stream.read_to_end(&mut reply).await?;
+# Ok::<(), std::io::Error>(())
+# }).unwrap();
+```
+
+A child's pipes, with tokio's traits:
+
+```no_run
+use std::process::Stdio;
+
+use ruio::process::Command;
+use ruio_compat::PortableCompat;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+# ruio::Runtime::new().unwrap().block_on(async {"#
+)]
+#[cfg_attr(
+    all(feature = "tokio", ruio_uring),
     doc = r#"let mut child = Command::new("cat")
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
@@ -339,7 +325,7 @@ stdout.read_to_end(&mut out).await?;
 assert_eq!(out, b"hello");"#
 )]
 #[cfg_attr(
-    ruio_iocp,
+    all(feature = "tokio", ruio_iocp),
     doc = r#"// Copies its input's lines, each matching the start of a line.
 let mut child = Command::new("findstr")
     .arg("^")
@@ -355,9 +341,10 @@ let mut out = Vec::new();
 stdout.read_to_end(&mut out).await?;
 assert_eq!(out, b"hello\r\n");"#
 )]
-/// # Ok::<(), std::io::Error>(())
-/// # }).unwrap();
-/// ```
+#[cfg_attr(
+    all(feature = "tokio", any(ruio_uring, ruio_iocp)),
+    doc = "# Ok::<(), std::io::Error>(())\n# }).unwrap();\n```"
+)]
 pub struct PortableCompat<S> {
     stream: S,
 }

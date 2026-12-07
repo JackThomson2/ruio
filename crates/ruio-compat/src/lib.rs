@@ -91,7 +91,11 @@ On macOS, [`Compat`] adapts a local [`ruio::net::TcpStream`] or
 caller's slices directly and report only the bytes accepted by the socket.
 If it would block, the adapter waits on the stream's kqueue; it retains no
 unsent bytes. Flush therefore has nothing to do, and close shuts down just
-the writing half. The adapter does not move the stream to a Tokio reactor."#
+the writing half. The adapter does not move the stream to a Tokio reactor.
+
+[`PortableCompat`] adapts [`ruio::fs::portable::File`] for reading,
+writing and seeking. Its file operations run on the blocking pool, so it
+works on a Tokio worker without installing a foreign reactor."#
 )]
 #![cfg_attr(
     any(ruio_uring, ruio_iocp),
@@ -183,7 +187,7 @@ mod generic;
 mod hyper_impls;
 #[cfg(ruio_kqueue)]
 mod kqueue;
-#[cfg(any(ruio_uring, ruio_iocp))]
+#[cfg(any(ruio_uring, ruio_iocp, ruio_kqueue))]
 mod portable;
 #[cfg(ruio_compat_ring)]
 mod ring;
@@ -207,7 +211,7 @@ pub use executor::Executor;
 pub use generic::{Adaptable, Compat};
 #[cfg(ruio_kqueue)]
 pub use kqueue::{Adaptable, Compat};
-#[cfg(any(ruio_uring, ruio_iocp))]
+#[cfg(any(ruio_uring, ruio_iocp, ruio_kqueue))]
 pub use portable::{PortableCompat, PortableReader, PortableStream, PortableWriter};
 #[cfg(ruio_compat_ring)]
 pub use ring::{Adaptable, Compat, StreamSocket};
