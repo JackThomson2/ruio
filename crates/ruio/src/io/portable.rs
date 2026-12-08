@@ -10,21 +10,14 @@
 //! the readiness, and the next wait waits again. Code written for tokio's
 //! `AsyncFd` moves over by changing the import.
 //!
-//! The wrapper keeps the readiness it has seen and not cleared, so that a
-//! wait it answers costs nothing: no system call, no allocation. Any other
-//! wait is one single-shot `IORING_OP_POLL_ADD` as a
-//! [`PortableOp`], queued on the ring of the
-//! thread that polls it and costing there what an operation bound to that
-//! ring does; a future that moves to another thread while its poll is in
-//! flight takes the poll along, and the poll's ring sends the readiness
-//! over. The poll is level-triggered, as `poll(2)` is: the kernel checks
-//! the descriptor as it arms it, so clearing readiness that is still there
-//! only costs a poll that completes at once.
+//! The wrapper keeps readiness until cleared. A cache hit needs no system
+//! call or allocation. On Linux a cache miss queues a single-shot poll on
+//! the polling thread's ring. A future polled on a different thread can
+//! finish its wait there. Readiness is level-triggered: after a guard
+//! clears a hint, the next wait can observe the level again.
 //!
-//! [`ruio::io::AsyncFd`](super::AsyncFd) is the wrapper of the thread's own
-//! ring instead: it is not `Send`, reads and writes the descriptor through
-//! the ring with owned buffers, and can report readiness again and again on
-//! one multishot poll. This one leaves the reads and writes to the owner's
+//! [`ruio::io::AsyncFd`](super::AsyncFd) belongs to one runtime thread
+//! and offers owned-buffer I/O. This wrapper leaves I/O to the owner's
 //! system calls, and is `Send` and `Sync` whenever the owner is, as are the
 //! futures of its waits.
 //!
@@ -53,19 +46,19 @@
 //! ```
 
 use std::fmt;
-use std::future::{Future, poll_fn};
+use std::future::poll_fn;
 use std::io;
 use std::ops::{self, DerefMut};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
-use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, ready};
 
-use ruio_driver::PortableOp;
-use ruio_driver::ops::PollAdd;
-
 use crate::coop;
+
+#[path = "portable_uring.rs"]
+mod backend;
+use backend::{Descriptor, Fd, POLLRDHUP, Wait, descriptor};
 
 #[path = "interest.rs"]
 mod interest;
@@ -82,7 +75,6 @@ const POLLOUT: u32 = event(libc::POLLOUT);
 const POLLERR: u32 = event(libc::POLLERR);
 const POLLHUP: u32 = event(libc::POLLHUP);
 const POLLNVAL: u32 = event(libc::POLLNVAL);
-const POLLRDHUP: u32 = event(libc::POLLRDHUP);
 
 /// The events a poll reports whether asked for or not, and that every wait
 /// therefore takes for an answer: a wait that took none of them would arm
@@ -289,13 +281,6 @@ impl fmt::Debug for Ready {
 #[derive(Debug)]
 pub struct TryIoError(());
 
-/// A poll in flight for a wait: a single-shot `IORING_OP_POLL_ADD` for
-/// `events`.
-struct Wait {
-    events: u32,
-    op: PortableOp<'static, PollAdd>,
-}
-
 /// Polls for `fd` to have any of the events that answer a wait for
 /// `interest`, with `cache` holding those seen and not cleared, and `wait`
 /// the poll kept from one call to the next: the output is the cached events
@@ -311,7 +296,7 @@ struct Wait {
 #[inline]
 fn poll_events<W: DerefMut<Target = Option<Wait>>>(
     cache: &AtomicU32,
-    fd: RawFd,
+    fd: Fd<'_>,
     cx: &mut Context<'_>,
     interest: Interest,
     wait: impl FnOnce() -> W,
@@ -327,15 +312,7 @@ fn poll_events<W: DerefMut<Target = Option<Wait>>>(
     }
     let mut wait = wait();
     let events = interest.asked();
-    if wait.as_ref().is_some_and(|wait| wait.events != events) {
-        // Its ring cancels it.
-        *wait = None;
-    }
-    let poll = wait.get_or_insert_with(|| Wait {
-        events,
-        op: PortableOp::new(PollAdd::new(fd, events)),
-    });
-    let polled = ready!(Pin::new(&mut poll.op).poll(cx));
+    let polled = ready!(Wait::poll(&mut wait, fd, events, cx));
     *wait = None;
     let events = polled?;
     proceed.made_progress();
@@ -360,11 +337,9 @@ fn lock(slot: &Mutex<Option<Wait>>) -> MutexGuard<'_, Option<Wait>> {
 /// make the descriptor nonblocking, which the owner's calls in
 /// [`try_io`](AsyncFdReadyGuard::try_io) need it to be.
 ///
-/// Each wait runs on the ring of the thread that polls it, as a
-/// [`PortableOp`] does. The futures of
-/// [`readable`](AsyncFd::readable) and its kin each keep their own poll, so
-/// that any number of tasks can wait at once; dropped while waiting, they
-/// let go of it, which its ring cancels. [`poll_read_ready`](AsyncFd::poll_read_ready)
+/// The futures of [`readable`](AsyncFd::readable) and its kin each keep
+/// their own wait, so multiple tasks can wait at once. Dropping a pending
+/// wait cancels it. [`poll_read_ready`](AsyncFd::poll_read_ready)
 /// and [`poll_write_ready`](AsyncFd::poll_write_ready) keep one poll for each
 /// direction in the wrapper instead, from one call to the next, and wake
 /// only the waker of the latest call.
@@ -372,7 +347,7 @@ fn lock(slot: &Mutex<Option<Wait>>) -> MutexGuard<'_, Option<Wait>> {
 /// The wrapper is `Send` and `Sync` when `inner` is, and so are its guards;
 /// the futures of its waits borrow it, and are `Send` when `inner` is
 /// `Sync`.
-pub struct AsyncFd<T: AsRawFd> {
+pub struct AsyncFd<T: Descriptor> {
     /// The poll events seen and not cleared.
     cache: AtomicU32,
     /// The read wait of [`poll_read_ready`](AsyncFd::poll_read_ready).
@@ -383,7 +358,7 @@ pub struct AsyncFd<T: AsRawFd> {
     inner: T,
 }
 
-impl<T: AsRawFd> AsyncFd<T> {
+impl<T: Descriptor> AsyncFd<T> {
     /// Wraps `inner`, whose descriptor the waits poll, for readable and
     /// writable readiness.
     ///
@@ -444,7 +419,7 @@ impl<T: AsRawFd> AsyncFd<T> {
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<AsyncFdReadyGuard<'a, T>>> {
         let interest = Interest::READABLE;
-        let fd = self.inner.as_raw_fd();
+        let fd = descriptor(&self.inner);
         let wait = || lock(&self.read);
         let events = ready!(poll_events(&self.cache, fd, cx, interest, wait))?;
         Poll::Ready(Ok(AsyncFdReadyGuard {
@@ -466,7 +441,7 @@ impl<T: AsRawFd> AsyncFd<T> {
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<AsyncFdReadyMutGuard<'a, T>>> {
         let interest = Interest::READABLE;
-        let fd = self.inner.as_raw_fd();
+        let fd = descriptor(&self.inner);
         let wait = self.read.get_mut().unwrap_or_else(PoisonError::into_inner);
         let events = ready!(poll_events(&self.cache, fd, cx, interest, || wait))?;
         Poll::Ready(Ok(AsyncFdReadyMutGuard {
@@ -488,7 +463,7 @@ impl<T: AsRawFd> AsyncFd<T> {
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<AsyncFdReadyGuard<'a, T>>> {
         let interest = Interest::WRITABLE;
-        let fd = self.inner.as_raw_fd();
+        let fd = descriptor(&self.inner);
         let wait = || lock(&self.write);
         let events = ready!(poll_events(&self.cache, fd, cx, interest, wait))?;
         Poll::Ready(Ok(AsyncFdReadyGuard {
@@ -510,7 +485,7 @@ impl<T: AsRawFd> AsyncFd<T> {
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<AsyncFdReadyMutGuard<'a, T>>> {
         let interest = Interest::WRITABLE;
-        let fd = self.inner.as_raw_fd();
+        let fd = descriptor(&self.inner);
         let wait = self.write.get_mut().unwrap_or_else(PoisonError::into_inner);
         let events = ready!(poll_events(&self.cache, fd, cx, interest, || wait))?;
         Poll::Ready(Ok(AsyncFdReadyMutGuard {
@@ -646,27 +621,27 @@ impl<T: AsRawFd> AsyncFd<T> {
     /// of the future's own.
     #[inline]
     async fn wait(&self, interest: Interest) -> io::Result<u32> {
-        let fd = self.inner.as_raw_fd();
+        let fd = descriptor(&self.inner);
         let mut wait = None;
         poll_fn(|cx| poll_events(&self.cache, fd, cx, interest, || &mut wait)).await
     }
 }
 
-impl<T: AsRawFd> AsRawFd for AsyncFd<T> {
+impl<T: Descriptor> AsRawFd for AsyncFd<T> {
     #[inline]
     fn as_raw_fd(&self) -> RawFd {
-        self.inner.as_raw_fd()
+        backend::descriptor(&self.inner).as_raw_fd()
     }
 }
 
-impl<T: AsRawFd + AsFd> AsFd for AsyncFd<T> {
+impl<T: Descriptor + AsFd> AsFd for AsyncFd<T> {
     #[inline]
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.inner.as_fd()
     }
 }
 
-impl<T: AsRawFd + fmt::Debug> fmt::Debug for AsyncFd<T> {
+impl<T: Descriptor + fmt::Debug> fmt::Debug for AsyncFd<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AsyncFd")
             .field("inner", &self.inner)
@@ -688,14 +663,14 @@ impl<T: AsRawFd + fmt::Debug> fmt::Debug for AsyncFd<T> {
 /// whether the guard is dropped or [`retain_ready`](AsyncFdReadyGuard::retain_ready)
 /// is called, and answers the next wait at once.
 #[must_use = "a guard's readiness is cleared, or retained, by a method of it"]
-pub struct AsyncFdReadyGuard<'a, T: AsRawFd> {
+pub struct AsyncFdReadyGuard<'a, T: Descriptor> {
     async_fd: &'a AsyncFd<T>,
     /// The poll events the wait found, not cleared through the guard.
     events: u32,
     interest: Interest,
 }
 
-impl<'a, T: AsRawFd> AsyncFdReadyGuard<'a, T> {
+impl<'a, T: Descriptor> AsyncFdReadyGuard<'a, T> {
     /// Clears the guard's readiness, so that the next wait for it polls the
     /// descriptor again. Call it only once a call has found the descriptor
     /// not ready, as one that fails with
@@ -761,7 +736,7 @@ impl<'a, T: AsRawFd> AsyncFdReadyGuard<'a, T> {
     }
 }
 
-impl<T: AsRawFd + fmt::Debug> fmt::Debug for AsyncFdReadyGuard<'_, T> {
+impl<T: Descriptor + fmt::Debug> fmt::Debug for AsyncFdReadyGuard<'_, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AsyncFdReadyGuard")
             .field("async_fd", self.async_fd)
@@ -774,14 +749,14 @@ impl<T: AsRawFd + fmt::Debug> fmt::Debug for AsyncFdReadyGuard<'_, T> {
 /// mutably: made by [`readable_mut`](AsyncFd::readable_mut) and its kin.
 /// It is what an [`AsyncFdReadyGuard`] is, but for the owner it gives.
 #[must_use = "a guard's readiness is cleared, or retained, by a method of it"]
-pub struct AsyncFdReadyMutGuard<'a, T: AsRawFd> {
+pub struct AsyncFdReadyMutGuard<'a, T: Descriptor> {
     async_fd: &'a mut AsyncFd<T>,
     /// The poll events the wait found, not cleared through the guard.
     events: u32,
     interest: Interest,
 }
 
-impl<T: AsRawFd> AsyncFdReadyMutGuard<'_, T> {
+impl<T: Descriptor> AsyncFdReadyMutGuard<'_, T> {
     /// Clears the guard's readiness; see
     /// [`AsyncFdReadyGuard::clear_ready`].
     pub fn clear_ready(&mut self) {
@@ -847,7 +822,7 @@ impl<T: AsRawFd> AsyncFdReadyMutGuard<'_, T> {
     }
 }
 
-impl<T: AsRawFd + fmt::Debug> fmt::Debug for AsyncFdReadyMutGuard<'_, T> {
+impl<T: Descriptor + fmt::Debug> fmt::Debug for AsyncFdReadyMutGuard<'_, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AsyncFdReadyMutGuard")
             .field("async_fd", self.async_fd)
