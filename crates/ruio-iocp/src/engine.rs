@@ -198,6 +198,7 @@ fn earlier(a: Option<Duration>, b: Option<Duration>) -> Option<Duration> {
 /// expired, the packet lies in the port until a turn takes it, and is then
 /// associated again the next time the timer is set.
 struct FineTimer {
+    api: &'static sys::WaitPacketApi,
     timer: sys::Handle,
     packet: sys::Handle,
     /// The deadline the timer is set for, while the packet waits for it or
@@ -211,6 +212,7 @@ impl FineTimer {
     /// `None` where the system has not both, as before Windows 10's
     /// version 1803: waits there end at the ticks of Windows' timer.
     fn new() -> Option<Self> {
+        let api = sys::WaitPacketApi::get()?;
         // SAFETY: a timer with no name and the default security.
         let timer = unsafe {
             sys::CreateWaitableTimerExW(
@@ -226,15 +228,14 @@ impl FineTimer {
         let mut packet = ptr::null_mut();
         // SAFETY: the handle is written to `packet` during the call, and
         // the packet gets the default attributes.
-        let status = unsafe {
-            sys::NtCreateWaitCompletionPacket(&mut packet, sys::GENERIC_ALL, ptr::null())
-        };
+        let status = unsafe { (api.create)(&mut packet, sys::GENERIC_ALL, ptr::null()) };
         if status < sys::STATUS_SUCCESS || packet.is_null() {
             // SAFETY: the timer was just made, and nothing else has it.
             unsafe { sys::CloseHandle(timer) };
             return None;
         }
         Some(Self {
+            api,
             timer,
             packet,
             set: Cell::new(None),
@@ -273,7 +274,7 @@ impl FineTimer {
         // no pointer, and the packet carries nothing else; and `signaled`
         // is written during the call.
         let status = unsafe {
-            sys::NtAssociateWaitCompletionPacket(
+            (self.api.associate)(
                 self.packet,
                 port,
                 self.timer,
@@ -302,7 +303,7 @@ impl FineTimer {
     fn cancel(&self) {
         // SAFETY: the packet is open. One that neither waits nor lies in a
         // port is left as it is.
-        unsafe { sys::NtCancelWaitCompletionPacket(self.packet, 1) };
+        unsafe { (self.api.cancel)(self.packet, 1) };
     }
 
     /// Records that a turn took the packet the timer posted, which is the

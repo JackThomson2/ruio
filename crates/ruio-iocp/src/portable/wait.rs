@@ -68,6 +68,7 @@ pub struct HandleWait {
 /// A wait's packet, and where it stands, which the wait shares with the
 /// engine that has it.
 pub(crate) struct Slot {
+    api: &'static sys::WaitPacketApi,
     /// The wait completion packet, idle unless the state is `Waiting`.
     packet: sys::Handle,
     state: Mutex<State>,
@@ -120,8 +121,8 @@ impl HandleWait {
     /// # Errors
     ///
     /// `Unsupported` if the wait has to start and the thread has no engine
-    /// current, and what the system reports for a handle that cannot be
-    /// waited for.
+    /// current or the system has no wait completion packets, and what the
+    /// system reports for a handle that cannot be waited for.
     pub fn poll_wait(
         &mut self,
         cx: &mut Context<'_>,
@@ -187,6 +188,12 @@ impl fmt::Debug for HandleWait {
 impl Slot {
     /// A slot with an idle packet: one a dropped wait left, or a new one.
     fn new() -> io::Result<Self> {
+        let api = sys::WaitPacketApi::get().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                "wait completion packets unavailable",
+            )
+        })?;
         let spare = lock(&SPARE).pop();
         let packet = match spare {
             Some(packet) => ptr::without_provenance_mut(packet),
@@ -194,9 +201,7 @@ impl Slot {
                 let mut packet = ptr::null_mut();
                 // SAFETY: the handle is written to `packet` during the call,
                 // and the packet gets the default attributes.
-                let status = unsafe {
-                    sys::NtCreateWaitCompletionPacket(&mut packet, sys::GENERIC_ALL, ptr::null())
-                };
+                let status = unsafe { (api.create)(&mut packet, sys::GENERIC_ALL, ptr::null()) };
                 if status < sys::STATUS_SUCCESS {
                     return Err(io::Error::from_raw_os_error(
                         sys::RtlNtStatusToDosError(status) as i32,
@@ -206,6 +211,7 @@ impl Slot {
             }
         };
         Ok(Self {
+            api,
             packet,
             state: Mutex::new(State::Idle),
         })
@@ -241,7 +247,7 @@ impl Slot {
         // address, which is no pointer the system follows, and the call
         // writes `signaled`.
         let status = unsafe {
-            sys::NtAssociateWaitCompletionPacket(
+            (self.api.associate)(
                 self.packet,
                 engine.port(),
                 handle.as_raw_handle(),
@@ -283,7 +289,7 @@ impl Slot {
         // SAFETY: the packet is open. The engine, whose turn would take it,
         // waits for the lock to take it from the list, so whether it has
         // taken it is settled while this runs.
-        let status = unsafe { sys::NtCancelWaitCompletionPacket(self.packet, 1) };
+        let status = unsafe { (self.api.cancel)(self.packet, 1) };
         if status != sys::STATUS_SUCCESS {
             return false;
         }
@@ -391,7 +397,7 @@ impl Waits {
             let mut armed = self.lock();
             armed.retain(|_, slot| {
                 // SAFETY: the packet is open.
-                let status = unsafe { sys::NtCancelWaitCompletionPacket(slot.packet, 1) };
+                let status = unsafe { (slot.api.cancel)(slot.packet, 1) };
                 if status != sys::STATUS_SUCCESS {
                     return true;
                 }

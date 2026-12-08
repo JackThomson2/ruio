@@ -6,8 +6,9 @@
 //! declares io_uring's; and the wait completion packets of `ntdll`, which
 //! the headers do not declare.
 
-use std::ffi::c_void;
+use std::ffi::{c_char, c_void};
 use std::ptr;
+use std::sync::OnceLock;
 
 /// `HANDLE`.
 pub(crate) type Handle = *mut c_void;
@@ -569,6 +570,9 @@ const _: () = assert!(
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
+    fn GetModuleHandleA(name: *const c_char) -> Handle;
+    fn GetProcAddress(module: Handle, name: *const c_char) -> Option<Proc>;
+
     /// The processor the calling thread is running on.
     pub(crate) safe fn GetCurrentProcessorNumberEx(number: &mut ProcessorNumber);
 
@@ -731,6 +735,62 @@ unsafe extern "system" {
     pub(crate) safe fn RtlNtStatusToDosError(status: i32) -> u32;
 }
 
+type Proc = unsafe extern "system" fn() -> isize;
+type CreatePacket =
+    unsafe extern "system" fn(packet: *mut Handle, access: u32, attributes: *const c_void) -> i32;
+type AssociatePacket = unsafe extern "system" fn(
+    packet: Handle,
+    port: Handle,
+    target: Handle,
+    key: *mut c_void,
+    overlapped: *mut c_void,
+    status: i32,
+    information: usize,
+    signaled: *mut u8,
+) -> i32;
+type CancelPacket = unsafe extern "system" fn(packet: Handle, remove_signaled: u8) -> i32;
+
+/// The three operations on a wait completion packet. A packet is only made
+/// where it can also be armed and cancelled. Each returns an `NTSTATUS`.
+pub(crate) struct WaitPacketApi {
+    /// Creates a packet with the given access and attributes.
+    pub(crate) create: CreatePacket,
+    /// Posts the packet to the port once the target is signaled. The last
+    /// argument records whether the target was already signaled.
+    pub(crate) associate: AssociatePacket,
+    /// Cancels the wait, also removing a queued packet if requested.
+    pub(crate) cancel: CancelPacket,
+}
+
+impl WaitPacketApi {
+    pub(crate) fn get() -> Option<&'static Self> {
+        static API: OnceLock<Option<WaitPacketApi>> = OnceLock::new();
+        API.get_or_init(Self::load).as_ref()
+    }
+
+    fn load() -> Option<Self> {
+        // SAFETY: the library name is NUL-terminated.
+        let module = unsafe { GetModuleHandleA(c"ntdll.dll".as_ptr()) };
+        if module.is_null() {
+            return None;
+        }
+        // SAFETY: ntdll stays loaded for the life of the process; the name
+        // is NUL-terminated and only borrowed for the lookup.
+        let export = |name: &std::ffi::CStr| unsafe { GetProcAddress(module, name.as_ptr()) };
+        let create = export(c"NtCreateWaitCompletionPacket")?;
+        let associate = export(c"NtAssociateWaitCompletionPacket")?;
+        let cancel = export(c"NtCancelWaitCompletionPacket")?;
+        Some(Self {
+            // SAFETY: CreatePacket is the ABI of NtCreateWaitCompletionPacket.
+            create: unsafe { std::mem::transmute::<Proc, CreatePacket>(create) },
+            // SAFETY: AssociatePacket is the ABI of NtAssociateWaitCompletionPacket.
+            associate: unsafe { std::mem::transmute::<Proc, AssociatePacket>(associate) },
+            // SAFETY: CancelPacket is the ABI of NtCancelWaitCompletionPacket.
+            cancel: unsafe { std::mem::transmute::<Proc, CancelPacket>(cancel) },
+        })
+    }
+}
+
 // By name from the library itself, as the SDK's import library need not
 // have what its headers do not declare.
 #[cfg_attr(
@@ -739,36 +799,6 @@ unsafe extern "system" {
 )]
 #[cfg_attr(not(target_arch = "x86"), link(name = "ntdll", kind = "raw-dylib"))]
 unsafe extern "system" {
-    /// Creates a wait completion packet, which posts a packet to a port
-    /// once an object it is associated with is signaled, and writes its
-    /// handle to `packet`. An `NTSTATUS`: negative on failure.
-    pub(crate) fn NtCreateWaitCompletionPacket(
-        packet: *mut Handle,
-        access: u32,
-        attributes: *const c_void,
-    ) -> i32;
-
-    /// Has `packet` post a packet to `port`, under `key` and with
-    /// `overlapped`, `status` and `information`, once `target` is signaled:
-    /// once, after which it can be associated again. `signaled` is set if
-    /// the target was signaled already. An `NTSTATUS`: negative on failure,
-    /// as when the packet is associated already, or lies in a port.
-    pub(crate) fn NtAssociateWaitCompletionPacket(
-        packet: Handle,
-        port: Handle,
-        target: Handle,
-        key: *mut c_void,
-        overlapped: *mut c_void,
-        status: i32,
-        information: usize,
-        signaled: *mut u8,
-    ) -> i32;
-
-    /// Ends `packet`'s wait for the object it is associated with, and takes
-    /// the packet it posted out of its port if `remove_signaled` is not
-    /// zero and no turn has taken it yet. An `NTSTATUS`.
-    pub(crate) fn NtCancelWaitCompletionPacket(packet: Handle, remove_signaled: u8) -> i32;
-
     /// Opens the file, the device or the driver's object that `attributes`
     /// names, and writes its handle to `file` and the outcome to `status`.
     /// An `NTSTATUS`: negative on failure.
