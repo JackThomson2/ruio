@@ -57,7 +57,7 @@ use std::task::{Context, Poll, ready};
 use ruio_driver::buf::{BufResult, IoBuf, IoBufMut, IoBufs};
 use ruio_driver::{PortableFd, ReadyWait};
 
-use super::foreign::{Foreign, interest, level};
+use super::foreign::{Foreign, Subscription, Task, interest, level};
 use crate::coop;
 
 /// The events a read waits for.
@@ -281,15 +281,24 @@ impl Nonblocking {
         cx: &mut Context<'_>,
         events: u32,
         wait: &mut ReadyWait,
+        foreign: &mut Subscription,
     ) -> Poll<io::Result<u32>> {
         if !wait.is_waiting()
             && let Some(registered) = self.foreign.here(self.fd.as_fd())
-            && let Some(polled) =
-                registered.poll_io(cx, interest(events), 0, &mut || level(&self.fd, events))
+            && let Some(polled) = registered.poll_io(
+                || foreign.subscribe(cx.waker()),
+                interest(events),
+                0,
+                &mut || level(&self.fd, events),
+            )
         {
             // The `POLL*` bits of a `short`.
+            if polled.is_ready() {
+                foreign.clear();
+            }
             return polled.map_ok(|events| events as u32);
         }
+        foreign.clear();
         self.fd.poll_ready(cx, events, wait)
     }
 
@@ -297,7 +306,8 @@ impl Nonblocking {
     /// [`poll_ready`](Nonblocking::poll_ready) does, with a wait of its own.
     pub(crate) async fn ready(&self, events: u32) -> io::Result<u32> {
         let mut wait = ReadyWait::new();
-        poll_fn(|cx| self.poll_ready(cx, events, &mut wait)).await
+        let mut foreign = Subscription::default();
+        poll_fn(|cx| self.poll_ready(cx, events, &mut wait, &mut foreign)).await
     }
 
     /// Runs `transfer`, a system call made at once that is to move `len`
@@ -415,7 +425,7 @@ impl Nonblocking {
     ) -> Option<Poll<io::Result<T>>> {
         let registered = self.foreign.here(self.fd.as_fd())?;
         let polled = registered.poll_call(
-            || cx.waker().clone(),
+            || Task::Transfer(cx.waker().clone()),
             interest(events),
             len,
             || call(self),

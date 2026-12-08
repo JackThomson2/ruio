@@ -6,13 +6,12 @@ use std::mem::MaybeUninit;
 use std::ops::Deref;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::slice;
-use std::sync::{Arc, Weak};
-use std::task::{Context, Poll, Waker, ready};
+use std::task::{Context, Poll, ready};
 
 use ruio_kqueue::{Handle, Interest, PortableReadiness};
 
 use crate::buf::{IoBuf, IoBufMut};
-use crate::io::foreign::{Foreign, level};
+use crate::io::foreign::{Foreign, Subscription, level};
 use crate::io::portable::Interest as ForeignInterest;
 
 fn foreign_interest(interest: Interest) -> (ForeignInterest, u32) {
@@ -25,7 +24,7 @@ fn foreign_interest(interest: Interest) -> (ForeignInterest, u32) {
 #[derive(Debug, Default)]
 pub(crate) struct Wait {
     native: PortableReadiness,
-    foreign: Option<Arc<Waker>>,
+    foreign: Subscription,
 }
 
 impl Wait {
@@ -43,16 +42,6 @@ impl Wait {
             self.native = PortableReadiness::new();
         }
         Poll::Ready(Ok(()))
-    }
-
-    // One independent subscription per pending operation, even when two
-    // are polled by the same task. Only the operation keeps the task alive.
-    fn subscribe(&mut self, waker: &Waker) -> Weak<Waker> {
-        let owner = match &mut self.foreign {
-            Some(old) if old.will_wake(waker) => old,
-            slot => slot.insert(Arc::new(waker.clone())),
-        };
-        Arc::downgrade(owner)
     }
 }
 
@@ -88,11 +77,11 @@ impl<T: AsFd> Portable<T> {
     ) -> Poll<io::Result<R>> {
         let fd = self.as_fd();
         ready!(wait.resume_native(cx, fd, interest))?;
-        if wait.foreign.is_some() && Handle::current().is_some() {
-            wait.foreign = None;
+        if wait.foreign.is_pending() && Handle::current().is_some() {
+            wait.foreign.clear();
         }
         let budget = ready!(crate::coop::poll_proceed(cx));
-        let mut retry = wait.foreign.is_some();
+        let mut retry = wait.foreign.is_pending();
         loop {
             if !retry {
                 match interrupted(&mut syscall) {
@@ -105,7 +94,7 @@ impl<T: AsFd> Portable<T> {
             }
             if let Some(registered) = self.foreign.here(fd)
                 && let Some(result) = registered.poll_call(
-                    || wait.subscribe(cx.waker()),
+                    || wait.foreign.subscribe(cx.waker()),
                     foreign_interest(interest).0,
                     len(),
                     || interrupted(&mut syscall),
@@ -113,7 +102,7 @@ impl<T: AsFd> Portable<T> {
                 )
             {
                 if result.is_ready() {
-                    wait.foreign = None;
+                    wait.foreign.clear();
                     budget.made_progress();
                 }
                 return result;
@@ -121,7 +110,7 @@ impl<T: AsFd> Portable<T> {
             if retry {
                 // The foreign wait cannot follow this poll. Try the syscall
                 // before arming a native wait or returning Unsupported.
-                wait.foreign = None;
+                wait.foreign.clear();
                 retry = false;
                 continue;
             }
@@ -145,14 +134,14 @@ impl<T: AsFd> Portable<T> {
         poll_fn(|cx| {
             let fd = self.as_fd();
             if Handle::current().is_some() {
-                wait.foreign = None;
+                wait.foreign.clear();
                 return wait.native.poll_ready(cx, fd, interest);
             }
             wait.native = PortableReadiness::new();
             let (interest, events) = foreign_interest(interest);
             if let Some(registered) = self.foreign.here(fd)
                 && let Some(result) = registered.poll_call(
-                    || wait.subscribe(cx.waker()),
+                    || wait.foreign.subscribe(cx.waker()),
                     interest,
                     0,
                     || level(&fd, events),

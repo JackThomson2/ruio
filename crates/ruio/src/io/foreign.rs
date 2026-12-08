@@ -20,7 +20,7 @@ use std::os::fd::BorrowedFd as Borrowed;
 #[cfg(windows)]
 use std::os::windows::io::BorrowedSocket as Borrowed;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::task::{Context, Poll, Wake, Waker};
 
 #[cfg(ruio_uring)]
@@ -216,19 +216,19 @@ impl Registered {
     }
 
     /// Makes `call` once the reactor says the descriptor may be ready for
-    /// `interest`, as [`Registration::poll_io`] does, waking the task of
-    /// `cx` then, and every other task that waits on the descriptor so; or
+    /// `interest`, as [`Registration::poll_io`] does, waking the subscriber
+    /// then, and every other task that waits on the descriptor so; or
     /// `None` if the call would have the task wait, and the reactor says
     /// the thread is none of its, for the task to wait elsewhere.
     #[cfg(not(ruio_kqueue))]
     pub(crate) fn poll_io(
         &self,
-        cx: &mut Context<'_>,
+        subscribe: impl FnOnce() -> Task,
         interest: Interest,
         len: usize,
         call: &mut dyn FnMut() -> io::Result<usize>,
     ) -> Option<Poll<io::Result<usize>>> {
-        self.poll_call(|| cx.waker().clone(), interest, len, call, |n| *n)
+        self.poll_call(subscribe, interest, len, call, |n| *n)
     }
 
     /// Return the syscall's actual output (which need not be a count).
@@ -305,43 +305,60 @@ struct Tasks {
     wakes: AtomicU64,
 }
 
-// A movable kqueue operation owns its task waker. A dropped or migrated
-// operation can release that task without disturbing sibling waits. Ring
-// and IOCP waits use the waker directly, as before.
-#[cfg(ruio_kqueue)]
-type Task = std::sync::Weak<Waker>;
-#[cfg(not(ruio_kqueue))]
-type Task = Waker;
+/// A pending readiness operation alone owns its task. Replacing its
+/// waker or dropping the operation invalidates only its subscription.
+#[derive(Debug, Default)]
+pub(crate) struct Subscription(Option<Arc<Waker>>);
 
-trait Subscriber {
-    fn same(&self, other: &Self) -> bool;
-    fn expired(&self) -> bool {
-        false
+impl Subscription {
+    pub(crate) fn subscribe(&mut self, waker: &Waker) -> Task {
+        let owner = match &mut self.0 {
+            Some(old) if old.will_wake(waker) => old,
+            slot => slot.insert(Arc::new(waker.clone())),
+        };
+        Task::Operation(Arc::downgrade(owner))
     }
-    fn notify(self);
+
+    pub(crate) fn clear(&mut self) {
+        self.0 = None;
+    }
+
+    #[cfg(ruio_kqueue)]
+    pub(crate) fn is_pending(&self) -> bool {
+        self.0.is_some()
+    }
 }
 
-#[cfg(not(ruio_kqueue))]
-impl Subscriber for Waker {
-    fn same(&self, other: &Self) -> bool {
-        self.will_wake(other)
-    }
-    fn notify(self) {
-        self.wake();
-    }
+pub(crate) enum Task {
+    Operation(Weak<Waker>),
+    #[cfg(not(ruio_kqueue))]
+    Transfer(Waker),
 }
 
-#[cfg(ruio_kqueue)]
-impl Subscriber for std::sync::Weak<Waker> {
+impl Task {
     fn same(&self, other: &Self) -> bool {
-        self.ptr_eq(other)
+        match (self, other) {
+            (Self::Operation(a), Self::Operation(b)) => a.ptr_eq(b),
+            #[cfg(not(ruio_kqueue))]
+            (Self::Transfer(a), Self::Transfer(b)) => a.will_wake(b),
+            #[cfg(not(ruio_kqueue))]
+            _ => false,
+        }
     }
+
     fn expired(&self) -> bool {
-        self.strong_count() == 0
+        matches!(self, Self::Operation(waker) if waker.strong_count() == 0)
     }
+
     fn notify(self) {
-        if let Some(waker) = self.upgrade() {
-            waker.wake_by_ref();
+        match self {
+            Self::Operation(task) => {
+                if let Some(waker) = task.upgrade() {
+                    waker.wake_by_ref();
+                }
+            }
+            #[cfg(not(ruio_kqueue))]
+            Self::Transfer(waker) => waker.wake(),
         }
     }
 }
@@ -386,7 +403,7 @@ impl Tasks {
             return;
         }
         waiting.rest.retain(|w| !w.expired());
-        if waiting.first.as_ref().is_none_or(Subscriber::expired) {
+        if waiting.first.as_ref().is_none_or(Task::expired) {
             waiting.first = Some(task);
         } else {
             waiting.rest.push(task);
@@ -416,6 +433,40 @@ mod tests {
     use std::thread;
 
     use super::*;
+
+    #[test]
+    fn replacing_or_dropping_a_subscription_leaves_other_waiters_alone() {
+        #[derive(Default)]
+        struct Count(AtomicU64);
+        impl Wake for Count {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let waiters = Waiters::new();
+        let old = Arc::<Count>::default();
+        let new = Arc::<Count>::default();
+        let (mut read, mut sibling) = (Subscription::default(), Subscription::default());
+        let wakes = waiters.tasks.wakes();
+        for wait in [&mut read, &mut sibling] {
+            waiters
+                .tasks
+                .wait(wait.subscribe(&Waker::from(old.clone())), wakes);
+        }
+        waiters
+            .tasks
+            .wait(read.subscribe(&Waker::from(new.clone())), wakes);
+        drop(sibling);
+        assert_eq!(
+            Arc::strong_count(&old),
+            1,
+            "registration retained an obsolete task"
+        );
+        waiters.waker.wake_by_ref();
+        assert_eq!(old.0.load(Ordering::Relaxed), 0);
+        assert_eq!(new.0.load(Ordering::Relaxed), 1);
+    }
 
     #[test]
     fn registration_is_serialized_but_an_unhandled_thread_can_retry() {
