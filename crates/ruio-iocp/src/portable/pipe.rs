@@ -7,11 +7,11 @@
 //! what its read in flight brought, and starts the next once that is all
 //! taken; a write copies the caller's bytes into its buffer and starts
 //! writing them, done as far as the caller can tell, and the next waits
-//! for it to finish, and fails with its error if it failed. The pipe is
-//! ready to read once its read in flight has completed, and to write once
-//! its write has: waits a [`HandleWait`] makes for the event that the
-//! operation's `OVERLAPPED` names, on the port of the engine current where
-//! it is polled.
+//! for it to finish, and fails with its error if it failed. A
+//! [`flush`](Pipe::poll_flush) collects that write without starting another.
+//! The pipe is ready to read once its read in flight has completed, and
+//! to write once its write has. A [`HandleWait`] waits for the event of
+//! the operation's `OVERLAPPED` on the current or foreign handle port.
 //!
 //! A pipe dropped cancels its read in flight, and leaves its write in
 //! flight to finish on the system's thread pool, which closes the handle
@@ -82,6 +82,19 @@ enum State {
     Failed(io::Error),
 }
 
+impl State {
+    /// Report a completed operation's error once, without disturbing a
+    /// pending operation or unconsumed data.
+    fn take_error(&mut self) -> io::Result<()> {
+        if matches!(self, Self::Failed(_))
+            && let Self::Failed(err) = mem::replace(self, Self::Idle)
+        {
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
 impl Side {
     const fn new() -> Self {
         Self {
@@ -149,41 +162,58 @@ impl Side {
         };
     }
 
-    /// Starts writing what the slot's buffer holds past its first `done`
-    /// bytes to `handle`, and records how it went: as many writes as it
-    /// takes while they complete at once.
-    fn start_write(&mut self, handle: &OwnedHandle, done: usize) {
-        let mut done = done;
+    /// Continue writing the staged buffer. Inline and deferred completions
+    /// both enter here with the offset and outcome of the last fragment.
+    /// Returns the completed prefix so an immediate suffix failure does
+    /// not make the caller retry bytes already written.
+    fn advance_write(
+        &mut self,
+        handle: &OwnedHandle,
+        mut done: usize,
+        mut result: io::Result<Started>,
+    ) -> usize {
         loop {
+            match result {
+                Ok(Started::AtOnce(0)) => {
+                    self.state = State::Failed(io::ErrorKind::WriteZero.into());
+                    return done;
+                }
+                Ok(Started::AtOnce(written)) => done += written as usize,
+                Ok(Started::Later) => {
+                    self.state = State::Writing { done };
+                    return done;
+                }
+                Err(err) => {
+                    self.state = State::Failed(err);
+                    return done;
+                }
+            }
             let slot = self.slot.as_ref().expect("a write has its slot");
             let len = slot.payload.len();
             if done >= len {
                 self.state = State::Idle;
-                return;
+                return done;
             }
-            // SAFETY: the handle is open; no write is in flight; and the
-            // slot stays in place on the heap, with its buffer, whose bytes
-            // past `done` are initialized, until the write has completed, as
-            // the pipe waits for it, or leaves the slot to finish it.
-            let started = unsafe {
-                slot.start_write(
-                    handle.as_raw_handle(),
-                    0,
-                    slot.payload[done..].as_ptr(),
-                    (len - done) as u32,
-                )
-            };
-            match started {
-                Ok(Started::AtOnce(written)) => done += written as usize,
-                Ok(Started::Later) => {
-                    self.state = State::Writing { done };
-                    return;
-                }
-                Err(err) => {
-                    self.state = State::Failed(err);
-                    return;
-                }
-            }
+            result = Self::write_fragment(slot, handle, done);
+        }
+    }
+
+    fn write_fragment(
+        slot: &Slot<Vec<u8>>,
+        handle: &OwnedHandle,
+        done: usize,
+    ) -> io::Result<Started> {
+        let bytes = &slot.payload[done..];
+        // SAFETY: the handle is open and no write is in flight. The pipe
+        // holds the heap slot and its initialized buffer (at most BUFFER
+        // bytes) in place until completion, including during drop.
+        unsafe {
+            slot.start_write(
+                handle.as_raw_handle(),
+                0,
+                bytes.as_ptr(),
+                bytes.len() as u32,
+            )
         }
     }
 
@@ -201,10 +231,8 @@ impl Side {
         }
         // SAFETY: the handle is open, and the write the slot's last, which
         // has completed.
-        match unsafe { slot.outcome(handle.as_raw_handle()) } {
-            Ok(written) => self.start_write(handle, done + written as usize),
-            Err(err) => self.state = State::Failed(err),
-        }
+        let result = unsafe { slot.outcome(handle.as_raw_handle()) };
+        self.advance_write(handle, done, result.map(Started::AtOnce));
         !matches!(self.state, State::Writing { .. })
     }
 
@@ -282,12 +310,7 @@ impl Pipe {
                     return Ok(taken);
                 }
                 State::Ended => return Ok(0),
-                State::Failed(_) => {
-                    let State::Failed(err) = mem::replace(&mut side.state, State::Idle) else {
-                        unreachable!("the state was matched as failed");
-                    };
-                    return Err(err);
-                }
+                State::Failed(_) => side.state.take_error()?,
                 State::Reading => {
                     if !side.collect_read(&inner.handle) {
                         return Err(io::ErrorKind::WouldBlock.into());
@@ -344,28 +367,22 @@ impl Pipe {
         }
         let inner = self.inner();
         let mut side = lock(&inner.write);
-        if let State::Writing { .. } = side.state
-            && !side.collect_write(&inner.handle)
-        {
+        if !side.collect_write(&inner.handle) {
             return Err(io::ErrorKind::WouldBlock.into());
         }
-        if let State::Failed(_) = side.state {
-            let State::Failed(err) = mem::replace(&mut side.state, State::Idle) else {
-                unreachable!("the state was matched as failed");
-            };
-            return Err(err);
-        }
+        side.state.take_error()?;
         let slot = side.slot()?;
         slot.payload.clear();
         fill(&mut slot.payload);
         let written = slot.payload.len();
-        side.start_write(&inner.handle, 0);
-        if let State::Failed(_) = side.state {
-            let State::Failed(err) = mem::replace(&mut side.state, State::Idle) else {
-                unreachable!("the state was matched as failed");
-            };
-            return Err(err);
+        let started = Side::write_fragment(slot, &inner.handle, 0);
+        let done = side.advance_write(&inner.handle, 0, started);
+        if done != 0 && matches!(side.state, State::Failed(_)) {
+            // The unsent suffix was not accepted. Leave its error for the
+            // next write or flush, as for a deferred failure.
+            return Ok(done);
         }
+        side.state.take_error()?;
         Ok(written)
     }
 
@@ -416,19 +433,53 @@ impl Pipe {
         cx: &mut Context<'_>,
         wait: &mut HandleWait,
     ) -> Poll<io::Result<()>> {
+        // Readiness leaves a deferred error for the next write or flush.
+        self.poll_drain(cx, wait, |_| Ok(()))
+    }
+
+    /// Waits until the accepted write, including any remaining fragments,
+    /// has completed. Reports a deferred write error once. Does not write
+    /// an empty buffer, close the pipe, or wait for the peer to read it.
+    ///
+    /// A missing wait port can give `Unsupported` while a write is still
+    /// pending. Dropping the wait or a wait error does not cancel the write.
+    pub fn poll_flush(
+        &mut self,
+        cx: &mut Context<'_>,
+        wait: &mut HandleWait,
+    ) -> Poll<io::Result<()>> {
+        self.poll_drain(cx, wait, State::take_error)
+    }
+
+    fn poll_drain(
+        &self,
+        cx: &mut Context<'_>,
+        wait: &mut HandleWait,
+        finish: impl FnOnce(&mut State) -> io::Result<()>,
+    ) -> Poll<io::Result<()>> {
         let inner = self.inner();
-        let event = {
+        let mut wait_error = None;
+        loop {
             let mut side = lock(&inner.write);
-            if !matches!(side.state, State::Writing { .. }) || side.collect_write(&inner.handle) {
-                return Poll::Ready(Ok(()));
+            if side.collect_write(&inner.handle) {
+                let result = finish(&mut side.state);
+                drop(side);
+                wait.cancel();
+                return Poll::Ready(result);
             }
-            side.event().as_raw_handle()
-        };
-        // SAFETY: the event is the write side's, which the pipe, borrowed,
-        // keeps open.
-        let event = unsafe { BorrowedHandle::borrow_raw(event) };
-        ready!(wait.poll_wait(cx, event))?;
-        Poll::Ready(Ok(()))
+            if let Some(err) = wait_error {
+                return Poll::Ready(Err(err));
+            }
+            let event = side.event().as_raw_handle();
+            drop(side);
+            // SAFETY: the write side keeps this event for the pipe's
+            // lifetime. Polling a user waker must not hold its mutex.
+            let event = unsafe { BorrowedHandle::borrow_raw(event) };
+            // A signal is for one fragment, not necessarily the whole
+            // write. Recheck even on an error: completion may have raced
+            // registration, in which case no wait is needed.
+            wait_error = ready!(wait.poll_wait(cx, event)).err();
+        }
     }
 
     /// The pipe's handle, with its read and write in flight cancelled, and
@@ -515,8 +566,10 @@ impl fmt::Debug for Pipe {
 
 #[cfg(test)]
 mod tests {
-    use std::io;
+    use std::fs::File;
+    use std::io::{self, Read as _};
     use std::mem::MaybeUninit;
+    use std::os::windows::io::AsRawHandle;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::{Context, Poll, Wake, Waker};
@@ -549,6 +602,113 @@ mod tests {
         let (server, client) =
             crate::portable::test_pipe::pair(test, buffer, sys::FILE_FLAG_OVERLAPPED);
         (Pipe::new(server), Pipe::new(client.into()))
+    }
+
+    /// Keep the peer open without reading until a staged write is known
+    /// to be pending. Pipe quota is a hint, not a limit on kernel buffering.
+    fn full(test: &str) -> (Pipe, File, Vec<u8>) {
+        let (writer, reader) = crate::portable::test_pipe::pair(test, 1024, 0);
+        let writer = Pipe::new(writer);
+        let mut queued = Vec::new();
+        for byte in 0..64 {
+            let chunk = vec![byte; super::BUFFER];
+            let n = writer.try_write(&chunk).unwrap();
+            queued.extend_from_slice(&chunk[..n]);
+            if super::lock(&writer.inner().write).in_flight() {
+                return (writer, reader, queued);
+            }
+        }
+        panic!("undrained pipe accepted 4 MiB without backpressure");
+    }
+
+    fn wait_for_write(pipe: &Pipe) {
+        let side = super::lock(&pipe.inner().write);
+        // SAFETY: the staged write owns this manual-reset event. Wait for
+        // kernel completion independently of the flush or its waker.
+        let signaled = unsafe { sys::WaitForSingleObject(side.event().as_raw_handle(), 5000) };
+        assert_eq!(signaled, 0, "write did not complete");
+    }
+
+    fn drain(reader: File, len: usize) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut got = Vec::new();
+            reader.take(len as u64).read_to_end(&mut got).unwrap();
+            got
+        })
+    }
+
+    #[test]
+    fn flush_after_an_unavailable_wait_does_not_lose_the_write() {
+        let (mut writer, reader, queued) = full("flush-retry");
+        let mut wait = HandleWait::new();
+        let mut cx = Context::from_waker(Waker::noop());
+        // No local or foreign port; this error is not a failed write.
+        let Poll::Ready(Err(err)) = writer.poll_flush(&mut cx, &mut wait) else {
+            panic!("flush of a backpressured pipe needs a wait");
+        };
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        let reader = drain(reader, queued.len());
+        loop {
+            wait_for_write(&writer);
+            match writer.poll_flush(&mut cx, &mut wait) {
+                Poll::Ready(Ok(())) => break,
+                // A short completion started the remaining suffix.
+                Poll::Ready(Err(err)) => assert_eq!(err.kind(), io::ErrorKind::Unsupported),
+                Poll::Pending => panic!("no port on this thread"),
+            }
+        }
+        drop(writer);
+        assert_eq!(reader.join().unwrap(), queued);
+    }
+
+    #[test]
+    fn flush_reports_a_deferred_write_error_once() {
+        let (mut writer, reader, _) = full("flush-error");
+        drop(reader);
+        wait_for_write(&writer);
+        let mut wait = HandleWait::new();
+        let mut cx = Context::from_waker(Waker::noop());
+        // Writability observes completion, not the result.
+        assert!(matches!(
+            writer.poll_write_ready(&mut cx, &mut wait),
+            Poll::Ready(Ok(()))
+        ));
+        let Poll::Ready(Err(err)) = writer.poll_flush(&mut cx, &mut wait) else {
+            panic!("the accepted write failed");
+        };
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe, "{err}");
+        assert!(matches!(
+            writer.poll_flush(&mut cx, &mut wait),
+            Poll::Ready(Ok(()))
+        ));
+    }
+
+    #[test]
+    fn a_pending_flush_wakes_when_the_peer_drains() {
+        let engine = Builder::new().build().unwrap();
+        let _entered = engine.enter();
+        let (mut writer, reader, queued) = full("flush-wake");
+        let (woken, waker) = task();
+        let mut cx = Context::from_waker(&waker);
+        let mut wait = HandleWait::new();
+        if let Poll::Ready(result) = writer.poll_flush(&mut cx, &mut wait) {
+            panic!("flush was not armed for a wake: {result:?}");
+        }
+        let reader = drain(reader, queued.len());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            while woken.0.swap(0, Ordering::SeqCst) == 0 {
+                let left = deadline.saturating_duration_since(Instant::now());
+                assert!(!left.is_zero(), "flush did not wake");
+                engine.park(Some(left)).unwrap();
+            }
+            if let Poll::Ready(result) = writer.poll_flush(&mut cx, &mut wait) {
+                result.unwrap();
+                break;
+            }
+        }
+        drop(writer);
+        assert_eq!(reader.join().unwrap(), queued);
     }
 
     /// Reads `pipe` until it has `len` bytes, or ends, waiting on `engine`.
