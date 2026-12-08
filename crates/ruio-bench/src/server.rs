@@ -4,6 +4,7 @@
 use std::fmt;
 use std::io;
 use std::net::SocketAddr;
+use std::num::NonZeroUsize;
 use std::os::fd::AsRawFd;
 use std::str::FromStr;
 use std::time::Duration;
@@ -69,15 +70,23 @@ pub(crate) fn run(
     addr: SocketAddr,
     buffers: u16,
     spin: Duration,
+    zc_min_bytes: Option<NonZeroUsize>,
 ) -> io::Result<()> {
-    match server {
-        Server::Ruio => ruio(addr, buffers, spin, false),
-        Server::RuioDirect => ruio(addr, buffers, spin, true),
-        Server::Tokio => tokio(addr),
-    }
+    let direct = match server {
+        Server::Ruio => false,
+        Server::RuioDirect => true,
+        Server::Tokio => return tokio(addr),
+    };
+    ruio(addr, buffers, spin, direct, zc_min_bytes)
 }
 
-fn ruio(addr: SocketAddr, buffers: u16, spin: Duration, direct: bool) -> io::Result<()> {
+fn ruio(
+    addr: SocketAddr,
+    buffers: u16,
+    spin: Duration,
+    direct: bool,
+    zc_min_bytes: Option<NonZeroUsize>,
+) -> io::Result<()> {
     let mut builder = ruio::Runtime::builder().entries(4096).spin(spin);
     if direct {
         builder = builder.files(1 << 16);
@@ -87,13 +96,17 @@ fn ruio(addr: SocketAddr, buffers: u16, spin: Duration, direct: bool) -> io::Res
         sys::set_nodelay(listener.as_raw_fd())?;
         listener.set_direct(direct);
         let pool = BufPool::new(buffers, BUFFER_SIZE)?;
-        serve_ruio(listener, pool).await;
+        serve_ruio(listener, pool, zc_min_bytes).await;
         Ok(())
     })
 }
 
 /// ruio's server, on `listener`, with `pool` to receive into.
-pub(crate) async fn serve_ruio(listener: ruio::net::TcpListener, pool: BufPool) {
+pub(crate) async fn serve_ruio(
+    listener: ruio::net::TcpListener,
+    pool: BufPool,
+    zc_min_bytes: Option<NonZeroUsize>,
+) {
     let mut incoming = listener.incoming();
     while let Some(stream) = incoming.next().await {
         let stream = match stream {
@@ -110,7 +123,13 @@ pub(crate) async fn serve_ruio(listener: ruio::net::TcpListener, pool: BufPool) 
                 while let Some(Ok(more)) = received.next_ready() {
                     data.append(more);
                 }
-                if stream.write_behind(data).await.is_err() {
+                let write = if zc_min_bytes.is_some_and(|min| data.len() >= min.get()) {
+                    stream.write_behind_zc(data)
+                } else {
+                    stream.write_behind(data)
+                };
+                if let Err(err) = write.await {
+                    eprintln!("ruio echo server: write failed: {err}");
                     break;
                 }
             }

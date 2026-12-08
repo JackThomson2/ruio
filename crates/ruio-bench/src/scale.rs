@@ -63,7 +63,7 @@ async fn ruio_core(load: Load) -> io::Result<u64> {
     // A buffer per connection, as the echo benchmark gives its server.
     let buffers = load.connections.clamp(64, 1 << 15).next_power_of_two() as u16;
     let pool = BufPool::new(buffers, BUFFER_SIZE)?;
-    let _server = ruio::spawn(server::serve_ruio(listener, pool));
+    let _server = ruio::spawn(server::serve_ruio(listener, pool, None));
     let from = Instant::now() + load.warmup;
     let until = from + load.measure;
     let clients: Vec<_> = (0..load.connections)

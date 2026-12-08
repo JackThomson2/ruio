@@ -547,10 +547,10 @@ runs and as it shuts down.
   completions before it, so it must see all of them in order: the pool
   is one stream's alone, and never handed out.
 - Zero-copy send, with the notification CQE keeping the buffer alive, on
-  request (`send_zc`). Over loopback the kernel copies the data when it
-  reaches the peer's socket, so only a network card can show where
-  zero-copy starts to pay; the size threshold for choosing it automatically
-  waits for a benchmark across two machines.
+  request (`send_zc`, or `write_behind_zc` for a single untimed TCP send).
+  Over loopback the kernel copies the data when it reaches the peer's
+  socket, so the threshold for choosing it automatically waits for a
+  [benchmark across two machines](#comparing-copied-and-zero-copy-tcp-sends).
 - Registered buffers for file I/O (`READ_FIXED`, `WRITE_FIXED`).
 - Polled I/O (`IORING_SETUP_IOPOLL`), on a second ring: a read or a write
   of a file opened for direct I/O on a block device with poll queues can
@@ -2623,6 +2623,48 @@ Across two machines the server no longer does the client's receive
 processing, which leaves the runtime a larger share of its time. How
 runtimes on several cores fare is under
 [Scaling across cores](#scaling-across-cores).
+
+#### Comparing copied and zero-copy TCP sends
+
+Run `cargo build --release --locked -p ruio-bench` on two Linux hosts.
+Use the same revision, with a physical NIC between them, and enough
+locked memory on the server for the ring and outstanding zero-copy sends.
+For example, with `ADDR` set to the server's NIC address and port:
+
+```sh
+# Server, A: ordinary detached sends.
+target/release/ruio-bench echo-server ruio "$ADDR" --cpu 2 --buffers 4096
+# Server, B: restart in place of A, changing only the send policy.
+target/release/ruio-bench echo-server ruio "$ADDR" --cpu 2 --buffers 4096 --zc-min-bytes 16384
+# Client on the other host, identical for A and B.
+target/release/ruio-bench echo-client "$ADDR" --cpus 4-11 --connections 256 --size 65536 --warmup 5 --seconds 20
+```
+
+The threshold is an experimental input, not a default. It applies to
+the bytes actually gathered for a write, not the client's message size.
+Both servers keep the same receive batching and idle-stream segmentation.
+Only a write that already fits one untimed send can request zero-copy.
+The send result orders the next write; the kernel release notification
+returns the buffers, which can be much later on a real network.
+
+Alternate A and B for at least five pairs at each load. Include 64-byte
+messages as a control, 16 and 64 KiB messages at 256 and 1024 connections,
+and a smaller pool at the same load to expose starvation. Keep CPU/IRQ
+placement, NIC configuration and pool size fixed within each pair. Report
+median goodput (`rate` × message bytes), p99 RTT (µs), and server CPU
+seconds per echoed GiB: sample the server PID's user + system CPU time over
+the same steady-state interval. At line rate, CPU per byte can discriminate
+even when throughput cannot. Keep NIC interrupt CPU separate.
+
+In separate diagnostic runs, trace the server ring's
+`io_uring:io_uring_complete` events. Count receive completions with
+`res == -ENOBUFS` (pool exhaustion, normally hidden by automatic rearming).
+Count releases with `cflags & IORING_CQE_F_NOTIF`, and how many have
+`res & IORING_NOTIF_USAGE_ZC_COPIED` (bit 31): these are sends for which
+the kernel reports copying, not a count of copied bytes. A run without
+release notifications did not exercise successful zero-copy requests.
+Compare these counts per million echoes. Do not select a threshold from
+loopback, failed sends, or a gain that costs p99 or starves the pool.
 
 ### Random reads with direct I/O
 

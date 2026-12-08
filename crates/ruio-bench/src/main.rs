@@ -55,6 +55,7 @@
 //! ruio-bench echo [--quick] [--connections LIST] [--runs N] [--seconds S] [--warmup S]
 //!                 [--server-cpu N] [--client-cpus LIST] [--spin US]
 //! ruio-bench echo-server ruio|ruio-direct|tokio ADDR [--cpu N] [--buffers N] [--spin US]
+//!                       [--zc-min-bytes BYTES]
 //! ruio-bench echo-client ADDR [--connections N] [--size BYTES] [--seconds S] [--warmup S]
 //!                             [--cpus LIST]
 //! ruio-bench http-server ruio|ruio-pool|tokio ADDR [--cpu N] [--buffers N]
@@ -95,7 +96,8 @@ use server::Server;
 const USAGE: &str =
     "usage: ruio-bench echo [--quick] [--connections LIST] [--runs N] [--seconds S] \
                      [--warmup S] [--server-cpu N] [--client-cpus LIST] [--spin US]
-       ruio-bench echo-server ruio|ruio-direct|tokio ADDR [--cpu N] [--buffers N] [--spin US]
+       ruio-bench echo-server ruio|ruio-direct|tokio ADDR [--cpu N] [--buffers N] [--spin US] \
+                     [--zc-min-bytes BYTES]
        ruio-bench echo-client ADDR [--connections N] [--size BYTES] [--seconds S] \
                      [--warmup S] [--cpus LIST]
        ruio-bench http [--quick] [--connections LIST] [--runs N] [--seconds S] [--warmup S] \
@@ -178,16 +180,24 @@ impl Options {
         Ok(options)
     }
 
-    fn get<T: FromStr>(&self, name: &str, default: T) -> Result<T, String>
+    fn optional<T: FromStr>(&self, name: &str) -> Result<Option<T>, String>
     where
         T::Err: Display,
     {
         match self.named.iter().rev().find(|(named, _)| named == name) {
             Some((_, value)) => value
                 .parse()
+                .map(Some)
                 .map_err(|err| format!("--{name} {value}: {err}")),
-            None => Ok(default),
+            None => Ok(None),
         }
+    }
+
+    fn get<T: FromStr>(&self, name: &str, default: T) -> Result<T, String>
+    where
+        T::Err: Display,
+    {
+        Ok(self.optional(name)?.unwrap_or(default))
     }
 
     fn duration(&self, name: &str, default: f64) -> Result<Duration, String> {
@@ -502,9 +512,14 @@ fn echo_server(options: &Options) -> Result<(), String> {
     let cpu = options.get("cpu", 0)?;
     let buffers = options.get("buffers", 1024)?;
     let spin = Duration::from_micros(options.get("spin", 0)?);
+    let zc_min_bytes = options.optional("zc-min-bytes")?;
+    if server == Server::Tokio && zc_min_bytes.is_some() {
+        return Err("--zc-min-bytes requires a ruio echo server".into());
+    }
     sys::pin(&[cpu]).map_err(|err| format!("pinning to CPU {cpu}: {err}"))?;
     sys::raise_file_limit().map_err(|err| format!("raising the file limit: {err}"))?;
-    server::run(server, addr, buffers, spin).map_err(|err| format!("{server} echo server: {err}"))
+    server::run(server, addr, buffers, spin, zc_min_bytes)
+        .map_err(|err| format!("{server} echo server: {err}"))
 }
 
 fn echo_client(options: &Options) -> Result<(), String> {
