@@ -998,7 +998,14 @@ baseline are used only when probed.
   timeout, and with the timer 2,310 times at utility and 164 in the
   background, its sleeps ending 1.1 and 10 ms late on average where they
   ended 0.55 ms late; a 1 ms sleep takes 4.0 and 29 ms where it took
-  1.2.
+  1.2. A blocking-pool worker, a thread of the pool's own and so of the
+  default class, takes on the class of the thread that submitted each job
+  before it runs it, as the system's dispatch queues pass a class on with
+  their work: reading the submitter's class costs some 4 ns, and changing
+  the worker's a system call of about a microsecond, made only when the
+  class differs from the one it has. A background runtime's file reads and
+  name lookups so run as background work, and an interactive runtime's
+  are not left at the default class behind others.
   The cores meet before any `main` starts, each putting in its `Handle`, so
   that every core can reach every other (`spawn_on`, `handle_of`). A core
   whose `main` has returned keeps running what the others spawn onto it

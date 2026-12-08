@@ -23,6 +23,10 @@
 //! is not coming. A pool may let one worker spin before sleeping, so that
 //! a job that comes soon after the last is taken without a system call.
 //! Spinning is off unless set, as it takes a core from a runtime pinned there.
+//! On macOS and iOS a job runs in the quality-of-service class of the thread
+//! that submitted it, as the system's own dispatch queues pass a class on
+//! with their work: a worker takes on the job's class before it runs it,
+//! with a system call when the class differs from the one it has.
 
 use std::cell::UnsafeCell;
 use std::collections::VecDeque;
@@ -37,6 +41,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::coop;
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+use crate::qos::Class;
 use crate::sync::lock;
 use crate::task::JoinError;
 
@@ -51,6 +57,22 @@ const RX_TASK: usize = 4;
 /// Bound the work under one queue lock and let workers start a long batch
 /// before its producer has finished building it.
 const SUBMIT_CHUNK: usize = 128;
+
+/// Where the system has no quality-of-service classes, a job takes none on.
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[derive(Clone, Copy, PartialEq)]
+struct Class;
+
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+impl Class {
+    fn current() -> Self {
+        Self
+    }
+
+    fn enter(self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
 
 /// Runs `f` on a thread of the process's pool of threads for blocking work,
 /// and gives a handle that awaits its output; see [`Pool::spawn`].
@@ -247,7 +269,11 @@ impl Shared {
 
 /// The unique right to run a job. The `Arc` keeps the allocation alive
 /// during submission; the queue entry itself is not cloneable.
-struct Runnable(Arc<dyn Run>);
+struct Runnable {
+    job: Arc<dyn Run>,
+    /// The class of the thread that submitted the job.
+    class: Class,
+}
 
 trait Run: Send + Sync {
     fn run(self: Arc<Self>);
@@ -324,11 +350,16 @@ impl Inner {
         }
     }
 
-    /// A worker's life: jobs, one after another, until it has waited for one
-    /// in vain for the keep-alive, or the pool is dropped and the queue
-    /// empty.
+    /// A worker's life: jobs, one after another, each in the class of the
+    /// thread that submitted it, until it has waited for one in vain for the
+    /// keep-alive, or the pool is dropped and the queue empty.
     fn work(&self) {
-        while let Some(Runnable(job)) = self.next_job() {
+        let mut class = Class::current();
+        while let Some(Runnable { job, class: wanted }) = self.next_job() {
+            // A class the system refuses leaves the worker in its own.
+            if wanted != class && wanted.enter().is_ok() {
+                class = wanted;
+            }
             job.run();
         }
     }
@@ -408,7 +439,8 @@ impl Pool {
     /// [`JoinError`] if it panicked or the job was aborted before it ran.
     /// The handle can be awaited from any thread, inside a runtime or not,
     /// and dropping it leaves the job to run, its output dropped as it is
-    /// made.
+    /// made. On macOS and iOS the job runs in the quality-of-service class
+    /// of the calling thread.
     pub fn spawn<F, R>(&self, f: F) -> BlockingHandle<R>
     where
         F: FnOnce() -> R + Send + 'static,
@@ -557,7 +589,11 @@ where
             waker: UnsafeCell::new(None),
         },
     });
-    (Runnable(job.clone()), BlockingHandle { job })
+    let runnable = Runnable {
+        job: job.clone(),
+        class: Class::current(),
+    };
+    (runnable, BlockingHandle { job })
 }
 
 impl<F: FnOnce() -> R + Send, R: Send> Run for Job<F, R> {

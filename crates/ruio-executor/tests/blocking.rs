@@ -399,3 +399,43 @@ fn a_spinning_pool_runs_jobs_as_any_other() {
         );
     });
 }
+
+/// One worker, handed jobs by threads of one class after another, runs
+/// each in its submitter's class.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[test]
+fn a_job_runs_in_the_class_of_the_thread_that_submitted_it() {
+    use libc::qos_class_t::*;
+
+    fn class() -> u32 {
+        let mut class = QOS_CLASS_UNSPECIFIED;
+        let mut priority = 0;
+        // SAFETY: pthread_self has no preconditions.
+        let thread = unsafe { libc::pthread_self() };
+        // SAFETY: the thread is the caller, live, and both outputs are writable.
+        let read = unsafe { libc::pthread_get_qos_class_np(thread, &mut class, &mut priority) };
+        assert_eq!(read, 0);
+        class as u32
+    }
+
+    let pool = Pool::builder().threads(1).build();
+    for submitter in [
+        QOS_CLASS_UTILITY,
+        QOS_CLASS_USER_INITIATED,
+        QOS_CLASS_BACKGROUND,
+        QOS_CLASS_DEFAULT,
+    ] {
+        let job = thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    // SAFETY: the call changes the calling thread alone.
+                    let set = unsafe { libc::pthread_set_qos_class_self_np(submitter, 0) };
+                    assert_eq!(set, 0);
+                    pool.spawn(class)
+                })
+                .join()
+                .unwrap()
+        });
+        assert_eq!(run(job).unwrap(), submitter as u32);
+    }
+}
