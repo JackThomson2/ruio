@@ -116,13 +116,20 @@ impl Inner {
         self.finish_arms();
         if self.ready.borrow().is_empty() {
             loop {
-                let left = if self.has_ready_work() {
+                // A turn that does not wait, as the executor's between its
+                // tasks, asks for the clock's zero, which has passed without
+                // the clock being read.
+                let left = if until == Some(Duration::ZERO) || self.has_ready_work() {
                     Some(Duration::ZERO)
                 } else {
                     until.map(|d| d.saturating_sub(now()))
                 };
                 self.receive(left);
-                if self.has_ready_work() || until.is_some_and(|d| d <= now()) {
+                // A probe that did not wait leaves nothing to wait for.
+                if left == Some(Duration::ZERO)
+                    || self.has_ready_work()
+                    || until.is_some_and(|d| d <= now())
+                {
                     break;
                 }
                 // Interrupted, timed out early, or saw only a stale user event.
