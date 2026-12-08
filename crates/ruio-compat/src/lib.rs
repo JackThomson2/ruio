@@ -99,8 +99,9 @@ adapter does not move the stream to a Tokio reactor.
 
 [`PortableCompat`] adapts [`ruio::net::portable::TcpStream`] and
 [`ruio::net::portable::UnixStream`] for reading and writing across ruio
-runtimes. Socket waits use the polling ruio runtime's kqueue, or a
-configured foreign reactor on its executor. It also adapts
+runtimes. It also adapts a child's standard input, output and error pipes.
+Socket and pipe waits use the polling ruio runtime's kqueue, or a
+configured foreign reactor on its executor. It adapts
 [`ruio::fs::portable::File`] for reading, writing
 and seeking; file operations use the blocking pool without a reactor."#
 )]
@@ -149,7 +150,7 @@ enable handle waits."#
     all(feature = "tokio-reactor", ruio_kqueue),
     doc = r#"
 Set [`TokioReactor`] with [`ruio::io::set_foreign_reactor`] to let portable
-TCP and Unix streams and listeners wait on Tokio threads. This is not
+TCP and Unix streams, listeners and child pipes wait on Tokio threads. This is not
 needed by the Hyper client on ruio's own runtime."#
 )]
 #![cfg_attr(

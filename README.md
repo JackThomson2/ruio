@@ -122,6 +122,15 @@ For a Hyper client **on ruio**, enable the independent `client` feature.
 `ruio_compat::client` provides the TCP `Connector` and a `builder()`
 with ruio's executor and timer. Neither needs Tokio's reactor.
 
+`ruio::process::Command` spawns children, captures stdout and stderr, and
+waits without blocking a runtime thread. Dropping a pending wait preserves
+the exit status. Dropping the child leaves it running and arranges to reap
+it; `kill_on_drop(true)` kills just that child, not its process group.
+The parent's pipe ends support owned-buffer I/O and `PortableCompat`.
+`ruio::signal::ctrl_c()` waits for the next interrupt, and
+`signal(SignalKind::terminate())` subscribes to SIGTERM. Listeners can
+move between runtimes; repeated arrivals of the same kind can coalesce.
+
 Local TCP and Unix listeners offer `incoming()`. On streams and datagram
 sockets, `recv_stream(&pool)` yields bundles of leased buffers; UDP's
 `recv_from_stream(&pool)` also reports the sender and whether the packet
@@ -389,9 +398,13 @@ weakening the assertions for Wine.
 To check the runtime itself, `darling shell uname -sm` should print
 `Darwin x86_64` as your normal user. The tests don't need Xcode or a macOS SDK.
 
-The default covers kqueue engine conformance, descriptor readiness, file I/O
-and network streams. To select other tests, pass Cargo's test selectors and
-harness arguments:
+The default covers kqueue engine conformance, descriptor readiness, file
+I/O, network streams, child processes and signals, including Tokio I/O on
+child pipes. It runs test cases serially: when independent tests spawn
+children concurrently, Darling can miss pipe EOF and time out. The tests
+still exercise concurrent I/O and multiple runtimes within each case.
+To select other tests or set parallelism, pass Cargo selectors and harness
+arguments:
 
 ```sh
 bash ci/darling.sh -p ruio --test kqueue tcp_roundtrip -- --nocapture

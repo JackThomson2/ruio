@@ -13,13 +13,13 @@ use ruio::io::{Reactor, Registration};
 use tokio::io::unix::AsyncFd;
 
 #[cfg_attr(
-    ruio_uring,
+    any(ruio_uring, ruio_kqueue),
     doc = r#"tokio's reactor, which ruio's portable sockets and listeners and a
 child's pipes wait on from the threads of a tokio runtime once it is the
 foreign reactor:"#
 )]
 #[cfg_attr(
-    any(ruio_iocp, ruio_kqueue),
+    ruio_iocp,
     doc = r#"tokio's reactor, which ruio's portable sockets and listeners wait on
 from the threads of a tokio runtime once it is the foreign reactor:"#
 )]
@@ -30,9 +30,9 @@ from the threads of a tokio runtime once it is the foreign reactor:"#
 #[cfg_attr(
     ruio_kqueue,
     doc = r#"
-On macOS this registers a portable TCP or Unix socket with Tokio's
+On macOS this registers a portable TCP or Unix socket or a child pipe with Tokio's
 `AsyncFd` without transferring descriptor ownership. The registration
-lasts until the socket closes or is converted with `into_std`. It belongs
+lasts until the descriptor closes or is handed back to its owner. It belongs
 to the first Tokio runtime that registered it; that runtime must keep
 driving I/O for waits on Tokio threads, even if a task subsequently moves
 to another Tokio runtime.

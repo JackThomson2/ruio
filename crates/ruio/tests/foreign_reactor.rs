@@ -1,4 +1,4 @@
-//! Portable sockets (and on Linux a child's pipes) polled on the threads of
+//! Portable sockets and child pipes polled on the threads of
 //! a stand-in reactor. It keeps one waker each way, as a poll-based reactor
 //! does. On Linux, no foreign ring is set in this test binary.
 

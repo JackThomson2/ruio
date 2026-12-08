@@ -1130,6 +1130,8 @@ descriptor and file I/O described below. Park runs no I/O.
   `WouldBlock`; dropping or timing out the operation cancels its filter.
   Socket sends use `MSG_NOSIGNAL`. Pipe writes enable Darwin's
   `F_SETNOSIGPIPE` on the open file description, including its duplicates.
+  On a system without that flag, writes require `SIGPIPE` to remain
+  ignored; they fail as unsupported under another disposition.
   Regular files use `fs::File`, since `O_NONBLOCK` does not make disk I/O
   safe to run on the runtime thread.
   `io::portable::AsyncFd` gives the caller a guard for its own syscall.
@@ -1238,8 +1240,25 @@ descriptor and file I/O described below. Park runs no I/O.
   accounts for those bytes. `poll_flush` and `close` wait for accepted
   writes; dropping the file lets the worker finish. `PortableCompat<File>`
   uses these methods on any polling thread, without a foreign reactor.
+  `process::Command` uses the standard library's spawn. A single reaper
+  watches owned children with `EVFILT_PROC` and `NOTE_EXIT`. The event is
+  a hint: `try_wait` supplies the status, and a watch that could not be
+  armed or fired before the child became waitable is retried. `wait` closes
+  stdin; cancelling it does not lose the status. Dropping a live handle
+  transfers reaping to that thread, independently of any runtime. macOS
+  has no pidfd: callers must not separately reap these children or set
+  SIGCHLD to auto-reap. `kill_on_drop` targets only the child.
+  Nonblocking parent pipes use the same native and foreign readiness
+  paths as portable sockets. `wait_with_output` drains stdout and stderr
+  concurrently, including when either pipe fills.
+  `signal` installs handlers on first subscription and keeps them for the
+  life of the process. A handler records the signal generation atomically,
+  nudges a dispatcher through a nonblocking pipe, and forwards to any
+  previous handler. The dispatcher wakes listeners outside signal context;
+  their generation snapshots exclude old notifications. One-shot handlers,
+  explicit SIGCHLD ignore and unsupported signal kinds are not replaced.
   CI's `macos` job runs kqueue conformance and readiness tests and the
-  `ruio` TCP, UDP, Unix socket, descriptor and file tests, plus Tokio
+  `ruio` socket, descriptor, file, process and signal tests, plus Tokio
   reactor, loopback Hyper client and portable-file adapter tests natively.
 - **Windows: an I/O completion port, a proof of concept.** The
   executor runs on `ruio_iocp::Iocp` on Windows. A park waits on the port
@@ -1676,7 +1695,8 @@ the system, not the engine.
 
 The first column is a roadmap for kqueue, not its current API. The macOS
 subset described above includes buffer pools, streams, portable descriptor
-readiness and foreign socket waits, but not portable datagrams, `process` or `signal`.
+readiness, foreign socket and pipe waits, child processes and Unix signals,
+but not portable datagrams or sender-affine UDP port sharing.
 
 | Module | Every engine with I/O | io_uring's own | By the system |
 |---|---|---|---|
@@ -1684,7 +1704,7 @@ readiness and foreign socket waits, but not portable datagrams, `process` or `si
 | `net` | The TCP, UDP and Unix sockets: binding, connecting, `accept` and `incoming`, `read`, `write`, `read_exact`, `write_all`, `write_all_vectored`, `write_behind`, `flush`, `shutdown`, `recv_stream`, the datagrams' `send_to`, `recv_from` and `recv_from_stream`, the options and addresses, `TcpListener::bind_reuseport`, `UdpSocket::bind_reuseport`, and moving a stream to another core with a plain descriptor; the futures' `timeout`; `ToSocketAddrs` and `lookup_host`; `net::portable` | `fd()`; direct descriptors (`set_direct`, `is_direct`), and moving one to another core's ring; `send_zc`; `recv_stream_incremental` | Unix sockets on Unix |
 | `fs` | `File` and `OpenOptions` as the standard library's; reads and writes at an offset and at the position, `read_exact_at`, `write_all_at`, `sync_all`, `sync_data`, `set_len`, `allocate`, `metadata`, `close` and `read_stream`; the path functions and `read_dir`; `fs::portable` | `fd()`; `read_fixed_at` and `write_fixed_at`; chains (`FileOp::link`); polled I/O (`OpenOptions::polled`); direct descriptors (`OpenOptions::direct_descriptor`); `read_stream_incremental` | `fallocate`, `sync_range`, `start_sync_range` and `advise` on Linux |
 | `io` | `AsyncRead`, `AsyncWrite`, `copy` and the futures built on them; the foreign reactor | | `AsyncFd` and `io::portable::AsyncFd` on Unix; `splice` on Linux |
-| `process`, `signal` | Spawning and waiting for children, their pipes; signals to tasks, `ctrl_c` among them | | `Child::pidfd`, `signal` and `signal_group`, and `Command::process_group`, `uid`, `gid`, `arg0` and `pre_exec`, on Linux; the signals Unix has; `Command::creation_flags` and `raw_arg`, and the console's control events, on Windows |
+| `process`, `signal` | Spawning and waiting for children, their pipes; signals to tasks, `ctrl_c` among them | | `Child::pidfd`, `signal` and `signal_group` on Linux; `Command::process_group`, `uid`, `gid`, `arg0` and `pre_exec`, and Unix signal kinds, on Unix; `Command::creation_flags` and `raw_arg`, and the console's control events, on Windows |
 | Futures | The names: `net::Read`, `fs::SyncAll` and the rest | Their types: `SocketOp`, `FileOp`, `FdOp`, `PortableOp` | |
 | Crate root | | `uring`, `driver` | |
 
@@ -1701,8 +1721,7 @@ neither pool wraps the other or pays for dynamic dispatch.
 
 What is left, in order:
 
-1. Extending macOS beyond its current sockets, descriptor and file I/O,
-   for example to child processes and signals.
+1. Extending macOS networking to sender-affine per-core UDP port sharing.
 2. Pinning `Cores`' threads on macOS, which offers only affinity hints.
 
 

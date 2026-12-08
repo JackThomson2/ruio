@@ -174,8 +174,11 @@ async fn main() -> std::io::Result<()> {
 }
 ```
 
+[`process::Command`] spawns children with nonblocking pipes; [`process::Child::wait`]
+retains the exit status across cancelled waits. [`signal::signal`] subscribes
+to a Unix signal and [`signal::ctrl_c`] waits for an interrupt.
 `ruio-compat` adapts local TCP and Unix streams to Tokio, futures-io and Hyper I/O.
-Its `PortableCompat` adapts portable TCP and Unix streams and files, including
+Its `PortableCompat` adapts portable TCP and Unix streams, child pipes and files, including
 seeking on files. Datagrams remain thread-local. The socket streams use
 nonblocking system calls and readiness, not kernel multishot operations.
 Building with `--cfg ruio_engine="park"` disables
