@@ -22,11 +22,10 @@ use std::vec;
 
 use crate::{IoBuf, IoBufMut, IoBufs};
 
-/// A pool of equal-sized buffers that the operations reading into it take
-/// from once there is data to read.
+/// A thread-local pool of equal-sized buffers for input streams.
 ///
-/// An operation reading into a pool claims no buffer until data arrives, so
-/// many idle readers can share a few buffers. The data comes back as a
+/// Idle sockets hold no buffer while waiting for readiness. A file stream
+/// claims a buffer before starting its read. The data comes back as a
 /// [`BufLease`], which returns its buffer to the pool when dropped, or as a
 /// [`BufBundle`] of them. When every buffer is leased, a read into the pool
 /// waits for one to return.

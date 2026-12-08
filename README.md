@@ -82,23 +82,37 @@ Portable Unix streams can connect by pathname or be created as a pair.
 Use `ruio_compat::PortableCompat::new(stream)` for poll-based traits.
 Reads, writes and accepts can move even while pending: they wait on the
 polling runtime's kqueue. Without a ruio runtime, I/O that would have to
-wait returns `Unsupported`. Unix datagrams remain thread-local; multishot
-I/O and buffer pools are not available.
+wait returns `Unsupported`. Datagram sockets remain thread-local.
+
+Local TCP and Unix listeners offer `incoming()`. On streams and datagram
+sockets, `recv_stream(&pool)` yields bundles of leased buffers; UDP's
+`recv_from_stream(&pool)` also reports the sender and whether the packet
+was truncated. Idle sockets hold no buffer. If every buffer is leased,
+the next receive waits for one to return. `File::read_stream(&pool)`
+yields one lease per blocking-pool read at the file's shared position.
+These streams support `next()` directly and futures-core's `Stream` and
+`FusedStream` with the `futures` feature. They do not require kernel
+multishot operations.
+
 On any target, building with `RUSTFLAGS='--cfg ruio_engine="park"'` selects
 the executor and shared buffer types, but no `ruio::net`, `io` or `fs`.
 
-On macOS, to accept one TCP connection and echo one chunk:
+On macOS, to echo one TCP connection until EOF, reusing the received buffers:
 
 ```rust
+use ruio::buf::BufPool;
 use ruio::net::TcpListener;
 
 #[ruio::main]
 async fn main() -> std::io::Result<()> {
     let listener = TcpListener::bind(([127, 0, 0, 1], 7878).into())?;
     let (stream, _) = listener.accept().await?;
-    let (n, buf) = stream.read(Vec::with_capacity(4096)).await;
-    if n? != 0 {
-        stream.write_all(buf).await.0?;
+    let pool = BufPool::new(4, 4096)?;
+    let mut received = stream.recv_stream(&pool);
+    while let Some(chunk) = received.next().await {
+        for lease in chunk? {
+            stream.write_all(lease).await.0?;
+        }
     }
     Ok(())
 }
@@ -114,7 +128,7 @@ async fn main() -> std::io::Result<()> {
 | [`ruio-kqueue`](crates/ruio-kqueue) | The macOS engine and its descriptor readiness registrations |
 | [`ruio-engine`](crates/ruio-engine) | The contract between the executor and its I/O engine, a check that an engine keeps it, and the park engine |
 | [`ruio-iocp`](crates/ruio-iocp) | The I/O completion port engine of Windows, files, named pipes and TCP and UDP sockets that read and write through it with owned buffers, operations that time out, streams that move from one engine's port to another's, and a pool of buffers that streams, UDP sockets and files read into; and, in `portable`, waits for handles and sockets that any thread may hold and poll, and the sockets, pipes and file reads and writes that any thread makes: a proof of concept |
-| [`ruio-buf`](crates/ruio-buf) | The buffers an operation takes and hands back, shared by every engine: `IoBuf`, `IoBufMut`, `IoBufs`, slices and aligned buffers |
+| [`ruio-buf`](crates/ruio-buf) | The buffer traits, slices and aligned buffers shared by every engine; the optional thread-local pool used by kqueue and IOCP |
 | [`ruio-driver`](crates/ruio-driver) | One io_uring ring: operations, the futures that run them, pools and registered buffers, registered files, the capability probe |
 | [`ruio-sys`](crates/ruio-sys) | The kernel's io_uring ABI and system calls |
 | [`ruio-macros`](crates/ruio-macros) | `#[ruio::main]` and `#[ruio::test]` |

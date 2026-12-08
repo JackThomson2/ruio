@@ -49,7 +49,7 @@ ports, and macOS uses kqueue for descriptor readiness (see [Engines](#engines)).
 crates/
   ruio-sys/       kernel ABI: uapi structures and constants, raw system calls; no policy
   ruio-engine/    the contract between the executor and its I/O engine; the park engine
-  ruio-buf/       the buffers every engine shares: IoBuf, IoBufMut, IoBufs, Slice, AlignedBuf
+  ruio-buf/       shared buffer traits, slices and aligned buffers; an optional thread-local pool
   ruio-iocp/      the I/O completion port engine of Windows; files, named pipes, TCP and UDP sockets, a pool of buffers; a proof of concept
   ruio-kqueue/    the macOS engine and descriptor readiness waits
   ruio-driver/    one ring: setup, SQ/CQ, operation table, Op<T> futures, pools,
@@ -1126,7 +1126,9 @@ descriptor and file I/O described below. Park runs no I/O.
   `net::TcpListener` binds a `SocketAddr`, reports its local address and
   accepts one stream at a time per `accept` call. `net::TcpStream` offers
   connect, owned-buffer read, write and write_all, and shutdown. The sockets
-  stay with their runtime; local TCP has no name resolution or multishot stream.
+  stay with their runtime; local TCP does not resolve hostnames. TCP and Unix
+  listeners also offer `incoming()`, which retries nonblocking accepts on
+  readiness and yields accept errors without ending the stream.
   The TCP and Unix streams and listeners in `net::portable` instead own
   nonblocking sockets independent of a runtime. TCP connect resolves
   hostnames on the blocking pool; Unix streams use pathnames or connected
@@ -1154,6 +1156,13 @@ descriptor and file I/O described below. Park runs no I/O.
   `net::UnixDatagram` shares that behavior, for connected pairs and
   pathname sockets. `recv_from` can return an unnamed source; use a bound
   pathname when the receiver needs to reply with `send_to_addr`.
+  `recv_stream` on all four socket types yields one `BufBundle` per
+  receive. A zero-byte receive ends a byte stream but yields an empty
+  datagram. UDP's `recv_from_stream` uses the flags and sender from
+  `recvmsg`; it reserves the same 32 or 48 bytes per buffer as io_uring
+  for IPv4 or IPv6. When the pool is empty, only a socket with data
+  queues for a lease. Dropping a waiting stream leaves unread data in
+  the socket and releases its readiness wait or place in the pool queue.
   `fs::File` and `OpenOptions` open files on the blocking pool. Reads and
   writes at the shared position or an explicit offset stage bytes so the
   worker never touches the caller's buffer. A submitted job may still
@@ -1161,6 +1170,11 @@ descriptor and file I/O described below. Park runs no I/O.
   and `sync_data` also run on the pool, as do file metadata, permissions and
   resizing. Path operations use the standard library on the pool, including
   whole-file reads and writes, links, copying, renaming and removal.
+  `File::read_stream` claims one lease before submitting a sequential
+  read. The worker owns a staging allocation, never the thread-local
+  lease. On delivery the two exchange allocations, with no payload copy.
+  Dropping a wait for the next item preserves the read; dropping the
+  whole stream releases its lease but cannot stop a running syscall.
   `read_dir` reads at most 64 entries per job. The reader keeps a pending
   batch if `next_entry` is dropped. Entry metadata is looked up through
   the open directory on the pool, without following a symbolic link.
@@ -1562,8 +1576,9 @@ socket's `send` and `recv` return `Write` and `Read`, the same send and
 receive as a stream's `write` and `read`, since `Send` is the marker
 trait; and a socket's `shutdown` returns `impl Future`, since `Shutdown`
 is the standard library's argument to it, and a shutdown has no timeout
-worth setting. A pool goes on the thread's current engine
-(`BufPool::new(count, size)`), and `BufPool::with_driver` names a ring.
+worth setting. `BufPool::new(count, size)` makes a thread-local pool;
+on io_uring it registers with the current ring. `BufPool::with_driver`
+names a ring explicitly.
 
 `uring`, `driver` and the registered buffers in `buf` come with io_uring
 alone; `buf`'s shared buffers are there on every engine, and its pool is
@@ -1581,8 +1596,8 @@ and stays out of the other engines' builds, so that code using it fails
 to compile there rather than doing something else; the third depends on
 the system, not the engine.
 
-The first column is a roadmap for kqueue, not its current API. Only the
-macOS subset described above exists; it does not include pools, portable
+The first column is a roadmap for kqueue, not its current API. The macOS
+subset described above includes buffer pools and streams, but not portable
 datagrams, a foreign reactor, `process` or `signal`.
 
 | Module | Every engine with I/O | io_uring's own | By the system |
@@ -1599,16 +1614,12 @@ The buffers an operation takes are those of `ruio-buf`, a crate of no
 dependencies that every engine shares: the traits, slices and aligned
 buffers, with their impls for the standard library's buffers, so a
 buffer made for one engine's I/O serves another's, and code generic over
-`IoBuf` builds on every engine. A pool is not shared that way. An engine
-with I/O is to bring a `BufPool`, `BufLease` and `BufBundle` of its own
-types, with the API of io_uring's, and `ruio::buf` re-exports the
-engine's, as the executor names its engine `Native`. io_uring's pool is a
-provided-buffer ring the kernel takes buffers from as data arrives; the
-completion port's is a free list of its thread's, which a stream takes
-from once its socket has data. One interface that both sat behind would
-cost io_uring's pool a dynamic call on every lease, or make the shared
-crate depend on the driver, for a choice already made when the program
-is built.
+`IoBuf` builds on every engine. `ruio::buf` re-exports the pool selected
+for its engine. On io_uring this is a provided-buffer ring: the kernel
+selects buffers as data arrives. On kqueue and IOCP it is the same
+userspace free list with a FIFO of waiting readers, enabled by
+`ruio-buf`'s `local-pool` feature. The choice is made at build time;
+neither pool wraps the other or pays for dynamic dispatch.
 
 What is left, in order:
 

@@ -129,6 +129,11 @@ and connected pairs with the same owned-buffer I/O and half-close as TCP.
 through `send_to` and `recv_from`, or `send` and `recv` after selecting a
 peer with [`connect`](net::UdpSocket::connect). [`net::UnixDatagram`] supports
 the same operations with pathnames and connected pairs, including empty messages.
+Local listeners yield [`net::Incoming`] connections. With a thread-local
+[`buf::BufPool`], [`net::RecvStream`] yields data from streams and datagram
+sockets; [`net::RecvFromStream`] also reports the sender and truncation on UDP.
+Dropping the leases returns their buffers. Socket streams hold none while
+waiting for readiness.
 [`io::AsyncFd`] offers readiness waits, not completed reads or writes.
 [`fs::File`] and [`fs::OpenOptions`] use the blocking pool, as do file
 resizing, metadata and path operations such as [`fs::rename`]. Reads and
@@ -139,7 +144,10 @@ including [`read_exact_at`](fs::File::read_exact_at) and
 It also reads, writes and seeks through poll methods, as Tokio's file does.
 [`poll_flush`](fs::File::poll_flush) waits for writes; it does not sync to disk.
 [`fs::read_dir`] reads entries in batches; dropping a pending wait on a
-reader does not skip entries.
+reader does not skip entries. [`fs::File::read_stream`] yields pooled data
+at the shared file position, with at most one blocking read in flight.
+The connection, receive and file streams implement futures-core's `Stream`
+and `FusedStream` with the `futures` feature.
 For example, read a prefix without changing the file position:
 
 ```no_run
@@ -154,8 +162,8 @@ async fn main() -> std::io::Result<()> {
 
 `ruio-compat` adapts local TCP and Unix streams to Tokio, futures-io and Hyper I/O.
 Its `PortableCompat` adapts portable TCP and Unix streams and files, including
-seeking on files. Datagrams remain thread-local. This subset has no buffer
-pools or multishot operations.
+seeking on files. Datagrams remain thread-local. The socket streams use
+nonblocking system calls and readiness, not kernel multishot operations.
 Building with `--cfg ruio_engine="park"` disables
 the macOS I/O modules."#
 )]
