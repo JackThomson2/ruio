@@ -3,7 +3,7 @@
 
 use std::cell::RefCell;
 use std::io::{self, Read, Write};
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::net::UnixStream;
 use std::pin::Pin;
 use std::rc::Rc;
@@ -147,6 +147,31 @@ fn a_forgotten_wait_still_owns_its_registered_descriptor() {
     peer.write_all(b"x").unwrap();
     engine.park(Some(LIMIT)).unwrap();
     count.assert_released(1);
+}
+
+#[test]
+fn taking_back_a_descriptor_leaves_a_live_wait_alone() {
+    let (engine, socket, mut peer) = setup();
+    let original = socket.as_raw_fd();
+    let reg = engine.handle().register_owned(socket.into()).unwrap();
+    let mut read = reg.readable();
+    assert!(poll(&mut read, Waker::noop()).is_pending());
+
+    let reg = reg.try_into_owned_fd().unwrap_err();
+    peer.write_all(b"x").unwrap();
+    engine.park(Some(LIMIT)).unwrap();
+    assert!(matches!(
+        poll(&mut read, Waker::noop()),
+        Poll::Ready(Ok(()))
+    ));
+    drop(read);
+
+    let fd = reg.try_into_owned_fd().unwrap();
+    assert_eq!(fd.as_raw_fd(), original, "take the fd, not a duplicate");
+    drop(engine);
+    let mut byte = [0];
+    UnixStream::from(fd).read_exact(&mut byte).unwrap();
+    assert_eq!(&byte, b"x");
 }
 
 #[test]

@@ -48,6 +48,15 @@ impl AsFd for Registration {
 }
 
 impl Registration {
+    /// Takes back the owned descriptor without duplicating it or changing
+    /// its flags. Returns the registration unchanged if a clone or a
+    /// readiness future still holds it. Each wait owns a clone until drop,
+    /// so a successful extraction cannot strand a live wait.
+    pub fn try_into_owned_fd(self) -> Result<OwnedFd, Self> {
+        let Self { handle, fd } = self;
+        Rc::try_unwrap(fd).map_err(|fd| Self { handle, fd })
+    }
+
     /// Whether this registration's engine is the one currently entered on
     /// this thread. Detached I/O must be driven by that engine.
     pub fn is_current(&self) -> bool {
