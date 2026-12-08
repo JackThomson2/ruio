@@ -1153,6 +1153,21 @@ impl Driver {
             .map_err(|(err, _)| err)
     }
 
+    /// Queues a request with no waiting task and no cancellation on detach.
+    /// Even a failure to queue is delivered outside the borrow of the driver.
+    pub(crate) fn detach_stream<T: Multishot<Item = ()>>(&self, request: T) {
+        let queued = self.inner.state.borrow_mut().queue_entry(
+            request,
+            false,
+            |request, sqe| request.prepare(sqe),
+            None,
+            |table, request| table.insert_orphan_stream(Payload::new(Stranded(request))),
+        );
+        if let Err((err, mut request)) = queued {
+            request.item(Completion::from_error(&err));
+        }
+    }
+
     /// Takes a stream's next completion, or arranges for `waker` to be woken
     /// when one arrives.
     #[inline]

@@ -13,7 +13,7 @@ use std::thread;
 
 use ruio_driver::Driver;
 use ruio_driver::buf::IoBuf;
-use ruio_driver::ops::SendZc;
+use ruio_driver::ops::{SendVectored, SendZc};
 
 use support::{PATIENCE, block_on, settle};
 
@@ -118,6 +118,46 @@ impl Drop for Counted {
     fn drop(&mut self) {
         self.drops.set(self.drops.get() + 1);
     }
+}
+
+#[test]
+fn a_detached_vectored_send_reports_the_send_and_releases_its_buffers() {
+    let driver = Driver::new().unwrap();
+    let (socket, mut peer) = tcp_pair();
+    let drops = Rc::new(Cell::new(0));
+    let bufs = [b"ab", b"cd", b"ef"].map(|part| Counted {
+        data: part.to_vec(),
+        drops: drops.clone(),
+    });
+    let result = Rc::new(Cell::new(None));
+    let report = result.clone();
+    let held = drops.clone();
+    SendVectored::new(socket.as_raw_fd(), bufs)
+        .skip(1)
+        .limit(4)
+        .detach_zc(&driver, move |sent| {
+            report.set(Some((sent.unwrap(), held.get())));
+        });
+    settle(&driver);
+    assert_eq!(result.get(), Some((4, 0)));
+    assert_eq!(drops.get(), 3);
+    assert!(driver.stats().completions >= 2);
+    let mut received = [0; 4];
+    peer.read_exact(&mut received).unwrap();
+    assert_eq!(&received, b"bcde");
+}
+
+#[test]
+fn a_detached_send_can_fail_without_a_release_notification() {
+    let driver = Driver::new().unwrap();
+    let result = Rc::new(Cell::new(None));
+    let report = result.clone();
+    SendVectored::new(-1, ["data"]).detach_zc(&driver, move |sent| {
+        report.set(sent.unwrap_err().raw_os_error());
+    });
+    settle(&driver);
+    assert_eq!(result.get(), Some(libc::EBADF));
+    assert_eq!(driver.in_flight(), 0);
 }
 
 /// Dropped at any point, a send gives its buffer to the driver, which drops

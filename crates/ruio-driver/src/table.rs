@@ -56,9 +56,9 @@ enum State<P> {
     /// A multishot request; its completions queue until its stream takes
     /// them.
     Streaming(Stream),
-    /// A multishot request whose stream was dropped: its payload handles the
-    /// completions still to come. Boxed, so that the slot is no larger than
-    /// an orphaned operation's payload: a dropped stream is rare.
+    /// A detached multishot request, or one whose stream was dropped: its
+    /// payload handles the completions still to come. Boxed so the queue
+    /// does not enlarge every operation's slot.
     OrphanedStream(Box<OrphanStream<P>>),
 }
 
@@ -151,6 +151,16 @@ struct OrphanStream<P> {
     payload: Option<P>,
     completions: StreamQueue,
     ended: bool,
+}
+
+impl<P> OrphanStream<P> {
+    fn new(payload: Option<P>) -> Box<Self> {
+        Box::new(Self {
+            payload,
+            completions: StreamQueue::Empty,
+            ended: false,
+        })
+    }
 }
 
 /// Whether `completion` is the last of its request.
@@ -322,6 +332,16 @@ impl<P> Table<P> {
         user_data(index, slot.generation)
     }
 
+    /// Adds a multishot request detached from the start. Its payload gets
+    /// every completion and is released only after the last one.
+    pub(crate) fn insert_orphan_stream(&mut self, payload: P) -> u64 {
+        let stream = OrphanStream::new(Some(payload));
+        let index = self.occupy();
+        let slot = &mut self.slots[index as usize];
+        slot.state = State::OrphanedStream(stream);
+        user_data(index, slot.generation)
+    }
+
     /// Adds a submitted multishot request and returns its `user_data`.
     #[inline]
     pub(crate) fn insert_stream(&mut self, waker: Option<&Waker>) -> u64 {
@@ -478,11 +498,7 @@ impl<P> Table<P> {
         if ended {
             drop(self.free_stream(index));
         } else {
-            self.slots[index as usize].state = State::OrphanedStream(Box::new(OrphanStream {
-                payload: None,
-                completions: StreamQueue::Empty,
-                ended: false,
-            }));
+            self.slots[index as usize].state = State::OrphanedStream(OrphanStream::new(None));
         }
         Some(Abandoned {
             waker,
@@ -1014,6 +1030,28 @@ mod tests {
         ));
         assert_eq!(table.in_flight(), 0);
         assert!(matches!(table.complete(op, DONE), Outcome::Ignore));
+    }
+
+    #[test]
+    fn a_detached_stream_delivers_a_failed_send_before_its_release() {
+        let mut table = Table::with_capacity(1);
+        let op = table.insert_orphan_stream("buffers");
+        let sent = Completion::new(-libc::ECANCELED, sys::IORING_CQE_F_MORE);
+        let release = Completion::new(0, sys::IORING_CQE_F_NOTIF);
+
+        assert!(matches!(table.complete(op, sent), Outcome::Deliver(id) if id == op));
+        let (buffers, mut queue, ended) = table.take_deliveries(op).unwrap();
+        assert_eq!(queue.pop_front(), Some(sent));
+        assert!(!ended);
+        assert_eq!(table.adopt(op, buffers), Ok(false));
+        assert_eq!(table.in_flight(), 1);
+
+        assert!(matches!(table.complete(op, release), Outcome::Deliver(id) if id == op));
+        let (buffers, mut queue, ended) = table.take_deliveries(op).unwrap();
+        assert_eq!(queue.pop_front(), Some(release));
+        assert!(ended);
+        assert_eq!(buffers, "buffers");
+        assert_eq!(table.in_flight(), 0);
     }
 
     #[test]

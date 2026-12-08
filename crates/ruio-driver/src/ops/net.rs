@@ -424,22 +424,24 @@ impl<V: IoBufs> SendVectored<V> {
         self.flags = flags;
         self
     }
-}
 
-// SAFETY: the entry points into the buffers, which `IoBufs` keeps valid, in
-// place and unchanged while the operation holds them, or to the vector's heap
-// elements, or to the boxed header, which points to them; the operation owns
-// all of them, and they stay put when it moves. A send posts one completion.
-unsafe impl<V: IoBufs> Operation for SendVectored<V> {
-    /// The number of bytes sent, and the buffers.
-    type Output = BufResult<usize, V>;
+    /// Queues this as a detached zero-copy send. Calls `sent` with the send
+    /// result, not the later notification that releases the buffers. A
+    /// failure to queue calls `sent` immediately.
+    /// As with [`SendZc`], the driver owns the buffers until the kernel no
+    /// longer needs them, including when the network stack falls back to a
+    /// copy. The release CQE reports that fallback to kernel tracing.
+    pub fn detach_zc(self, driver: &Driver, sent: impl FnOnce(io::Result<usize>) + 'static) {
+        driver.detach_stream(DetachedZc {
+            send: self,
+            sent: Some(sent),
+        });
+    }
 
     /// A send of more than one buffer names a vector of them in the entry
-    /// itself (`IORING_SEND_VECTORIZED`, Linux 6.17), which the kernel
-    /// imports as it takes the entry, as it does a `sendmsg`'s vector, but
-    /// without a header to copy in and check first. A kernel without that
-    /// gets the `sendmsg`.
-    fn prepare(&mut self, sqe: &mut sys::io_uring_sqe) {
+    /// itself (`IORING_SEND_VECTORIZED`, Linux 6.17) when available. Use a
+    /// message header on older kernels and for a vectored zero-copy send.
+    fn prepare_entry<const ZC: bool>(&mut self, sqe: &mut sys::io_uring_sqe) {
         let bufs = &self.bufs;
         let mut count = bufs.buf_count();
         if let Some(span) = self.span {
@@ -464,7 +466,11 @@ unsafe impl<V: IoBufs> Operation for SendVectored<V> {
         };
         let len = (len - offset.min(len)).min(self.limit);
         if count - first <= 1 || len == self.limit {
-            sqe.opcode = sys::IORING_OP_SEND;
+            sqe.opcode = if ZC {
+                sys::IORING_OP_SEND_ZC
+            } else {
+                sys::IORING_OP_SEND
+            };
             sqe.addr = start.wrapping_add(offset).expose_provenance() as u64;
             sqe.len = u32::try_from(len).unwrap_or(u32::MAX);
             return;
@@ -494,8 +500,7 @@ unsafe impl<V: IoBufs> Operation for SendVectored<V> {
         };
         self.iovecs.reserve_exact(reserve);
         self.iovecs.extend(parts);
-        let vectorized = Probe::current().is_ok_and(Probe::supports_vectorized_send);
-        if vectorized {
+        if !ZC && Probe::current().is_ok_and(Probe::supports_vectorized_send) {
             sqe.opcode = sys::IORING_OP_SEND;
             sqe.ioprio = sys::IORING_SEND_VECTORIZED;
             sqe.addr = self.iovecs.as_ptr().expose_provenance() as u64;
@@ -508,13 +513,55 @@ unsafe impl<V: IoBufs> Operation for SendVectored<V> {
         });
         header.msg_iov = self.iovecs.as_mut_ptr();
         header.msg_iovlen = self.iovecs.len();
-        sqe.opcode = sys::IORING_OP_SENDMSG;
+        sqe.opcode = if ZC {
+            sys::IORING_OP_SENDMSG_ZC
+        } else {
+            sys::IORING_OP_SENDMSG
+        };
         sqe.addr = (&raw const **header).expose_provenance() as u64;
         sqe.len = 1;
+    }
+}
+
+// SAFETY: the entry points into the buffers, which `IoBufs` keeps valid, in
+// place and unchanged while the operation holds them, or to the vector's heap
+// elements, or to the boxed header, which points to them; the operation owns
+// all of them, and they stay put when it moves. A send posts one completion.
+unsafe impl<V: IoBufs> Operation for SendVectored<V> {
+    /// The number of bytes sent, and the buffers.
+    type Output = BufResult<usize, V>;
+
+    fn prepare(&mut self, sqe: &mut sys::io_uring_sqe) {
+        self.prepare_entry::<false>(sqe);
     }
 
     fn complete(self, completion: Completion) -> Self::Output {
         (completion.result().map(|sent| sent as usize), self.bufs)
+    }
+}
+
+struct DetachedZc<V, F> {
+    send: SendVectored<V>,
+    sent: Option<F>,
+}
+
+// SAFETY: the addresses stay valid as for `SendVectored`. As for `ZcRequest`,
+// F_MORE on the result keeps the request alive until the kernel releases the
+// payload. Calling `sent` hands out only a count, not the buffers.
+unsafe impl<V: IoBufs, F: FnOnce(io::Result<usize>) + 'static> Multishot for DetachedZc<V, F> {
+    type Item = ();
+
+    fn prepare(&mut self, sqe: &mut sys::io_uring_sqe) {
+        self.send.prepare_entry::<true>(sqe);
+        sqe.ioprio |= sys::IORING_SEND_ZC_REPORT_USAGE;
+    }
+
+    fn item(&mut self, completion: Completion) {
+        if completion.flags() & sys::IORING_CQE_F_NOTIF == 0
+            && let Some(sent) = self.sent.take()
+        {
+            sent(completion.result().map(|n| n as usize));
+        }
     }
 }
 

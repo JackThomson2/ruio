@@ -78,10 +78,15 @@ impl Payload {
     /// The payload of a single-shot operation, which completes once; the
     /// operation goes in place if it fits, and in a box otherwise.
     pub(crate) fn operation<T: Operation>(operation: T) -> Self {
-        if Shape::<Option<T>>::FITS {
-            Self::inline(Some(operation))
+        Self::new(Some(operation))
+    }
+
+    /// Keeps a detached request in place when its type fits the storage.
+    pub(crate) fn new<P: Orphan + 'static>(payload: P) -> Self {
+        if Shape::<P>::FITS {
+            Self::inline(payload)
         } else {
-            Self::boxed(Some(operation))
+            Self::boxed(payload)
         }
     }
 
