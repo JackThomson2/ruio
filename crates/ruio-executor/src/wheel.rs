@@ -11,7 +11,8 @@
 //! level 0 and fire.
 //!
 //! Inserting and removing a timer take constant time, and finding the next
-//! deadline takes one bit scan per level.
+//! deadline takes one bit scan per level, and a look through the timers of
+//! one slot, up to [`SCAN_LIMIT`] of them, when that slot is above level 0.
 
 use std::mem;
 
@@ -27,6 +28,12 @@ const MAX_DISTANCE: u64 = 1 << (SLOT_BITS * LEVELS as u32);
 
 /// Marks the end of a list.
 const NONE: u32 = u32::MAX;
+
+/// How many timers of a slot above level 0 the wheel looks through for the
+/// earliest deadline among them. A slot with more reports its start, where
+/// its timers move down a level, as the earliest bound the wheel knows in
+/// constant time.
+const SCAN_LIMIT: usize = 64;
 
 /// Names a timer in a [`Wheel`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -153,10 +160,37 @@ impl Wheel {
         entry.waker.take()
     }
 
-    /// The next tick at which the wheel has work: timers to fire, or timers
-    /// to move down a level.
+    /// The earliest tick at which a timer is due, or, for a slot above
+    /// level 0 with more than [`SCAN_LIMIT`] timers, the tick its timers
+    /// move down a level at, which is before any of them is due. Waking at
+    /// a timer's deadline rather than at each slot it moves down through
+    /// spares a sleeper a wake-up per level: [`advance`](Self::advance)
+    /// moves the timers down as it goes.
     pub(crate) fn next_expiration(&self) -> Option<u64> {
-        self.next_slot().map(|(_, _, tick)| tick)
+        let (level, slot, tick) = self.next_slot()?;
+        if level == 0 {
+            return Some(tick);
+        }
+        Some(self.earliest_in(level, slot).unwrap_or(tick))
+    }
+
+    /// The earliest deadline of the timers in a slot, if it holds no more
+    /// than [`SCAN_LIMIT`].
+    fn earliest_in(&self, level: usize, slot: usize) -> Option<u64> {
+        let mut index = self.levels[level].heads[slot];
+        let mut earliest = u64::MAX;
+        for _ in 0..SCAN_LIMIT {
+            let entry = self.entries.get(index as usize)?;
+            let State::Queued { next, .. } = entry.state else {
+                return None;
+            };
+            earliest = earliest.min(entry.deadline);
+            index = next;
+            if index == NONE {
+                return Some(earliest);
+            }
+        }
+        None
     }
 
     /// Moves time forward to `now`, collecting the wakers of the timers that
@@ -382,15 +416,12 @@ mod tests {
             let (fired, waker) = flag();
             let key = wheel.insert(wheel.elapsed() + deadline, held(&waker));
             let deadline = wheel.elapsed() + deadline;
-            // Step to each tick the wheel reports, never past the deadline.
-            while let Some(next) = wheel.next_expiration() {
-                assert!(next <= deadline, "{next} is after {deadline}");
-                advance(&mut wheel, next);
-                if wheel.fired(key) {
-                    break;
-                }
-                assert!(!fired.0.load(Ordering::SeqCst));
-            }
+            // The wheel reports the deadline itself, whatever the level, and
+            // moves the timer down the levels as it advances to it.
+            assert_eq!(wheel.next_expiration(), Some(deadline));
+            advance(&mut wheel, deadline - 1);
+            assert!(!fired.0.load(Ordering::SeqCst));
+            advance(&mut wheel, deadline);
             assert!(
                 fired.0.load(Ordering::SeqCst),
                 "timer at {deadline} never fired"
@@ -398,6 +429,20 @@ mod tests {
             assert_eq!(wheel.elapsed(), deadline);
             assert!(wheel.remove(key).is_none());
         }
+    }
+
+    #[test]
+    fn a_crowded_slot_reports_where_its_timers_move_down() {
+        let mut wheel = Wheel::new();
+        let (_, waker) = flag();
+        // Ticks 4100 to 4164 share the second slot of level 2, which begins
+        // at 4096.
+        let keys: Vec<_> = (0..=SCAN_LIMIT as u64)
+            .map(|i| wheel.insert(4164 - i, held(&waker)))
+            .collect();
+        assert_eq!(wheel.next_expiration(), Some(4096));
+        wheel.remove(keys[0]);
+        assert_eq!(wheel.next_expiration(), Some(4100));
     }
 
     #[test]
@@ -483,12 +528,17 @@ mod tests {
                     };
                     if let Some(next) = wheel.next_expiration() {
                         assert!(next > wheel.elapsed());
-                        let earliest = live
+                        let pending: Vec<_> = live
                             .iter()
                             .filter(|(key, _, _)| !wheel.fired(*key))
                             .map(|&(_, due, _)| due)
-                            .min();
+                            .collect();
+                        let earliest = pending.iter().copied().min();
                         assert!(earliest.is_some_and(|earliest| next <= earliest));
+                        // No slot can be crowded with this few timers.
+                        if pending.len() <= SCAN_LIMIT {
+                            assert_eq!(Some(next), earliest);
+                        }
                     }
                     advance(&mut wheel, now);
                     for (key, due, fired) in &live {

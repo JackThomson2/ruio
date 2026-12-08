@@ -875,7 +875,14 @@ baseline are used only when probed.
   sleeps cost one. A pass reads the clock and fires timers only once that
   timer has fired; before the wheel's next deadline, firing does nothing,
   not even move the wheel's time on, and a timer queued meanwhile goes on a
-  higher level and moves down as time comes to it. The wheel holds a task
+  higher level and moves down as time comes to it. The wheel's next
+  deadline is that of its earliest timer, not the start of the slot above
+  level 0 that holds it, where the timer would only move down a level:
+  the wheel looks through that slot, up to 64 timers, and advancing to the
+  deadline moves the timers down through every level on the way. Woken at
+  each slot instead, a task sleeping a second at a time woke its runtime
+  2.6 times a sleep, 100 ms 2.1 times and 10 ms 1.5 times; now once. A
+  slot of more than 64 timers still reports its start. The wheel holds a task
   of the thread's runtime by a local reference, as a task holds the one
   awaiting its handle, so arming and firing a timer take no atomic
   operation; and a sleep polled inside the runtime takes the clock as the
