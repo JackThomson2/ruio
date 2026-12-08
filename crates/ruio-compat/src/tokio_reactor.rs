@@ -104,10 +104,9 @@ runtime of tokio's have no wait, which fails as unsupported, and threads
 where a runtime of ruio's runs wait on their own port.
 
 A child's pipes give no sign that they have data, or room, short of an
-operation that completes, and the foreign reactor takes sockets alone:
-on a thread of a tokio runtime, a pipe's read that finds nothing, or
-write that finds no room, fails as unsupported, as [`ruio::process`]
-says.
+operation that completes. `TokioReactor` takes sockets, not these
+completion events. Use [`ruio::io::set_foreign_handle_port`] to select
+a running ruio port for handle waits from Tokio workers.
 
 # Errors
 

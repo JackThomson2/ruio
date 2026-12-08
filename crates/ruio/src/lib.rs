@@ -97,8 +97,9 @@ them, and [`buf`] has the engine's pool of buffers beside the buffer
 traits that every engine shares. What is `Send` on io_uring is so here
 too: the sockets of `net::portable`, the file of `fs::portable`, and
 [`process`], whose children are waited for, and whose pipes are read and
-written, on whichever thread polls them; where no runtime runs, the
-sockets wait on the foreign reactor `io::set_foreign_reactor` sets.
+written, on whichever thread polls them. Off-runtime sockets can wait
+on a [foreign reactor](io::set_foreign_reactor); portable files, child
+pipes and child exit can use a [foreign handle port](io::set_foreign_handle_port).
 [`signal`] delivers the console's control events, Ctrl+C among them, to
 tasks wherever they run. All of these are under the names and with the
 signatures they have on io_uring, so that code written to them builds

@@ -49,9 +49,9 @@
 //! or the last write still in flight, waits for that operation to
 //! complete, with a wait for its event on the port of the thread that polls
 //! it ([`HandleWait`]), and is made again once it has. The hints and the
-//! budget go for pipes as for sockets. The foreign reactor takes sockets
-//! alone, so where no runtime runs a pipe's wait fails with
-//! [`io::ErrorKind::Unsupported`].
+//! budget go for pipes as for sockets. Outside a runtime the socket
+//! reactor does not serve pipes; the pipe's event can instead wait on a
+//! [foreign handle port](super::set_foreign_handle_port).
 
 use std::fmt;
 use std::future::{Future, poll_fn};
@@ -627,11 +627,10 @@ fn progressed<T>(polled: Poll<io::Result<T>>, proceed: coop::Proceed) -> Poll<io
 /// It spends a step of the task's budget ([`coop`]) when it reads, so a
 /// socket that always has something to read cannot hold up the thread.
 /// Dropped while it waits, it lets go of its wait; nothing is read but what
-/// it returns, so nothing is lost. A socket's wait runs on the foreign
-/// reactor where the thread is one of its; where no runtime runs and the
-/// reactor does not take the wait, as it takes no pipe's, a read that finds
-/// nothing fails with [`io::ErrorKind::Unsupported`], as its wait has no
-/// port to run on.
+/// it returns, so nothing is lost. Off-runtime a socket needs a foreign
+/// reactor that takes its wait; a pipe needs a live foreign handle port.
+/// With neither a local nor a suitable foreign backend the wait fails
+/// with [`io::ErrorKind::Unsupported`].
 ///
 /// # Panics
 ///

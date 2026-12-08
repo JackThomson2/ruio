@@ -27,6 +27,47 @@ pub(crate) async fn within<F: Future>(future: F) -> F::Output {
         .expect("still waiting after PATIENCE")
 }
 
+/// Drive the fallback used by portable I/O until `test` returns or
+/// unwinds. Only one test in a process may select a port or ring at once.
+#[cfg(any(ruio_uring, ruio_iocp))]
+pub(crate) fn with_foreign_io<T>(test: impl FnOnce() -> T) -> T {
+    use std::sync::{Mutex, PoisonError, mpsc};
+
+    static SETTING: Mutex<()> = Mutex::new(());
+    let _exclusive = SETTING.lock().unwrap_or_else(PoisonError::into_inner);
+    std::thread::scope(|scope| {
+        let (publish, ready) = mpsc::channel();
+        let (stop, stopped) = ruio::sync::oneshot::channel::<()>();
+        scope.spawn(move || {
+            ruio::Runtime::new().unwrap().block_on(async move {
+                #[cfg(ruio_uring)]
+                ruio::uring::set_foreign_ring(ruio::handle().ring());
+                #[cfg(ruio_iocp)]
+                ruio::io::set_foreign_handle_port().unwrap();
+                if publish.send(()).is_ok() {
+                    let _ = stopped.await;
+                }
+                #[cfg(ruio_uring)]
+                ruio::uring::clear_foreign_ring();
+                #[cfg(ruio_iocp)]
+                ruio::io::clear_foreign_handle_port();
+            });
+        });
+        ready
+            .recv_timeout(PATIENCE)
+            .expect("foreign I/O runtime started");
+        let result = test();
+        drop(stop);
+        result
+    })
+}
+
+/// The kqueue portable file uses blocking workers, not a foreign engine.
+#[cfg(ruio_kqueue)]
+pub(crate) fn with_foreign_io<T>(test: impl FnOnce() -> T) -> T {
+    test()
+}
+
 /// An ephemeral loopback port, without name resolution.
 pub(crate) fn loopback() -> SocketAddr {
     ([127, 0, 0, 1], 0).into()

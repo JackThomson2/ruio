@@ -140,8 +140,10 @@ With the `tokio-reactor` feature, [`TokioReactor`] is tokio's reactor as
 ruio's foreign one ([`ruio::io::set_foreign_reactor`]): set so, the
 portable streams and listeners polled on the threads of a tokio runtime
 wait on that runtime's reactor, as its own sockets do, where they would
-have no port to wait on. A child's pipes wait on a port alone, and so
-only where a runtime of ruio's runs: the foreign reactor takes sockets."#
+have no port to wait on. For portable files, child pipes and child exit,
+[`ruio::io::set_foreign_handle_port`] can designate a running ruio port
+to deliver the handle signals. Installing `TokioReactor` alone does not
+enable handle waits."#
 )]
 #![cfg_attr(
     all(feature = "tokio-reactor", ruio_kqueue),

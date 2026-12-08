@@ -20,9 +20,10 @@
 //! with a wait completion packet that the system posts to the port then,
 //! and no thread blocks meanwhile. A wait dropped before it completes, under
 //! a timeout say, takes its packet back, and leaves the status to the next.
-//! Polled where no runtime runs, a wait for a child still running has no
-//! port to run on and fails with [`io::ErrorKind::Unsupported`], as the
-//! pipes' waits do: the foreign reactor takes sockets alone.
+//! Off-runtime, waits for a running child and for its pipes can use the
+//! port selected by [`set_foreign_handle_port`](crate::io::set_foreign_handle_port).
+//! With no live port they fail with [`io::ErrorKind::Unsupported`]. The
+//! separate foreign reactor takes sockets alone.
 //!
 //! The pipes, [`ChildStdin`], [`ChildStdout`] and [`ChildStderr`], implement
 //! [`AsyncRead`] and [`AsyncWrite`]. The parent's ends are opened for
@@ -35,8 +36,8 @@
 //! starts writing them, done as far as the caller can tell, and the next
 //! write waits for it to finish, and fails with its error if it failed.
 //! Only a read that finds nothing brought, or a write that finds the last
-//! still in flight, waits, for that operation to complete, on the port of
-//! the thread that polls it. Each read and write that moves data spends a
+//! still in flight, waits for that operation to complete on the current
+//! or foreign handle port. Each read and write that moves data spends a
 //! step of the task's budget ([`coop`](crate::coop)), so a pipe a child
 //! keeps full cannot hold up the runtime's other tasks.
 //!
@@ -341,15 +342,14 @@ impl Child {
     /// closed first, as the standard library closes it, so that a child
     /// that reads its input to the end can get there.
     ///
-    /// The wait runs on the port of the thread that polls it, for the
+    /// The wait runs on the current or foreign handle port, for the
     /// process's handle to be signaled; a wait dropped before it completes
     /// leaves the status to the next.
     ///
     /// # Errors
     ///
-    /// What the system reports for the process, and, polled where no
-    /// runtime runs while the child is still running, an error of kind
-    /// [`io::ErrorKind::Unsupported`].
+    /// What the system reports for the process, or `Unsupported` when the
+    /// child is still running and no live port is available for its wait.
     pub async fn wait(&mut self) -> io::Result<ExitStatus> {
         if let Some(status) = self.status {
             return Ok(status);
@@ -531,14 +531,14 @@ impl ChildStdin {
     /// A write that takes less than `buf` has filled the pipe's buffer, so
     /// the next one waits for it to be written before it writes. Each write
     /// spends a step of the task's budget ([`coop`](crate::coop)). A write
-    /// waits on the port of the thread polling it. The wait of the poll
+    /// waits on the current or foreign handle port. The wait of the poll
     /// methods is the pipe's own, which they borrow it mutably to keep; the
     /// owned-buffer writes have their own.
     ///
     /// # Errors
     ///
-    /// As for [`try_write`](Self::try_write), and, for a wait where no
-    /// runtime runs, an error of kind [`io::ErrorKind::Unsupported`].
+    /// As for [`try_write`](Self::try_write), and what [`HandleWait::poll_wait`]
+    /// reports when a write must wait.
     pub fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         self.pipe.poll_write(cx, buf, &mut self.wait)
     }
@@ -581,15 +581,13 @@ impl ChildStdin {
     }
 
     /// Waits for the pipe to be writable: for its last write, if one is in
-    /// flight, to have finished, on the port of the thread polling it.
+    /// flight, to have finished, on the current or foreign handle port.
     /// Another writer may start the next first, so a
     /// [`try_write`](Self::try_write) after it can still find no room.
     ///
     /// # Errors
     ///
-    /// What the system reports for the wait, and, where no runtime runs
-    /// while a write is in flight, an error of kind
-    /// [`io::ErrorKind::Unsupported`].
+    /// What [`HandleWait::poll_wait`] reports if a write is in flight.
     pub async fn writable(&self) -> io::Result<()> {
         self.pipe.ready(WRITABLE).await.map(drop)
     }
@@ -637,15 +635,15 @@ macro_rules! pipe_read_methods {
         /// A read that takes less than `buf` has taken all the pipe's read
         /// brought, so the next one waits for the pipe's next read before it
         /// reads. Each read spends a step of the task's budget
-        /// ([`coop`](crate::coop)). A read waits on the port of the thread
-        /// polling it. The wait of the poll method is the pipe's own, which
+        /// ([`coop`](crate::coop)). A read waits on the current or foreign
+        /// handle port. The wait of the poll method is the pipe's own, which
         /// it borrows the pipe mutably to keep; the owned-buffer reads have
         /// their own.
         ///
         /// # Errors
         ///
-        /// What the pipe's read failed with, and, for a wait where no
-        /// runtime runs, an error of kind [`io::ErrorKind::Unsupported`].
+        /// What the pipe's read failed with, and what [`HandleWait::poll_wait`]
+        /// reports when a read must wait.
         pub fn poll_read(
             &mut self,
             cx: &mut Context<'_>,
@@ -670,15 +668,13 @@ macro_rules! pipe_read_methods {
 
         /// Waits for the pipe to be readable: for its read in flight, which
         /// this starts if none is, to have brought data, or the end, which a
-        /// read then takes, on the port of the thread polling it. Another
+        /// read then takes, on the current or foreign handle port. Another
         /// reader may take it first, so a [`try_read`](Self::try_read)
         /// after it can still find nothing.
         ///
         /// # Errors
         ///
-        /// What the system reports for the wait, and, where no runtime runs
-        /// while nothing has arrived, an error of kind
-        /// [`io::ErrorKind::Unsupported`].
+        /// What [`HandleWait::poll_wait`] reports if nothing has arrived.
         pub async fn readable(&self) -> io::Result<()> {
             self.pipe.ready(READABLE).await.map(drop)
         }

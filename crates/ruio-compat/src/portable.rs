@@ -264,7 +264,7 @@ poll-based traits poll it.
 
 A file reads and writes through its own poll methods instead, as
 tokio's `File` does: a read goes into the file's buffer, with an
-overlapped read whose completion the port of the polling thread waits
+overlapped read whose completion the current or foreign handle port waits
 for, and is copied out; a write is copied there and goes behind, and a
 flush, as shutting down, waits for it. A seek moves the position the file
 keeps, as Windows keeps none for it, once nothing is in flight; see

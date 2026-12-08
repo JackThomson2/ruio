@@ -2,8 +2,8 @@
 //! reading, writing and seeking over `ruio::fs::portable::File`, as code
 //! written for tokio's file uses them: a file made with `File::create`, or
 //! with `OpenOptions` and `create_new`, and written with `write_all`; under a
-//! ruio runtime, and from Tokio workers on Linux (with a foreign ring) or
-//! macOS (with the blocking pool alone).
+//! ruio runtime, and from Tokio workers on Linux (with a foreign ring),
+//! Windows (with a foreign handle port) or macOS (with the blocking pool).
 
 #![cfg(all(
     feature = "tokio",
@@ -15,16 +15,12 @@ mod support;
 
 use std::io::{self, ErrorKind, SeekFrom};
 use std::path::PathBuf;
-#[cfg(ruio_uring)]
-use std::sync::{OnceLock, mpsc};
-#[cfg(any(ruio_uring, ruio_kqueue))]
-use std::time::Duration;
 
 use ruio::fs::OpenOptions;
 use ruio::fs::portable::File;
 use ruio_compat::PortableCompat;
 
-use support::{pattern, within};
+use support::{PATIENCE, pattern, with_foreign_io, within};
 
 /// A directory of the test's own, removed when dropped.
 struct Scratch(PathBuf);
@@ -172,33 +168,16 @@ async fn futures_io_traits_write_read_and_seek_a_file() -> io::Result<()> {
     Ok(())
 }
 
-/// Starts, once, a ruio runtime on a thread of its own, which runs for as
-/// long as the tests do, and makes its ring the foreign one, which the
-/// portable operations of tokio's workers go to.
-#[cfg(ruio_uring)]
-fn foreign() {
-    static STARTED: OnceLock<()> = OnceLock::new();
-    STARTED.get_or_init(|| {
-        let (send, receive) = mpsc::channel();
-        std::thread::spawn(move || {
-            ruio::Runtime::new().unwrap().block_on(async move {
-                send.send(ruio::handle().ring().clone()).unwrap();
-                std::future::pending::<()>().await;
-            });
-        });
-        ruio::uring::set_foreign_ring(&receive.recv().unwrap());
-    });
-}
-
 /// Code written for tokio's file runs on a tokio worker with ruio's: made
 /// with `File::create` and with `create_new`, written, synced, and read back.
-#[cfg(any(ruio_uring, ruio_kqueue))]
 #[test]
 fn a_file_is_written_from_a_tokio_worker() {
+    with_foreign_io(write_on_worker);
+}
+
+fn write_on_worker() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    #[cfg(ruio_uring)]
-    foreign();
     let scratch = Scratch::new("tokio-worker");
     let created = scratch.path("created");
     let new = scratch.path("new");
@@ -230,7 +209,7 @@ fn a_file_is_written_from_a_tokio_worker() {
     });
     runtime
         .block_on(async {
-            tokio::time::timeout(Duration::from_secs(10), task)
+            tokio::time::timeout(PATIENCE, task)
                 .await
                 .expect("finished in time")
         })

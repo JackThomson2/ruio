@@ -4,15 +4,12 @@
 //! [`spawn_on`](crate::spawn_on), can hold it across an `.await`.
 //!
 //! The file is opened for overlapped I/O and associated with no port, and
-//! each of its reads and writes names an event of its own, which the port
-//! of the runtime on the thread that polls it waits for
-//! ([`ruio_iocp::portable::read_at`]): a future that moves to another
-//! thread while its read is in flight waits on that thread's port. What
-//! waits for the disk wherever it is called runs on the blocking pool
-//! ([`spawn_blocking`](crate::spawn_blocking)), as the thread-bound
-//! [`fs::File`](super::File)'s does: opening the file, syncing it, resizing
-//! it and asking for its status. Dropped, the file closes on whichever
-//! thread it is dropped.
+//! each of its reads and writes names an event of its own. The port that
+//! arms the wait delivers its signal, even if the future moves to another
+//! thread ([`ruio_iocp::portable::read_at`]). Opening, syncing, resizing
+//! and metadata use the blocking pool ([`spawn_blocking`](crate::spawn_blocking)),
+//! as for the thread-bound [`fs::File`](super::File). The file closes on
+//! whichever thread drops it.
 //!
 //! Windows keeps no position for a file opened for overlapped I/O, so the
 //! file keeps its own, as the thread-bound one does, which its reads and
@@ -37,9 +34,9 @@
 //! position once nothing is in flight, from where the reader is rather than
 //! where the file's read ahead of it.
 //!
-//! Polled where no runtime of ruio's runs, a read or a write that has to
-//! wait fails with `Unsupported`, as one of io_uring's portable operations
-//! does with no foreign ring set.
+//! A read or write that needs to wait outside a ruio runtime can use the
+//! port selected by [`set_foreign_handle_port`](crate::io::set_foreign_handle_port).
+//! Without a live port it fails with `Unsupported`.
 //!
 //! ```no_run
 //! use ruio::fs::portable::File;

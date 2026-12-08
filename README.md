@@ -55,6 +55,10 @@ another, and sockets on different cores share a local address with
 `TcpListener::bind_reuseport` or `UdpSocket::bind_reuseport`.
 `ruio-compat` adapts the streams and files, its portable adapter, client
 and tokio's reactor included, so that hyper and rustls run there.
+To wait for portable files, child pipes or child exit from another
+executor, call `ruio::io::set_foreign_handle_port()` inside a ruio
+runtime that will keep driving its port. This is opt-in and separate
+from socket readiness; no helper thread is started.
 
 On macOS the default engine is kqueue. Local TCP connects resolve hostnames
 on the blocking pool and try addresses in order; listener binds resolve

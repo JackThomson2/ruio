@@ -6,8 +6,7 @@
 //! on io_uring, so that code written to it builds for both: the traits,
 //! which a [`TcpStream`] and a [`File`] at its position implement, the
 //! futures that come with them, and [`copy`]; the reads and writes of the
-//! portable sockets; and the foreign reactor they wait on where no runtime
-//! runs.
+//! portable sockets; and the settings for I/O polled off-runtime.
 //!
 //! [`AsyncRead::read`] and [`AsyncWrite::write`] take a buffer by value and
 //! hand it back with the result, as the sockets' and the files' own methods
@@ -39,8 +38,12 @@
 //! Polled on a thread of another executor's, where no runtime of ruio's
 //! runs and so no port, the sockets wait on that executor's reactor once
 //! it is set as the foreign one ([`set_foreign_reactor`]), as the
-//! executor's own sockets do; with none, and for the pipes, their waits
-//! fail as unsupported.
+//! executor's own sockets do. For portable file I/O, child pipes and
+//! child exit, call [`set_foreign_handle_port`] inside a ruio runtime
+//! that will keep running. Its port delivers the handle signals; the
+//! buffers and futures stay on the polling executor. Neither setting
+//! installs the other. A wait without a suitable backend fails with
+//! [`std::io::ErrorKind::Unsupported`].
 //!
 //! ```no_run
 //! use ruio::io::{AsyncRead, AsyncWrite};
@@ -78,6 +81,7 @@ pub(crate) use nonblocking::{Nonblocking, READABLE, WRITABLE, Wait};
 pub use nonblocking::{
     PortableRead, PortableReadExact, PortableWrite, PortableWriteAll, PortableWriteAllVectored,
 };
+pub use ruio_iocp::portable::{clear_foreign_handle_port, set_foreign_handle_port};
 pub use traits::{AsyncRead, AsyncWrite, Copy, ReadExact, ReadToEnd, WriteAll, copy};
 
 impl AsyncRead for TcpStream {

@@ -1522,8 +1522,14 @@ descriptor and file I/O described below. Park runs no I/O.
   listener needs no runtime; an event with no listener goes on to the
   system, which ends the process, and the handler of one after which the
   system ends the process does not return while a listener winds down.
-  A wait for a handle or a pipe where no runtime runs has no port, and
-  fails with `Unsupported`: the foreign reactor takes sockets alone.
+  Off-runtime, `io::set_foreign_handle_port()` lets a running ruio
+  runtime serve waits for process handles and overlapped file and pipe
+  events. The setting is process-wide and weak: it does not keep the
+  runtime alive or drive its port. A local runtime takes priority.
+  Replacing or clearing the selection affects new waits only. Registration
+  and shutdown share a gate so that a retained OS port cannot accept a
+  wait after its dispatcher has shut down. Without a live port a pending
+  handle wait still fails with `Unsupported`.
 - **An adapter for each kind of engine.** `ruio-compat`'s `Compat` is
   two types, one to a build, as the engine is. io_uring keeps the one it
   had, in `src/ring.rs`, which is written against the ring: its reads
@@ -1559,9 +1565,9 @@ descriptor and file I/O described below. Park runs no I/O.
   `tokio::net::TcpStream` there, since tokio has no `AsyncFd` on
   Windows: a duplicate of the socket's handle, which tokio polls with an
   AFD poll of its own and closes as the registration drops, leaving
-  ruio's socket open. A child's pipes have no readiness to register, and
-  their waits on a tokio thread fail as unsupported. The Windows suite
-  exercises large-body HTTP/1.1, HTTP/2 and TLS echoes over portable
+  ruio's socket open. A child's pipes have no socket readiness to
+  register; they can use the independently selected handle port. The
+  Windows suite exercises large-body HTTP/1.1, HTTP/2 and TLS echoes over portable
   streams under ruio's own runtime, as well as the foreign reactor. The
   implementations of the traits, `Executor` and `Timer`, are shared.
   `build.rs` chooses by the engine,

@@ -91,6 +91,63 @@ fn the_adapters_have_the_traits_of_their_direction() {
     assert_writer::<PortableCompat<ChildStdin>>();
 }
 
+/// Register the child's exit and its stdout from distinct foreign tasks.
+/// Neither can complete before the parent writes and closes stdin.
+#[test]
+fn foreign_tasks_are_woken_for_a_child_and_its_pipe() -> io::Result<()> {
+    use std::future::poll_fn;
+    use std::pin::pin;
+
+    use ruio::sync::oneshot;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn armed<F: Future>(future: F, ready: oneshot::Sender<()>) -> F::Output {
+        let mut future = pin!(future);
+        let mut ready = Some(ready);
+        poll_fn(|cx| {
+            let polled = future.as_mut().poll(cx);
+            if let Some(ready) = ready.take() {
+                assert!(polled.is_pending(), "child is still waiting for input");
+                ready.send(()).unwrap();
+            }
+            polled
+        })
+        .await
+    }
+
+    support::with_foreign_io(|| {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()?;
+        runtime.block_on(async {
+            let mut child = cat()?;
+            let (mut stdin, mut stdout) = adapt(&mut child);
+            let (read_armed, reading) = oneshot::channel();
+            let reader = tokio::spawn(async move {
+                let mut bytes = Vec::new();
+                armed(stdout.read_to_end(&mut bytes), read_armed).await?;
+                io::Result::Ok(bytes)
+            });
+            let (wait_armed, waiting) = oneshot::channel();
+            let waiter = tokio::spawn(async move { armed(child.wait(), wait_armed).await });
+            // The timeout polls the joins, not the I/O; it cannot supply a
+            // missing wake to the reader or the waiter.
+            tokio::time::timeout(support::PATIENCE, async {
+                reading.await.unwrap();
+                waiting.await.unwrap();
+                let data = payload(256 << 10, 17);
+                stdin.write_all(&data).await?;
+                drop(stdin);
+                assert!(reader.await.unwrap()? == data);
+                assert!(waiter.await.unwrap()?.success());
+                Ok(())
+            })
+            .await
+            .expect("foreign child waits finished")
+        })
+    })
+}
+
 /// tokio's traits: a megabyte written by one task while another reads it,
 /// so that both pipes fill and both sides wait; shutting the input down is
 /// ready at once, and dropping it ends the child's input.

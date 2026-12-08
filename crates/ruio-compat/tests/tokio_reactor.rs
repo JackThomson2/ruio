@@ -175,9 +175,8 @@ fn a_childs_pipes_wait_on_tokios_reactor() {
     });
 }
 
-/// A child's pipe gives tokio's reactor nothing to wait on, which takes
-/// sockets alone: on a thread of a tokio runtime, a read that finds nothing
-/// fails as unsupported, at once.
+/// Installing only the socket reactor does not route handle waits. With
+/// no foreign handle port, a pending child-pipe read is unsupported.
 #[cfg(ruio_iocp)]
 #[test]
 fn a_childs_pipe_does_not_wait_on_tokios_reactor() {
