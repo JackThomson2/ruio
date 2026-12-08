@@ -55,6 +55,9 @@ pub use unix_datagram::UnixDatagram;
 #[path = "kqueue/vectored.rs"]
 mod vectored;
 
+/// Darwin rejects socket syscall lengths of INT_MAX or greater.
+const MAX_BYTES: usize = libc::c_int::MAX as usize - 1;
+
 fn socket(domain: Domain) -> io::Result<Socket> {
     let socket = Socket::new(domain, Type::STREAM, None)?;
     socket.set_nonblocking(true)?;

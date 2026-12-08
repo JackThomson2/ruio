@@ -3,6 +3,7 @@ use std::slice;
 
 use socket2::Socket;
 
+use super::MAX_BYTES;
 use crate::buf::IoBufs;
 
 /// The first unsent byte. No borrowed iovec survives a syscall.
@@ -17,7 +18,6 @@ impl Cursor {
     /// sent. An error (including WouldBlock) leaves the cursor unchanged.
     pub(super) fn send(&mut self, socket: &Socket, bufs: &impl IoBufs) -> io::Result<bool> {
         // Both the iovec count and their combined size must fit sendmsg.
-        const MAX_BYTES: usize = libc::c_int::MAX as usize - 1;
         let mut slices = [IoSlice::new(&[]); 64];
         let mut count = 0;
         let mut offered = 0;

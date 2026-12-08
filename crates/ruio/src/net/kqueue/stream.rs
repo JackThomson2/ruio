@@ -1,14 +1,18 @@
 use std::io;
 use std::net::Shutdown;
+use std::ops::Range;
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
-use ruio_kqueue::Registration;
-use socket2::SockRef;
+use ruio_kqueue::{Readiness, Registration};
+use socket2::{SockRef, Socket};
 
-use super::{RecvStream, TcpStream, UnixStream, datagram, initialized, op::Operation};
-use crate::buf::{BufPool, BufResult, IoBuf, IoBufMut};
+use super::{
+    RecvStream, TcpStream, UnixStream, datagram, initialized, op::Operation, poll_retry,
+    vectored::Cursor, writable,
+};
+use crate::buf::{BufPool, BufResult, IoBuf, IoBufMut, IoBufs};
 use crate::io::{AsyncRead, AsyncWrite};
 
 /// A stream read or a connected datagram receive. An empty stream buffer
@@ -80,11 +84,165 @@ impl<B: IoBuf> Future for Write<'_, B> {
         let Self { op, packet } = self.get_mut();
         op.poll_with(cx, Registration::writable, |socket, buf| {
             let src = initialized(buf);
-            if !*packet && src.is_empty() {
-                Ok(0)
-            } else {
+            if *packet {
                 socket.send_with_flags(src, libc::MSG_NOSIGNAL)
+            } else {
+                send_from(socket, src, 0)
             }
+        })
+    }
+}
+
+/// Poll each nonblocking step with its own cooperative budget check. A step
+/// reports `true` when it finishes the transfer, or `false` after progress.
+fn poll_transfer(
+    cx: &mut Context<'_>,
+    reg: &Registration,
+    wait: &mut Option<Readiness>,
+    interest: fn(&Registration) -> Readiness,
+    mut step: impl FnMut(&Socket) -> io::Result<bool>,
+) -> Poll<io::Result<()>> {
+    let socket = SockRef::from(reg);
+    loop {
+        if ready!(poll_retry(cx, wait, reg, interest, || step(&socket)))? {
+            return Poll::Ready(Ok(()));
+        }
+    }
+}
+
+fn stream_chunk(offset: usize, len: usize) -> Range<usize> {
+    offset..offset + (len - offset).min(super::MAX_BYTES)
+}
+
+fn send_from(socket: &Socket, src: &[u8], offset: usize) -> io::Result<usize> {
+    if offset == src.len() {
+        Ok(0)
+    } else {
+        socket.send_with_flags(&src[stream_chunk(offset, src.len())], libc::MSG_NOSIGNAL)
+    }
+}
+
+/// Fills a buffer from the start up to [`IoBuf::bytes_total`]. The original
+/// buffer is returned with the received prefix initialized, including on
+/// timeout or [`io::ErrorKind::UnexpectedEof`].
+#[must_use = "a read does nothing until polled"]
+#[derive(Debug)]
+pub struct ReadExact<'a, B> {
+    op: Operation<'a, B>,
+    done: usize,
+}
+
+impl<B: IoBufMut> ReadExact<'_, B> {
+    /// Bounds the whole read from its first poll, returning `TimedOut` and
+    /// the buffer if it is still pending at the deadline.
+    pub fn timeout(mut self, duration: Duration) -> Self {
+        self.op.timeout(duration);
+        self
+    }
+}
+
+impl<B: IoBufMut> Future for ReadExact<'_, B> {
+    type Output = BufResult<(), B>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let Self { op, done } = self.get_mut();
+        op.poll(cx, |cx, reg, wait, buf| {
+            let len = buf.bytes_total();
+            if *done == len {
+                return Poll::Ready(Ok(()));
+            }
+            poll_transfer(cx, reg, wait, Registration::readable, |socket| {
+                let n = socket.recv(&mut writable(buf)[stream_chunk(*done, len)])?;
+                if n == 0 {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+                *done += n;
+                // SAFETY: earlier reads initialized the prefix and this
+                // read initialized the following n bytes.
+                unsafe { buf.set_init(*done) };
+                Ok(*done == len)
+            })
+        })
+    }
+}
+
+/// Sends every initialized byte of a buffer, returning it even on error.
+#[must_use = "a write does nothing until polled"]
+#[derive(Debug)]
+pub struct WriteAll<'a, B> {
+    op: Operation<'a, B>,
+    done: usize,
+}
+
+impl<B: IoBuf> WriteAll<'_, B> {
+    /// Bounds the whole write from its first poll, returning `TimedOut` and
+    /// the buffer if it is still pending at the deadline.
+    pub fn timeout(mut self, duration: Duration) -> Self {
+        self.op.timeout(duration);
+        self
+    }
+}
+
+impl<B: IoBuf> Future for WriteAll<'_, B> {
+    type Output = BufResult<(), B>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let Self { op, done } = self.get_mut();
+        op.poll(cx, |cx, reg, wait, buf| {
+            let src = initialized(buf);
+            if *done == src.len() {
+                return Poll::Ready(Ok(()));
+            }
+            poll_transfer(cx, reg, wait, Registration::writable, |socket| {
+                let n = send_from(socket, src, *done)?;
+                if n == 0 {
+                    return Err(io::ErrorKind::WriteZero.into());
+                }
+                *done += n;
+                Ok(*done == src.len())
+            })
+        })
+    }
+}
+
+// The caller owns the wait and deadline. Only the cursor keeps progress
+// between polls; the registration and buffers are borrowed just for this poll.
+pub(super) fn poll_write_all_vectored(
+    cx: &mut Context<'_>,
+    reg: &Registration,
+    wait: &mut Option<Readiness>,
+    cursor: &mut Cursor,
+    bufs: &impl IoBufs,
+) -> Poll<io::Result<()>> {
+    poll_transfer(cx, reg, wait, Registration::writable, |socket| {
+        cursor.send(socket, bufs)
+    })
+}
+
+/// Sends all the initialized bytes of several buffers in order, returning
+/// the original collection even on error.
+#[must_use = "a write does nothing until polled"]
+#[derive(Debug)]
+pub struct WriteAllVectored<'a, V> {
+    op: Operation<'a, V>,
+    cursor: Cursor,
+}
+
+impl<V: IoBufs> WriteAllVectored<'_, V> {
+    /// Bounds the whole write from its first poll; see [`WriteAll::timeout`].
+    pub fn timeout(mut self, duration: Duration) -> Self {
+        self.op.timeout(duration);
+        self
+    }
+}
+
+impl<V: IoBufs> Future for WriteAllVectored<'_, V> {
+    type Output = BufResult<(), V>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let Self { op, cursor } = self.get_mut();
+        op.poll(cx, |cx, reg, wait, bufs| {
+            poll_write_all_vectored(cx, reg, wait, cursor, bufs)
         })
     }
 }
@@ -102,6 +260,14 @@ macro_rules! stream_io {
                 }
             }
 
+            /// Fills `buf` from its start, returning it even on error.
+            pub fn read_exact<B: IoBufMut>(&self, buf: B) -> ReadExact<'_, B> {
+                ReadExact {
+                    op: Operation::new(&self.0, buf),
+                    done: 0,
+                }
+            }
+
             /// Receives incoming data into buffers of `pool`; see [`RecvStream`].
             pub fn recv_stream(&self, pool: &BufPool) -> RecvStream<'_> {
                 RecvStream::bytes(&self.0, pool)
@@ -116,8 +282,19 @@ macro_rules! stream_io {
             }
 
             /// Writes every initialized byte, returning the buffer even on error.
-            pub async fn write_all<B: IoBuf>(&self, buf: B) -> BufResult<(), B> {
-                AsyncWrite::write_all(self, buf).await
+            pub fn write_all<B: IoBuf>(&self, buf: B) -> WriteAll<'_, B> {
+                WriteAll {
+                    op: Operation::new(&self.0, buf),
+                    done: 0,
+                }
+            }
+
+            /// Writes all the buffers' initialized bytes in order.
+            pub fn write_all_vectored<V: IoBufs>(&self, bufs: V) -> WriteAllVectored<'_, V> {
+                WriteAllVectored {
+                    op: Operation::new(&self.0, bufs),
+                    cursor: Cursor::default(),
+                }
             }
 
             /// Shuts down one or both halves of the connection.

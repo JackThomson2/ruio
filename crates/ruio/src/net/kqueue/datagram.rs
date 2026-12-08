@@ -42,16 +42,14 @@ pub(super) unsafe fn read_addr(
 }
 
 fn recv_from(socket: &SockRef<'_>, dst: &mut [MaybeUninit<u8>]) -> io::Result<(usize, SockAddr)> {
-    // Darwin rejects lengths of INT_MAX or greater in socket syscalls.
-    let len = dst.len().min(libc::c_int::MAX as usize - 1);
     let recv = |addr, addrlen| {
-        // SAFETY: dst has room for len bytes; read_addr supplies the
+        // SAFETY: dst is writable for its length; read_addr supplies the
         // address storage and its initialized length.
         unsafe {
             libc::recvfrom(
                 socket.as_raw_fd(),
                 dst.as_mut_ptr().cast(),
-                len,
+                dst.len(),
                 0,
                 addr,
                 addrlen,
@@ -79,7 +77,8 @@ unsafe fn receive<B: IoBufMut, A>(
         let (_, addr) = recv(&mut [MaybeUninit::uninit()])?;
         return Ok((0, addr));
     }
-    let (n, addr) = recv(dst)?;
+    let len = dst.len().min(super::MAX_BYTES);
+    let (n, addr) = recv(&mut dst[..len])?;
     // SAFETY: the callback guarantees that these n bytes were initialized.
     unsafe { buf.set_init(n) };
     Ok((n, addr))
