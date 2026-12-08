@@ -4,11 +4,9 @@
 
 mod support;
 
-use std::collections::HashMap;
 use std::io;
 use std::io::ErrorKind;
 use std::net::SocketAddr;
-use std::sync::Mutex;
 use std::time::Duration;
 
 use ruio::buf::BufPool;
@@ -71,6 +69,7 @@ async fn sockets_from_the_standard_library_send_and_receive() -> io::Result<()> 
 }
 
 /// Neither kind of bind can join a socket bound with the other.
+#[cfg(any(ruio_uring, ruio_iocp))]
 #[ruio::test]
 async fn reuseport_does_not_share_with_an_ordinary_bind() -> io::Result<()> {
     let shared = UdpSocket::bind_reuseport("127.0.0.1:0")?;
@@ -85,8 +84,12 @@ async fn reuseport_does_not_share_with_an_ordinary_bind() -> io::Result<()> {
 
 /// With membership fixed, different senders reach different sockets, but
 /// every datagram from one sender reaches the same socket.
+#[cfg(any(ruio_uring, ruio_iocp))]
 #[test]
 fn reuseport_keeps_a_senders_datagrams_on_one_core() -> io::Result<()> {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
     const SENDERS_PER_CORE: usize = 16;
     let all = ruio::Cores::all()?;
     if all.count() < 2 {
