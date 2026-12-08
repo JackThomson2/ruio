@@ -9,13 +9,21 @@ if [[ $(uname -sm) != "Linux x86_64" ]]; then
 fi
 
 runtime=${1:-}
+test_args=(--nocapture)
 case $runtime in
     darling)
         target=x86_64-apple-darwin
         export MACOSX_DEPLOYMENT_TARGET=10.15
         warmup=(darling shell true)
+        # Concurrent test cases that spawn children can miss a pipe EOF
+        # under Darling. Each case still runs its own concurrent I/O.
+        # Explicit selectors keep the caller's harness settings.
+        test_args+=(--test-threads=1)
         suite=(-p ruio-kqueue --test engine --test readiness
-               -p ruio --test fs_kqueue --test network_streams_kqueue)
+               -p ruio --test fs_kqueue --test network_streams_kqueue
+               --test async_fd_kqueue --test async_fd_portable --test fifo_kqueue
+               --test process --test signal
+               -p ruio-compat --test pipes --test tokio_reactor)
         ;;
     wine)
         target=x86_64-pc-windows-gnu
@@ -50,7 +58,7 @@ for tool in "$runtime" cargo-zigbuild; do
     fi
 done
 if (( $# == 0 )); then
-    set -- "${suite[@]}" -- --nocapture
+    set -- "${suite[@]}" -- "${test_args[@]}"
 fi
 
 # Initialize the guest before Cargo opens its pipes: on first launch

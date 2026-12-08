@@ -26,7 +26,7 @@ use ruio::fs::File;
 use ruio::io::AsyncFd;
 use ruio::net::UdpSocket;
 use ruio::net::{TcpListener, TcpStream};
-#[cfg(ruio_uring)]
+#[cfg(unix)]
 use ruio::signal::{SignalKind, signal};
 
 use support::within;
@@ -239,7 +239,7 @@ async fn readiness_streams_each_wakeup() -> io::Result<()> {
 
 /// A server's connections merge with its shutdown signal through `select`:
 /// the connections are served until the signal comes, which ends the loop.
-#[cfg(ruio_uring)]
+#[cfg(unix)]
 #[ruio::test]
 async fn incoming_merges_with_a_signal_through_select() -> io::Result<()> {
     enum Event {
