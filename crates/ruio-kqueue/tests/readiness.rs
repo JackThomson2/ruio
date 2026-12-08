@@ -244,18 +244,34 @@ fn a_read_filter_keeps_eof_without_consuming_the_last_bytes() {
     let _entered = engine.enter();
     let mut wait = PortableReadiness::new();
     let mut cx = Context::from_waker(Waker::noop());
-    let mut poll = || wait.poll_event(&mut cx, socket.as_fd(), Interest::Readable);
-    assert!(poll().is_pending());
+    assert!(
+        wait.poll_event(&mut cx, socket.as_fd(), Interest::Readable)
+            .is_pending()
+    );
     peer.write_all(b"x").unwrap();
     peer.shutdown(std::net::Shutdown::Write).unwrap();
     engine.park(Some(LIMIT)).unwrap();
-    let Poll::Ready(Ok(event)) = poll() else {
+    let Poll::Ready(Ok(event)) = wait.poll_event(&mut cx, socket.as_fd(), Interest::Readable)
+    else {
         panic!("missing read event")
     };
-    assert!(event.is_eof());
     let mut last = Vec::new();
     socket.read_to_end(&mut last).unwrap();
     assert_eq!(last, b"x");
+    if !event.is_eof() {
+        // The one-shot may already have fired for the queued byte before
+        // the peer shut down. Its replacement must observe the read EOF.
+        assert!(
+            wait.poll_event(&mut cx, socket.as_fd(), Interest::Readable)
+                .is_pending()
+        );
+        engine.park(Some(LIMIT)).unwrap();
+        let Poll::Ready(Ok(end)) = wait.poll_event(&mut cx, socket.as_fd(), Interest::Readable)
+        else {
+            panic!("missing EOF event")
+        };
+        assert!(end.is_eof());
+    }
     socket.write_all(b"y").unwrap();
 }
 
