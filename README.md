@@ -376,6 +376,53 @@ On a Xeon Platinum 8488C with Linux 7.0, over loopback (see
   instead, it keeps 0.84 of that rate, each wait two wakes across cores,
   and a portable no-op from a plain thread makes 172k a second.
 
+### Measuring performance on macOS
+
+On native macOS with the default kqueue backend, run:
+
+```sh
+cargo run --release --locked -p ruio --example speed
+cargo run --release --locked -p ruio --example scan_speed
+```
+
+The `speed` example includes 64-byte portable TCP request/reply exchanges.
+For a single row, pass `-- tcp-ready`, `-- tcp-wait`, or `-- tcp-busy`;
+an optional exchange count follows the name. The first checks that the
+reply was queued and the read completed immediately. The other two send
+the reply only after the read returned `Pending`, with an extra runnable
+task for `tcp-busy`. Compare process CPU per exchange and wall-clock p99
+for the **same case** across revisions. The prequeued control includes the
+cost of checking the receive queue.
+
+[`scan_speed`](crates/ruio/examples/scan_speed.rs) compares two ways to
+scan a regular file at its current position. `File::read` takes and
+returns a caller-owned buffer, copying the bytes from a blocking worker's
+staging allocation. `File::read_stream(&pool)` instead exchanges
+allocations with the worker and yields a lease. Consume and drop each
+lease before asking for the next one, so the scan can run with a single
+pool slot. Await each read in turn; do not mix operations at the same
+cursor while the stream is live.
+
+The example writes a deterministic, non-sparse temporary file of just
+over 128 MiB. Both methods take turns scanning it to EOF with 64 KiB
+and 1 MiB buffers, reopening it for each pass. At each size they alternate
+order, with two warmups and four timed passes per method. Each pass checks
+its byte count and byte sum against the generated input. Throughput is
+total MiB divided by total elapsed seconds; CPU seconds per GiB count
+the whole process, including blocking workers. File creation, opening
+and consumer buffer setup are excluded, but reads, worker handoffs and
+the same lightweight checksum are timed. The stream reuses its pool
+slot across passes; allocating the worker's initial staging buffer is
+part of each scan.
+
+These are warm-cache measurements, not disk throughput or kqueue
+completions for regular files. Use a local `TMPDIR`, avoid memory
+pressure, and compare rows from the same run. Native CI also tries the
+current `speed` harness against the revision the push replaced on that
+same runner, if the base can be built. Run `ci/compare.sh BASE_SHA` to
+repeat that comparison locally. Darling is useful for functional checks,
+not for native macOS timings.
+
 ## Development
 
 ```text
