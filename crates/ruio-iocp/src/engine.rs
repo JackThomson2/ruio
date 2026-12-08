@@ -1,7 +1,7 @@
 //! The engine: a completion port, the thread's current engine, and turning
 //! the port.
 
-use std::cell::{Cell, OnceCell, RefCell};
+use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::io;
 use std::mem;
@@ -119,9 +119,6 @@ struct Inner {
     /// The operations in flight that are cancelled if they have not
     /// completed by their deadlines.
     deadlines: op::Deadlines,
-    /// The engine's handle of the AFD driver, opened as the first socket
-    /// waits to be ready on its thread.
-    afd: OnceCell<Arc<Afd>>,
     /// Whether the engine is being dropped, when completions wake nothing.
     closing: Cell<bool>,
     /// How long dropping the engine waits for the operations in flight.
@@ -140,6 +137,8 @@ pub(crate) struct Shared {
     notified: AtomicBool,
     /// The waits whose packets are to post to the port, or lie in it.
     pub(crate) waits: Waits,
+    /// Socket polls submitted to this port, from any thread.
+    pub(crate) afd: Afd,
 }
 
 // SAFETY: a completion port's handle may be used from any thread, and the
@@ -360,6 +359,7 @@ impl Iocp {
                     port,
                     notified: AtomicBool::new(false),
                     waits: Waits::default(),
+                    afd: Afd::default(),
                 }),
                 stash: RefCell::default(),
                 quiet: Cell::new(None),
@@ -372,7 +372,6 @@ impl Iocp {
                 at_once: Cell::new(0),
                 detached: op::DetachedOps::default(),
                 deadlines: op::Deadlines::default(),
-                afd: OnceCell::new(),
                 closing: Cell::new(false),
                 shutdown_timeout: builder.shutdown_timeout,
             }),
@@ -432,17 +431,6 @@ impl Iocp {
     /// What the engine shares with other threads.
     pub(crate) fn shared(&self) -> &Arc<Shared> {
         &self.inner.shared
-    }
-
-    /// The engine's handle of the AFD driver, which this opens if it has
-    /// not.
-    pub(crate) fn afd(&self) -> io::Result<Arc<Afd>> {
-        if let Some(afd) = self.inner.afd.get() {
-            return Ok(Arc::clone(afd));
-        }
-        let afd = Arc::new(Afd::open(self.inner.shared.port)?);
-        let _ = self.inner.afd.set(Arc::clone(&afd));
-        Ok(afd)
     }
 }
 
@@ -606,7 +594,7 @@ impl Inner {
     }
 
     fn in_flight(&self) -> usize {
-        self.in_flight.get() + self.afd.get().map_or(0, |afd| afd.in_flight())
+        self.in_flight.get() + self.shared.afd.in_flight()
     }
 
     fn pending(&self) -> usize {
@@ -658,9 +646,7 @@ impl Drop for Inner {
         self.closing.set(true);
         self.detached.cancel();
         self.shared.waits.cancel_all();
-        if let Some(afd) = self.afd.get() {
-            afd.cancel_all();
-        }
+        self.shared.afd.cancel_all();
         let deadline = now().saturating_add(self.shutdown_timeout);
         while self.pending() > 0 {
             let before = self.pending();

@@ -28,13 +28,15 @@ use std::cell::UnsafeCell;
 use std::collections::HashMap;
 use std::fmt;
 use std::io;
-use std::os::windows::io::{AsRawSocket, BorrowedSocket, RawSocket};
+use std::os::windows::io::{
+    AsRawHandle, AsRawSocket, BorrowedSocket, FromRawHandle, OwnedHandle, RawSocket,
+};
 use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::{Context, Poll, Waker};
 
-use crate::engine::{AFD, Iocp};
+use crate::engine::{AFD, Iocp, Shared};
 use crate::interests::{Interests, Progress, Update};
 use crate::sys;
 
@@ -104,32 +106,32 @@ pub fn base_socket(socket: BorrowedSocket<'_>) -> RawSocket {
     base as RawSocket
 }
 
-/// An engine's handle of the AFD driver, associated with its port, which
-/// the polls of the waits on its thread are made through.
+/// The socket polls that complete to one port.
+#[derive(Default)]
 pub(crate) struct Afd {
-    handle: sys::Handle,
     registry: Mutex<Registry>,
     in_flight: AtomicUsize,
 }
 
 #[derive(Default)]
 struct Registry {
+    /// Opened on the first submission, under the same gate shutdown closes.
+    handle: Option<OwnedHandle>,
     sockets: HashMap<RawSocket, Weak<PollSlot>>,
-    /// A rearm on another thread cannot race past engine shutdown.
     closed: bool,
 }
 
-// SAFETY: a handle may be used from any thread; the polls made through it
-// are the system's to order.
-unsafe impl Send for Afd {}
+impl Registry {
+    fn handle(&mut self, port: &Shared) -> io::Result<&OwnedHandle> {
+        Ok(match &mut self.handle {
+            Some(handle) => handle,
+            vacant @ None => vacant.insert(Self::open(port.port())?),
+        })
+    }
 
-// SAFETY: as for `Send`.
-unsafe impl Sync for Afd {}
-
-impl Afd {
     /// Opens a handle of the driver and associates it with `port`, under the
     /// key of the polls.
-    pub(crate) fn open(port: sys::Handle) -> io::Result<Self> {
+    fn open(port: sys::Handle) -> io::Result<OwnedHandle> {
         let name: Vec<u16> = r"\Device\Afd\Ruio".encode_utf16().collect();
         let bytes = (name.len() * 2) as u16;
         let name = sys::UnicodeString {
@@ -171,13 +173,10 @@ impl Afd {
         if opened < sys::STATUS_SUCCESS {
             return Err(status_error(opened));
         }
-        let afd = Self {
-            handle,
-            registry: Mutex::new(Registry::default()),
-            in_flight: AtomicUsize::new(0),
-        };
+        // SAFETY: NtCreateFile returned a new handle owned by the caller.
+        let afd = unsafe { OwnedHandle::from_raw_handle(handle) };
         // SAFETY: the handle and the port are open, and the handle is new.
-        let associated = unsafe { sys::CreateIoCompletionPort(afd.handle, port, AFD, 0) };
+        let associated = unsafe { sys::CreateIoCompletionPort(afd.as_raw_handle(), port, AFD, 0) };
         if associated.is_null() {
             return Err(io::Error::last_os_error());
         }
@@ -185,13 +184,23 @@ impl Afd {
         // complete. Should the system not spare it, it is signaled in vain.
         // SAFETY: the handle is open.
         unsafe {
-            sys::SetFileCompletionNotificationModes(afd.handle, sys::FILE_SKIP_SET_EVENT_ON_HANDLE)
+            sys::SetFileCompletionNotificationModes(handle, sys::FILE_SKIP_SET_EVENT_ON_HANDLE)
         };
         Ok(afd)
     }
 
-    fn slot(self: &Arc<Self>, socket: RawSocket) -> Arc<PollSlot> {
-        let sockets = &mut lock(&self.registry).sockets;
+    fn cancel(&self, request: *mut sys::Overlapped) {
+        if let Some(handle) = &self.handle {
+            // SAFETY: the helper is open. The request identifies a poll
+            // whose slot is locked by the caller, or null for all polls.
+            unsafe { sys::CancelIoEx(handle.as_raw_handle(), request) };
+        }
+    }
+}
+
+impl Shared {
+    fn socket_slot(self: &Arc<Self>, socket: RawSocket) -> Arc<PollSlot> {
+        let sockets = &mut lock(&self.afd.registry).sockets;
         if let Some(slot) = sockets.get(&socket).and_then(Weak::upgrade) {
             return slot;
         }
@@ -199,7 +208,9 @@ impl Afd {
         sockets.insert(socket, Arc::downgrade(&slot));
         slot
     }
+}
 
+impl Afd {
     pub(crate) fn in_flight(&self) -> usize {
         self.in_flight.load(Ordering::Acquire)
     }
@@ -209,17 +220,9 @@ impl Afd {
     pub(crate) fn cancel_all(&self) {
         // All submissions that passed this gate have been counted. No
         // remote waiter may submit behind the engine's final cancellation.
-        lock(&self.registry).closed = true;
-        // SAFETY: the handle is open; with no `OVERLAPPED`, the call cancels
-        // all that was started on it, on any thread.
-        unsafe { sys::CancelIoEx(self.handle, ptr::null_mut()) };
-    }
-}
-
-impl Drop for Afd {
-    fn drop(&mut self) {
-        // SAFETY: the handle is open, and nothing has it but this.
-        unsafe { sys::CloseHandle(self.handle) };
+        let mut registry = lock(&self.registry);
+        registry.closed = true;
+        registry.cancel(ptr::null_mut());
     }
 }
 
@@ -244,7 +247,7 @@ pub struct ReadyWait {
 /// A poll and where it stands, which the wait shares with the system while
 /// the poll is in flight.
 struct PollSlot {
-    afd: Weak<Afd>,
+    port: Weak<Shared>,
     socket: RawSocket,
     /// Where the system writes the poll's outcome; its address names the
     /// poll to cancel it.
@@ -338,11 +341,11 @@ impl ReadyWait {
                 "the thread has no ruio runtime for the wait to run on",
             )
         })?;
-        let afd = engine.afd()?;
+        let port = engine.shared();
         let raw = socket.as_raw_socket();
         let slot = match &self.slot {
-            Some(slot) if slot.socket == raw && slot.afd.as_ptr() == Arc::as_ptr(&afd) => slot,
-            _ => self.slot.insert(afd.slot(raw)),
+            Some(slot) if slot.socket == raw && slot.port.as_ptr() == Arc::as_ptr(port) => slot,
+            _ => self.slot.insert(port.socket_slot(raw)),
         };
         let waker = cx.waker().clone();
         let mut state = lock(&slot.state);
@@ -366,8 +369,8 @@ impl ReadyWait {
         if let (Some(slot), Some(key)) = (&self.slot, self.key.take()) {
             let mut state = lock(&slot.state);
             let (saved, cancel) = state.withdraw(key);
-            if cancel && let Some(afd) = slot.afd.upgrade() {
-                slot.cancel(&afd);
+            if cancel && let Some(port) = slot.port.upgrade() {
+                lock(&port.afd.registry).cancel(slot.status.get().cast());
             }
             drop(state);
             drop(saved);
@@ -390,9 +393,9 @@ impl fmt::Debug for ReadyWait {
 }
 
 impl PollSlot {
-    fn new(afd: Weak<Afd>, socket: RawSocket) -> Self {
+    fn new(port: Weak<Shared>, socket: RawSocket) -> Self {
         Self {
-            afd,
+            port,
             socket,
             status: UnsafeCell::new(sys::IoStatusBlock {
                 status: 0,
@@ -419,22 +422,26 @@ impl PollSlot {
         state: &mut Interests,
         socket: BorrowedSocket<'_>,
     ) -> Option<io::Result<()>> {
-        let afd = self.afd.upgrade()?;
+        let port = self.port.upgrade()?;
+        let mut registry = lock(&port.afd.registry);
+        if registry.closed {
+            return None;
+        }
         match state.update() {
             Update::Arm(mask) => {
-                let registry = lock(&afd.registry);
-                if registry.closed {
-                    state.refused();
-                    return None;
-                }
-                let result = self.start(&afd, socket, mask);
-                if result.is_err() {
+                let result = registry
+                    .handle(&port)
+                    .and_then(|handle| self.start(handle, socket, mask));
+                if result.is_ok() {
+                    // Delivery takes the slot lock before decrementing the count.
+                    port.afd.in_flight.fetch_add(1, Ordering::Release);
+                } else {
                     state.refused();
                 }
                 Some(result)
             }
             Update::Cancel => {
-                self.cancel(&afd);
+                registry.cancel(self.status.get().cast());
                 Some(Ok(()))
             }
             Update::None => Some(Ok(())),
@@ -446,7 +453,7 @@ impl PollSlot {
     /// completion handling never resubmits I/O using a saved handle value.
     fn start(
         self: &Arc<Self>,
-        afd: &Afd,
+        handle: &OwnedHandle,
         socket: BorrowedSocket<'_>,
         events: u32,
     ) -> io::Result<()> {
@@ -475,14 +482,14 @@ impl PollSlot {
         let context = Arc::into_raw(Arc::clone(self));
         let info = self.info.get();
         let len = size_of::<sys::AfdPollInfo>() as u32;
-        // SAFETY: the helper's handle is open, as `afd` holds it; the status
+        // SAFETY: the helper's handle is borrowed and open; the status
         // block and the poll stay where they are, in the slot, until the
         // completion is delivered, which the reference the completion
         // carries keeps alive; and the poll names the socket, which the
         // caller keeps open, or the driver reports closed.
         let status = unsafe {
             sys::NtDeviceIoControlFile(
-                afd.handle,
+                handle.as_raw_handle(),
                 ptr::null_mut(),
                 ptr::null(),
                 context.cast_mut().cast(),
@@ -498,8 +505,6 @@ impl PollSlot {
         // the system failed the poll with before taking it; anything else
         // has its completion come to the port.
         if (status as u32) < 0xC000_0000 {
-            // Delivery takes the slot lock before decrementing the count.
-            afd.in_flight.fetch_add(1, Ordering::Release);
             return Ok(());
         }
         // SAFETY: the reference `into_raw` made for the system, which did
@@ -508,16 +513,10 @@ impl PollSlot {
         Err(status_error(status))
     }
 
-    fn cancel(&self, afd: &Afd) {
-        // SAFETY: the state lock prevents reusing this status block until
-        // the call returns and the port has delivered the old completion.
-        unsafe { sys::CancelIoEx(afd.handle, self.status.get().cast()) };
-    }
-
     fn complete(&self, closing: bool) -> impl Iterator<Item = Waker> + use<> {
         let mut state = lock(&self.state);
-        if let Some(afd) = self.afd.upgrade() {
-            afd.in_flight.fetch_sub(1, Ordering::Release);
+        if let Some(port) = self.port.upgrade() {
+            port.afd.in_flight.fetch_sub(1, Ordering::Release);
         }
         // SAFETY: the poll has completed, and its completion is being
         // delivered, so the system has finished with the status block,
@@ -542,10 +541,10 @@ impl PollSlot {
 
 impl Drop for PollSlot {
     fn drop(&mut self) {
-        let Some(afd) = self.afd.upgrade() else {
+        let Some(port) = self.port.upgrade() else {
             return;
         };
-        let sockets = &mut lock(&afd.registry).sockets;
+        let sockets = &mut lock(&port.afd.registry).sockets;
         if sockets
             .get(&self.socket)
             .is_some_and(|entry| ptr::eq(entry.as_ptr(), self))
