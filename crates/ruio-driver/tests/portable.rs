@@ -15,7 +15,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use ruio_driver::buf::{IoBuf, IoBufMut};
-use ruio_driver::ops::{Map, Nop, OpenAt, Read, Write};
+use ruio_driver::ops::{Map, Nop, OpenAt, PollAdd, Read, Write};
 use ruio_driver::{Driver, PortableFd, PortableOp, ReadyWait};
 
 use support::{PATIENCE, block_on, poll_once, settle};
@@ -476,6 +476,33 @@ const WRITABLE: u32 = libc::POLLOUT as u32;
 fn a_ready_wait_is_send_sync_and_unpin() {
     fn assert_traits<T: Send + Sync + Unpin>() {}
     assert_traits::<ReadyWait>();
+}
+
+/// Queuing a read on one ring and a write poll on another must not let
+/// either cancellation close the fd still named by the other ring's SQE.
+#[test]
+fn owned_polls_pin_the_descriptor_until_both_rings_retire_them() {
+    let first = Driver::new().unwrap();
+    let second = Driver::new().unwrap();
+    let (socket, _peer) = UnixStream::pair().unwrap();
+    let socket = Arc::new(socket);
+    let alive = Arc::downgrade(&socket);
+    let mut read = PortableOp::new(PollAdd::owned(socket.clone(), READABLE));
+    let mut write = PortableOp::new(PollAdd::owned(socket, WRITABLE));
+    let _first = first.enter();
+    assert!(poll_once(&mut read).is_pending());
+    {
+        let _second = second.enter();
+        assert!(poll_once(&mut write).is_pending());
+        drop((read, write));
+        settle(&second);
+    }
+    assert!(
+        alive.upgrade().is_some(),
+        "first ring has not submitted its poll"
+    );
+    settle(&first);
+    assert!(alive.upgrade().is_none());
 }
 
 /// A wait on an empty pipe is pending, stays one poll in flight however

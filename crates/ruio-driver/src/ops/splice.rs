@@ -12,6 +12,7 @@
 
 use std::future::poll_fn;
 use std::io;
+use std::os::fd::AsFd;
 use std::task::{Context, Poll, ready};
 
 use ruio_sys as sys;
@@ -170,9 +171,10 @@ unsafe impl Operation for Tee {
 /// waiting, and the operation runs once the file is ready. A regular file is
 /// always ready, so a poll on one completes at once.
 #[derive(Debug)]
-pub struct PollAdd {
+pub struct PollAdd<G = ()> {
     fd: Fd,
     events: u32,
+    _owner: G,
 }
 
 impl PollAdd {
@@ -182,13 +184,27 @@ impl PollAdd {
         Self {
             fd: fd.into(),
             events,
+            _owner: (),
+        }
+    }
+}
+
+impl<G: AsFd + 'static> PollAdd<G> {
+    /// Polls a plain descriptor, retaining its owner until the request is
+    /// retired. Useful for concurrent portable waits submitted to different
+    /// rings: dropping a future must not recycle its fd before submission.
+    pub fn owned(owner: G, events: u32) -> Self {
+        Self {
+            fd: owner.as_fd().into(),
+            events,
+            _owner: owner,
         }
     }
 }
 
 // SAFETY: the entry points to no memory, and a single-shot poll posts one
 // completion.
-unsafe impl Operation for PollAdd {
+unsafe impl<G: 'static> Operation for PollAdd<G> {
     type Output = io::Result<u32>;
 
     fn prepare(&mut self, sqe: &mut sys::io_uring_sqe) {
