@@ -400,14 +400,15 @@ fn a_spinning_pool_runs_jobs_as_any_other() {
     });
 }
 
-/// One worker, handed jobs by threads of one class after another, runs
-/// each in its submitter's class.
+/// Jobs and the quality-of-service classes they run in.
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-#[test]
-fn a_job_runs_in_the_class_of_the_thread_that_submitted_it() {
-    use libc::qos_class_t::*;
+mod qos {
+    use libc::qos_class_t::{self, *};
 
-    fn class() -> u32 {
+    use super::*;
+
+    /// The calling thread's class.
+    fn current() -> u32 {
         let mut class = QOS_CLASS_UNSPECIFIED;
         let mut priority = 0;
         // SAFETY: pthread_self has no preconditions.
@@ -418,24 +419,57 @@ fn a_job_runs_in_the_class_of_the_thread_that_submitted_it() {
         class as u32
     }
 
-    let pool = Pool::builder().threads(1).build();
-    for submitter in [
-        QOS_CLASS_UTILITY,
-        QOS_CLASS_USER_INITIATED,
-        QOS_CLASS_BACKGROUND,
-        QOS_CLASS_DEFAULT,
-    ] {
-        let job = thread::scope(|scope| {
+    /// Puts the calling thread in `class`.
+    fn enter(class: qos_class_t) {
+        // SAFETY: the call changes the calling thread alone.
+        let set = unsafe { libc::pthread_set_qos_class_self_np(class, 0) };
+        assert_eq!(set, 0);
+    }
+
+    /// Spawns `f` on `pool` from a thread of `class`.
+    fn spawn_from<R: Send + 'static>(
+        pool: &Pool,
+        class: qos_class_t,
+        f: impl FnOnce() -> R + Send + 'static,
+    ) -> BlockingHandle<R> {
+        thread::scope(|scope| {
             scope
                 .spawn(|| {
-                    // SAFETY: the call changes the calling thread alone.
-                    let set = unsafe { libc::pthread_set_qos_class_self_np(submitter, 0) };
-                    assert_eq!(set, 0);
-                    pool.spawn(class)
+                    enter(class);
+                    pool.spawn(f)
                 })
                 .join()
                 .unwrap()
+        })
+    }
+
+    /// One worker, handed jobs by threads of one class after another, runs
+    /// each in its submitter's class.
+    #[test]
+    fn a_job_runs_in_the_class_of_the_thread_that_submitted_it() {
+        let pool = Pool::builder().threads(1).build();
+        for submitter in [
+            QOS_CLASS_UTILITY,
+            QOS_CLASS_USER_INITIATED,
+            QOS_CLASS_BACKGROUND,
+            QOS_CLASS_DEFAULT,
+        ] {
+            let job = spawn_from(&pool, submitter, current);
+            assert_eq!(run(job).unwrap(), submitter as u32);
+        }
+    }
+
+    /// A job may change its thread's class; the next job runs in its own
+    /// submitter's class all the same.
+    #[test]
+    fn a_class_a_job_takes_on_does_not_pass_to_the_next() {
+        let pool = Pool::builder().threads(1).build();
+        let changed = spawn_from(&pool, QOS_CLASS_DEFAULT, || {
+            enter(QOS_CLASS_BACKGROUND);
+            current()
         });
-        assert_eq!(run(job).unwrap(), submitter as u32);
+        assert_eq!(run(changed).unwrap(), QOS_CLASS_BACKGROUND as u32);
+        let next = spawn_from(&pool, QOS_CLASS_DEFAULT, current);
+        assert_eq!(run(next).unwrap(), QOS_CLASS_DEFAULT as u32);
     }
 }

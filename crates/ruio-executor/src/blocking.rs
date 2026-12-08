@@ -25,8 +25,9 @@
 //! Spinning is off unless set, as it takes a core from a runtime pinned there.
 //! On macOS and iOS a job runs in the quality-of-service class of the thread
 //! that submitted it, as the system's own dispatch queues pass a class on
-//! with their work: a worker takes on the job's class before it runs it,
-//! with a system call when the class differs from the one it has.
+//! with their work: a worker reads its own class before each job, which the
+//! job before may have changed, and takes on the job's with a system call
+//! when the two differ.
 
 use std::cell::UnsafeCell;
 use std::collections::VecDeque;
@@ -354,11 +355,12 @@ impl Inner {
     /// thread that submitted it, until it has waited for one in vain for the
     /// keep-alive, or the pool is dropped and the queue empty.
     fn work(&self) {
-        let mut class = Class::current();
-        while let Some(Runnable { job, class: wanted }) = self.next_job() {
-            // A class the system refuses leaves the worker in its own.
-            if wanted != class && wanted.enter().is_ok() {
-                class = wanted;
+        while let Some(Runnable { job, class }) = self.next_job() {
+            // The worker's class as it is, which the job before may have
+            // changed. One the system refuses leaves the worker in its own,
+            // and the job runs there.
+            if class != Class::current() {
+                let _ = class.enter();
             }
             job.run();
         }
