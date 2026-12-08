@@ -71,6 +71,130 @@ async fn positioned_io_preserves_the_sequential_position() -> io::Result<()> {
     file.sync_all().await
 }
 
+// Query aligned offsets well inside each region under test. Never infer
+// backing of a specific offset from the total allocated blocks in stat.
+fn allocation_mapping(file: &File, offset: u64) -> io::Result<Option<bool>> {
+    use std::os::fd::AsRawFd as _;
+
+    let mut query = libc::log2phys {
+        l2p_flags: 0,
+        l2p_contigbytes: 4096,
+        l2p_devoffset: offset as libc::off_t,
+    };
+    // SAFETY: the file stays open and query is the initialized libc
+    // in/out record for F_LOG2PHYS_EXT.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_LOG2PHYS_EXT, &raw mut query) } == -1 {
+        let err = io::Error::last_os_error();
+        return match err.raw_os_error() {
+            Some(libc::ENOTSUP | libc::EOPNOTSUPP | libc::ENOTTY | libc::EINVAL | libc::ENOSYS) => {
+                Ok(None)
+            }
+            Some(libc::ERANGE) => Ok(Some(false)),
+            _ => Err(err),
+        };
+    }
+    let device_offset = query.l2p_devoffset;
+    Ok(match device_offset {
+        -1 => Some(false),
+        0.. if query.l2p_contigbytes > 0 => Some(true),
+        _ => None,
+    })
+}
+
+fn allocation_path(test: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("ruio-fs-allocate-{test}-{}", std::process::id()))
+}
+
+async fn allocation_file(test: &str) -> io::Result<File> {
+    let path = allocation_path(test);
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .await?;
+    fs::remove_file(&path).await?;
+    Ok(file)
+}
+
+#[ruio::test]
+async fn allocation_backs_a_grown_tail_without_moving_the_cursor() -> io::Result<()> {
+    use std::io::{Seek as _, SeekFrom};
+
+    const CHUNK: u64 = 128 * 1024;
+    let file = allocation_file("tail").await?;
+    file.write_all_at(vec![b'x'; CHUNK as usize], 0).await.0?;
+    file.sync_data().await?;
+    file.as_std()?.seek(SeekFrom::Start(2 * CHUNK))?;
+
+    // Only require an interior success if the filesystem can actually
+    // map the written block. The unaligned range starts within that block.
+    if allocation_mapping(&file, 0)? == Some(true) {
+        let reserve: fs::portable::Allocate<'_> = file.allocate(1, 2);
+        reserve.await?;
+        assert_eq!(file.metadata().await?.len(), CHUNK);
+        assert_eq!(file.as_std()?.stream_position()?, 2 * CHUNK);
+    }
+
+    // A request past EOF must also back the gap leading up to it.
+    let grown = file.allocate(2 * CHUNK, CHUNK).await;
+    assert_eq!(file.as_std()?.stream_position()?, 2 * CHUNK);
+    if grown
+        .as_ref()
+        .is_err_and(|e| e.kind() == io::ErrorKind::Unsupported)
+    {
+        return Ok(());
+    }
+    grown?;
+    assert_eq!(file.metadata().await?.len(), 3 * CHUNK);
+    assert_eq!(allocation_mapping(&file, CHUNK)?, Some(true));
+    assert_eq!(allocation_mapping(&file, 2 * CHUNK)?, Some(true));
+    assert_eq!(allocation_mapping(&file, 0)?, Some(true));
+    Ok(())
+}
+
+#[ruio::test]
+async fn allocation_does_not_grow_across_an_interior_hole() -> io::Result<()> {
+    const CHUNK: u64 = 128 * 1024;
+    let file = allocation_file("hole").await?;
+    file.write_all_at("keep", 0).await.0?;
+    file.set_len(3 * CHUNK).await?;
+    file.sync_data().await?;
+    // Some filesystems allocate the extension in set_len or cannot
+    // report mappings. Only exercise the hole case when one is observed.
+    if allocation_mapping(&file, 0)? == Some(true)
+        && allocation_mapping(&file, CHUNK)? == Some(false)
+    {
+        let err = file.allocate(0, 4 * CHUNK).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        assert_eq!(file.metadata().await?.len(), 3 * CHUNK);
+        assert_eq!(allocation_mapping(&file, CHUNK)?, Some(false));
+    }
+    Ok(())
+}
+
+#[ruio::test]
+async fn allocation_requires_a_writable_regular_file_and_a_representable_range() -> io::Result<()> {
+    let path = allocation_path("validation");
+    let file = File::create(&path).await?;
+    let readonly = File::open(&path).await?;
+    fs::remove_file(&path).await?;
+    file.write_all_at("keep", 0).await.0?;
+
+    let limit = libc::off_t::MAX as u64;
+    for (offset, len) in [(u64::MAX, 1), (limit, 1), (0, limit + 1)] {
+        let err = file.allocate(offset, len).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::FileTooLarge);
+    }
+    let err = readonly.allocate(1, 1).await.unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(libc::EBADF));
+    let device = File::options().write(true).open("/dev/null").await?;
+    let err = device.allocate(0, 1).await.unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+    assert_eq!(file.metadata().await?.len(), 4);
+    Ok(())
+}
+
 #[ruio::test]
 async fn failed_read_leaves_the_buffer_alone() -> io::Result<()> {
     let file = File::options().write(true).open("/dev/null").await?;

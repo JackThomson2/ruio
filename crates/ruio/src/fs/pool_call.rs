@@ -18,7 +18,6 @@ pub(super) enum Call {
     SyncAll,
     SyncData,
     SetLen(u64),
-    #[cfg(ruio_iocp)]
     Allocate(u64, u64),
 }
 
@@ -71,7 +70,6 @@ impl<F> Future for FileCall<'_, F> {
                         Call::SyncAll => file.sync_all(),
                         Call::SyncData => file.sync_data(),
                         Call::SetLen(len) => file.set_len(len),
-                        #[cfg(ruio_iocp)]
                         Call::Allocate(offset, len) => super::allocate(&file, offset, len),
                     });
                     this.state = State::Running(job, this.timeout.map(time::sleep));

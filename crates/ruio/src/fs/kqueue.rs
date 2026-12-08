@@ -16,6 +16,9 @@ use std::sync::Arc;
 
 use crate::buf::{BufResult, IoBuf, IoBufMut};
 
+#[path = "kqueue_allocate.rs"]
+mod kqueue_allocate;
+use kqueue_allocate::allocate;
 #[path = "kqueue_read_stream.rs"]
 mod kqueue_read_stream;
 pub use kqueue_read_stream::ReadStream;
@@ -43,8 +46,11 @@ use pool_poll::Polling;
 /// pending operations and seek to the logical position before switching
 /// from buffered reads to sequential I/O through another interface.
 pub mod portable {
-    pub use super::{File, SetLen, SyncAll, SyncData};
+    pub use super::{Allocate, File, SetLen, SyncAll, SyncData};
 }
+
+/// The future of [`File::allocate`], which is `Send`.
+pub type Allocate<'a> = FileCall<'a>;
 
 async fn pooled<R: Send + 'static>(
     f: impl FnOnce() -> io::Result<R> + Send + 'static,
@@ -232,6 +238,30 @@ impl File {
     /// Truncates or extends this file without changing its position.
     pub fn set_len(&self, len: u64) -> SetLen<'_> {
         FileCall::new(self.inner.clone(), Call::SetLen(len))
+    }
+
+    /// Reserves space for `len` bytes from `offset` in a regular file open
+    /// for writing. If the range reaches past EOF, reserves space from EOF
+    /// to the end of the range and extends the file with zeros. It does not
+    /// overwrite existing bytes, shrink the file or change its position.
+    ///
+    /// On macOS, this only accepts existing ranges that the filesystem can
+    /// show are backed. It can return `Unsupported` for interior holes or
+    /// filesystems that cannot fully reserve or report the backing. It is
+    /// not equivalent to Linux `fallocate`: physical backing does not
+    /// guarantee that a later write needs no more space (for example, with
+    /// copy-on-write).
+    ///
+    /// Serialize this operation with writes, truncation and other changes
+    /// to the file's size or extents, including through [`Self::as_std`]
+    /// and other opens. Darwin has no atomic grow-only truncate. The worker
+    /// can continue after drop or timeout, and an error can leave space
+    /// reserved or the file extended.
+    ///
+    /// A zero length returns `InvalidInput`; a range ending beyond the
+    /// largest signed file offset returns `FileTooLarge`.
+    pub fn allocate(&self, offset: u64, len: u64) -> Allocate<'_> {
+        FileCall::new(self.inner.clone(), Call::Allocate(offset, len))
     }
 
     /// Returns metadata for this open file, even after it is renamed or unlinked.

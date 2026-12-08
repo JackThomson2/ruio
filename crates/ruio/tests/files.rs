@@ -174,34 +174,44 @@ async fn a_file_is_synced_resized_and_measured() -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(any(ruio_uring, ruio_iocp))]
 #[ruio::test]
 async fn room_is_made_for_a_range_of_a_file() -> io::Result<()> {
+    const CHUNK: usize = 128 * 1024;
     let scratch = Scratch::new("allocate");
     let path = scratch.path("file");
     let mut options = File::options();
-    options.read(true).write(true).create(true);
+    options.read(true).write(true).create(true).truncate(true);
     let file = within(options.open(&path)).await?;
-    within(file.write_all_at("0123456789", 0)).await.0?;
+    within(file.write_all_at(vec![b'x'; CHUNK], 0)).await.0?;
+    #[cfg(ruio_kqueue)]
+    within(file.sync_data()).await?;
 
-    // A range that reaches past the end of the file makes it longer, with
-    // zeros.
-    within(file.allocate(8, 8)).await?;
-    assert_eq!(within(file.metadata()).await?.len(), 16);
-    let (read, buf) = within(file.read_at(Vec::with_capacity(32), 0)).await;
-    assert_eq!(read?, 16);
-    assert_eq!(buf, b"0123456789\0\0\0\0\0\0");
+    // No bytes are no range, even on a filesystem without preallocation.
+    let none = within(file.allocate(4, 0)).await.expect_err("no range");
+    assert_eq!(none.kind(), ErrorKind::InvalidInput);
+
+    // A range that crosses EOF makes it longer, by more than just the
+    // unused bytes in an existing block.
+    let reserve: fs::Allocate<'_> = file.allocate(CHUNK as u64 - 2, CHUNK as u64 + 2);
+    let grown = within(reserve.timeout(support::PATIENCE)).await;
+    // Not every macOS filesystem supports preallocation or extent queries.
+    if cfg!(ruio_kqueue)
+        && grown
+            .as_ref()
+            .is_err_and(|e| e.kind() == ErrorKind::Unsupported)
+    {
+        return Ok(());
+    }
+    grown?;
+    assert_eq!(within(file.metadata()).await?.len(), 2 * CHUNK as u64);
 
     // One within the file leaves it as long as it was, and what it holds.
     within(file.allocate(2, 4)).await?;
-    assert_eq!(within(file.metadata()).await?.len(), 16);
-    let (read, buf) = within(file.read_at(Vec::with_capacity(32), 0)).await;
-    assert_eq!(read?, 16);
-    assert_eq!(buf, b"0123456789\0\0\0\0\0\0");
-
-    // No bytes are no range.
-    let none = within(file.allocate(4, 0)).await.expect_err("no range");
-    assert_eq!(none.kind(), ErrorKind::InvalidInput);
+    assert_eq!(within(file.metadata()).await?.len(), 2 * CHUNK as u64);
+    let (read, buf) = within(file.read_exact_at(Vec::with_capacity(2 * CHUNK), 0)).await;
+    read?;
+    assert!(buf[..CHUNK].iter().all(|&byte| byte == b'x'));
+    assert!(buf[CHUNK..].iter().all(|&byte| byte == 0));
     Ok(())
 }
 
