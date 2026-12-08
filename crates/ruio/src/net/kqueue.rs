@@ -28,6 +28,9 @@ use crate::io::current;
 #[path = "addr.rs"]
 mod addr;
 pub use addr::{ToSocketAddrs, lookup_host};
+#[path = "kqueue/behind.rs"]
+mod behind;
+pub use behind::{Flush, WriteBehind};
 #[path = "kqueue/datagram.rs"]
 mod datagram;
 pub use datagram::{RecvFrom, SendTo};
@@ -297,12 +300,12 @@ impl TcpListener {
 
     /// Accepts one connection and returns its peer address.
     pub fn accept(&self) -> Accept<'_, TcpStream> {
-        Accept::new(&self.registration, TcpStream, inet)
+        Accept::new(&self.registration, TcpStream::new, inet)
     }
 
     /// Accepts incoming connections without their peer addresses.
     pub fn incoming(&self) -> Incoming<'_, TcpStream> {
-        Incoming::new(&self.registration, TcpStream)
+        Incoming::new(&self.registration, TcpStream::new)
     }
 }
 
@@ -324,12 +327,12 @@ impl UnixListener {
 
     /// Accepts one connection and its peer address, usually unnamed.
     pub fn accept(&self) -> Accept<'_, UnixStream, UnixAddr> {
-        Accept::new(&self.0, UnixStream, unix_addr)
+        Accept::new(&self.0, UnixStream::new, unix_addr)
     }
 
     /// Accepts incoming connections without their peer addresses.
     pub fn incoming(&self) -> Incoming<'_, UnixStream> {
-        Incoming::new(&self.0, UnixStream)
+        Incoming::new(&self.0, UnixStream::new)
     }
 }
 
@@ -423,7 +426,10 @@ async fn connect_tcp<T, F: Future<Output = io::Result<T>>>(
 
 /// A nonblocking TCP stream bound to the local kqueue.
 #[derive(Debug)]
-pub struct TcpStream(Registration);
+pub struct TcpStream {
+    registration: Registration,
+    behind: behind::Behind,
+}
 
 impl TcpStream {
     /// Tries resolved addresses in order. Host names resolve on the blocking
@@ -434,50 +440,53 @@ impl TcpStream {
     pub async fn connect(addr: impl ToSocketAddrs) -> io::Result<Self> {
         connect_tcp(addr, |addr| connect(addr.into(), tcp_pending))
             .await
-            .map(Self)
+            .map(Self::new)
     }
 
     /// Sets `TCP_NODELAY`.
     pub async fn set_nodelay(&self, nodelay: bool) -> io::Result<()> {
-        SockRef::from(&self.0).set_tcp_nodelay(nodelay)
+        SockRef::from(&self.registration).set_tcp_nodelay(nodelay)
     }
 
     /// Returns `TCP_NODELAY`.
     pub async fn nodelay(&self) -> io::Result<bool> {
-        SockRef::from(&self.0).tcp_nodelay()
+        SockRef::from(&self.registration).tcp_nodelay()
     }
 
     /// Sets the IP time to live.
     pub async fn set_ttl(&self, ttl: u32) -> io::Result<()> {
-        SockRef::from(&self.0).set_ttl_v4(ttl)
+        SockRef::from(&self.registration).set_ttl_v4(ttl)
     }
 
     /// Returns the IP time to live.
     pub async fn ttl(&self) -> io::Result<u32> {
-        SockRef::from(&self.0).ttl_v4()
+        SockRef::from(&self.registration).ttl_v4()
     }
 
     /// Sets `SO_LINGER`.
     pub async fn set_linger(&self, duration: Option<Duration>) -> io::Result<()> {
-        SockRef::from(&self.0).set_linger(duration)
+        SockRef::from(&self.registration).set_linger(duration)
     }
 
     /// Returns `SO_LINGER`.
     pub async fn linger(&self) -> io::Result<Option<Duration>> {
-        SockRef::from(&self.0).linger()
+        SockRef::from(&self.registration).linger()
     }
 }
 
 /// A nonblocking Unix stream bound to the local kqueue.
 #[derive(Debug)]
-pub struct UnixStream(Registration);
+pub struct UnixStream {
+    registration: Registration,
+    behind: behind::Behind,
+}
 
 impl UnixStream {
     /// Connects to the listener at `path`.
     pub async fn connect(path: impl AsRef<Path>) -> io::Result<Self> {
         connect(pathname(path.as_ref())?, unix_pending)
             .await
-            .map(Self)
+            .map(Self::new)
     }
 
     /// Makes two connected, unnamed streams on the current runtime.
@@ -487,8 +496,8 @@ impl UnixStream {
         a.set_nonblocking(true)?;
         b.set_nonblocking(true)?;
         Ok((
-            Self(handle.register_owned(a.into())?),
-            Self(handle.register_owned(b.into())?),
+            Self::new(handle.register_owned(a.into())?),
+            Self::new(handle.register_owned(b.into())?),
         ))
     }
 }
@@ -498,17 +507,17 @@ macro_rules! stream_endpoint {
         impl $stream {
             /// Returns the local address of the connection.
             pub async fn local_addr(&self) -> io::Result<$addr> {
-                $decode(SockRef::from(&self.0).local_addr()?)
+                $decode(SockRef::from(&self.registration).local_addr()?)
             }
 
             /// Returns the peer's address.
             pub async fn peer_addr(&self) -> io::Result<$addr> {
-                $decode(SockRef::from(&self.0).peer_addr()?)
+                $decode(SockRef::from(&self.registration).peer_addr()?)
             }
 
             /// Returns and clears the pending socket error.
             pub async fn take_error(&self) -> io::Result<Option<io::Error>> {
-                SockRef::from(&self.0).take_error()
+                SockRef::from(&self.registration).take_error()
             }
         }
     };

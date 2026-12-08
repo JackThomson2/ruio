@@ -1,7 +1,8 @@
 use std::io::{self, IoSlice};
 use std::mem::MaybeUninit;
 use std::net::Shutdown;
-use std::task::{Context, Poll};
+use std::rc::Rc;
+use std::task::{Context, Poll, Waker, ready};
 
 use ruio_kqueue::{Readiness, Registration};
 use socket2::SockRef;
@@ -13,19 +14,35 @@ mod sealed {
 
     pub trait Socket {
         fn registration(&self) -> &Registration;
+        fn poll_done(
+            &self,
+            cx: &mut Context<'_>,
+            waiter: &mut Option<Rc<Waker>>,
+        ) -> Poll<io::Result<()>>;
+        fn write_status(&self) -> Option<io::Result<()>>;
     }
 
-    impl Socket for TcpStream {
-        fn registration(&self) -> &Registration {
-            &self.0
-        }
+    macro_rules! stream_socket {
+        ($stream:ty) => {
+            impl Socket for $stream {
+                fn registration(&self) -> &Registration {
+                    &self.registration
+                }
+                fn poll_done(
+                    &self,
+                    cx: &mut Context<'_>,
+                    waiter: &mut Option<Rc<Waker>>,
+                ) -> Poll<io::Result<()>> {
+                    self.behind.poll_done(cx, waiter)
+                }
+                fn write_status(&self) -> Option<io::Result<()>> {
+                    self.try_flush()
+                }
+            }
+        };
     }
-
-    impl Socket for UnixStream {
-        fn registration(&self) -> &Registration {
-            &self.0
-        }
-    }
+    stream_socket!(TcpStream);
+    stream_socket!(UnixStream);
 }
 
 /// A local stream socket that can be polled with borrowed buffers.
@@ -43,6 +60,7 @@ pub struct PollStream<S> {
     stream: S,
     read: Option<Readiness>,
     write: Option<Readiness>,
+    gate_waiter: Option<Rc<Waker>>,
     write_closed: bool,
 }
 
@@ -67,6 +85,7 @@ impl<S: StreamSocket> PollStream<S> {
             stream,
             read: None,
             write: None,
+            gate_waiter: None,
             write_closed: false,
         }
     }
@@ -93,6 +112,7 @@ impl<S: StreamSocket> PollStream<S> {
         cx: &mut Context<'_>,
         bufs: &[IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
+        ready!(self.poll_flush(cx))?;
         let bufs = super::iov_batch(bufs);
         if bufs.is_empty() {
             return Poll::Ready(Ok(0));
@@ -106,9 +126,24 @@ impl<S: StreamSocket> PollStream<S> {
         })
     }
 
-    /// Shuts down the writing half, cancelling an outstanding write wait.
-    /// There is nothing to flush, and reads remain usable.
+    /// Poll-based writes buffer nothing. An explicit `write_behind` on the
+    /// underlying stream, however, must finish before a flush or close.
+    pub fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.stream.poll_done(cx, &mut self.gate_waiter)
+    }
+
+    /// Waits for an admitted write before shutting down the writing half.
+    pub fn poll_shutdown_write(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        ready!(self.poll_flush(cx))?;
+        Poll::Ready(self.shutdown_write())
+    }
+
+    /// Shuts down the writing half, cancelling an outstanding readiness
+    /// wait. Returns `WouldBlock` if a detached write still has bytes to send.
     pub fn shutdown_write(&mut self) -> io::Result<()> {
+        self.stream
+            .write_status()
+            .ok_or(io::ErrorKind::WouldBlock)??;
         if !self.write_closed {
             SockRef::from(self.stream.registration()).shutdown(Shutdown::Write)?;
             self.write = None;

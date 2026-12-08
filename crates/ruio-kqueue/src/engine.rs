@@ -259,6 +259,10 @@ impl Handle {
             .flatten()
     }
 
+    pub(crate) fn is_current(&self) -> bool {
+        Self::current().is_some_and(|current| Weak::ptr_eq(&self.0, &current.0))
+    }
+
     pub(crate) fn engine(&self) -> io::Result<Rc<Inner>> {
         self.0
             .upgrade()

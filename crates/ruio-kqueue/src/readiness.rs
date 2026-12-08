@@ -48,6 +48,12 @@ impl AsFd for Registration {
 }
 
 impl Registration {
+    /// Whether this registration's engine is the one currently entered on
+    /// this thread. Detached I/O must be driven by that engine.
+    pub fn is_current(&self) -> bool {
+        self.handle.is_current()
+    }
+
     /// Waits for a read to be worth retrying (including EOF or a socket error).
     pub fn readable(&self) -> Readiness {
         self.wait(libc::EVFILT_READ)

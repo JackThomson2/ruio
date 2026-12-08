@@ -9,8 +9,8 @@ use ruio_kqueue::{Readiness, Registration};
 use socket2::{SockRef, Socket};
 
 use super::{
-    RecvStream, TcpStream, UnixStream, datagram, initialized, op::Operation, poll_retry,
-    vectored::Cursor, writable,
+    Flush, RecvStream, TcpStream, UnixStream, WriteBehind, datagram, initialized, op::Operation,
+    poll_retry, vectored::Cursor, writable,
 };
 use crate::buf::{BufPool, BufResult, IoBuf, IoBufMut, IoBufs};
 use crate::io::{AsyncRead, AsyncWrite};
@@ -251,11 +251,18 @@ impl<V: IoBufs> Future for WriteAllVectored<'_, V> {
 macro_rules! stream_io {
     ($stream:ty) => {
         impl $stream {
+            pub(super) fn new(registration: Registration) -> Self {
+                Self {
+                    registration,
+                    behind: Default::default(),
+                }
+            }
+
             /// Reads from the start of `buf` up to its capacity, returning
             /// the byte count (zero at EOF) and the original buffer.
             pub fn read<B: IoBufMut>(&self, buf: B) -> Read<'_, B> {
                 Read {
-                    op: Operation::new(&self.0, buf),
+                    op: Operation::new(&self.registration, buf),
                     packet: false,
                 }
             }
@@ -263,20 +270,20 @@ macro_rules! stream_io {
             /// Fills `buf` from its start, returning it even on error.
             pub fn read_exact<B: IoBufMut>(&self, buf: B) -> ReadExact<'_, B> {
                 ReadExact {
-                    op: Operation::new(&self.0, buf),
+                    op: Operation::new(&self.registration, buf),
                     done: 0,
                 }
             }
 
             /// Receives incoming data into buffers of `pool`; see [`RecvStream`].
             pub fn recv_stream(&self, pool: &BufPool) -> RecvStream<'_> {
-                RecvStream::bytes(&self.0, pool)
+                RecvStream::bytes(&self.registration, pool)
             }
 
             /// Writes as much of the initialized data as the socket accepts.
             pub fn write<B: IoBuf>(&self, buf: B) -> Write<'_, B> {
                 Write {
-                    op: Operation::new(&self.0, buf),
+                    op: Operation::new(&self.registration, buf).after(&self.behind),
                     packet: false,
                 }
             }
@@ -284,7 +291,7 @@ macro_rules! stream_io {
             /// Writes every initialized byte, returning the buffer even on error.
             pub fn write_all<B: IoBuf>(&self, buf: B) -> WriteAll<'_, B> {
                 WriteAll {
-                    op: Operation::new(&self.0, buf),
+                    op: Operation::new(&self.registration, buf).after(&self.behind),
                     done: 0,
                 }
             }
@@ -292,14 +299,32 @@ macro_rules! stream_io {
             /// Writes all the buffers' initialized bytes in order.
             pub fn write_all_vectored<V: IoBufs>(&self, bufs: V) -> WriteAllVectored<'_, V> {
                 WriteAllVectored {
-                    op: Operation::new(&self.0, bufs),
+                    op: Operation::new(&self.registration, bufs).after(&self.behind),
                     cursor: Cursor::default(),
                 }
             }
 
-            /// Shuts down one or both halves of the connection.
+            /// Sends owned buffers without waiting for the socket to accept
+            /// them all. At most one such write is in flight. Later writes,
+            /// flushes and shutdown wait for it and report its error.
+            pub fn write_behind<V: IoBufs>(&self, bufs: V) -> WriteBehind<'_, V> {
+                WriteBehind::new(&self.registration, &self.behind, bufs)
+            }
+
+            /// Waits for a write behind the stream and reports its outcome.
+            pub fn flush(&self) -> Flush<'_> {
+                Flush::new(&self.behind)
+            }
+
+            /// Like `flush`, but returns `None` if the send is still in flight.
+            pub fn try_flush(&self) -> Option<io::Result<()>> {
+                self.behind.status()
+            }
+
+            /// Shuts down one or both halves once an admitted write is finished.
             pub async fn shutdown(&self, how: Shutdown) -> io::Result<()> {
-                SockRef::from(&self.0).shutdown(how)
+                self.flush().await?;
+                SockRef::from(&self.registration).shutdown(how)
             }
         }
 

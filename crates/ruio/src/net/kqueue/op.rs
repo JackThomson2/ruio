@@ -6,7 +6,7 @@ use std::time::Duration;
 use ruio_kqueue::{Readiness, Registration};
 use socket2::SockRef;
 
-use super::poll_retry;
+use super::{Flush, behind::Behind, poll_retry};
 use crate::buf::BufResult;
 use crate::time::{Sleep, sleep};
 
@@ -61,6 +61,7 @@ pub(super) struct Operation<'a, B> {
     buf: Option<B>,
     wait: Option<Readiness>,
     deadline: Deadline,
+    gate: Option<Flush<'a>>,
 }
 
 // The buffer is not pinned. The syscall only borrows it during the poll.
@@ -73,7 +74,13 @@ impl<'a, B> Operation<'a, B> {
             buf: Some(buf),
             wait: None,
             deadline: Deadline::default(),
+            gate: None,
         }
+    }
+
+    pub(super) fn after(mut self, behind: &'a Behind) -> Self {
+        self.gate = Some(Flush::new(behind));
+        self
     }
 
     pub(super) fn timeout(&mut self, duration: Duration) {
@@ -91,10 +98,13 @@ impl<'a, B> Operation<'a, B> {
         ) -> Poll<io::Result<T>>,
     ) -> Poll<BufResult<T, B>> {
         let buf = self.buf.as_mut().expect("polled after completion");
-        let result = ready!(
-            self.deadline
-                .poll(cx, |cx| { op(cx, self.registration, &mut self.wait, buf) })
-        );
+        let result = ready!(self.deadline.poll(cx, |cx| {
+            if let Some(gate) = &mut self.gate {
+                ready!(Pin::new(gate).poll(cx))?;
+                self.gate = None;
+            }
+            op(cx, self.registration, &mut self.wait, buf)
+        }));
         self.complete(result)
     }
 
@@ -112,6 +122,7 @@ impl<'a, B> Operation<'a, B> {
 
     pub(super) fn complete<T>(&mut self, result: io::Result<T>) -> Poll<BufResult<T, B>> {
         self.wait = None;
+        self.gate = None;
         Poll::Ready((result, self.buf.take().expect("polled after completion")))
     }
 }
