@@ -6,7 +6,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use ruio_kqueue::{Registration, SharedUdp};
+use ruio_kqueue::{Interest, Registration, SharedUdp};
 use socket2::{MaybeUninitSlice, SockAddr, SockAddrStorage, SockRef};
 
 use super::{UdpRecvMeta, initialized, op::Operation, udp_message, writable};
@@ -214,7 +214,7 @@ impl<B: IoBuf> Future for SendTo<'_, B> {
             Ok(to) => to,
             Err(error) => return op.complete(Err(error.take().expect("polled after completion"))),
         };
-        op.poll_with(cx, Registration::writable, |socket, buf| {
+        op.poll_with(cx, Interest::Writable, |socket, buf| {
             socket.send_to_with_flags(initialized(buf), to, libc::MSG_NOSIGNAL)
         })
     }
@@ -253,7 +253,7 @@ impl<B: IoBufMut, A> Future for RecvFrom<'_, B, A> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let Self { op, input, decode } = self.get_mut();
         op.poll(cx, |cx, reg, wait, buf| {
-            super::poll_retry(cx, wait, reg, Registration::readable, || {
+            super::poll_retry(cx, wait, reg, Interest::Readable, || {
                 let (n, from) = input.read_from(buf)?;
                 Ok((n, decode(from)?))
             })

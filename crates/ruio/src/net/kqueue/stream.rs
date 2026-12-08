@@ -5,7 +5,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
-use ruio_kqueue::{Readiness, Registration};
+use ruio_kqueue::{Interest, Readiness, Registration};
 use socket2::{SockRef, Socket};
 
 use super::{
@@ -45,7 +45,7 @@ impl<B: IoBufMut> Future for Read<'_, B> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let Self { op, input } = self.get_mut();
         op.poll(cx, |cx, reg, wait, buf| {
-            poll_retry(cx, wait, reg, Registration::readable, || input.read(buf))
+            poll_retry(cx, wait, reg, Interest::Readable, || input.read(buf))
         })
     }
 }
@@ -78,7 +78,7 @@ impl<B: IoBuf> Future for Write<'_, B> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let Self { op, packet } = self.get_mut();
-        op.poll_with(cx, Registration::writable, |socket, buf| {
+        op.poll_with(cx, Interest::Writable, |socket, buf| {
             let src = initialized(buf);
             if *packet {
                 socket.send_with_flags(src, libc::MSG_NOSIGNAL)
@@ -95,7 +95,7 @@ fn poll_transfer(
     cx: &mut Context<'_>,
     reg: &Registration,
     wait: &mut Option<Readiness>,
-    interest: fn(&Registration) -> Readiness,
+    interest: Interest,
     mut step: impl FnMut(&Socket) -> io::Result<bool>,
 ) -> Poll<io::Result<()>> {
     let socket = SockRef::from(reg);
@@ -147,7 +147,7 @@ impl<B: IoBufMut> Future for ReadExact<'_, B> {
             if *done == len {
                 return Poll::Ready(Ok(()));
             }
-            poll_transfer(cx, reg, wait, Registration::readable, |socket| {
+            poll_transfer(cx, reg, wait, Interest::Readable, |socket| {
                 let n = socket.recv(&mut writable(buf)[stream_chunk(*done, len)])?;
                 if n == 0 {
                     return Err(io::ErrorKind::UnexpectedEof.into());
@@ -189,7 +189,7 @@ impl<B: IoBuf> Future for WriteAll<'_, B> {
             if *done == src.len() {
                 return Poll::Ready(Ok(()));
             }
-            poll_transfer(cx, reg, wait, Registration::writable, |socket| {
+            poll_transfer(cx, reg, wait, Interest::Writable, |socket| {
                 let n = send_from(socket, src, *done)?;
                 if n == 0 {
                     return Err(io::ErrorKind::WriteZero.into());
@@ -210,7 +210,7 @@ pub(super) fn poll_write_all_vectored(
     cursor: &mut Cursor,
     bufs: &impl IoBufs,
 ) -> Poll<io::Result<()>> {
-    poll_transfer(cx, reg, wait, Registration::writable, |socket| {
+    poll_transfer(cx, reg, wait, Interest::Writable, |socket| {
         cursor.send(socket, bufs)
     })
 }

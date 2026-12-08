@@ -7,7 +7,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll, Waker, ready};
 
 use ruio_buf::pool::Claim;
-use ruio_kqueue::{Readiness, Registration};
+use ruio_kqueue::{Interest, Readiness, Registration};
 
 use super::UdpMessage;
 use super::datagram::Input;
@@ -313,11 +313,17 @@ impl<'a, R: Receive> Receiver<'a, R> {
         loop {
             // A synchronous probe tries the socket directly. It leaves a
             // pending readiness waker alone unless it consumes the item.
-            if let (Some(wait), Some(cx)) = (&mut self.wait, cx.as_deref_mut()) {
-                let result = ready!(Pin::new(wait).poll(cx));
-                self.wait = None;
-                if let Err(err) = result {
-                    return self.finish(Err(err));
+            if let Some(cx) = cx.as_deref_mut() {
+                let registration = self.input.registration();
+                if let Some(wait) = &mut self.wait {
+                    let result = ready!(Pin::new(wait).poll(cx));
+                    self.wait = None;
+                    if let Err(err) = result {
+                        return self.finish(Err(err));
+                    }
+                } else if !registration.is_ready(Interest::Readable) {
+                    self.wait = Some(registration.ready(Interest::Readable));
+                    continue;
                 }
             }
 
@@ -331,10 +337,12 @@ impl<'a, R: Receive> Receiver<'a, R> {
             match result {
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    let registration = self.input.registration();
+                    registration.clear_ready(Interest::Readable);
                     if cx.is_none() {
                         return Poll::Pending;
                     }
-                    self.wait = Some(self.input.registration().readable());
+                    self.wait = Some(registration.ready(Interest::Readable));
                 }
                 Ok(Some(item)) => {
                     self.wait = None;

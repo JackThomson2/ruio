@@ -5,7 +5,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use ruio_kqueue::{Readiness, Registration};
+use ruio_kqueue::Interest;
 
 use super::descriptor::DescriptorKind;
 use super::kqueue_op::{MAX_BYTES, Operation, poll_retry};
@@ -104,7 +104,7 @@ impl<'a, B> Transfer<'a, B> {
     fn poll(
         &mut self,
         cx: &mut Context<'_>,
-        interest: fn(&Registration) -> Readiness,
+        interest: Interest,
         len: impl FnOnce(&B) -> usize,
         mut syscall: impl FnMut(&Kind, BorrowedFd<'_>, &mut B, usize) -> io::Result<usize>,
     ) -> Poll<BufResult<usize, B>> {
@@ -143,7 +143,7 @@ impl<B: IoBufMut> Future for FdRead<'_, B> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         self.get_mut().0.poll(
             cx,
-            Registration::readable,
+            Interest::Readable,
             IoBuf::bytes_total,
             |_, fd, buf, len| {
                 let dst = buf.stable_mut_ptr().cast();
@@ -179,7 +179,7 @@ impl<B: IoBuf> Future for FdWrite<'_, B> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         self.get_mut().0.poll(
             cx,
-            Registration::writable,
+            Interest::Writable,
             IoBuf::bytes_init,
             |kind, fd, buf, len| kind.write(fd, buf, len),
         )

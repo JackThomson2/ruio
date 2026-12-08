@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use ruio_kqueue::Registration;
+use ruio_kqueue::{Interest, Registration};
 use socket2::{MsgHdr, SockAddr, SockAddrStorage, SockRef};
 
 use super::op::Operation;
@@ -238,7 +238,7 @@ impl<B: IoBuf> Future for SendMsg<'_, B> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let Self { op, meta } = self.get_mut();
-        op.poll_with(cx, Registration::writable, |socket, buf| {
+        op.poll_with(cx, Interest::Writable, |socket, buf| {
             send(socket, initialized(buf), *meta)
         })
     }

@@ -1161,6 +1161,10 @@ UDP, descriptor and file I/O described below. Park runs no I/O.
   engine took before can complete it. Writes are not tracked, as an
   installed write filter reports every acknowledgement of a send: each
   write wait arms a one-shot filter, which dropping the wait disarms.
+  The local sockets, `AsyncFd`'s owned-buffer I/O and the receive
+  streams make no read while their registration knows it would block,
+  and wait for the filter's next event after one that does; a
+  64-byte request and reply then makes no change to the queue.
   The first install or re-arm between engine turns is eager. In a burst,
   the entered engine reserves each later ticket immediately and submits up
   to 32 installs together before probing, parking or leaving its scope.

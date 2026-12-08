@@ -20,7 +20,7 @@ use std::slice;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
-use ruio_kqueue::{Readiness, Registration};
+use ruio_kqueue::{Interest, Readiness, Registration};
 use socket2::{Domain, SockAddr, SockRef, Socket, Type};
 
 use crate::io::current;
@@ -144,7 +144,7 @@ fn poll_accept(
     wait: &mut Option<Readiness>,
     cx: &mut Context<'_>,
 ) -> Poll<io::Result<(Registration, SockAddr)>> {
-    let accepted = poll_retry(cx, wait, listener, Registration::readable, || {
+    let accepted = poll_retry(cx, wait, listener, Interest::Readable, || {
         SockRef::from(listener).accept()
     });
     let (socket, peer) = ready!(accepted)?;

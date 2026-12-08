@@ -3,7 +3,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
-use ruio_kqueue::{Readiness, Registration};
+use ruio_kqueue::{Interest, Readiness, Registration};
 use socket2::SockRef;
 
 use super::{Flush, behind::Behind, poll_retry};
@@ -61,12 +61,12 @@ impl<'a, B> Operation<'a, B> {
     pub(super) fn poll_with<T>(
         &mut self,
         cx: &mut Context<'_>,
-        ready: fn(&Registration) -> Readiness,
+        interest: Interest,
         mut syscall: impl FnMut(&SockRef<'_>, &mut B) -> io::Result<T>,
     ) -> Poll<BufResult<T, B>> {
         self.poll(cx, |cx, reg, wait, buf| {
             let socket = SockRef::from(reg);
-            poll_retry(cx, wait, reg, ready, || syscall(&socket, buf))
+            poll_retry(cx, wait, reg, interest, || syscall(&socket, buf))
         })
     }
 

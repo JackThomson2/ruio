@@ -3,7 +3,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
-use ruio_kqueue::{Readiness, Registration};
+use ruio_kqueue::{Interest, Readiness, Registration};
 
 use crate::buf::BufResult;
 use crate::time::{Sleep, sleep};
@@ -11,11 +11,14 @@ use crate::time::{Sleep, sleep};
 /// Darwin rejects socket syscall lengths of INT_MAX or greater.
 pub(crate) const MAX_BYTES: usize = libc::c_int::MAX as usize - 1;
 
+/// Makes `op`, a nonblocking syscall in `interest`, until it does not
+/// block. The syscall is not made while the registration knows it would
+/// block; one that does records it and waits for readiness.
 pub(crate) fn poll_retry<T>(
     cx: &mut Context<'_>,
     wait: &mut Option<Readiness>,
     registration: &Registration,
-    ready: fn(&Registration) -> Readiness,
+    interest: Interest,
     mut op: impl FnMut() -> io::Result<T>,
 ) -> Poll<io::Result<T>> {
     loop {
@@ -23,11 +26,17 @@ pub(crate) fn poll_retry<T>(
             let result = ready!(Pin::new(pending).poll(cx));
             *wait = None;
             result?;
+        } else if !registration.is_ready(interest) {
+            *wait = Some(registration.ready(interest));
+            continue;
         }
         let budget = ready!(crate::coop::poll_proceed(cx));
         match op() {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => *wait = Some(ready(registration)),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                registration.clear_ready(interest);
+                *wait = Some(registration.ready(interest));
+            }
             result => {
                 budget.made_progress();
                 return Poll::Ready(result);

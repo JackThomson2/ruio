@@ -4,7 +4,7 @@ use std::net::Shutdown;
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker, ready};
 
-use ruio_kqueue::{Readiness, Registration};
+use ruio_kqueue::{Interest, Readiness, Registration};
 use socket2::SockRef;
 
 use super::{TcpStream, UnixStream, poll_retry};
@@ -73,7 +73,7 @@ pub(super) fn recv(
     if dst.is_empty() {
         return Poll::Ready(Ok(0));
     }
-    poll_retry(cx, wait, registration, Registration::readable, || {
+    poll_retry(cx, wait, registration, Interest::Readable, || {
         SockRef::from(registration).recv(dst)
     })
 }
@@ -121,7 +121,7 @@ impl<S: StreamSocket> PollStream<S> {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         let reg = self.stream.registration();
-        poll_retry(cx, &mut self.write, reg, Registration::writable, || {
+        poll_retry(cx, &mut self.write, reg, Interest::Writable, || {
             SockRef::from(reg).send_vectored_with_flags(bufs, libc::MSG_NOSIGNAL)
         })
     }
