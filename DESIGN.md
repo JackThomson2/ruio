@@ -882,12 +882,20 @@ baseline are used only when probed.
   threads, and the runtime's next turn removes it; a runtime that has gone
   has no wheel left to remove it from.
 - `Handle::sleep_until` binds an off-worker sleep to an explicit runtime
-  instead. Its first pending poll sends one ordinary sleep to that runtime,
-  with the original absolute deadline. The remote join wakes the caller on
-  expiry or shutdown. Reset detaches the old join and aborts its task before
-  waking the last poller; an old completion cannot finish the next arm.
-  All such sleeps share the owner's wheel and its one engine timer. There
-  is no process-wide clock to replace, and no change to local sleeps.
+  instead. The first pending poll claims a reusable slot in that runtime's
+  timer inbox. The queue carries at most one unapplied update per slot, not
+  a task per arm. Only the first change in a batch kicks the owner, which
+  reads the latest requested absolute deadline and owns its wheel key.
+  Reset invalidates delivery before waking the last poller; a selected but
+  superseded expiry retires its old key without completing the next arm.
+  Shutdown closes both queued and installed registrations. All sleeps share
+  the owner's one engine alarm; the wheel resolves that deadline once after
+  a batch of edits rather than after each insert and removal.
+  `cargo bench -p ruio-executor --bench timers` measures local resets,
+  distinct off-worker arms installed then retired, and repeated off-worker
+  resets with batched or concurrent owner turns. Compare release builds
+  on the same machine. These are management costs, not wakeup latency or
+  the wheel's resolution.
 - A task's memory comes from its scheduler's cache of the tasks freed on
   its thread, kept by layout, the first four layouts and up to 64 blocks
   of each, and goes back there; a task's layout is its future's, so a

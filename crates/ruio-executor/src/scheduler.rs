@@ -9,12 +9,12 @@ use std::io;
 use std::mem;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use crate::engine::{self, Engine, Native};
 use crate::task::{self, JoinHandle, LocalRef, Main, RemoteRef, Task};
-use crate::time::Timers;
+use crate::time::{RemoteClock, Timers};
 use crate::wheel::Key;
 
 /// How many tasks run between turns of the engine, so that a flood of ready
@@ -77,6 +77,7 @@ pub(crate) struct Shared {
     /// The runtime's id, unique in the process: its engine's.
     id: u64,
     remote: Mutex<Remote>,
+    clock: OnceLock<Arc<RemoteClock>>,
     /// Set once anything is queued in `remote`, so that the scheduler takes
     /// the lock only when there may be something to take.
     pending: AtomicBool,
@@ -112,9 +113,10 @@ struct Remote {
     tasks: Vec<RemoteRef>,
     /// The tasks spawned on other threads, for the scheduler to take in.
     spawns: Vec<RemoteRef>,
-    /// Timers of the scheduler's wheel to remove, whose sleeps were dropped
-    /// or moved where the wheel cannot be reached.
+    /// Local wheel keys to remove, and whether the handle-timer inbox
+    /// needs a drain. All pending work is claimed under this one gate.
     timers: Vec<Key>,
+    clock_changed: bool,
     /// Set when the runtime shuts down, after which wakes, spawns and
     /// removals are dropped.
     closed: bool,
@@ -136,10 +138,7 @@ impl Shared {
             // The runtime is gone, and dropped its tasks' futures on its own
             // thread, so this reference holds nothing that is not Send.
             Some(task) => drop(task),
-            None => {
-                self.pending.store(true, Ordering::Release);
-                self.engine.unpark();
-            }
+            None => self.notify(),
         }
     }
 
@@ -158,8 +157,7 @@ impl Shared {
             }
             remote.spawns.push(task);
         }
-        self.pending.store(true, Ordering::Release);
-        self.engine.unpark();
+        self.notify();
         Ok(())
     }
 
@@ -169,18 +167,36 @@ impl Shared {
     /// still fire, waking for nothing whoever last polled the sleep. A
     /// runtime that has shut down has no wheel left to remove it from.
     pub(crate) fn remove_timer(&self, key: Key) {
-        let queued = {
+        {
             let mut remote = self.lock();
-            let open = !remote.closed;
-            if open {
-                remote.timers.push(key);
+            if remote.closed {
+                return;
             }
-            open
-        };
-        if queued {
-            self.pending.store(true, Ordering::Release);
-            self.engine.unpark();
+            remote.timers.push(key);
         }
+        self.notify();
+    }
+
+    #[inline]
+    fn notify(&self) {
+        self.pending.store(true, Ordering::Release);
+        self.engine.unpark();
+    }
+
+    pub(crate) fn clock_changed(&self) {
+        self.lock().clock_changed = true;
+        self.notify();
+    }
+
+    pub(crate) fn timer_clock(self: &Arc<Self>) -> Arc<RemoteClock> {
+        if let Some(clock) = self.clock.get() {
+            return clock.clone();
+        }
+        // Publish before shutdown can close admission and inspect the cell.
+        let remote = self.lock();
+        self.clock
+            .get_or_init(|| Arc::new(RemoteClock::new(Arc::downgrade(self), remote.closed)))
+            .clone()
     }
 
     /// The runtime's id, unique in the process.
@@ -380,10 +396,12 @@ impl Scheduler {
         let id = Engine::id(&engine);
         let shared = Arc::new(Shared {
             id,
+            clock: OnceLock::new(),
             remote: Mutex::new(Remote {
                 tasks: Vec::new(),
                 spawns: Vec::new(),
                 timers: Vec::new(),
+                clock_changed: false,
                 closed: false,
             }),
             pending: AtomicBool::new(false),
@@ -577,7 +595,13 @@ impl Scheduler {
     /// spins and its last wait was short enough for spinning to have caught
     /// what ended it: then it polls for the work first, with the thread
     /// awake, for up to the spin budget.
+    #[inline(never)]
     fn wait(&self, main: &Main) -> io::Result<()> {
+        // A callback can enqueue remote work and turn the engine itself,
+        // consuming its unpark. Only an idle turn needs this final check.
+        if self.shared.pending.load(Ordering::Acquire) {
+            return Engine::turn_while_busy(&self.engine);
+        }
         if self.spin.is_zero() {
             return Engine::park(&self.engine, None);
         }
@@ -627,7 +651,13 @@ impl Scheduler {
             // timers armed as the woken tasks run.
             let now = Instant::now();
             self.now.set(Some(now));
-            self.timers.fire(now);
+            self.timers.fire(now, |id| {
+                self.shared
+                    .clock
+                    .get()
+                    .expect("installed remote timer")
+                    .fire(id, &self.timers, now);
+            });
         }
     }
 
@@ -646,7 +676,7 @@ impl Scheduler {
     /// something may have been queued.
     fn take_pending(&self) {
         self.shared.pending.store(false, Ordering::Relaxed);
-        let timers = {
+        let (timers, clock_changed) = {
             let mut remote = self.shared.lock();
             if !remote.tasks.is_empty() {
                 // A task woken here meanwhile is in the queue already.
@@ -661,12 +691,18 @@ impl Scheduler {
             for spawned in remote.spawns.drain(..) {
                 task::adopt_spawned(spawned, self);
             }
-            mem::take(&mut remote.timers)
+            (
+                mem::take(&mut remote.timers),
+                mem::take(&mut remote.clock_changed),
+            )
         };
         // Outside the lock: dropping a waker can drop a task, which can reach
         // this runtime or another.
         for key in timers {
-            drop(self.timers.remove(key));
+            self.timers.remove_from_queue(key);
+        }
+        if clock_changed && let Some(clock) = self.shared.clock.get() {
+            clock.apply(&self.timers);
         }
     }
 
@@ -675,11 +711,13 @@ impl Scheduler {
         let (woken, spawned) = {
             let mut remote = self.shared.lock();
             remote.closed = true;
-            // The wheel goes with the scheduler, timers and all.
             remote.timers.clear();
             (mem::take(&mut remote.tasks), mem::take(&mut remote.spawns))
         };
         drop(woken);
+        if let Some(clock) = self.shared.clock.get() {
+            clock.close();
+        }
         // The tasks never taken in are cancelled here, which their handles
         // report.
         for task in spawned {

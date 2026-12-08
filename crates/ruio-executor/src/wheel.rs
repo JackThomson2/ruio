@@ -14,7 +14,6 @@
 //! deadline takes one bit scan per level.
 
 use std::mem;
-use std::task::Waker;
 
 use crate::task::HeldWaker;
 
@@ -61,8 +60,13 @@ struct Entry {
     /// The task waiting for the timer, held as the thread holds wakers: a
     /// task of its runtime by a local reference, which costs no atomic
     /// operation to take, wake or drop.
-    waker: HeldWaker,
+    waker: Option<Alarm>,
     state: State,
+}
+
+pub(crate) enum Alarm {
+    Task(HeldWaker),
+    Remote(usize),
 }
 
 enum State {
@@ -103,7 +107,7 @@ impl Wheel {
     /// tick, to wake `waker`. A deadline beyond the wheel's reach is brought
     /// in to its edge, so the timer fires early there and its owner has to
     /// check the time.
-    pub(crate) fn insert(&mut self, deadline: u64, waker: HeldWaker) -> Key {
+    pub(crate) fn insert(&mut self, deadline: u64, waker: Alarm) -> Key {
         debug_assert!(
             deadline > self.elapsed,
             "{deadline} is not after {}",
@@ -113,7 +117,7 @@ impl Wheel {
         let index = self.allocate();
         let entry = &mut self.entries[index as usize];
         entry.deadline = deadline;
-        entry.waker = waker;
+        entry.waker = Some(waker);
         let key = Key {
             index,
             generation: entry.generation,
@@ -123,35 +127,30 @@ impl Wheel {
     }
 
     /// Whether the timer has fired, or is no longer in the wheel.
+    #[cfg(test)]
     pub(crate) fn fired(&self, key: Key) -> bool {
         self.entry(key)
             .is_none_or(|entry| matches!(entry.state, State::Fired))
     }
 
-    /// Makes a timer that has not fired wake `waker`. Returns the waker it
-    /// replaces, for the caller to drop after releasing the wheel: dropping a
-    /// waker can drop a task, and with it timers of this wheel.
-    pub(crate) fn set_waker(&mut self, key: Key, waker: &Waker) -> Option<HeldWaker> {
-        let entry = self.entry_mut(key)?;
-        if !matches!(entry.state, State::Queued { .. }) || entry.waker.will_wake(waker) {
-            return None;
+    /// Only a pending ordinary sleep has a task waker to replace.
+    pub(crate) fn task_waker(&mut self, key: Key) -> Option<&mut HeldWaker> {
+        match self.entry_mut(key)?.waker.as_mut()? {
+            Alarm::Task(saved) => Some(saved),
+            Alarm::Remote(_) => None,
         }
-        Some(mem::replace(&mut entry.waker, HeldWaker::of(waker)))
     }
 
     /// Removes a timer, fired or not. Returns its waker, if it still had one,
     /// for the caller to drop after releasing the wheel.
-    pub(crate) fn remove(&mut self, key: Key) -> Option<HeldWaker> {
+    pub(crate) fn remove(&mut self, key: Key) -> Option<Alarm> {
         self.entry(key)?;
         self.unlink(key.index);
         let entry = &mut self.entries[key.index as usize];
         entry.generation = entry.generation.wrapping_add(1);
         entry.state = State::Free { next: self.free };
         self.free = key.index;
-        match mem::take(&mut entry.waker) {
-            HeldWaker::None => None,
-            waker => Some(waker),
-        }
+        entry.waker.take()
     }
 
     /// The next tick at which the wheel has work: timers to fire, or timers
@@ -162,7 +161,7 @@ impl Wheel {
 
     /// Moves time forward to `now`, collecting the wakers of the timers that
     /// are due by then.
-    pub(crate) fn advance(&mut self, now: u64, wakers: &mut Vec<HeldWaker>) {
+    pub(crate) fn advance(&mut self, now: u64, wakers: &mut Vec<Alarm>) {
         while let Some((level, slot, tick)) = self.next_slot() {
             if tick > now {
                 break;
@@ -184,7 +183,7 @@ impl Wheel {
                 let entry = &mut self.entries[index as usize];
                 if entry.deadline <= tick {
                     entry.state = State::Fired;
-                    wakers.push(mem::take(&mut entry.waker));
+                    wakers.extend(entry.waker.take());
                 } else {
                     self.link(index);
                 }
@@ -216,7 +215,7 @@ impl Wheel {
             self.entries.push(Entry {
                 generation: 0,
                 deadline: 0,
-                waker: HeldWaker::None,
+                waker: None,
                 state: State::Fired,
             });
             index
@@ -339,7 +338,7 @@ fn slot_for(deadline: u64, level: usize) -> usize {
 mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::task::Wake;
+    use std::task::{Wake, Waker};
 
     use super::*;
 
@@ -359,15 +358,20 @@ mod tests {
     }
 
     /// A waker as the wheel holds it: outside a runtime, by a clone.
-    fn held(waker: &Waker) -> HeldWaker {
-        HeldWaker::of(waker)
+    fn held(waker: &Waker) -> Alarm {
+        Alarm::Task(HeldWaker::of(waker))
     }
 
     fn advance(wheel: &mut Wheel, now: u64) -> usize {
         let mut wakers = Vec::new();
         wheel.advance(now, &mut wakers);
         let fired = wakers.len();
-        wakers.into_iter().for_each(HeldWaker::wake);
+        for alarm in wakers {
+            let Alarm::Task(waker) = alarm else {
+                unreachable!()
+            };
+            waker.wake();
+        }
         fired
     }
 
@@ -417,7 +421,7 @@ mod tests {
         let second = wheel.insert(20, held(&waker));
         assert_eq!(first.index, second.index);
         assert!(wheel.remove(first).is_none());
-        assert!(wheel.set_waker(first, &waker).is_none());
+        assert!(wheel.task_waker(first).is_none());
         assert!(!wheel.fired(second));
     }
 

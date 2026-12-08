@@ -119,7 +119,7 @@ fn late_adoption_does_not_restart_the_duration_or_complete_a_later_arm() {
         assert!(sleep.is_elapsed(), "already complete before the deadline");
     } else {
         // Do not let the owner adopt the request until its deadline has
-        // passed. FIFO adoption puts our fence immediately after it.
+        // passed. The fence runs after the owner drains its updates.
         while !sleep.is_elapsed() {
             thread::sleep(sleep.deadline().saturating_duration_since(Instant::now()));
         }
@@ -149,7 +149,7 @@ fn shutdown_wakes_queued_and_installed_arms_even_with_a_retained_handle() {
                 .unwrap()
         });
         if install {
-            // The owner's queue is FIFO: the earlier sleep task runs first.
+            // The owner installs the earlier timer update before the fence runs.
             owner.block_on(clock.spawn(async {})).unwrap();
         }
         drop(owner);
@@ -181,7 +181,7 @@ fn dropping_a_pending_sleep_does_not_detach_a_long_timer() {
         }
         drop((sleep, waker));
         owner.block_on(clock.spawn(async {})).unwrap();
-        // A detached timer would still own its join waker.
+        // A leaked registration would still own the delivery waker.
         assert_eq!(wakes.try_recv(), Err(mpsc::TryRecvError::Disconnected));
     }
 }

@@ -30,12 +30,13 @@ use crate::context;
 use crate::engine::{Engine, Native};
 use crate::scheduler::{Scheduler, Shared};
 use crate::task::HeldWaker;
-use crate::wheel::{Key, Wheel};
+use crate::wheel::{Alarm, Key, Wheel};
 
 mod interval;
 mod remote;
 
 pub use interval::{Interval, MissedTickBehavior, interval, interval_at};
+pub(crate) use remote::RemoteClock;
 pub use remote::RemoteSleep;
 
 /// A runtime's timers: its wheel, whose ticks are milliseconds since `start`.
@@ -44,8 +45,8 @@ pub(crate) struct Timers {
     wheel: RefCell<Wheel>,
     /// Wakers of the timers that fired together, kept to reuse the
     /// allocation.
-    fired: RefCell<Vec<HeldWaker>>,
-    next: Cell<Next>,
+    fired: RefCell<Vec<Alarm>>,
+    next: Cell<Option<Next>>,
     /// `start`, as near as can be, on the engine's clock, which its timer
     /// takes deadlines on: read after `start`, so that a deadline it gives
     /// the engine is not early.
@@ -57,7 +58,18 @@ pub(crate) struct Timers {
 #[derive(Clone, Copy)]
 enum Next {
     Dirty,
-    Known(Option<Duration>),
+    At(Duration),
+}
+
+/// A foreign waker can run arbitrary code, including from Drop. Do not
+/// let it unwind past other notifications already taken from a batch.
+fn foreign_callback(f: impl FnOnce()) {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(f))
+        && let Err(nested) = catch_unwind(AssertUnwindSafe(|| drop(payload)))
+    {
+        std::mem::forget(nested);
+    }
 }
 
 impl Timers {
@@ -67,7 +79,7 @@ impl Timers {
             start,
             wheel: RefCell::new(Wheel::new()),
             fired: RefCell::new(Vec::new()),
-            next: Cell::new(Next::Known(None)),
+            next: Cell::new(None),
             start_monotonic: <Native as Engine>::monotonic_now(),
         }
     }
@@ -76,14 +88,21 @@ impl Timers {
     /// wake the engine at.
     #[inline]
     pub(crate) fn next_deadline(&self) -> Option<Duration> {
-        if let Next::Known(next) = self.next.get() {
-            return next;
+        match self.next.get()? {
+            Next::At(deadline) => Some(deadline),
+            Next::Dirty => self.resolve_deadline(),
         }
+    }
+
+    // Keep the bitmap walk and time conversion off the no-timer path in
+    // the scheduler loop. A dirty batch pays for this call only once.
+    #[inline(never)]
+    fn resolve_deadline(&self) -> Option<Duration> {
         let next = self.wheel.borrow().next_expiration().map(|tick| {
             self.start_monotonic
                 .saturating_add(Duration::from_millis(tick))
         });
-        self.next.set(Next::Known(next));
+        self.next.set(next.map(Next::At));
         next
     }
 
@@ -98,19 +117,28 @@ impl Timers {
     #[inline]
     fn insert(&self, deadline: Instant, waker: &Waker) -> Key {
         // A foreign waker's clone can run user code.
-        let waker = HeldWaker::of(waker);
+        self.insert_alarm(deadline, Alarm::Task(HeldWaker::of(waker)))
+    }
+
+    #[inline]
+    fn insert_alarm(&self, deadline: Instant, alarm: Alarm) -> Key {
         let mut wheel = self.wheel.borrow_mut();
         let tick = self.tick_after(deadline).max(wheel.elapsed() + 1);
-        self.next.set(Next::Dirty);
-        wheel.insert(tick, waker)
+        self.next.set(Some(Next::Dirty));
+        wheel.insert(tick, alarm)
     }
 
     /// Removes a timer, fired or not. Returns its waker, if it still had one,
     /// for the caller to drop after releasing the wheel.
     #[inline]
-    pub(crate) fn remove(&self, key: Key) -> Option<HeldWaker> {
-        self.next.set(Next::Dirty);
+    pub(crate) fn remove(&self, key: Key) -> Option<Alarm> {
+        self.next.set(Some(Next::Dirty));
         self.wheel.borrow_mut().remove(key)
+    }
+
+    pub(crate) fn remove_from_queue(&self, key: Key) {
+        let removed = self.remove(key);
+        foreign_callback(|| drop(removed));
     }
 
     /// Fires the timers due by `now`.
@@ -118,7 +146,7 @@ impl Timers {
     /// Before the wheel next has work this does nothing, not even move the
     /// wheel's time on: a timer queued meanwhile goes on a higher level, and
     /// moves down as time comes to it.
-    pub(crate) fn fire(&self, now: Instant) {
+    pub(crate) fn fire(&self, now: Instant, mut remote: impl FnMut(usize)) {
         let elapsed = now.saturating_duration_since(self.start);
         if self
             .next_deadline()
@@ -131,11 +159,15 @@ impl Timers {
             let mut wheel = self.wheel.borrow_mut();
             let tick = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
             wheel.advance(tick, &mut fired);
-            self.next.set(Next::Dirty);
+            self.next.set(Some(Next::Dirty));
         }
         // Woken after the wheel is released: waking can run code that uses it.
-        for waker in fired.drain(..) {
-            waker.wake();
+        for alarm in fired.drain(..) {
+            match alarm {
+                Alarm::Task(HeldWaker::Foreign(waker)) => foreign_callback(|| waker.wake()),
+                Alarm::Task(waker) => waker.wake(),
+                Alarm::Remote(id) => remote(id),
+            }
         }
         *self.fired.borrow_mut() = fired;
     }
@@ -238,13 +270,22 @@ impl Sleep {
             && ptr::eq(armed.owner, Arc::as_ptr(shared))
             && armed.id == shared.id()
         {
-            let mut wheel = timers.wheel.borrow_mut();
-            if !wheel.fired(armed.key) {
-                let replaced = wheel.set_waker(armed.key, waker);
-                drop(wheel);
-                // As for a removed timer's waker.
-                drop(replaced);
-                return;
+            let same = timers
+                .wheel
+                .borrow_mut()
+                .task_waker(armed.key)
+                .map(|saved| saved.will_wake(waker));
+            if let Some(same) = same {
+                if same {
+                    return;
+                }
+                // Both cloning and dropping a foreign waker can re-enter
+                // the wheel. Revalidate the key after cloning.
+                let mut replacement = HeldWaker::of(waker);
+                if let Some(saved) = timers.wheel.borrow_mut().task_waker(armed.key) {
+                    std::mem::swap(saved, &mut replacement);
+                    return;
+                }
             }
         }
         // Not armed yet, armed by another runtime, or fired at the edge of
@@ -385,10 +426,10 @@ mod tests {
         );
         drop(timers.remove(early));
         // The engine may still notify at the cancelled deadline.
-        timers.fire(timers.start + Duration::from_millis(3));
+        timers.fire(timers.start + Duration::from_millis(3), |_| unreachable!());
         assert!(!timers.wheel.borrow().fired(keep));
         assert_eq!(timers.next_deadline(), Some(timers.start_monotonic + later));
-        timers.fire(timers.start + later);
+        timers.fire(timers.start + later, |_| unreachable!());
         assert!(timers.wheel.borrow().fired(keep));
         assert_eq!(timers.next_deadline(), None);
     }
