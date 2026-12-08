@@ -10,18 +10,19 @@ use std::ffi::{CStr, OsStr};
 use std::future::poll_fn;
 use std::io::{self, IoSlice};
 use std::mem::{MaybeUninit, offset_of};
-use std::net::{Shutdown, SocketAddr};
+use std::net::SocketAddr;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::{SocketAddr as UnixAddr, UnixStream as StdUnixStream};
 use std::path::Path;
 use std::pin::Pin;
 use std::slice;
 use std::task::{Context, Poll, ready};
+use std::time::Duration;
 
 use ruio_kqueue::{Readiness, Registration};
 use socket2::{Domain, SockAddr, SockRef, Socket, Type};
 
-use crate::buf::{BufPool, BufResult, IoBuf, IoBufMut};
+use crate::buf::{IoBuf, IoBufMut};
 use crate::io::current;
 
 #[path = "addr.rs"]
@@ -29,7 +30,9 @@ mod addr;
 pub use addr::{ToSocketAddrs, lookup_host};
 #[path = "kqueue/datagram.rs"]
 mod datagram;
-pub use datagram::{Read, RecvFrom, SendTo, Write};
+pub use datagram::{RecvFrom, SendTo};
+#[path = "kqueue/op.rs"]
+mod op;
 #[path = "kqueue/poll.rs"]
 mod poll;
 pub use poll::{PollStream, StreamSocket};
@@ -38,6 +41,9 @@ pub mod portable;
 #[path = "kqueue/recv.rs"]
 mod recv;
 pub use recv::{Datagram, RecvFromStream, RecvStream};
+#[path = "kqueue/stream.rs"]
+mod stream;
+pub use stream::*;
 #[path = "kqueue/udp.rs"]
 mod udp;
 pub use udp::UdpSocket;
@@ -117,15 +123,6 @@ fn poll_retry<T>(
     }
 }
 
-async fn retry<T>(
-    registration: &Registration,
-    ready: fn(&Registration) -> Readiness,
-    mut op: impl FnMut() -> io::Result<T>,
-) -> io::Result<T> {
-    let mut wait = None;
-    std::future::poll_fn(|cx| poll_retry(cx, &mut wait, registration, ready, &mut op)).await
-}
-
 fn initialized<B: IoBuf>(buf: &B) -> &[u8] {
     match buf.bytes_init() {
         0 => &[],
@@ -179,9 +176,55 @@ fn poll_accept(
     Poll::Ready(Ok((current()?.register_owned(socket.into())?, peer)))
 }
 
-async fn accept(listener: &Registration) -> io::Result<(Registration, SockAddr)> {
-    let mut wait = None;
-    poll_fn(|cx| poll_accept(listener, &mut wait, cx)).await
+/// Accepts one connection and its peer address. Dropping the future or
+/// reaching its deadline releases the listener's readiness wait.
+#[must_use = "an accept does nothing until polled"]
+#[derive(Debug)]
+pub struct Accept<'a, S, A = SocketAddr> {
+    listener: &'a Registration,
+    wait: Option<Readiness>,
+    deadline: op::Deadline,
+    make: fn(Registration) -> S,
+    address: fn(SockAddr) -> io::Result<A>,
+}
+
+impl<'a, S, A> Accept<'a, S, A> {
+    fn new(
+        listener: &'a Registration,
+        make: fn(Registration) -> S,
+        address: fn(SockAddr) -> io::Result<A>,
+    ) -> Self {
+        Self {
+            listener,
+            wait: None,
+            deadline: Default::default(),
+            make,
+            address,
+        }
+    }
+
+    /// Bounds the wait from the first poll. A connection that can already
+    /// be accepted wins over the timeout.
+    pub fn timeout(mut self, duration: Duration) -> Self {
+        self.deadline.set(duration);
+        self
+    }
+}
+
+impl<S, A> Future for Accept<'_, S, A> {
+    type Output = io::Result<(S, A)>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let result = ready!(this.deadline.poll(cx, |cx| poll_accept(
+            this.listener,
+            &mut this.wait,
+            cx
+        )));
+        this.wait = None;
+        let (reg, peer) = result?;
+        Poll::Ready(Ok(((this.make)(reg), (this.address)(peer)?)))
+    }
 }
 
 /// A nonblocking TCP listener bound to the local kqueue.
@@ -200,9 +243,8 @@ impl TcpListener {
     }
 
     /// Accepts one connection and returns its peer address.
-    pub async fn accept(&self) -> io::Result<(TcpStream, SocketAddr)> {
-        let (stream, peer) = accept(&self.0).await?;
-        Ok((TcpStream(stream), inet(peer)?))
+    pub fn accept(&self) -> Accept<'_, TcpStream> {
+        Accept::new(&self.0, TcpStream, inet)
     }
 
     /// Accepts incoming connections without their peer addresses.
@@ -228,9 +270,8 @@ impl UnixListener {
     }
 
     /// Accepts one connection and its peer address, usually unnamed.
-    pub async fn accept(&self) -> io::Result<(UnixStream, UnixAddr)> {
-        let (stream, peer) = accept(&self.0).await?;
-        Ok((UnixStream(stream), unix_addr(peer)?))
+    pub fn accept(&self) -> Accept<'_, UnixStream, UnixAddr> {
+        Accept::new(&self.0, UnixStream, unix_addr)
     }
 
     /// Accepts incoming connections without their peer addresses.
@@ -348,67 +389,3 @@ impl UnixStream {
         ))
     }
 }
-
-async fn send(reg: &Registration, src: &[u8]) -> io::Result<usize> {
-    if src.is_empty() {
-        return Ok(0);
-    }
-    retry(reg, Registration::writable, || {
-        SockRef::from(reg).send_with_flags(src, libc::MSG_NOSIGNAL)
-    })
-    .await
-}
-
-/// The address family affects setup, not byte-stream I/O.
-macro_rules! stream_io {
-    ($stream:ty) => {
-        impl $stream {
-            /// Reads into `buf` up to its capacity. Returns the byte count
-            /// (zero at EOF) and the original buffer, including on error.
-            pub async fn read<B: IoBufMut>(&self, mut buf: B) -> BufResult<usize, B> {
-                let mut wait = None;
-                let result = std::future::poll_fn(|cx| {
-                    poll::recv(&self.0, &mut wait, cx, writable(&mut buf))
-                })
-                .await;
-                if let Ok(n) = result {
-                    // SAFETY: recv initialized the first n bytes.
-                    unsafe { buf.set_init(n) };
-                }
-                (result, buf)
-            }
-
-            /// Receives incoming data into buffers of `pool`; see [`RecvStream`].
-            pub fn recv_stream(&self, pool: &BufPool) -> RecvStream<'_> {
-                RecvStream::bytes(&self.0, pool)
-            }
-
-            /// Writes as much of the initialized data as the socket accepts.
-            pub async fn write<B: IoBuf>(&self, buf: B) -> BufResult<usize, B> {
-                (send(&self.0, initialized(&buf)).await, buf)
-            }
-
-            /// Writes every initialized byte. Cancellation or error does not
-            /// undo earlier partial writes.
-            pub async fn write_all<B: IoBuf>(&self, buf: B) -> BufResult<(), B> {
-                let mut rest = initialized(&buf);
-                while !rest.is_empty() {
-                    match send(&self.0, rest).await {
-                        Ok(0) => return (Err(io::ErrorKind::WriteZero.into()), buf),
-                        Ok(n) => rest = &rest[n..],
-                        Err(e) => return (Err(e), buf),
-                    }
-                }
-                (Ok(()), buf)
-            }
-
-            /// Shuts down one or both halves of the connection.
-            pub async fn shutdown(&self, how: Shutdown) -> io::Result<()> {
-                SockRef::from(&self.0).shutdown(how)
-            }
-        }
-    };
-}
-
-stream_io!(TcpStream);
-stream_io!(UnixStream);

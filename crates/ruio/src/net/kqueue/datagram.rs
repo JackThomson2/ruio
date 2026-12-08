@@ -3,83 +3,14 @@ use std::mem::MaybeUninit;
 use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
 use std::pin::Pin;
-use std::task::{Context, Poll, ready};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
-use ruio_kqueue::{Readiness, Registration};
+use ruio_kqueue::Registration;
 use socket2::{SockAddr, SockAddrStorage, SockRef};
 
-use super::{initialized, poll_retry, writable};
+use super::{initialized, op::Operation, writable};
 use crate::buf::{BufResult, IoBuf, IoBufMut};
-use crate::time::{Sleep, sleep};
-
-/// While a call would block, only its readiness wait is in the kernel;
-/// the operation keeps its buffer and can return it immediately on timeout.
-#[derive(Debug)]
-struct DatagramOp<'a, B> {
-    registration: &'a Registration,
-    buf: Option<B>,
-    wait: Option<Readiness>,
-    limit: Limit,
-}
-
-#[derive(Debug)]
-enum Limit {
-    BeforePoll(Option<Duration>),
-    Started(Option<Sleep>),
-}
-
-// No field is structurally pinned; the buffer may move as IoBuf promises.
-impl<B: IoBuf> Unpin for DatagramOp<'_, B> {}
-
-impl<'a, B: IoBuf> DatagramOp<'a, B> {
-    fn new(registration: &'a Registration, buf: B) -> Self {
-        Self {
-            registration,
-            buf: Some(buf),
-            wait: None,
-            limit: Limit::BeforePoll(None),
-        }
-    }
-
-    fn timeout(&mut self, duration: Duration) {
-        if let Limit::BeforePoll(limit) = &mut self.limit {
-            *limit = Some(duration);
-        }
-    }
-
-    fn poll_with<T>(
-        &mut self,
-        cx: &mut Context<'_>,
-        ready: fn(&Registration) -> Readiness,
-        mut syscall: impl FnMut(&SockRef<'_>, &mut B) -> io::Result<T>,
-    ) -> Poll<BufResult<T, B>> {
-        if let Limit::BeforePoll(limit) = self.limit {
-            self.limit = Limit::Started(limit.map(sleep));
-        }
-        let buf = self.buf.as_mut().expect("polled after completion");
-        let socket = SockRef::from(self.registration);
-        let result = match poll_retry(cx, &mut self.wait, self.registration, ready, || {
-            syscall(&socket, buf)
-        }) {
-            Poll::Ready(result) => result,
-            Poll::Pending => {
-                let Limit::Started(Some(timer)) = &mut self.limit else {
-                    return Poll::Pending;
-                };
-                ready!(Pin::new(timer).poll(cx));
-                Err(io::ErrorKind::TimedOut.into())
-            }
-        };
-        self.complete(result)
-    }
-
-    fn complete<T>(&mut self, result: io::Result<T>) -> Poll<BufResult<T, B>> {
-        self.wait = None;
-        self.limit = Limit::Started(None);
-        Poll::Ready((result, self.buf.take().expect("polled after completion")))
-    }
-}
 
 /// Darwin can report the full, untruncated length of a Unix address that
 /// does not fit in sockaddr_storage. Check it before building a SockAddr.
@@ -154,62 +85,10 @@ unsafe fn receive<B: IoBufMut, A>(
     Ok((n, addr))
 }
 
-/// Sends a datagram to a connected peer, returning the buffer on success or error.
-#[must_use = "futures do nothing unless polled"]
-#[derive(Debug)]
-pub struct Write<'a, B>(DatagramOp<'a, B>);
-
-impl<'a, B: IoBuf> Write<'a, B> {
-    pub(super) fn new(registration: &'a Registration, buf: B) -> Self {
-        Self(DatagramOp::new(registration, buf))
-    }
-
-    /// Bounds the send from its first poll, returning `TimedOut` and the buffer.
-    /// Has no effect once the send has started.
-    pub fn timeout(mut self, duration: Duration) -> Self {
-        self.0.timeout(duration);
-        self
-    }
-}
-
-impl<B: IoBuf> Future for Write<'_, B> {
-    type Output = BufResult<usize, B>;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        self.0.poll_with(cx, Registration::writable, |socket, buf| {
-            socket.send_with_flags(initialized(buf), libc::MSG_NOSIGNAL)
-        })
-    }
-}
-
-/// Receives one datagram, returning the buffer on success or error.
-#[must_use = "futures do nothing unless polled"]
-#[derive(Debug)]
-pub struct Read<'a, B>(DatagramOp<'a, B>);
-
-impl<'a, B: IoBufMut> Read<'a, B> {
-    pub(super) fn new(registration: &'a Registration, buf: B) -> Self {
-        Self(DatagramOp::new(registration, buf))
-    }
-
-    /// Bounds the receive from its first poll, returning `TimedOut` and the buffer.
-    /// Has no effect once the receive has started.
-    pub fn timeout(mut self, duration: Duration) -> Self {
-        self.0.timeout(duration);
-        self
-    }
-}
-
-impl<B: IoBufMut> Future for Read<'_, B> {
-    type Output = BufResult<usize, B>;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        self.0.poll_with(cx, Registration::readable, |socket, buf| {
-            // SAFETY: recv without MSG_TRUNC reports the number of bytes copied.
-            let (n, ()) = unsafe { receive(buf, |dst| Ok((socket.recv(dst)?, ())))? };
-            Ok(n)
-        })
-    }
+pub(super) fn recv<B: IoBufMut>(socket: &SockRef<'_>, buf: &mut B) -> io::Result<usize> {
+    // SAFETY: recv without MSG_TRUNC reports the number of bytes copied.
+    let (n, ()) = unsafe { receive(buf, |dst| Ok((socket.recv(dst)?, ())))? };
+    Ok(n)
 }
 
 /// Sends a datagram to an address, returning the buffer on
@@ -217,14 +96,14 @@ impl<B: IoBufMut> Future for Read<'_, B> {
 #[must_use = "futures do nothing unless polled"]
 #[derive(Debug)]
 pub struct SendTo<'a, B> {
-    op: DatagramOp<'a, B>,
+    op: Operation<'a, B>,
     to: Result<SockAddr, Option<io::Error>>,
 }
 
 impl<'a, B: IoBuf> SendTo<'a, B> {
     pub(super) fn new(registration: &'a Registration, buf: B, to: io::Result<SockAddr>) -> Self {
         Self {
-            op: DatagramOp::new(registration, buf),
+            op: Operation::new(registration, buf),
             to: to.map_err(Some),
         }
     }
@@ -257,7 +136,7 @@ impl<B: IoBuf> Future for SendTo<'_, B> {
 #[must_use = "futures do nothing unless polled"]
 #[derive(Debug)]
 pub struct RecvFrom<'a, B, A = SocketAddr> {
-    op: DatagramOp<'a, B>,
+    op: Operation<'a, B>,
     decode: fn(SockAddr) -> io::Result<A>,
 }
 
@@ -268,7 +147,7 @@ impl<'a, B: IoBufMut, A> RecvFrom<'a, B, A> {
         decode: fn(SockAddr) -> io::Result<A>,
     ) -> Self {
         Self {
-            op: DatagramOp::new(registration, buf),
+            op: Operation::new(registration, buf),
             decode,
         }
     }

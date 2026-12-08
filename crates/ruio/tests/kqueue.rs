@@ -26,12 +26,17 @@ async fn tcp_roundtrip_after_cancelled_accept_and_read() -> io::Result<()> {
         let listener = TcpListener::bind(loopback())?;
         let short = Duration::from_millis(10);
         assert!(ruio::time::timeout(short, listener.accept()).await.is_err());
+        let err = listener.accept().timeout(short).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         let client = ruio::spawn(TcpStream::connect(listener.local_addr()?));
         let (server, peer) = listener.accept().await?;
         assert_eq!(peer.ip(), loopback().ip());
         let client = client.await.unwrap()?;
         let read = server.read(Vec::with_capacity(64));
         assert!(ruio::time::timeout(short, read).await.is_err());
+        let (result, buf) = server.read(vec![7; 16]).timeout(short).await;
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(buf, [7; 16]);
 
         let data: Vec<u8> = (0..4 << 20).map(|i| (i % 251) as u8).collect();
         let sending = ruio::spawn(async move {

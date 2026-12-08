@@ -49,13 +49,13 @@ impl UdpSocket {
     /// Sends the initialized bytes as one datagram to the connected peer,
     /// even when `buf` is empty.
     pub fn send<B: IoBuf>(&self, buf: B) -> Write<'_, B> {
-        Write::new(&self.0, buf)
+        Write::packet(&self.0, buf)
     }
 
     /// Receives one datagram, from the selected peer on a connected socket.
     /// Returns the number of bytes copied, discarding any tail that did not fit.
     pub fn recv<B: IoBufMut>(&self, buf: B) -> Read<'_, B> {
-        Read::new(&self.0, buf)
+        Read::packet(&self.0, buf)
     }
 
     /// Receives datagrams into buffers of `pool` without their sender
