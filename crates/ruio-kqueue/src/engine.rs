@@ -140,6 +140,12 @@ impl Inner {
     }
 }
 
+impl Drop for Inner {
+    fn drop(&mut self) {
+        self.shared.portable.close();
+    }
+}
+
 impl Engine for Kqueue {
     type Builder = Builder;
     type Unparker = Unparker;

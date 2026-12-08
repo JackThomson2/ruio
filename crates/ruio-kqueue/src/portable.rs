@@ -13,6 +13,34 @@ use crate::sys::{self, Event};
 /// The high bit of `udata` distinguishes portable from thread-local tickets.
 pub(crate) const PORTABLE: u64 = 1 << 63;
 
+static FOREIGN: Mutex<Weak<Shared>> = Mutex::new(Weak::new());
+
+fn foreign() -> MutexGuard<'static, Weak<Shared>> {
+    FOREIGN.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Designates the current kqueue to drive portable descriptor waits on threads
+/// without an entered engine. The caller must keep driving it. This setting
+/// neither starts a thread nor keeps the engine alive.
+///
+/// Replacing or clearing the setting affects new waits. An off-runtime wait
+/// already armed on a foreign kqueue stays there until completion, cancellation
+/// or a poll on an entered engine. Engine shutdown wakes outstanding waits.
+///
+/// # Errors
+///
+/// Returns `Unsupported` without changing the setting if no engine is entered.
+pub fn set_foreign_kqueue() -> io::Result<()> {
+    let handle = Handle::current().ok_or(io::ErrorKind::Unsupported)?;
+    *foreign() = Arc::downgrade(&handle.engine()?.shared);
+    Ok(())
+}
+
+/// Removes the process fallback for new waits. See [`set_foreign_kqueue`].
+pub fn clear_foreign_kqueue() {
+    *foreign() = Weak::new();
+}
+
 /// The direction of a descriptor readiness wait.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Interest {
@@ -33,6 +61,7 @@ impl Interest {
 
 #[derive(Debug, Default)]
 struct Tickets {
+    closed: bool,
     last: u64,
     slots: HashMap<u64, Slot>,
 }
@@ -65,6 +94,15 @@ impl PortableWaits {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn live(&self) -> io::Result<MutexGuard<'_, Tickets>> {
+        let tickets = self.lock();
+        if tickets.closed {
+            Err(io::ErrorKind::Unsupported.into())
+        } else {
+            Ok(tickets)
+        }
+    }
+
     pub(crate) fn deliver(&self, event: Event) {
         let mut tickets = self.lock();
         let Entry::Occupied(mut entry) = tickets.slots.entry(event.udata) else {
@@ -86,17 +124,16 @@ impl PortableWaits {
             waker.wake();
         }
     }
-}
 
-impl Drop for PortableWaits {
-    fn drop(&mut self) {
-        for (_, slot) in self
-            .0
-            .get_mut()
-            .unwrap_or_else(PoisonError::into_inner)
-            .slots
-            .drain()
-        {
+    // A poll on another thread can still hold the queue fd during engine
+    // shutdown. Close admission under the ticket lock, not at final Arc drop.
+    pub(crate) fn close(&self) {
+        let slots = {
+            let mut tickets = self.lock();
+            tickets.closed = true;
+            std::mem::take(&mut tickets.slots)
+        };
+        for slot in slots.into_values() {
             if let Slot::Waiting(waker) = slot {
                 waker.wake();
             }
@@ -107,6 +144,7 @@ impl Drop for PortableWaits {
 #[derive(Debug)]
 struct Armed {
     owner: Weak<Shared>,
+    foreign: bool,
     original: std::os::fd::RawFd,
     fd: OwnedFd,
     interest: Interest,
@@ -114,6 +152,10 @@ struct Armed {
 }
 
 impl Armed {
+    fn matches(&self, fd: BorrowedFd<'_>, interest: Interest) -> bool {
+        self.original == fd.as_raw_fd() && self.interest == interest
+    }
+
     fn event(&self, flags: u16) -> Event {
         Event {
             ident: self.fd.as_raw_fd() as u64,
@@ -155,10 +197,16 @@ impl PortableReadiness {
         self.0.is_some()
     }
 
-    /// Polls a one-shot wait on the current engine. Readiness is a hint to
+    /// Whether this wait is already armed on an off-runtime fallback.
+    pub fn is_foreign(&self) -> bool {
+        self.0.as_ref().is_some_and(|armed| armed.foreign)
+    }
+
+    /// Polls a one-shot wait on the current engine, or the configured
+    /// [foreign kqueue](set_foreign_kqueue) off-runtime. Readiness is a hint to
     /// retry the syscall, not the syscall's result. While pending, supply the
     /// same open descriptor and direction, or drop the state to cancel it.
-    /// Without a current engine the wait is cancelled and returns `Unsupported`.
+    /// With no live target the wait is cancelled and returns `Unsupported`.
     pub fn poll_ready(
         &mut self,
         cx: &mut Context<'_>,
@@ -176,18 +224,41 @@ impl PortableReadiness {
         fd: BorrowedFd<'_>,
         interest: Interest,
     ) -> Poll<io::Result<ReadinessEvent>> {
-        let Some(engine) = Handle::current().and_then(|h| h.engine().ok()) else {
-            self.0 = None;
-            return Poll::Ready(Err(io::ErrorKind::Unsupported.into()));
+        let polled = if let Some(engine) = Handle::current().and_then(|h| h.engine().ok()) {
+            self.poll_on(cx, fd, interest, &engine.shared, false)
+        } else {
+            let shared = match &self.0 {
+                Some(armed) if armed.foreign && armed.matches(fd, interest) => {
+                    armed.owner.upgrade()
+                }
+                _ => foreign().upgrade(),
+            };
+            match shared {
+                Some(shared) => self.poll_on(cx, fd, interest, &shared, true),
+                None => Poll::Ready(Err(io::ErrorKind::Unsupported.into())),
+            }
         };
-        let shared = &engine.shared;
+        if polled.is_ready() {
+            self.0 = None;
+        }
+        polled
+    }
+
+    fn poll_on(
+        &mut self,
+        cx: &mut Context<'_>,
+        fd: BorrowedFd<'_>,
+        interest: Interest,
+        shared: &Arc<Shared>,
+        foreign: bool,
+    ) -> Poll<io::Result<ReadinessEvent>> {
         let waker = cx.waker().clone();
-        if let Some(armed) = &self.0
-            && armed.original == fd.as_raw_fd()
-            && armed.interest == interest
+        if let Some(armed) = &mut self.0
+            && armed.matches(fd, interest)
             && armed.owner.as_ptr() == Arc::as_ptr(shared)
         {
-            let mut tickets = shared.portable.lock();
+            armed.foreign = foreign;
+            let mut tickets = shared.portable.live()?;
             let Entry::Occupied(mut entry) = tickets.slots.entry(armed.ticket) else {
                 return Poll::Ready(Err(io::Error::other("missing portable kqueue ticket")));
             };
@@ -201,8 +272,6 @@ impl PortableReadiness {
                 Slot::Delivered(result) => *result,
             };
             entry.remove();
-            drop(tickets);
-            self.0 = None;
             return Poll::Ready(result.map_err(io::Error::from_raw_os_error));
         }
         self.0 = None;
@@ -211,7 +280,7 @@ impl PortableReadiness {
         // keeps independent operations from replacing one another's wait,
         // and pins the registered descriptor through cancellation.
         let dup = fd.try_clone_to_owned()?;
-        let mut tickets = shared.portable.lock();
+        let mut tickets = shared.portable.live()?;
         let next = tickets
             .last
             .checked_add(1)
@@ -220,6 +289,7 @@ impl PortableReadiness {
         tickets.last = next;
         let armed = Armed {
             owner: Arc::downgrade(shared),
+            foreign,
             original: fd.as_raw_fd(),
             fd: dup,
             interest,
@@ -233,5 +303,55 @@ impl PortableReadiness {
         result?;
         self.0 = Some(armed);
         Poll::Pending
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::fd::AsFd;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::Wake;
+
+    use ruio_engine::{Build, Engine};
+
+    use super::*;
+
+    #[derive(Default)]
+    struct Woken(AtomicBool);
+
+    impl Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn engine_shutdown_closes_admission_while_a_foreign_poll_pins_the_fd() -> io::Result<()> {
+        let engine = crate::Builder::new().build()?;
+        let pinned = engine.handle().engine()?.shared.clone();
+        {
+            let _entered = engine.enter();
+            set_foreign_kqueue()?;
+        }
+        let (reader, _writer) = io::pipe()?;
+        let woken = Arc::<Woken>::default();
+        let waker = Waker::from(woken.clone());
+        let mut cx = Context::from_waker(&waker);
+        let mut wait = PortableReadiness::new();
+        assert!(
+            wait.poll_ready(&mut cx, reader.as_fd(), Interest::Readable)
+                .is_pending()
+        );
+        drop(engine);
+        assert!(woken.0.load(Ordering::Relaxed));
+        for wait in [&mut wait, &mut PortableReadiness::new()] {
+            assert!(
+                matches!(wait.poll_ready(&mut cx, reader.as_fd(), Interest::Readable),
+                Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Unsupported)
+            );
+        }
+        drop(pinned);
+        clear_foreign_kqueue();
+        Ok(())
     }
 }
