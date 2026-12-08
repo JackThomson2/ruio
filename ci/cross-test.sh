@@ -14,13 +14,17 @@ case $runtime in
     darling)
         target=x86_64-apple-darwin
         export MACOSX_DEPLOYMENT_TARGET=10.15
+        # Darling can fail to start an unstripped Mach-O test binary, even
+        # for --list. Omit DWARF by default; keep debug assertions enabled.
+        export CARGO_PROFILE_TEST_DEBUG="${CARGO_PROFILE_TEST_DEBUG:-0}"
         warmup=(darling shell true)
         # Concurrent test cases that spawn children can miss a pipe EOF
         # under Darling. Each case still runs its own concurrent I/O.
         # Explicit selectors keep the caller's harness settings.
         test_args+=(--test-threads=1)
-        suite=(-p ruio-kqueue --test engine --test readiness
+        suite=(-p ruio-kqueue --test engine --test readiness --test shared_udp
                -p ruio --test fs_kqueue --test network_streams_kqueue
+               --test udp --test udp_shared_kqueue
                --test async_fd_kqueue --test async_fd_portable --test fifo_kqueue
                --test process --test signal
                -p ruio-compat --test pipes --test tokio_reactor)
