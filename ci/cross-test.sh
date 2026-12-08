@@ -8,7 +8,8 @@ if [[ $(uname -sm) != "Linux x86_64" ]]; then
     exit 1
 fi
 
-case ${1:-} in
+runtime=${1:-}
+case $runtime in
     darling)
         target=x86_64-apple-darwin
         export MACOSX_DEPLOYMENT_TARGET=10.15
@@ -26,11 +27,28 @@ case ${1:-} in
         suite=(-p ruio-iocp --test ready --test pipe -p ruio --test iocp)
         ;;
     *)
-        echo "Usage: $0 {darling|wine} [cargo test arguments...]" >&2
+        echo "Usage: $0 {darling|wine} [--setup] [cargo test arguments...]" >&2
         exit 2
         ;;
 esac
 shift
+venv="$HOME/.venvs/ruio-cross"
+if [[ ${1:-} == --setup ]]; then
+    shift
+    bash ci/install-cross-packages.sh "$runtime"
+    # A rustup proxy reads rust-toolchain.toml even with Noble's older rustup.
+    rustc --version
+    rustup target add "$target"
+    python3 -m venv "$venv"
+    "$venv/bin/python" -m pip install cargo-zigbuild==0.24.1 ziglang==0.14.1
+fi
+export PATH="$venv/bin:$PATH"
+for tool in "$runtime" cargo-zigbuild; do
+    if ! command -v "$tool" >/dev/null; then
+        echo "Missing $tool. On x86_64 Ubuntu 24.04, run: bash ci/$runtime.sh --setup" >&2
+        exit 1
+    fi
+done
 if (( $# == 0 )); then
     set -- "${suite[@]}" -- --nocapture
 fi

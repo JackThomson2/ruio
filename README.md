@@ -304,23 +304,25 @@ In GitHub Actions, select **Linux cross-tests → Run workflow** and choose
 [manual workflow](.github/workflows/darling.yml) runs the target binaries on
 x86_64 Ubuntu 24.04. Native Windows and macOS CI remain the reference.
 
-Both suites use the same Zig cross-linker on x86_64 Linux. Activate your
-existing Darling virtual environment, or create one:
+For a local run, check out the repo inside an **x86_64 Ubuntu 24.04 VM**.
+From the checkout in the VM's normal Linux shell, run:
 
 ```sh
-python3 -m venv ~/.venvs/ruio-cross
-. ~/.venvs/ruio-cross/bin/activate
-python -m pip install cargo-zigbuild==0.24.1 ziglang==0.14.1
+bash ci/darling.sh --setup
 ```
+
+This installs the Darling CLI and build dependencies, adds the Rust target
+for the repo's pinned toolchain, and runs the macOS tests. It needs network
+access and uses `sudo` for apt packages only; don't run the script as root.
+Later, just run `bash ci/darling.sh`: it reuses the tools in `~/.venvs/ruio-cross`
+without reinstalling packages or needing `sudo`.
 
 #### Windows with Wine
 
-From the checkout on Ubuntu 24.04:
+To set up Wine and run the Windows suite in the same kind of VM:
 
 ```sh
-sudo apt-get install --no-install-recommends wine wine64
-rustup target add x86_64-pc-windows-gnu
-bash ci/wine.sh
+bash ci/wine.sh --setup
 ```
 
 This runs the IOCP facade, named pipe and socket readiness suites. No Windows
@@ -340,19 +342,8 @@ weakening the assertions for Wine.
 
 #### macOS with Darling
 
-For local runs, [Darling](https://github.com/darlinghq/darling)'s
-[prebuilt CLI packages](https://github.com/darlinghq/darling/releases/tag/v0.1.20260608)
-target **x86_64 Ubuntu 24.04**. A disposable VM works.
-Install Darling's CLI and its dependencies; `darling shell uname -sm` should
-print `Darwin x86_64` when run as your normal user.
-
-From the checkout, install the Rust target. Zig links these tests against
-its system library stubs; they don't require Xcode or a macOS SDK.
-
-```sh
-rustup target add x86_64-apple-darwin
-bash ci/darling.sh
-```
+To check the runtime itself, `darling shell uname -sm` should print
+`Darwin x86_64` as your normal user. The tests don't need Xcode or a macOS SDK.
 
 The default covers kqueue engine conformance, descriptor readiness, file I/O
 and network streams. To select other tests, pass Cargo's test selectors and
