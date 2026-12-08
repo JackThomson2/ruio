@@ -165,6 +165,80 @@ async fn reads_and_writes_at_the_position_advance_it() -> io::Result<()> {
     Ok(())
 }
 
+/// An explicit offset leaves the cursor alone; a successful timed cursor
+/// operation advances it, and a failed one does not.
+#[cfg(any(ruio_uring, ruio_iocp))]
+#[ruio::test]
+async fn timed_file_transfers_preserve_the_cursor_and_buffer() -> io::Result<()> {
+    let scratch = Scratch::new("timed-position");
+    let path = scratch.path("file");
+    std::fs::write(&path, b"abc")?;
+    let file = File::from_std(
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)?,
+    );
+    let ample = Duration::from_secs(30);
+    let (written, _) = file.write("X").timeout(ample).await;
+    assert_eq!(written?, 1);
+    let (written, _) = file.write_at("Z", 2).timeout(ample).await;
+    assert_eq!(written?, 1);
+    let (read, buf) = file.read_at(Vec::with_capacity(1), 2).timeout(ample).await;
+    assert_eq!(read?, 1);
+    assert_eq!(buf, b"Z");
+    let (read, buf) = file.read(buf).timeout(ample).await;
+    assert_eq!(read?, 1);
+    assert_eq!(buf, b"b");
+    drop(file);
+
+    let file = File::from_std(std::fs::File::open(&path)?);
+    let (written, buf) = file.write(buf).timeout(ample).await;
+    assert_ne!(written.unwrap_err().kind(), ErrorKind::TimedOut);
+    assert_eq!(buf, b"b");
+    let (read, buf) = file.read(buf).timeout(ample).await;
+    assert_eq!(read?, 1);
+    assert_eq!(buf, b"X");
+    Ok(())
+}
+
+/// A pending portable read must wake through its port when cancelled.
+/// There is no task writing to the pipe or periodically polling the read.
+#[cfg(ruio_iocp)]
+#[ruio::test]
+async fn a_pending_file_deadline_wakes_its_reader() -> io::Result<()> {
+    use ruio_iocp::pipe::NamedPipe;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let name = format!(r"\\.\pipe\ruio-fs-portable-deadline-{}", std::process::id());
+    let peer = NamedPipe::create(&name)?;
+    const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+    let file = File::from_std(
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(FILE_FLAG_OVERLAPPED)
+            .open(&name)?,
+    );
+    let buf = Vec::with_capacity(8);
+    let allocation = buf.as_ptr() as usize;
+    let timeout = Duration::from_millis(50);
+    let task = ruio::spawn(async move {
+        let (result, buf) = file.read(buf).timeout(timeout).await;
+        (result, buf, file)
+    });
+    // Bound the join, not the read. Only the operation can wake its task.
+    let (result, buf, file) = within(task).await.unwrap();
+    assert_eq!(result.unwrap_err().kind(), ErrorKind::TimedOut);
+    assert_eq!(buf.as_ptr() as usize, allocation);
+    assert!(buf.is_empty());
+    peer.write("ping").await.0?;
+    let (read, buf) = within(file.read(buf)).await;
+    assert_eq!(read?, 4);
+    assert_eq!(buf, b"ping");
+    Ok(())
+}
+
 #[ruio::test]
 async fn read_exact_at_past_the_end_is_unexpected_eof() -> io::Result<()> {
     let scratch = Scratch::new("eof");

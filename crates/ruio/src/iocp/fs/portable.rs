@@ -37,6 +37,9 @@
 //! A read or write that needs to wait outside a ruio runtime can use the
 //! port selected by [`set_foreign_handle_port`](crate::io::set_foreign_handle_port).
 //! Without a live port it fails with `Unsupported`.
+//! Owned reads and writes can set a deadline with [`Read::timeout`] or
+//! [`Write::timeout`]. This does not turn a synchronous handle passed to
+//! [`File::from_std`] into an overlapped one.
 //!
 //! ```no_run
 //! use ruio::fs::portable::File;
@@ -91,6 +94,7 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, ready};
+use std::time::Duration;
 
 use ruio_iocp::portable::{self as iocp, ReadAt, WriteAt};
 
@@ -548,6 +552,22 @@ pub struct Read<'a, B> {
     pos: Option<&'a Position>,
 }
 
+impl<B> Read<'_, B> {
+    /// Requests cancellation if the read is still pending `duration` after
+    /// it starts. If cancellation wins, returns [`io::ErrorKind::TimedOut`]
+    /// and the original buffer without advancing the file's position.
+    /// A read that beats cancellation keeps its result.
+    ///
+    /// Setting a timeout after the first poll has no effect. A synchronous
+    /// read in that poll cannot be interrupted by this timeout.
+    pub fn timeout(self, duration: Duration) -> Self {
+        Self {
+            read: self.read.timeout(duration),
+            ..self
+        }
+    }
+}
+
 impl<B: IoBufMut> Future for Read<'_, B> {
     type Output = BufResult<usize, B>;
 
@@ -578,6 +598,18 @@ pub struct Write<'a, B> {
     write: WriteAt<'a, B>,
     /// The file's position, which a write at it moves on.
     pos: Option<&'a Position>,
+}
+
+impl<B> Write<'_, B> {
+    /// As for [`Read::timeout`]: a timed-out write returns its buffer and
+    /// leaves the file's logical position unchanged. Some bytes may already
+    /// have reached the file; cancellation does not undo them.
+    pub fn timeout(self, duration: Duration) -> Self {
+        Self {
+            write: self.write.timeout(duration),
+            ..self
+        }
+    }
 }
 
 impl<B: IoBuf> Future for Write<'_, B> {

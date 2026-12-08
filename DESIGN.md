@@ -1527,6 +1527,12 @@ descriptor and file I/O described below. Park runs no I/O.
   goes to a port even for a handle that has one, and waits for the event
   with a `HandleWait`; it keeps its position as the thread's file does,
   and `OpenOptions::open_portable` opens one on the blocking pool.
+  An owned transfer with a timeout issues on a duplicate handle. A
+  Windows thread-pool timer can then cancel just that `OVERLAPPED` even
+  if the polling task moves, without borrowing its buffer or driving
+  its port. Expiry requests cancellation; the I/O result decides whether
+  it won. The event and the timer callback must both finish before the
+  request slot can be reused.
   `process` spawns with the standard library and waits for the process's
   handle. Its pipes take over the standard library's ends, which are
   overlapped and no port's, as portable `Pipe`s: a pipe gives no sign of

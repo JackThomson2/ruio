@@ -59,6 +59,10 @@ To wait for portable files, child pipes or child exit from another
 executor, call `ruio::io::set_foreign_handle_port()` inside a ruio
 runtime that will keep driving its port. This is opt-in and separate
 from socket readiness; no helper thread is started.
+On `fs::portable::File`, `read`, `write`, `read_at` and `write_at` accept
+`.timeout(duration)`. If Windows cancels the transfer at its deadline,
+it returns `TimedOut` with the original buffer. A timed-out write is not
+a guarantee that no bytes were written.
 
 On macOS the default engine is kqueue. Local TCP connects resolve hostnames
 on the blocking pool and try addresses in order; listener binds resolve
