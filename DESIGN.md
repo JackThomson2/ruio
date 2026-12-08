@@ -1439,11 +1439,16 @@ descriptor and file I/O described below. Park runs no I/O.
   handle, which the system posts to that port once the handle is
   signaled; a `ReadyWait` polls a socket's readiness through the
   engine's handle of the AFD driver, as mio does, and the poll completes
-  to the port as any operation does. A wait polled from another thread
-  goes on where it started and wakes its task there; one dropped takes
-  its packet or its poll back; and an engine dropped first cancels the
-  waits it has and wakes their tasks, whose next polls start them where
-  they are. `net::portable`'s sockets are nonblocking, and read and
+  to the port as any operation does. Each port keeps one poll per base
+  socket: with overlapping [AFD polls](https://github.com/python-trio/trio/wiki/notes-to-self#afd-labpy)
+  Windows can deliver a read event to the write request and leave the
+  read pending. The poll covers the union of the waiters' interests;
+  widening it cancels and drains the old poll first. A completion
+  publishes readiness only to matching waits and notifies the remaining
+  tasks to rearm. A wait polled from another thread continues on its
+  original port. Dropping one waiter leaves the others registered;
+  dropping the engine cancels its polls so the waits can start again.
+  `net::portable`'s sockets are nonblocking, and read and
   write with Winsock's calls made at once on whichever thread polls
   them, waiting with a `ReadyWait` only when there is nothing to read or
   no room, with the hints and the budget they have on io_uring, and on
@@ -1505,9 +1510,9 @@ descriptor and file I/O described below. Park runs no I/O.
   Windows: a duplicate of the socket's handle, which tokio polls with an
   AFD poll of its own and closes as the registration drops, leaving
   ruio's socket open. A child's pipes have no readiness to register, and
-  their waits on a tokio thread fail as unsupported. Four tests of hyper
-  echoing large bodies over the portable streams under ruio's own
-  runtime hang at times on the port, and are ignored there for now. The
+  their waits on a tokio thread fail as unsupported. The Windows suite
+  exercises large-body HTTP/1.1, HTTP/2 and TLS echoes over portable
+  streams under ruio's own runtime, as well as the foreign reactor. The
   implementations of the traits, `Executor` and `Timer`, are shared.
   `build.rs` chooses by the engine,
   and a build for io_uring that asks with `--cfg ruio_compat="generic"`
@@ -1641,9 +1646,8 @@ neither pool wraps the other or pays for dynamic dispatch.
 What is left, in order:
 
 1. The I/O completion port engine from a proof of concept to ruio's I/O
-   on Windows: fix the intermittent hang when hyper echoes large bodies
-   over the portable adapter under ruio's own runtime, and avoid a call
-   to the port on a nonblocking turn while an operation is in flight.
+   on Windows: avoid a call to the port on a nonblocking turn while an
+   operation is in flight.
 2. Extending macOS beyond its current socket, descriptor readiness and file
    subset, for example to foreign reactor support.
 3. Pinning `Cores`' threads on macOS, which offers only affinity hints.

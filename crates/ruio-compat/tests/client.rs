@@ -169,10 +169,6 @@ fn the_client_is_send_sync_and_clone_and_so_are_its_requests() {
 /// Requests one after another reuse the connection the pool keeps, bodies
 /// large enough to take many reads each way among them.
 #[ruio::test]
-#[cfg_attr(
-    ruio_iocp,
-    ignore = "a portable socket's wait on the completion port at times misses its wake under hyper's echo of a large body"
-)]
 async fn requests_go_through_one_pooled_connection() -> io::Result<()> {
     let server = serve(Protocol::Http1);
     let client = http_client();
@@ -295,10 +291,6 @@ async fn idle_connections_go_after_the_pools_idle_timeout() -> io::Result<()> {
 /// With HTTP/2, requests at once share one connection, whose streams the
 /// executor runs as tasks.
 #[ruio::test]
-#[cfg_attr(
-    ruio_iocp,
-    ignore = "a portable socket's wait on the completion port at times misses its wake under hyper's echo of a large body"
-)]
 async fn http2_requests_share_one_connection() -> io::Result<()> {
     let server = serve(Protocol::Http2);
     let mut builder = client::builder();
@@ -488,10 +480,6 @@ impl Service<Uri> for Https {
 /// HTTPS through a TLS connector that wraps this one, with a body that
 /// takes many records, over one pooled connection.
 #[ruio::test]
-#[cfg_attr(
-    ruio_iocp,
-    ignore = "a portable socket's wait on the completion port at times misses its wake under hyper's echo of a large body"
-)]
 async fn https_runs_through_a_tls_connector_wrapping_this_one() -> io::Result<()> {
     let (server_config, client_config) = configs();
     let server = serve(Protocol::Https(server_config));

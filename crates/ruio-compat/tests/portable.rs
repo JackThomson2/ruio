@@ -167,10 +167,6 @@ async fn futures_io_traits_carry_data_over_tcp() -> io::Result<()> {
 /// hyper serves HTTP/1.1 through the adapter, to its own client through it,
 /// with a body large enough to take many reads each way.
 #[ruio::test]
-#[cfg_attr(
-    ruio_iocp,
-    ignore = "a portable socket's wait on the completion port at times misses its wake under hyper's echo of a large body"
-)]
 async fn hyper_serves_and_connects_through_the_adapter() -> io::Result<()> {
     let addr = serve_http1()?;
     let stream = within(TcpStream::connect(addr)).await?;
