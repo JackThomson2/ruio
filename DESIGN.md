@@ -1439,10 +1439,13 @@ descriptor and file I/O described below. Park runs no I/O.
   and `read_dir`, 64 entries a job.
   Those hold no file of the port, so their futures are `Send` when their
   arguments are, as on io_uring; for that, `fs::write` copies its buffer
-  for the pool's thread. Three of these are the system's in ways that
-  show. `allocate` extends a file that ends before its range does, as
-  Windows allocates what a file is extended by and has no call for a
-  range. `symlink` makes a link to a directory if its original names one
+  for the pool's thread. `allocate` checks `FILE_WRITE_DATA` on the open
+  handle and accepts ordinary local disk files, not sparse or compressed
+  streams. When more storage is needed it sets `FileAllocationInfo` and
+  verifies the allocation before extending EOF; it never requests a
+  smaller allocation or falls back to an EOF-only reservation. Size and
+  extent changes must be serialized while the worker runs. `symlink`
+  makes a link to a directory if its original names one
   then, as Windows has links of two kinds, and needs a privilege. And
   `read_stream` reads a file on a disk to its end, where io_uring's is
   for the files that data arrives on and refuses a regular one. `io` has

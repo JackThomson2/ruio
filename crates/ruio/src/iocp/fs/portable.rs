@@ -299,9 +299,10 @@ impl File {
         FileCall::new(Arc::clone(&self.file), Call::SetLen(len))
     }
 
-    /// Makes room for `len` bytes of the file from `offset`, growing it if
-    /// they reach past its end, on the blocking pool, as the thread-bound
-    /// file's [`allocate`](super::File::allocate) does.
+    /// Reserves storage on the blocking pool, with the same access,
+    /// storage and serialization requirements as the thread-bound file's
+    /// [`allocate`](super::File::allocate). Dropping or timing out a
+    /// submitted call does not stop its worker.
     pub fn allocate(&self, offset: u64, len: u64) -> Allocate<'_> {
         FileCall::new(Arc::clone(&self.file), Call::Allocate(offset, len))
     }

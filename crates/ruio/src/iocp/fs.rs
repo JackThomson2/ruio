@@ -86,7 +86,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
-use ruio_iocp::fs as iocp;
+use ruio_iocp::fs::{self as iocp, allocate};
 
 use crate::buf::{BufLease, BufPool, BufResult, IoBuf, IoBufMut};
 
@@ -327,20 +327,24 @@ impl File {
         self.call(Call::SetLen(len))
     }
 
-    /// Makes room for `len` bytes of the file from `offset`, growing the
-    /// file if they reach past its end, on the blocking pool: a write there
-    /// then finds its space, and cannot run out of it. The file must be
-    /// open for writing.
+    /// Reserves storage for `len` bytes from `offset` on a local, dense
+    /// disk file. If the range crosses EOF, also backs the gap and extends
+    /// the file with zeros. Does not overwrite existing bytes or seek.
     ///
-    /// Windows allocates what a file is extended by, and a file that is
-    /// not sparse has no part without space, so this extends a file that
-    /// ends before the range does, with zeros, and leaves a longer one as
-    /// it is. It must not run while a write makes the file longer, which it
-    /// could then cut short.
+    /// Serialize this call with changes to size, allocation or storage
+    /// attributes, including through other handles. The blocking worker
+    /// can continue after drop or timeout; an error after reservation
+    /// or growth does not roll it back. Backing is what the filesystem
+    /// reports now, not a guarantee against future copy-on-write or quota
+    /// failures.
     ///
-    /// The call fails with `InvalidInput` for no bytes, as `fallocate(2)`
-    /// does, and with `FileTooLarge` for a range that ends past what an
-    /// offset counts.
+    /// # Errors
+    ///
+    /// `InvalidInput` for zero length, `FileTooLarge` if the end exceeds
+    /// the signed file-offset limit, and `PermissionDenied` on a read-only
+    /// or append-only handle, even within EOF. Sparse, compressed, reparse
+    /// or offline files, remote storage, and filesystems that cannot
+    /// establish the reservation return `Unsupported`.
     pub fn allocate(&self, offset: u64, len: u64) -> Allocate<'_> {
         self.call(Call::Allocate(offset, len))
     }
@@ -624,27 +628,6 @@ impl futures_core::stream::FusedStream for ReadStream<'_> {
 
 /// The future of [`File::allocate`].
 pub type Allocate<'a> = FileCall<'a>;
-
-/// Makes room for `len` bytes of `file` from `offset`, as [`File::allocate`]
-/// says: extends the file to the end of the range if it ends before it.
-fn allocate(file: &std::fs::File, offset: u64, len: u64) -> io::Result<()> {
-    if len == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "a range to allocate holds at least one byte",
-        ));
-    }
-    let end = offset.checked_add(len).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::FileTooLarge,
-            "the range to allocate ends past what an offset counts",
-        )
-    })?;
-    if end > file.metadata()?.len() {
-        file.set_len(end)?;
-    }
-    Ok(())
-}
 
 /// How a file is opened: the options of the standard library's
 /// `OpenOptions`, with the same meanings.

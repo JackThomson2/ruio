@@ -46,6 +46,66 @@ fn pattern(len: usize) -> Vec<u8> {
     (0..len).map(|index| (index % 251) as u8).collect()
 }
 
+/// An interior range is not a way to bypass the handle's granted access.
+/// Append-only and read-only handles both lack FILE_WRITE_DATA.
+#[ruio::test]
+async fn allocation_requires_write_data_even_inside_eof() -> io::Result<()> {
+    let scratch = Scratch::new("allocate-access");
+    let path = scratch.path("file");
+    std::fs::write(&path, b"keep")?;
+    for file in [
+        std::fs::File::open(&path)?,
+        std::fs::OpenOptions::new().append(true).open(&path)?,
+    ] {
+        let local = File::from_std(file.try_clone()?);
+        let portable = fs::portable::File::from_std(file);
+        for result in [
+            within(local.allocate(1, 2)).await,
+            within(portable.allocate(1, 2)).await,
+        ] {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        }
+    }
+    assert_eq!(std::fs::read(path)?, b"keep");
+    Ok(())
+}
+
+#[ruio::test]
+async fn allocation_preserves_the_cursor_and_rejects_unrepresentable_ranges() -> io::Result<()> {
+    let scratch = Scratch::new("allocate-range");
+    let path = scratch.path("file");
+    let data = pattern(128 * 1024);
+    std::fs::write(&path, &data)?;
+    let mut opts = File::options();
+    opts.read(true).write(true);
+    let local = within(opts.open(&path)).await?;
+    let portable = within(opts.open_portable(&path)).await?;
+    let (n, buf) = within(portable.read(Vec::with_capacity(4))).await;
+    assert_eq!(n?, 4);
+    assert_eq!(buf, data[..4]);
+    let reservation: fs::portable::Allocate<'_> = portable.allocate(1, 2);
+    within(reservation.timeout(support::PATIENCE)).await?;
+    let max = i64::MAX as u64;
+    for (offset, len, kind) in [
+        (0, 0, io::ErrorKind::InvalidInput),
+        (u64::MAX, 1, io::ErrorKind::FileTooLarge),
+        (max, 1, io::ErrorKind::FileTooLarge),
+        (0, max + 1, io::ErrorKind::FileTooLarge),
+    ] {
+        for result in [
+            within(local.allocate(offset, len)).await,
+            within(portable.allocate(offset, len)).await,
+        ] {
+            assert_eq!(result.unwrap_err().kind(), kind);
+        }
+    }
+    let (n, buf) = within(portable.read(buf)).await;
+    assert_eq!(n?, 4);
+    assert_eq!(buf, data[4..8]);
+    assert_eq!(std::fs::read(path)?, data);
+    Ok(())
+}
+
 #[ruio::test]
 async fn a_files_stream_starts_at_the_position_and_moves_it_on() -> io::Result<()> {
     let scratch = Scratch::new("position");

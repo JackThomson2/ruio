@@ -194,12 +194,16 @@ async fn room_is_made_for_a_range_of_a_file() -> io::Result<()> {
     // unused bytes in an existing block.
     let reserve: fs::Allocate<'_> = file.allocate(CHUNK as u64 - 2, CHUNK as u64 + 2);
     let grown = within(reserve.timeout(support::PATIENCE)).await;
-    // Not every macOS filesystem supports preallocation or extent queries.
-    if cfg!(ruio_kqueue)
+    // Not every storage provider supports reservation or backing queries.
+    if cfg!(any(ruio_kqueue, ruio_iocp))
         && grown
             .as_ref()
             .is_err_and(|e| e.kind() == ErrorKind::Unsupported)
     {
+        // Growth can fail after reservation, but must not overwrite the prefix.
+        let (read, prefix) = within(file.read_exact_at(Vec::with_capacity(CHUNK), 0)).await;
+        read?;
+        assert!(prefix.iter().all(|&byte| byte == b'x'));
         return Ok(());
     }
     grown?;

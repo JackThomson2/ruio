@@ -67,6 +67,11 @@ On `fs::portable::File`, `read`, `write`, `read_at` and `write_at` accept
 `.timeout(duration)`. If Windows cancels the transfer at its deadline,
 it returns `TimedOut` with the original buffer. A timed-out write is not
 a guarantee that no bytes were written.
+Both Windows file types reserve storage with `allocate(offset, len)` on
+ordinary writable local files. They return `Unsupported` rather than
+treating a sparse hole or an unavailable reservation as allocated space.
+Serialize allocation with changes to size or backing, including after a
+blocking-pool call times out.
 
 On macOS the default engine is kqueue. Local TCP connects resolve hostnames
 on the blocking pool and try addresses in order; listener binds resolve
