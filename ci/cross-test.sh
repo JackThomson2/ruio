@@ -25,7 +25,7 @@ case $runtime in
         suite=(-p ruio-kqueue --test engine --test readiness --test shared_udp
                -p ruio-executor --test macos_affinity
                -p ruio --test fs_kqueue --test network_streams_kqueue
-               --test udp --test udp_shared_kqueue
+               --test tcp_handoff --test udp --test udp_shared_kqueue
                --test async_fd_kqueue --test async_fd_portable --test fifo_kqueue
                --test process --test signal
                -p ruio-compat --test pipes --test tokio_reactor)
