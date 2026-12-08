@@ -11,8 +11,10 @@ mod portable;
 mod process;
 mod readiness;
 mod sys;
+mod udp;
 
 pub use engine::{Builder, Entered, Handle, Kqueue, Unparker};
 pub use portable::{Interest, PortableReadiness, ReadinessEvent};
 pub use process::ProcessQueue;
 pub use readiness::{Readiness, Registration};
+pub use udp::SharedUdp;

@@ -9,6 +9,7 @@ publish.workspace = true
 [target.'cfg(target_os = "macos")'.dependencies]
 libc.workspace = true
 ruio-engine.workspace = true
+socket2 = { version = "0.6.5", features = ["all"] }
 
 [lints]
 workspace = true
