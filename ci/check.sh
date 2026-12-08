@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Runs the checks CI runs: formatting, lints, tests and documentation, on the
 # io_uring engine and on the park engine, the adapters of ruio-compat that
-# Windows has on io_uring, and builds for macOS and Windows.
+# Windows has on io_uring, and builds for macOS, iOS and Windows.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -30,7 +30,7 @@ generic=(env RUSTFLAGS='--cfg ruio_compat="generic"' CARGO_TARGET_DIR=target/gen
 "${generic[@]}" cargo test -p ruio-compat --doc --all-features --locked
 "${generic[@]}" RUSTDOCFLAGS="-D warnings" cargo doc -p ruio-compat --all-features --no-deps --locked
 
-# The executor, ruio and ruio-compat off Linux: kqueue on macOS
+# The executor, ruio and ruio-compat off Linux: kqueue on macOS and iOS
 # and the I/O completion port engine of
 # ruio-iocp on Windows, built, not run, for want of the systems. Of
 # ruio-compat it is the library that is built: its tests need a C compiler
@@ -38,7 +38,7 @@ generic=(env RUSTFLAGS='--cfg ruio_compat="generic"' CARGO_TARGET_DIR=target/gen
 # not installed is skipped, or fails with RUIO_REQUIRE_CROSS_CHECK=1, as CI
 # sets; `rustup target add` installs one.
 installed="$(rustup target list --installed 2>/dev/null || true)"
-for target in aarch64-apple-darwin x86_64-pc-windows-msvc; do
+for target in aarch64-apple-darwin aarch64-apple-ios x86_64-pc-windows-msvc; do
     if ! grep -qx "$target" <<<"$installed"; then
         if [[ "${RUIO_REQUIRE_CROSS_CHECK:-}" == 1 ]]; then
             echo "error: the $target target is not installed" >&2
@@ -48,7 +48,7 @@ for target in aarch64-apple-darwin x86_64-pc-windows-msvc; do
         continue
     fi
     case "$target" in
-        aarch64-apple-darwin) engine=ruio-kqueue ;;
+        aarch64-apple-darwin | aarch64-apple-ios) engine=ruio-kqueue ;;
         x86_64-pc-windows-msvc) engine=ruio-iocp ;;
     esac
     CARGO_TARGET_DIR=target/cross cargo clippy -p ruio-executor -p ruio -p "$engine" --all-targets \

@@ -1,0 +1,14 @@
+# Runs a test built for the iOS simulator on the booted simulator. Cargo
+# supplies the test executable as $0 of the shell.
+#
+# simctl gives a simulator's program the simulator runtime's own PATH,
+# which has no shell utilities, whatever PATH it is given, and the tests
+# spawn children such as `cat` and `sh` by name. So the runner starts the
+# host's shell in the simulator, which can run the host's programs, and
+# execs the test with the host's PATH. A simulator program that simctl
+# does not start itself is told where its runtime is by DYLD_ROOT_PATH.
+[target.'cfg(all(target_os = "ios", target_env = "sim"))']
+runner = [
+    "xcrun", "simctl", "spawn", "booted", "/bin/sh", "-c",
+    'DYLD_ROOT_PATH="$SIMULATOR_ROOT" PATH=/usr/bin:/bin:/usr/sbin:/sbin exec "$0" "$@"',
+]

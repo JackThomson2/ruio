@@ -20,7 +20,7 @@ jobs:
       - name: Install the toolchain from rust-toolchain.toml
         run: rustup toolchain install
       - name: Install the targets the executor is built for besides Linux
-        run: rustup target add aarch64-apple-darwin x86_64-pc-windows-msvc
+        run: rustup target add aarch64-apple-darwin aarch64-apple-ios x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@v2
       - name: Show the kernel
         run: uname -a
@@ -130,6 +130,23 @@ jobs:
         run: rustup toolchain install
       - name: Test core threads and Mach affinity policy on Intel
         run: cargo test -p ruio-executor --all-features --locked --test cores --test macos_affinity
+
+  ios:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    env:
+      # simctl gives the tests only the variables named with this prefix,
+      # less the prefix.
+      SIMCTL_CHILD_RUST_BACKTRACE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Install the target of the iOS simulator
+        run: rustup target add aarch64-apple-ios-sim
+      - uses: Swatinem/rust-cache@v2
+      - name: Test kqueue, the runtime facade and the adapters on the iOS simulator
+        run: ci/ios-simulator.sh
 
   windows:
     runs-on: windows-latest
