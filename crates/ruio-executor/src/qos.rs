@@ -27,6 +27,11 @@ pub enum Qos {
 impl Qos {
     /// Puts the calling thread in this class.
     pub(crate) fn apply(self) -> io::Result<()> {
+        self.class().enter()
+    }
+
+    /// The class as the system names it.
+    pub(crate) fn class(self) -> Class {
         Class(match self {
             Self::UserInteractive => libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE,
             Self::UserInitiated => libc::qos_class_t::QOS_CLASS_USER_INITIATED,
@@ -34,7 +39,6 @@ impl Qos {
             Self::Utility => libc::qos_class_t::QOS_CLASS_UTILITY,
             Self::Background => libc::qos_class_t::QOS_CLASS_BACKGROUND,
         })
-        .enter()
     }
 }
 

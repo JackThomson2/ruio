@@ -302,7 +302,9 @@ for battery to the app:
   fire late, so that it wakes far less often (see Status above), which suits
   work no one is watching. The file I/O, name lookups and
   `spawn_blocking` jobs a runtime hands to the blocking pool run in the
-  runtime's class too.
+  runtime's class too, and a `blocking::Pool` built with `qos` runs all
+  its jobs in a class of its own: `Qos::Background` for what an
+  interactive runtime hands off that nothing waits on.
 - Use few runtimes. `Cores::all()` starts one on every CPU, which suits a
   server; in an app, work spread over many runtimes keeps more cores awake
   than the same work on one or two. A plain `#[ruio::main]` runs one, and

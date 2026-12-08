@@ -25,9 +25,9 @@
 //! Spinning is off unless set, as it takes a core from a runtime pinned there.
 //! On macOS and iOS a job runs in the quality-of-service class of the thread
 //! that submitted it, as the system's own dispatch queues pass a class on
-//! with their work: a worker reads its own class before each job, which the
-//! job before may have changed, and takes on the job's with a system call
-//! when the two differ.
+//! with their work, or in the pool's, if it was built with one: a worker
+//! reads its own class before each job, which the job before may have
+//! changed, and takes on the job's with a system call when the two differ.
 
 use std::cell::UnsafeCell;
 use std::collections::VecDeque;
@@ -61,7 +61,7 @@ const SUBMIT_CHUNK: usize = 128;
 
 /// Where the system has no quality-of-service classes, a job takes none on.
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Class;
 
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
@@ -112,18 +112,22 @@ pub struct Builder {
     keep_alive: Duration,
     spin: Duration,
     stack_size: Option<usize>,
+    /// The class every job runs in, rather than its spawner's.
+    class: Option<Class>,
 }
 
 impl Builder {
     /// A builder with the default configuration: up to 512 threads, each
-    /// let go after ten seconds idle, no spinning, and the standard
-    /// library's stack size.
+    /// let go after ten seconds idle, no spinning, the standard library's
+    /// stack size, and on macOS and iOS each job in the class of the thread
+    /// that spawned it.
     pub fn new() -> Self {
         Self {
             threads: 512,
             keep_alive: Duration::from_secs(10),
             spin: Duration::ZERO,
             stack_size: None,
+            class: None,
         }
     }
 
@@ -166,6 +170,23 @@ impl Builder {
         self
     }
 
+    /// Runs every job of the pool in quality-of-service class `qos`,
+    /// whatever the class of the thread that spawns it, as a dispatch queue
+    /// of a class does: work an interactive runtime hands off that no one
+    /// waits on, say, run at [`Qos::Background`](crate::Qos::Background).
+    ///
+    /// Nothing raises a job's class while a task of a higher one awaits it,
+    /// and under load, or in Low Power Mode, the system can hold work of a
+    /// low class back for long: give a pool of a low class only the work
+    /// nothing urgent waits for.
+    ///
+    /// Unless set, each job runs in the class of the thread that spawned it.
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    pub fn qos(mut self, qos: crate::Qos) -> Self {
+        self.class = Some(qos.class());
+        self
+    }
+
     /// Creates the pool, with no threads until the first job comes.
     pub fn build(&self) -> Pool {
         Pool {
@@ -184,6 +205,7 @@ impl Builder {
                 keep_alive: self.keep_alive,
                 spin: self.spin,
                 stack_size: self.stack_size,
+                class: self.class,
             }),
         }
     }
@@ -234,6 +256,8 @@ struct Inner {
     /// How long a thread spins for a job before it waits, if at all.
     spin: Duration,
     stack_size: Option<usize>,
+    /// The class every job runs in, if not its spawner's.
+    class: Option<Class>,
 }
 
 struct Shared {
@@ -281,6 +305,12 @@ trait Run: Send + Sync {
 }
 
 impl Inner {
+    /// The class a job spawned now runs in: the pool's, or the calling
+    /// thread's.
+    fn job_class(&self) -> Class {
+        self.class.unwrap_or_else(Class::current)
+    }
+
     fn push(self: &Arc<Self>, job: Runnable) {
         self.enqueue(1, |queue| queue.push_back(job));
     }
@@ -442,13 +472,14 @@ impl Pool {
     /// The handle can be awaited from any thread, inside a runtime or not,
     /// and dropping it leaves the job to run, its output dropped as it is
     /// made. On macOS and iOS the job runs in the quality-of-service class
-    /// of the calling thread.
+    /// of the calling thread, or in the pool's if it was built with one
+    /// (`Builder::qos`).
     pub fn spawn<F, R>(&self, f: F) -> BlockingHandle<R>
     where
         F: FnOnce() -> R + Send + 'static,
         R: Send + 'static,
     {
-        let (job, handle) = prepare(f);
+        let (job, handle) = prepare(f, self.inner.job_class());
         self.inner.push(job);
         handle
     }
@@ -490,8 +521,9 @@ impl Pool {
         let capacity = closures.size_hint().0.min(SUBMIT_CHUNK);
         let mut handles = Vec::with_capacity(capacity);
         let mut jobs = Vec::with_capacity(capacity);
+        let class = self.inner.job_class();
         for f in closures {
-            let (job, handle) = prepare(f);
+            let (job, handle) = prepare(f, class);
             jobs.push(job);
             handles.push(handle);
             if jobs.len() == SUBMIT_CHUNK {
@@ -577,8 +609,8 @@ impl<R> Completion<R> {
 unsafe impl<F: Send, R: Send> Sync for Job<F, R> {}
 
 /// The runnable reference and the handle own the allocation even if the
-/// producer unwinds before submitting it.
-fn prepare<F, R>(f: F) -> (Runnable, BlockingHandle<R>)
+/// producer unwinds before submitting it. The job is to run in `class`.
+fn prepare<F, R>(f: F, class: Class) -> (Runnable, BlockingHandle<R>)
 where
     F: FnOnce() -> R + Send + 'static,
     R: Send + 'static,
@@ -593,7 +625,7 @@ where
     });
     let runnable = Runnable {
         job: job.clone(),
-        class: Class::current(),
+        class,
     };
     (runnable, BlockingHandle { job })
 }

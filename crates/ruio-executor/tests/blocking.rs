@@ -472,4 +472,30 @@ mod qos {
         let next = spawn_from(&pool, QOS_CLASS_DEFAULT, current);
         assert_eq!(run(next).unwrap(), QOS_CLASS_DEFAULT as u32);
     }
+
+    /// A pool built with a class runs every job in it, whatever the class
+    /// of the thread that spawns it, alone or in a batch.
+    #[test]
+    fn a_pool_with_a_class_runs_every_job_in_it() {
+        let pool = Pool::builder()
+            .threads(1)
+            .qos(ruio_executor::Qos::Background)
+            .build();
+        for submitter in [QOS_CLASS_USER_INITIATED, QOS_CLASS_DEFAULT] {
+            let job = spawn_from(&pool, submitter, current);
+            assert_eq!(run(job).unwrap(), QOS_CLASS_BACKGROUND as u32);
+        }
+        let batch = thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    enter(QOS_CLASS_USER_INITIATED);
+                    pool.spawn_batch([current, current])
+                })
+                .join()
+                .unwrap()
+        });
+        for job in batch {
+            assert_eq!(run(job).unwrap(), QOS_CLASS_BACKGROUND as u32);
+        }
+    }
 }

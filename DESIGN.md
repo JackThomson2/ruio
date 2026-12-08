@@ -1005,7 +1005,13 @@ baseline are used only when probed.
   the worker's a system call of about a microsecond, made only when the
   class differs from the one it has. A background runtime's file reads and
   name lookups so run as background work, and an interactive runtime's
-  are not left at the default class behind others.
+  are not left at the default class behind others. The worker reads its
+  own class before each job, rather than remembering the one it set, as a
+  job may change its thread's. A `blocking::Pool` built with `qos` runs
+  every job in its class instead, as a dispatch queue of a class does,
+  for work handed off at a class of its own; nothing raises such a job's
+  class while a task of a higher one awaits it, so a pool of a low class
+  is for work nothing urgent waits on.
   The cores meet before any `main` starts, each putting in its `Handle`, so
   that every core can reach every other (`spawn_on`, `handle_of`). A core
   whose `main` has returned keeps running what the others spawn onto it
