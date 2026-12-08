@@ -10,7 +10,7 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, IntoRawFd, RawFd};
-use std::os::unix::fs::{DirEntryExt, FileExt, FileTypeExt, MetadataExt};
+use std::os::unix::fs::{DirEntryExt, FileExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -317,6 +317,13 @@ impl OpenOptions {
     /// Creates a new file, failing if it already exists.
     pub fn create_new(&mut self, create_new: bool) -> &mut Self {
         self.0.create_new(create_new);
+        self
+    }
+
+    /// Sets the permissions of a file the open creates, before the umask:
+    /// `0o666` unless set. Does not change the permissions of an existing file.
+    pub fn mode(&mut self, mode: u32) -> &mut Self {
+        self.0.mode(mode);
         self
     }
 

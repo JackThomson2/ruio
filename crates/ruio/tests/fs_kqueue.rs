@@ -400,6 +400,26 @@ async fn close_releases_the_handle_but_not_a_pending_workers_descriptor() -> io:
 }
 
 #[test]
+fn open_mode_applies_only_when_creating_the_file() -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    futures_executor::block_on(async {
+        let path = std::env::temp_dir().join(format!("ruio-fs-mode-{}", std::process::id()));
+        let mut options = File::options();
+        options.write(true).create_new(true).mode(0);
+        let file = options.open_portable(&path).await?;
+        let created = file.metadata().await?.mode();
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .await?;
+        let reopened = options.create_new(false).create(true).open(&path).await;
+        fs::remove_file(&path).await?;
+        assert_eq!(created & 0o777, 0);
+        assert_eq!(reopened?.metadata().await?.mode() & 0o777, 0o600);
+        Ok(())
+    })
+}
+
+#[test]
 fn path_work_needs_no_runtime_and_resize_uses_the_open_handle() -> io::Result<()> {
     futures_executor::block_on(async {
         let path = std::env::temp_dir().join(format!("ruio-fs-unlinked-{}", std::process::id()));
