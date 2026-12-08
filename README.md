@@ -283,11 +283,48 @@ cargo run --release -p ruio-bench -- echo   the echo benchmark; also http, randr
 [DESIGN.md](DESIGN.md) describes the design, its soundness model, and what
 the benchmarks found.
 
-### Run the macOS tests on Linux
+### Run Windows and macOS tests on Linux
 
-In GitHub Actions, select **Darling → Run workflow** to run the macOS binaries
-on Linux. The [workflow](.github/workflows/darling.yml) includes the package
-installation commands for a fresh Ubuntu runner.
+In GitHub Actions, select **Linux cross-tests → Run workflow** and choose
+`wine` (Windows IOCP) or `darling` (macOS kqueue). The
+[manual workflow](.github/workflows/darling.yml) runs the target binaries on
+x86_64 Ubuntu 24.04. Native Windows and macOS CI remain the reference.
+
+Both suites use the same Zig cross-linker on x86_64 Linux. Activate your
+existing Darling virtual environment, or create one:
+
+```sh
+python3 -m venv ~/.venvs/ruio-cross
+. ~/.venvs/ruio-cross/bin/activate
+python -m pip install cargo-zigbuild==0.24.1 ziglang==0.14.1
+```
+
+#### Windows with Wine
+
+From the checkout on Ubuntu 24.04:
+
+```sh
+sudo apt-get install --no-install-recommends wine wine64
+rustup target add x86_64-pc-windows-gnu
+bash ci/wine.sh
+```
+
+This runs the IOCP facade, named pipe and socket readiness suites. No Windows
+SDK, display or 32-bit Wine is needed. The runner uses a dedicated Wine prefix
+under `${XDG_CACHE_HOME:-$HOME/.cache}/ruio-wine` unless you set `WINEPREFIX`.
+Pass Cargo selectors and harness arguments to try another test:
+
+```sh
+bash ci/wine.sh -p ruio-iocp --test net streams_of_one_runtime_echo_a_megabyte -- --exact
+```
+
+Wine 9 lacks Windows' wait completion packets. The engine uses port timeouts
+instead of its fine timer; explicit handle waits return `Unsupported`.
+The full `net` suite also shows differences in socket linger and transferring
+a stream between engines. Confirm these paths on Windows rather than
+weakening the assertions for Wine.
+
+#### macOS with Darling
 
 For local runs, [Darling](https://github.com/darlinghq/darling)'s
 [prebuilt CLI packages](https://github.com/darlinghq/darling/releases/tag/v0.1.20260608)
@@ -295,15 +332,11 @@ target **x86_64 Ubuntu 24.04**. A disposable VM works.
 Install Darling's CLI and its dependencies; `darling shell uname -sm` should
 print `Darwin x86_64` when run as your normal user.
 
-From the checkout, install the Rust target and the cross-linker. These tests
-link with Zig's system library stubs; they don't require Xcode or a macOS SDK.
+From the checkout, install the Rust target. Zig links these tests against
+its system library stubs; they don't require Xcode or a macOS SDK.
 
 ```sh
 rustup target add x86_64-apple-darwin
-python3 -m venv ~/.venvs/ruio-darling
-. ~/.venvs/ruio-darling/bin/activate
-python -m pip install cargo-zigbuild==0.24.1 ziglang==0.14.1
-
 bash ci/darling.sh
 ```
 

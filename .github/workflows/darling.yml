@@ -1,17 +1,29 @@
-name: Darling
+name: Linux cross-tests
+run-name: Cross-test with ${{ inputs.runtime }}
 
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      runtime:
+        description: Runtime for the test executables
+        type: choice
+        required: true
+        default: darling
+        options:
+          - darling
+          - wine
 
 permissions:
   contents: read
 
 jobs:
-  kqueue:
+  cross-test:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: Install the Darling CLI
+        if: inputs.runtime == 'darling'
         working-directory: ${{ runner.temp }}
         run: |
           curl -fsSL --retry 3 -o darling.zip \
@@ -22,11 +34,21 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             ./darling-{core,system,cli,cli-gui-common,cli-python2-common}_*.deb
-      - name: Install the macOS target and cross-linker
+      - name: Install Wine
+        if: inputs.runtime == 'wine'
         run: |
-          rustup target add x86_64-apple-darwin
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends wine wine64
+      - name: Install the Rust target and cross-linker
+        env:
+          TARGET: ${{ inputs.runtime == 'wine' && 'x86_64-pc-windows-gnu' || 'x86_64-apple-darwin' }}
+        run: |
+          rustup toolchain install
+          rustup target add "$TARGET"
           python3 -m venv "$RUNNER_TEMP/zig"
           "$RUNNER_TEMP/zig/bin/python" -m pip install cargo-zigbuild==0.24.1 ziglang==0.14.1
           echo "$RUNNER_TEMP/zig/bin" >> "$GITHUB_PATH"
-      - name: Run the kqueue suites under Darling
-        run: bash ci/darling.sh
+      - name: Run the guest tests
+        env:
+          RUNTIME: ${{ inputs.runtime }}
+        run: bash ci/cross-test.sh "$RUNTIME"
