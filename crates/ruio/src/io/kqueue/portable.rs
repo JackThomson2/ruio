@@ -28,6 +28,12 @@ pub(crate) struct Wait {
 }
 
 impl Wait {
+    // A new off-runtime wait tries the socket reactor first. One already
+    // accepted by a foreign kqueue keeps that ticket across spurious polls.
+    fn use_native(&self) -> bool {
+        self.native.is_foreign() || Handle::current().is_some()
+    }
+
     pub(crate) fn resume_native(
         &mut self,
         cx: &mut Context<'_>,
@@ -35,7 +41,7 @@ impl Wait {
         interest: Interest,
     ) -> Poll<io::Result<()>> {
         if self.native.is_waiting() {
-            if Handle::current().is_some() {
+            if self.use_native() {
                 return self.native.poll_ready(cx, fd, interest);
             }
             // Disarm the old kqueue even if its runtime is not turning.
@@ -141,19 +147,19 @@ impl<T: AsFd> Portable<T> {
         interest: Interest,
     ) -> Poll<io::Result<()>> {
         let fd = self.as_fd();
-        if Handle::current().is_some() {
+        if wait.use_native() {
             wait.foreign.clear();
             return wait.native.poll_ready(cx, fd, interest);
         }
         wait.native = PortableReadiness::new();
-        let (interest, events) = foreign_interest(interest);
+        let (requested, events) = foreign_interest(interest);
         if let Some(result) = self
             .foreign
-            .poll_level(fd, cx, &mut wait.foreign, interest, events)
+            .poll_level(fd, cx, &mut wait.foreign, requested, events)
         {
             return result.map_ok(|_| ());
         }
-        Poll::Ready(Err(io::ErrorKind::Unsupported.into()))
+        wait.native.poll_ready(cx, fd, interest)
     }
 }
 

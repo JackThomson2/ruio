@@ -3,8 +3,8 @@
 //! When a nonblocking call would have to wait outside ruio, the descriptor
 //! can register with a [`Reactor`] such as `ruio_compat::TokioReactor`.
 //! The call is retried under that reactor's readiness. Where there is no
-//! applicable reactor, io_uring can use a configured foreign ring; kqueue
-//! and IOCP have no such fallback.
+//! applicable reactor, Linux and macOS can use a configured foreign ring or
+//! kqueue. IOCP has no native fallback for socket readiness.
 //!
 //! A registration is the reactor's to make, as is what waits on it:
 //! [`Registration::poll_io`] keeps one task each way, as a poll-based

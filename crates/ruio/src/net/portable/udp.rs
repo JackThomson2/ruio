@@ -111,8 +111,8 @@ enum Direction {
 /// borrows the caller's buffers.
 ///
 /// The socket is `Send + Sync`. Waits use a ruio runtime or its configured
-/// [foreign socket reactor](crate::io::set_foreign_reactor); Linux also
-/// supports the foreign ring. A new wait with no suitable reactor returns
+/// [foreign socket reactor](crate::io::set_foreign_reactor); Linux and macOS
+/// can also use a configured foreign ring or kqueue. A wait with no target returns
 /// `Unsupported`. Immediate calls through [`try_io`](Self::try_io) need
 /// no runtime. A pending Linux or Windows native wait stays on the engine
 /// that armed it; keep that engine running. On macOS the wait follows the

@@ -1,4 +1,4 @@
-//! Portable descriptor waits use the current ruio runtime's kqueue.
+//! Portable descriptor waits use the current kqueue or the configured fallback.
 
 use std::io;
 pub(super) use std::os::fd::AsFd as Descriptor;

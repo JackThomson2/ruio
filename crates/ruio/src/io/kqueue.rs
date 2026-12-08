@@ -21,6 +21,7 @@ pub use crate::net::portable::{
 pub use foreign::{
     Reactor, Registration, clear_foreign_reactor, foreign_reactor, set_foreign_reactor,
 };
+pub use ruio_kqueue::{clear_foreign_kqueue, set_foreign_kqueue};
 pub use traits::{AsyncRead, AsyncWrite, Copy, ReadExact, ReadToEnd, WriteAll, copy};
 
 /// Unix descriptor readiness.

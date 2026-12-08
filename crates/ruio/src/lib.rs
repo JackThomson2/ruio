@@ -135,7 +135,8 @@ method attaches the socket to the receiving runtime.
 another ruio runtime without driving the original kqueue. Off-runtime
 these sockets can wait on a [`Reactor`](io::Reactor) installed with
 [`io::set_foreign_reactor`], such as `ruio_compat::TokioReactor`. With
-no applicable reactor, I/O that would need to wait returns `Unsupported`.
+no applicable reactor they can wait on a live ruio kqueue designated with
+[`io::set_foreign_kqueue`]. Without either, a new wait returns `Unsupported`.
 [`net::UnixListener`] and [`net::UnixStream`] offer pathname connections
 and connected pairs with the same owned-buffer I/O and half-close as TCP.
 Accepts, reads, writes and whole-buffer transfers can have deadlines.

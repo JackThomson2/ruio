@@ -15,7 +15,8 @@
 //! the polling thread's ring. A future polled on a different thread can
 //! finish its wait there. Readiness is level-triggered: after a guard
 //! clears a hint, the next wait can observe the level again.
-//! On macOS a cache miss arms one-shot filters on the current ruio kqueue,
+//! On macOS a cache miss arms one-shot filters on the current ruio kqueue
+//! or the off-runtime fallback set by `ruio::io::set_foreign_kqueue`,
 //! not the socket foreign reactor. `READABLE | WRITABLE` waits for either;
 //! each filter reports its own EOF, which can accompany queued data.
 //! A caller-owned kqueue supports only `READABLE`: the guard signals that
@@ -551,8 +552,7 @@ impl<T: Descriptor> AsyncFd<T> {
     ///
     /// What the kernel reports for the poll. On macOS `Unsupported` is
     /// returned for priority or error interests, for writable interest on
-    /// a kqueue, or when a new filter would have to be armed outside a ruio
-    /// runtime.
+    /// a kqueue, or when a wait has no live kqueue to drive it.
     pub async fn ready(&self, interest: Interest) -> io::Result<AsyncFdReadyGuard<'_, T>> {
         let events = self.wait(interest).await?;
         Ok(AsyncFdReadyGuard {

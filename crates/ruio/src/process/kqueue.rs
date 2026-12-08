@@ -1,6 +1,7 @@
 //! Child processes on macOS. A shared reaper waits for exits independently
-//! of any runtime. Pipes wait on the current ruio runtime or the installed
-//! [foreign reactor](crate::io::Reactor).
+//! of any runtime. Off-runtime, pipes wait on an applicable
+//! [foreign reactor](crate::io::Reactor) or the configured
+//! [foreign kqueue](crate::io::set_foreign_kqueue).
 //!
 //! Do not reap these children separately, including with `waitpid(-1)`,
 //! or configure `SIGCHLD` to auto-reap children. macOS does not provide a

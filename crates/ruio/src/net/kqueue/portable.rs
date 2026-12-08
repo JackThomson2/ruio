@@ -1,9 +1,10 @@
 //! TCP and Unix stream sockets that can move between threads. A transfer tries
 //! its syscall on the polling thread; on `WouldBlock` it waits on that thread's
-//! kqueue or, outside ruio, on the configured [foreign reactor](crate::io::Reactor).
+//! kqueue or, outside ruio, on an applicable [foreign reactor](crate::io::Reactor)
+//! or the configured [foreign kqueue](crate::io::set_foreign_kqueue).
 //! Native waits follow the polling ruio runtime. A foreign registration stays
 //! with the reactor that accepted the socket. No buffer is left with the kernel.
-//! With neither reactor, immediate I/O works, but waiting returns
+//! With no live wait target, immediate I/O works, but waiting returns
 //! [`io::ErrorKind::Unsupported`].
 
 use std::future::poll_fn;
