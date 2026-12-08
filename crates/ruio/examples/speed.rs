@@ -2,12 +2,23 @@
 //! that every engine with I/O shares: how long a sleep of a millisecond
 //! takes, round trips and bytes a second over a loopback connection, a file
 //! written and read back, and tasks yielding to each other, with no I/O in
-//! flight and while a read waits. Each figure is the best of a few runs,
-//! all on one thread.
+//! flight and while a read waits. The shared figures are the best of a few
+//! runs on one runtime thread. On kqueue, additional portable TCP rows
+//! measure a warmed batch with the reply either already queued or sent
+//! after the read has to wait.
 //!
 //! Run it with `cargo run --release -p ruio --example speed`.
+//! On macOS, pass `tcp-ready`, `tcp-wait`, or `tcp-busy` and optionally
+//! the exchange count to profile just that case.
 
-#[cfg(any(ruio_uring, ruio_iocp))]
+#[cfg(ruio_kqueue)]
+#[path = "speed/cpu.rs"]
+mod cpu;
+#[cfg(ruio_kqueue)]
+#[path = "speed/portable.rs"]
+mod portable;
+
+#[cfg(any(ruio_uring, ruio_iocp, ruio_kqueue))]
 mod timed {
     use std::cell::Cell;
     use std::future::Future;
@@ -108,10 +119,8 @@ mod timed {
         Ok(TRIPS as f64 / elapsed.as_secs_f64())
     }
 
-    /// The same exchange while another task keeps the runtime runnable.
-    /// Faster yielding beside a silent peer must not mask slower delivery
-    /// of real completions.
-    async fn busy_round_trips() -> io::Result<f64> {
+    /// Runs a measurement while another task keeps the runtime runnable.
+    pub(super) async fn while_busy<T>(work: impl Future<Output = io::Result<T>>) -> io::Result<T> {
         let running = Rc::new(Cell::new(true));
         let run = Rc::clone(&running);
         let other = ruio::spawn(async move {
@@ -119,10 +128,10 @@ mod timed {
                 ruio::yield_now().await;
             }
         });
-        let trips = round_trips().await;
+        let result = work.await;
         running.set(false);
         other.await.map_err(io::Error::other)?;
-        trips
+        result
     }
 
     /// How many MiB a second go through a connection that one task writes
@@ -256,7 +265,7 @@ mod timed {
         );
         let trips = best(round_trips).await?;
         println!("round trips of 64 bytes: {trips:.0} a second");
-        let busy = best(busy_round_trips).await?;
+        let busy = best(|| while_busy(round_trips())).await?;
         println!("round trips of 64 bytes while a task yields: {busy:.0} a second");
         let plain = best(|| stream(false)).await?;
         println!("stream: {plain:.0} MiB/s");
@@ -277,13 +286,20 @@ mod timed {
     }
 }
 
-#[cfg(any(ruio_uring, ruio_iocp))]
+#[cfg(any(ruio_uring, ruio_iocp, ruio_kqueue))]
 #[ruio::main]
 async fn main() -> std::io::Result<()> {
-    timed::run().await
+    #[cfg(ruio_kqueue)]
+    if std::env::args_os().len() > 1 {
+        return portable::run_selected().await;
+    }
+    timed::run().await?;
+    #[cfg(ruio_kqueue)]
+    portable::run().await?;
+    Ok(())
 }
 
-#[cfg(not(any(ruio_uring, ruio_iocp)))]
+#[cfg(not(any(ruio_uring, ruio_iocp, ruio_kqueue)))]
 fn main() {
     println!("ruio has no I/O to time on this engine");
 }

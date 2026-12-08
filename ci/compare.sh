@@ -55,8 +55,9 @@ for revision in "$@"; do
     mkdir "$tree"
     git archive "$revision" | tar -x -C "$tree"
     # Every program is this tree's example, so that all measure the same.
-    mkdir -p "$tree/crates/ruio/examples"
-    cp crates/ruio/examples/speed.rs "$tree/crates/ruio/examples/speed.rs"
+    mkdir -p "$tree/crates/ruio/examples/speed"
+    cp crates/ruio/examples/speed.rs "$tree/crates/ruio/examples/"
+    cp crates/ruio/examples/speed/*.rs "$tree/crates/ruio/examples/speed/"
     # In a target directory of its own. Cargo names what it builds by a
     # crate's place in its workspace, wherever the workspace is, and takes
     # what is built for up to date while the sources are no newer: in this
