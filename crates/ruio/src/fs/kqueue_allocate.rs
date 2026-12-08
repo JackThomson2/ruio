@@ -93,7 +93,7 @@ fn verify_backed(fd: RawFd, mut offset: off_t, end: off_t) -> io::Result<()> {
         cvt(unsafe { libc::fcntl(fd, libc::F_LOG2PHYS_EXT, &raw mut mapping) }).map_err(|err| {
             match err.raw_os_error() {
                 // A valid logical offset need not have a device mapping.
-                Some(libc::EINVAL | libc::ERANGE) => io::Error::new(ErrorKind::Unsupported, err),
+                Some(libc::ERANGE) => io::Error::new(ErrorKind::Unsupported, err),
                 _ => unsupported_fcntl(err),
             }
         })?;
@@ -116,7 +116,11 @@ fn cvt(ret: libc::c_int) -> io::Result<libc::c_int> {
 
 fn unsupported_fcntl(err: io::Error) -> io::Error {
     match err.raw_os_error() {
-        Some(libc::ENOTTY | libc::ENOSYS) => io::Error::new(ErrorKind::Unsupported, err),
+        // Both requests use validated ranges and a writable regular file.
+        // Some implementations reject an unknown command with EINVAL.
+        Some(libc::EINVAL | libc::ENOTTY | libc::ENOSYS) => {
+            io::Error::new(ErrorKind::Unsupported, err)
+        }
         _ => err,
     }
 }
