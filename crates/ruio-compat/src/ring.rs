@@ -7,24 +7,20 @@
 use std::fmt;
 use std::future::Future;
 use std::io::{self, IoSlice};
-use std::mem;
 use std::net::Shutdown;
 use std::os::fd::AsRawFd;
 use std::pin::Pin;
 use std::task::{Context, Poll, Waker, ready};
 
-use ruio::buf::{BufBundle, BufLease, BufPool, BufResult};
+use ruio::buf::{BufPool, BufResult};
 use ruio::fs::File;
 use ruio::io::AsyncFd;
 use ruio::net::{TcpStream, UnixStream};
 use ruio::uring::ops::{self, Read, Recv, Send, Write};
 use ruio::uring::{Driver, Fd, Op, Operation};
 
+use crate::reader::{Buffer, DEFAULT_CAPACITY, Pooled, Reader};
 use crate::write_buf::{MAX_WRITE, WriteBuf};
-
-/// How many bytes a read asks the kernel for, unless the adapter was made
-/// [`with_capacity`](Compat::with_capacity).
-const DEFAULT_CAPACITY: usize = 16 << 10;
 
 /// The flags of the adapter's sends: the kernel sends on through a short
 /// send, so one stops short only when the connection breaks.
@@ -161,7 +157,7 @@ pub struct Compat<S: Adaptable> {
     // Fields drop in order: the operations, of which the receive and the
     // shutdown cancel and the send is left to finish, then the stream,
     // which closes after them.
-    reader: Reader<S>,
+    pub(super) reader: Reader<Op<S::Read>, Pooled<BufPool>>,
     writer: Writer<S>,
     /// The shutdown in flight.
     shutdown: Option<Op<ops::Shutdown>>,
@@ -172,174 +168,6 @@ pub struct Compat<S: Adaptable> {
     /// descriptor's slot with it.
     driver: Option<Driver>,
     stream: S,
-}
-
-/// Where an adapter's reads come from.
-enum Reader<S: Adaptable> {
-    /// A buffer of the adapter's, which one read at a time fills.
-    Buffer {
-        /// The read in flight, which holds the buffer meanwhile.
-        read: Option<Op<S::Read>>,
-        /// What was read and not yet taken: `buf[pos..]`.
-        buf: Vec<u8>,
-        pos: usize,
-        /// How many bytes a read asks for.
-        capacity: usize,
-    },
-    /// The buffers of a pool, which a multishot receive fills as data
-    /// arrives.
-    Pool {
-        /// The receive, from the first read on.
-        recv: Option<ops::RecvStream>,
-        pool: BufPool,
-        /// The buffer being read: what was received and not yet taken is
-        /// its data from `pos`, then that of the buffers after it in
-        /// `rest`. Each goes back to the pool as soon as it is read out.
-        lease: Option<BufLease>,
-        pos: usize,
-        /// The rest of the bundle the lease came from, in order.
-        rest: Option<<BufBundle as IntoIterator>::IntoIter>,
-        /// What the receive failed with, when a read found it after taking
-        /// data, which it reported first.
-        error: Option<io::Error>,
-    },
-}
-
-impl<S: Adaptable> Reader<S> {
-    /// Ready once data has been read and not yet taken, or the stream has
-    /// ended. `target` gives the ring and descriptor to read with.
-    fn poll_fill(
-        &mut self,
-        cx: &mut Context<'_>,
-        target: impl FnOnce() -> (Driver, Fd),
-    ) -> Poll<io::Result<()>> {
-        match self {
-            Reader::Buffer {
-                read,
-                buf,
-                pos,
-                capacity,
-            } => {
-                if *pos < buf.len() {
-                    return Poll::Ready(Ok(()));
-                }
-                if read.is_none() {
-                    let mut buf = mem::take(buf);
-                    buf.clear();
-                    buf.reserve(*capacity);
-                    *pos = 0;
-                    let (driver, fd) = target();
-                    *read = Some(driver.op(S::read(fd, buf)));
-                }
-                let op = read.as_mut().expect("a read is in flight");
-                let (received, filled) = ready!(Pin::new(op).poll(cx));
-                *read = None;
-                *buf = filled;
-                Poll::Ready(received.map(drop))
-            }
-            Reader::Pool {
-                recv,
-                pool,
-                lease,
-                pos,
-                rest,
-                error,
-            } => {
-                if lease.is_some() {
-                    return Poll::Ready(Ok(()));
-                }
-                if let Some(err) = error.take() {
-                    return Poll::Ready(Err(err));
-                }
-                if recv.is_none() {
-                    let (driver, fd) = target();
-                    *recv = Some(ops::RecvStream::new(&driver, fd, pool));
-                }
-                let stream = recv.as_mut().expect("the receive is armed");
-                // Ended by the peer, or by an error it yielded, the stream
-                // yields nothing more: the end of the stream, from then on.
-                match ready!(stream.poll_next(cx)) {
-                    Some(Ok(bundle)) => {
-                        take_in(bundle, lease, pos, rest);
-                        Poll::Ready(Ok(()))
-                    }
-                    Some(Err(err)) => Poll::Ready(Err(err)),
-                    None => Poll::Ready(Ok(())),
-                }
-            }
-        }
-    }
-
-    /// Takes in what a pool's receive has brought in since, if what was
-    /// taken in before has all been read, without waiting for more.
-    fn fill_ready(&mut self) {
-        let Reader::Pool {
-            recv: Some(recv),
-            lease,
-            pos,
-            rest,
-            error,
-            ..
-        } = self
-        else {
-            return;
-        };
-        if lease.is_some() || error.is_some() {
-            return;
-        }
-        match recv.next_ready() {
-            Some(Ok(bundle)) => take_in(bundle, lease, pos, rest),
-            Some(Err(err)) => *error = Some(err),
-            None => {}
-        }
-    }
-
-    /// Data received and not yet taken, as it lies in one buffer: empty if
-    /// there is none.
-    fn buffered(&self) -> &[u8] {
-        match self {
-            Reader::Buffer { buf, pos, .. } => &buf[*pos..],
-            Reader::Pool { lease, pos, .. } => lease.as_deref().map_or(&[], |lease| &lease[*pos..]),
-        }
-    }
-
-    /// Takes `amount` bytes of [`buffered`](Reader::buffered).
-    fn consume(&mut self, amount: usize) {
-        match self {
-            Reader::Buffer { buf, pos, .. } => *pos = (*pos + amount).min(buf.len()),
-            Reader::Pool {
-                lease, pos, rest, ..
-            } => {
-                let Some(current) = lease else {
-                    return;
-                };
-                *pos = (*pos + amount).min(current.len());
-                if *pos == current.len() {
-                    // Back to the pool at once, for the kernel to fill again.
-                    *lease = rest.as_mut().and_then(Iterator::next);
-                    *pos = 0;
-                    if lease.is_none() {
-                        *rest = None;
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Takes in a bundle a pool's receive brought, for reading from its first
-/// buffer on.
-#[inline]
-fn take_in(
-    bundle: BufBundle,
-    lease: &mut Option<BufLease>,
-    pos: &mut usize,
-    rest: &mut Option<<BufBundle as IntoIterator>::IntoIter>,
-) {
-    let mut leases = bundle.into_iter();
-    *lease = leases.next();
-    *pos = 0;
-    *rest = Some(leases);
 }
 
 impl<S: Adaptable> Compat<S> {
@@ -355,18 +183,10 @@ impl<S: Adaptable> Compat<S> {
     ///
     /// If `capacity` is 0.
     pub fn with_capacity(capacity: usize, stream: S) -> Self {
-        assert!(capacity > 0, "a read buffer holds at least one byte");
-        Self::with_reader(
-            Reader::Buffer {
-                read: None,
-                buf: Vec::new(),
-                pos: 0,
-                capacity,
-            },
-            stream,
-        )
+        Self::with_reader(Reader::Buffer(Buffer::new(capacity)), stream)
     }
-    fn with_reader(reader: Reader<S>, stream: S) -> Self {
+
+    fn with_reader(reader: Reader<Op<S::Read>, Pooled<BufPool>>, stream: S) -> Self {
         Self {
             reader,
             writer: Writer::default(),
@@ -387,13 +207,6 @@ impl<S: Adaptable> Compat<S> {
         &mut self.stream
     }
 
-    /// The data received and not yet read, as far as it lies in one buffer:
-    /// all of it, unless the adapter receives into a pool, whose later
-    /// buffers may hold more.
-    pub fn buffer(&self) -> &[u8] {
-        self.reader.buffered()
-    }
-
     /// The stream back. A receive in flight is cancelled, and what was
     /// received and not yet read is lost, as the
     /// [`buffer`](Compat::buffer) is; a write in flight carries on.
@@ -410,63 +223,18 @@ impl<S: Adaptable> Compat<S> {
     /// receiving some first if there is none; empty once the stream has
     /// ended.
     pub(crate) fn poll_fill_buf(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<&[u8]>> {
-        let Compat {
-            reader,
-            driver,
-            stream,
-            ..
-        } = self;
-        ready!(reader.poll_fill(cx, || target(driver, stream)))?;
-        Poll::Ready(Ok(self.reader.buffered()))
-    }
-
-    /// Takes `amount` bytes of what [`poll_fill_buf`](Self::poll_fill_buf)
-    /// gave.
-    pub(crate) fn consume(&mut self, amount: usize) {
-        self.reader.consume(amount);
-    }
-
-    /// Copies out as much of the data received as `room` bytes take, waiting
-    /// for some if there is none, and hands it to `put`, a buffer's worth
-    /// at a time. From a pool, that takes in all that its receive has
-    /// brought in.
-    pub(crate) fn poll_copy(
-        &mut self,
-        cx: &mut Context<'_>,
-        room: usize,
-        mut put: impl FnMut(&[u8]),
-    ) -> Poll<io::Result<usize>> {
-        if room == 0 {
-            return Poll::Ready(Ok(0));
+        let mut target = || target(&mut self.driver, &self.stream);
+        match &mut self.reader {
+            Reader::Buffer(reader) => ready!(reader.poll_fill(cx, |buf| {
+                let (driver, fd) = target();
+                driver.op(S::read(fd, buf))
+            }))?,
+            Reader::Pool(reader) => ready!(reader.poll_fill(cx, |pool| {
+                let (driver, fd) = target();
+                ops::RecvStream::new(&driver, fd, pool)
+            }))?,
         }
-        ready!(self.poll_fill_buf(cx))?;
-        let mut copied = 0;
-        loop {
-            if copied < room && self.reader.buffered().is_empty() {
-                self.reader.fill_ready();
-            }
-            let data = self.reader.buffered();
-            let len = data.len().min(room - copied);
-            if len == 0 {
-                return Poll::Ready(Ok(copied));
-            }
-            put(&data[..len]);
-            self.reader.consume(len);
-            copied += len;
-        }
-    }
-
-    /// Reads into `dst`, as much of the data received as it takes.
-    pub(crate) fn poll_read(
-        &mut self,
-        cx: &mut Context<'_>,
-        dst: &mut [u8],
-    ) -> Poll<io::Result<usize>> {
-        let mut filled = 0;
-        self.poll_copy(cx, dst.len(), |data| {
-            dst[filled..filled + data.len()].copy_from_slice(data);
-            filled += data.len();
-        })
+        Poll::Ready(Ok(self.buffer()))
     }
 
     /// Writes as many of the bytes of `bufs`, one after another, as one
@@ -535,17 +303,7 @@ impl<S: StreamSocket> Compat<S> {
     /// read while data keeps arriving can take every buffer, and leave the
     /// others' receives waiting for one.
     pub fn with_pool(pool: &BufPool, stream: S) -> Self {
-        Self::with_reader(
-            Reader::Pool {
-                recv: None,
-                pool: pool.clone(),
-                lease: None,
-                pos: 0,
-                rest: None,
-                error: None,
-            },
-            stream,
-        )
+        Self::with_reader(Reader::Pool(Pooled::new(pool.clone())), stream)
     }
 }
 
@@ -709,7 +467,7 @@ impl<S: Adaptable + fmt::Debug> fmt::Debug for Compat<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Compat")
             .field("stream", &self.stream)
-            .field("pooled", &matches!(self.reader, Reader::Pool { .. }))
+            .field("pooled", &matches!(self.reader, Reader::Pool(_)))
             .field("closed", &self.closed)
             .finish_non_exhaustive()
     }

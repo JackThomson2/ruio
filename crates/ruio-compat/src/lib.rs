@@ -192,6 +192,8 @@ mod kqueue;
 #[cfg(any(ruio_uring, ruio_iocp, ruio_kqueue))]
 mod portable;
 #[cfg(ruio_compat_ring)]
+mod reader;
+#[cfg(ruio_compat_ring)]
 mod ring;
 #[cfg(all(
     any(ruio_compat_generic, ruio_kqueue),
