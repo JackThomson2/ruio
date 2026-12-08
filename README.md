@@ -129,7 +129,14 @@ a submitted job. For poll-based reads, writes and seeks, use
 `ruio_compat::PortableCompat::new(file)` with Tokio or futures-io. Flush
 waits for an accepted write; use `sync_all` after flushing for durability.
 `ruio_compat::Compat` provides Tokio, futures-io and Hyper I/O for local
-TCP and Unix streams. To move a stream or listener between cores, use the
+TCP and Unix streams. To hand a local TCP connection to another `Cores`
+worker, call `stream.send_to(index).await`. It finishes any accepted
+write-behind and returns a `Send` token, or the error and original stream.
+Pass the token to `handle_of(index).spawn_with` and call `sent.receive()`
+inside the destination task. Further I/O waits on that runtime's kqueue;
+dropping the token instead closes the connection.
+
+For a task that can move **while I/O is pending**, use the
 `TcpStream`/`TcpListener` or `UnixStream`/`UnixListener` in `ruio::net::portable`.
 Portable Unix streams can connect by pathname or be created as a pair.
 Use `ruio_compat::PortableCompat::new(stream)` for poll-based traits.

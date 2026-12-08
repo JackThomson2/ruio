@@ -1151,14 +1151,21 @@ descriptor and file I/O described below. Park runs no I/O.
   lack the anonymous pipe's EOF semantics, and priority and error-only
   filters cannot be represented reliably; these requests are unsupported.
   TCP bind resolves on the calling thread; connect resolves hostnames on
-  the blocking pool and tries each address until one connects. The local
-  sockets stay with their runtime. `TcpListener::bind_reuseport` shares
+  the blocking pool and tries each address until one connects. Local
+  sockets do I/O on their owning runtime. `TcpListener::bind_reuseport` shares
   one accept queue per address within the process, not a set of independent
   sockets bound with Darwin's `SO_REUSEPORT`. Each runtime registers a
   duplicate descriptor with its own kqueue. A bind to port zero always
   chooses a new endpoint; an ordinary listener cannot join it.
   TCP and Unix listeners offer `incoming()`, which retries nonblocking accepts on
   readiness and yields accept errors without ending the stream.
+  A local `TcpStream` can be handed off explicitly. `send_to` waits for
+  an admitted write, then takes the original descriptor out of its local
+  registration. A readiness future owns a clone of the registration, so
+  extraction fails with `ResourceBusy` rather than stealing its fd.
+  On error the original stream, including its write state, is returned.
+  The token owns only the fd. `receive` builds a new local registration;
+  the source runtime need not stay alive or drive any subsequent I/O.
   The TCP and Unix streams and listeners in `net::portable` instead own
   nonblocking sockets independent of a runtime. TCP connect resolves
   hostnames on the blocking pool; Unix streams use pathnames or connected
@@ -1906,9 +1913,10 @@ performance or efficiency core.
   [Engines](#engines)).
 - `TcpStream::send_to(core)` moves a stream to another core, once a write
   behind in flight has finished, so that what that core writes comes after
-  it: a plain descriptor as it is, and a direct one with `MSG_RING`. The
-  `SentTcpStream` it makes is `Send`, and a task on that core takes it back
-  with `receive`.
+  it. On kqueue the original nonblocking fd moves without duplication.
+  On io_uring a plain descriptor moves as it is and a direct descriptor
+  moves with `MSG_RING`. The resulting `SentTcpStream` is `Send`; a task
+  on the destination core turns it back into a local stream with `receive`.
 - `io::AsyncRead` and `io::AsyncWrite` are the owned-buffer traits the
   sockets and the files share: `read` and `write` take a buffer by value
   and hand it back with the result, and each gives the type's own future,

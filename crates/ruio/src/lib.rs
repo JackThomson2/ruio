@@ -125,7 +125,10 @@ channels' receivers and intervals implement the `Stream` and
 in the same process. [`net::UdpSocket::bind_reuseport`] routes unicast packets
 from a sender to one member while group membership and peers are unchanged.
 Each member sends from its own socket. Local sockets use kqueue to retry
-nonblocking operations.
+nonblocking operations. To hand a local TCP connection to another core,
+[`net::TcpStream::send_to`] finishes any admitted write and returns a
+[`net::SentTcpStream`]. Its [`receive`](net::SentTcpStream::receive)
+method attaches the socket to the receiving runtime.
 [`net::portable::TcpStream`], [`net::portable::TcpListener`],
 [`net::portable::UnixStream`] and [`net::portable::UnixListener`] are
 `Send` and `Sync`. A pending read, write or accept can be repolled on
