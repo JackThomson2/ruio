@@ -463,23 +463,16 @@ impl Nonblocking {
             return None;
         };
         let registered = self.foreign.here(socket.as_socket())?;
-        let mut made = None;
-        let mut through = || {
-            let output = call(self)?;
-            let done = moved(&output);
-            made = Some(output);
-            Ok(done)
-        };
-        let polled = registered.poll_io(cx, interest(events), len, &mut through)?;
+        let polled = registered.poll_call(cx, interest(events), len, || call(self), moved)?;
         Some(match polled {
-            Poll::Ready(Ok(done)) => {
+            Poll::Ready(Ok(output)) => {
                 if let Some(hint) = hint {
                     let woke = hint.waited.swap(false, Ordering::Relaxed);
-                    if woke || short(done, len) {
+                    if woke || short(moved(&output), len) {
                         hint.first.store(true, Ordering::Relaxed);
                     }
                 }
-                Poll::Ready(Ok(made.expect("a call that succeeded made its output")))
+                Poll::Ready(Ok(output))
             }
             Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
             Poll::Pending => {

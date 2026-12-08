@@ -1,20 +1,10 @@
-//! Another executor's reactor, which the descriptors that read and write
-//! with system calls made at once wait on from that executor's threads:
-//! [`Reactor`], the [`Registration`] of a descriptor with it, and the
-//! setting, [`set_foreign_reactor`].
+//! Waiting for portable I/O on the polling executor's reactor.
 //!
-//! Polled where no runtime of ruio's runs, a portable socket, listener or
-//! pipe that finds nothing to read, or no room, waits on the foreign ring
-//! ([`set_foreign_ring`](crate::uring::set_foreign_ring)): its poll goes to
-//! that ring's thread as a request, which wakes the thread, and the
-//! readiness comes back as a wake of the polling task, two wakes across
-//! threads for each wait. A thread of an executor with a reactor of its
-//! own, tokio's, waits there instead, once the reactor is set: the
-//! descriptor is registered with it as it first waits on such a thread,
-//! and from then on the reactor says when the descriptor may be ready, and
-//! the system call is made again then, as that executor's own sockets do,
-//! with no other thread in between. `ruio-compat`'s `TokioReactor` is
-//! tokio's.
+//! When a nonblocking call would have to wait outside ruio, the descriptor
+//! can register with a [`Reactor`] such as `ruio_compat::TokioReactor`.
+//! The call is retried under that reactor's readiness. Where there is no
+//! applicable reactor, io_uring can use a configured foreign ring; kqueue
+//! and IOCP have no such fallback.
 //!
 //! A registration is the reactor's to make, as is what waits on it:
 //! [`Registration::poll_io`] keeps one task each way, as a poll-based
@@ -25,25 +15,40 @@
 use std::fmt;
 use std::io;
 use std::mem;
-use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
+#[cfg(unix)]
+use std::os::fd::BorrowedFd as Borrowed;
+#[cfg(windows)]
+use std::os::windows::io::BorrowedSocket as Borrowed;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::task::{Context, Poll, Wake, Waker};
 
-use ruio_driver::Driver;
+#[cfg(ruio_uring)]
+use ruio_driver::Driver as Native;
+#[cfg(ruio_iocp)]
+use ruio_iocp::Iocp as Native;
+#[cfg(ruio_kqueue)]
+use ruio_kqueue::Handle as Native;
 
 use super::portable::Interest;
 
-/// An executor's reactor, which the portable sockets and listeners and a
-/// child's pipes wait on from that executor's threads once it is set as the
-/// foreign reactor ([`set_foreign_reactor`]), in place of the foreign ring.
-///
-/// `ruio-compat`'s `TokioReactor` is tokio's.
+#[cfg(unix)]
+#[path = "foreign/unix.rs"]
+mod platform;
+#[cfg(windows)]
+#[path = "foreign/windows.rs"]
+mod platform;
+#[cfg(not(ruio_kqueue))]
+pub(crate) use platform::interest;
+pub(crate) use platform::level;
+
+/// An executor's reactor, used by portable sockets and listeners (and on
+/// Linux, child pipes) on that executor's threads. See [`set_foreign_reactor`].
 pub trait Reactor: Send + Sync {
-    /// `fd`, a nonblocking descriptor, registered with the reactor of the
-    /// executor whose thread calls this, for readiness both ways; or `None`
-    /// if the thread is none of that executor's, for the wait to go to the
-    /// foreign ring.
+    /// Registers a nonblocking descriptor (a socket on Windows) for
+    /// readiness both ways. Return `None` on threads the reactor does not
+    /// serve. Registration of one descriptor is serialized; do not wait
+    /// recursively on that descriptor while registering it.
     ///
     /// The descriptor stays open for as long as the registration lives:
     /// ruio drops the registration before it closes the descriptor, or hands
@@ -51,9 +56,9 @@ pub trait Reactor: Send + Sync {
     ///
     /// # Errors
     ///
-    /// What registering it reports, as epoll refuses a regular file. Its
-    /// waits then go to the foreign ring.
-    fn register(&self, fd: BorrowedFd<'_>) -> Option<io::Result<Box<dyn Registration>>>;
+    /// A refusal is cached for this descriptor. Its waits then use the
+    /// engine's fallback, or fail as unsupported if it has none.
+    fn register(&self, fd: Borrowed<'_>) -> Option<io::Result<Box<dyn Registration>>>;
 }
 
 /// A descriptor registered with a [`Reactor`].
@@ -61,7 +66,7 @@ pub trait Registration: Send + Sync {
     /// Whether a task polled on the calling thread can wait on the reactor:
     /// a thread of the executor's, which runs it. Asked as a wait begins,
     /// once [`poll_io`](Registration::poll_io) has found the descriptor not
-    /// ready; elsewhere the wait goes to the foreign ring.
+    /// ready; elsewhere the engine must find another place to wait.
     fn is_current(&self) -> bool;
 
     /// Makes `call`, a nonblocking system call on the descriptor, once the
@@ -91,38 +96,24 @@ fn setting() -> MutexGuard<'static, Option<&'static dyn Reactor>> {
     REACTOR.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Makes `reactor` the foreign reactor, which the portable sockets and
-/// listeners and a child's pipes wait on from the threads of its executor,
-/// where no runtime of ruio's runs, rather than on the foreign ring. The
-/// process has one, which this replaces; none until one is set.
+/// Installs the process's foreign reactor, replacing any previous setting.
+/// A thread running a ruio runtime still uses its native engine.
 ///
 /// A descriptor is registered with the reactor as it first waits on one of
-/// those threads, and keeps the registration until it closes, even should
-/// the setting change. Threads where a runtime of ruio's runs wait on their
-/// ring, as do threads that are none of the reactor's executor's, which go
-/// to the foreign ring.
+/// those threads, and keeps the registration until it closes or is handed
+/// back to the caller, even should the setting change.
 ///
 /// ```no_run
-/// # struct Tokio;
-/// # impl ruio::io::Reactor for Tokio {
-/// #     fn register(
-/// #         &self,
-/// #         _: std::os::fd::BorrowedFd<'_>,
-/// #     ) -> Option<std::io::Result<Box<dyn ruio::io::Registration>>> {
-/// #         None
-/// #     }
+/// # fn configure(reactor: &'static dyn ruio::io::Reactor) {
+/// ruio::io::set_foreign_reactor(reactor);
 /// # }
-/// // `ruio_compat::TokioReactor` in a program of tokio's.
-/// static TOKIO: Tokio = Tokio;
-/// ruio::io::set_foreign_reactor(&TOKIO);
 /// ```
 pub fn set_foreign_reactor(reactor: &'static dyn Reactor) {
     *setting() = Some(reactor);
 }
 
-/// Leaves the process without a foreign reactor: descriptors not yet
-/// registered with one wait on the foreign ring wherever no runtime of
-/// ruio's runs; see [`set_foreign_reactor`].
+/// Removes the setting for descriptors not yet registered. Existing
+/// registrations are unaffected; see [`set_foreign_reactor`].
 pub fn clear_foreign_reactor() {
     *setting() = None;
 }
@@ -137,11 +128,12 @@ pub fn foreign_reactor() -> Option<&'static dyn Reactor> {
 /// of the reactor's threads.
 pub(crate) struct Foreign {
     state: OnceLock<State>,
+    installing: Mutex<()>,
 }
 
 enum State {
     Registered(Registered),
-    /// The reactor refused the descriptor: it waits on the foreign ring.
+    /// The reactor refused the descriptor.
     Refused,
 }
 
@@ -149,33 +141,49 @@ impl Foreign {
     pub(crate) const fn new() -> Self {
         Self {
             state: OnceLock::new(),
+            installing: Mutex::new(()),
         }
     }
 
     /// The registration to wait with on this thread, where no runtime of
     /// ruio's runs: the descriptor `fd`'s, made now with the foreign reactor
     /// if it has none, should the reactor take it from this thread.
-    pub(crate) fn here(&self, fd: BorrowedFd<'_>) -> Option<&Registered> {
-        if Driver::current().is_some() {
+    pub(crate) fn here(&self, fd: Borrowed<'_>) -> Option<&Registered> {
+        if Native::current().is_some() {
             return None;
         }
         let state = match self.state.get() {
             Some(state) => state,
             None => {
-                let state = match foreign_reactor()?.register(fd)? {
-                    Ok(registration) => State::Registered(Registered::new(registration)),
-                    Err(_) => State::Refused,
-                };
-                // Another thread may have made one meanwhile, which stays:
-                // this one is dropped, and leaves its reactor.
-                let _ = self.state.set(state);
-                self.state.get()?
+                let reactor = foreign_reactor()?;
+                self.install(|| reactor.register(fd))?
             }
         };
         match state {
             State::Registered(registered) => Some(registered),
             State::Refused => None,
         }
+    }
+
+    fn install(
+        &self,
+        register: impl FnOnce() -> Option<io::Result<Box<dyn Registration>>>,
+    ) -> Option<&State> {
+        // Register only once, not just publish once: two candidates for
+        // the same fd can replace or deregister one another's filters.
+        // A thread outside the reactor returns None without filling the cell.
+        let _guard = self
+            .installing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(state) = self.state.get() {
+            return Some(state);
+        }
+        let state = match register()? {
+            Ok(registration) => State::Registered(Registered::new(registration)),
+            Err(_) => State::Refused,
+        };
+        Some(self.state.get_or_init(|| state))
     }
 }
 
@@ -219,6 +227,20 @@ impl Registered {
         len: usize,
         call: &mut dyn FnMut() -> io::Result<usize>,
     ) -> Option<Poll<io::Result<usize>>> {
+        self.poll_call(cx, interest, len, call, |n| *n)
+    }
+
+    /// Return the syscall's actual output (which need not be a count).
+    /// In particular, never mark bytes initialized on the strength of a
+    /// count supplied by an external implementation of the safe trait.
+    pub(crate) fn poll_call<T>(
+        &self,
+        cx: &mut Context<'_>,
+        interest: Interest,
+        len: usize,
+        mut call: impl FnMut() -> io::Result<T>,
+        moved: impl Fn(&T) -> usize,
+    ) -> Option<Poll<io::Result<T>>> {
         let waiters = if interest.is_writable() {
             &self.write
         } else {
@@ -226,8 +248,25 @@ impl Registered {
         };
         let wakes = waiters.tasks.wakes();
         let mut fan_out = Context::from_waker(&waiters.waker);
-        match self.registration.poll_io(&mut fan_out, interest, len, call) {
-            Poll::Ready(done) => Some(Poll::Ready(done)),
+        let mut made = None;
+        let polled = self
+            .registration
+            .poll_io(&mut fan_out, interest, len, &mut || {
+                let output = match &made {
+                    Some(output) => output,
+                    None => made.insert(call()?),
+                };
+                Ok(moved(output))
+            });
+        if let Some(output) = made {
+            return Some(Poll::Ready(Ok(output)));
+        }
+        match polled {
+            Poll::Ready(Ok(_)) => Some(Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "reactor reported success without a completed call",
+            )))),
+            Poll::Ready(Err(err)) => Some(Poll::Ready(Err(err))),
             Poll::Pending if self.registration.is_current() => {
                 waiters.tasks.wait(cx.waker(), wakes);
                 Some(Poll::Pending)
@@ -291,6 +330,7 @@ impl Tasks {
     /// wakes. A wake since then found the task not yet waiting, and so
     /// wakes it now.
     fn wait(&self, waker: &Waker, wakes: u64) {
+        let candidate = waker.clone();
         {
             let mut waiting = self.lock();
             let waiting = &mut *waiting;
@@ -301,8 +341,8 @@ impl Tasks {
                 .any(|known| known.will_wake(waker));
             if !known {
                 match &waiting.first {
-                    None => waiting.first = Some(waker.clone()),
-                    Some(_) => waiting.rest.push(waker.clone()),
+                    None => waiting.first = Some(candidate),
+                    Some(_) => waiting.rest.push(candidate),
                 }
             }
         }
@@ -330,41 +370,66 @@ impl Wake for Tasks {
     }
 }
 
-/// The interest a wait for poll `events` has: writable for `POLLOUT`,
-/// readable otherwise.
-#[inline]
-pub(crate) fn interest(events: u32) -> Interest {
-    if events & libc::POLLOUT as u32 != 0 {
-        Interest::WRITABLE
-    } else {
-        Interest::READABLE
-    }
-}
+#[cfg(test)]
+mod tests {
+    use std::sync::Barrier;
+    use std::thread;
 
-/// Whether `fd` has any of `events`, or an error or a hang-up, now: one
-/// `poll(2)` that does not wait. The output is the events it has, or
-/// `WouldBlock` if it has none: the call a wait for readiness makes through
-/// a [`Registration`].
-pub(crate) fn level(fd: &impl AsRawFd, events: u32) -> io::Result<usize> {
-    let fd: RawFd = fd.as_raw_fd();
-    let mut poll = libc::pollfd {
-        fd,
-        // The `POLL*` bits fit a `short`.
-        events: events as libc::c_short,
-        revents: 0,
-    };
-    loop {
-        // SAFETY: poll(2) reads and writes the one `pollfd` it is given.
-        if unsafe { libc::poll(&raw mut poll, 1, 0) } >= 0 {
-            break;
+    use super::*;
+
+    #[test]
+    fn registration_is_serialized_but_an_unhandled_thread_can_retry() {
+        let cache = Foreign::new();
+        assert!(cache.install(|| None).is_none());
+
+        let entrants = Barrier::new(8);
+        let installs = AtomicU64::new(0);
+        thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    entrants.wait();
+                    let state = cache.install(|| {
+                        installs.fetch_add(1, Ordering::Relaxed);
+                        thread::yield_now();
+                        Some(Err(io::ErrorKind::Unsupported.into()))
+                    });
+                    assert!(matches!(state, Some(State::Refused)));
+                });
+            }
+        });
+        assert_eq!(installs.load(Ordering::Relaxed), 1);
+    }
+
+    struct Miscount;
+
+    impl Registration for Miscount {
+        fn is_current(&self) -> bool {
+            true
         }
-        let err = io::Error::last_os_error();
-        if err.kind() != io::ErrorKind::Interrupted {
-            return Err(err);
+
+        fn poll_io(
+            &self,
+            _: &mut Context<'_>,
+            _: Interest,
+            _: usize,
+            call: &mut dyn FnMut() -> io::Result<usize>,
+        ) -> Poll<io::Result<usize>> {
+            call()?;
+            call()?;
+            Poll::Ready(Ok(usize::MAX))
         }
     }
-    match poll.revents.cast_unsigned() {
-        0 => Err(io::ErrorKind::WouldBlock.into()),
-        events => Ok(events.into()),
+
+    #[test]
+    fn only_the_syscall_can_supply_a_read_count() {
+        let registration = Registered::new(Box::new(Miscount));
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut calls = 0;
+        let result = registration.poll_io(&mut cx, Interest::READABLE, 128, &mut || {
+            calls += 1;
+            Ok(7)
+        });
+        assert!(matches!(result, Some(Poll::Ready(Ok(7)))));
+        assert_eq!(calls, 1);
     }
 }

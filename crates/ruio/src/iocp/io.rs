@@ -62,7 +62,7 @@ use crate::buf::{IoBuf, IoBufMut};
 use crate::fs::{self, File};
 use crate::net::{self, TcpStream};
 
-#[path = "io/foreign.rs"]
+#[path = "../io/foreign.rs"]
 mod foreign;
 #[path = "io/nonblocking.rs"]
 mod nonblocking;
