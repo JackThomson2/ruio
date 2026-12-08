@@ -69,6 +69,8 @@ pub mod fs;
 mod gather;
 #[cfg(windows)]
 mod handle;
+#[cfg(any(windows, test))]
+mod interests;
 #[cfg(windows)]
 pub mod net;
 #[cfg(windows)]

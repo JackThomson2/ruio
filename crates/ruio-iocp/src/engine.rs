@@ -89,8 +89,8 @@ struct Inner {
     /// The timer that wakes the port when a wait's deadline comes, where
     /// the system has one finer than the tick its own waits end at.
     fine: Option<FineTimer>,
-    /// How many operations the system has taken whose completions have not
-    /// been delivered.
+    /// Thread-local operations whose completions have not been delivered.
+    /// AFD counts its polls separately: another thread can rearm one.
     in_flight: Cell<usize>,
     /// How many operations have finished during the calls that started
     /// them since the port was last turned.
@@ -477,11 +477,10 @@ impl Inner {
                 }
                 SIGNALED => self.shared.waits.signaled(entry.overlapped.addr()),
                 AFD => {
-                    self.in_flight.set(self.in_flight.get() - 1);
                     // SAFETY: a completion under the key of the engine's
                     // handle of the AFD driver is that of a poll `ready`
                     // made through it, which the port hands back once.
-                    unsafe { ready::complete(entry) };
+                    unsafe { ready::complete(entry, self.closing.get()) };
                 }
                 // Nothing posts under another key.
                 _ => {}
@@ -538,12 +537,16 @@ impl Inner {
         Ok(())
     }
 
+    fn in_flight(&self) -> usize {
+        self.in_flight.get() + self.afd.get().map_or(0, |afd| afd.in_flight())
+    }
+
     /// Whether the port holds nothing for a turn to deliver: no operation
     /// is in flight, no wait's packet is to come, and no unpark has posted
     /// a packet. A packet of the fine timer's may lie there, which is no
     /// work, and which the next turn that waits takes.
     fn idle(&self) -> bool {
-        self.in_flight.get() == 0
+        self.in_flight() == 0
             && self.shared.waits.count() == 0
             && !self.shared.notified.load(Ordering::SeqCst)
     }
@@ -584,7 +587,7 @@ impl Drop for Inner {
             afd.cancel_all();
         }
         let deadline = now().saturating_add(self.shutdown_timeout);
-        let pending = || self.in_flight.get() + self.shared.waits.count();
+        let pending = || self.in_flight() + self.shared.waits.count();
         while pending() > 0 {
             let before = pending();
             let waits = now() < deadline;
@@ -625,7 +628,7 @@ impl Engine for Iocp {
         }
         // No unpark has posted, so with no operation in flight and no wait's
         // packet to come the port holds no work, and is not asked.
-        if inner.in_flight.get() == 0 && inner.shared.waits.count() == 0 {
+        if inner.in_flight() == 0 && inner.shared.waits.count() == 0 {
             return false;
         }
         let mut entries = [sys::OverlappedEntry::EMPTY; BATCH];
@@ -687,7 +690,7 @@ impl fmt::Debug for Iocp {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Iocp")
             .field("id", &self.inner.id)
-            .field("in_flight", &self.inner.in_flight.get())
+            .field("in_flight", &self.inner.in_flight())
             .finish_non_exhaustive()
     }
 }

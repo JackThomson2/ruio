@@ -11,29 +11,31 @@
 //! the handle of the engine current on the thread that polls it as it
 //! starts. So a socket associated with no port, which any thread may read
 //! and write with calls that do not wait, waits for readiness on whichever
-//! thread polls it, with one call and one completion, as mio and libuv
-//! wait for theirs. The socket itself is not touched: several polls may
-//! wait for it at once, each completing on its own.
+//! thread polls it. Overlapping AFD polls on the same socket can deliver
+//! a read event to a write poll and leave the reader asleep. Each port
+//! submits one poll per base socket, for the union of its waiters' events.
 //!
 //! A poll's slot is shared between the wait and the system: the wait hands
 //! the system a reference as it starts the poll, which the engine takes
 //! back as it delivers the completion, which comes whatever the outcome. A
-//! wait dropped or cancelled on any thread cancels its poll, whose
-//! completion then comes with nobody to wake. An engine dropped cancels the
+//! wait dropped or cancelled on any thread leaves the other waits intact;
+//! the last one cancels the poll. An engine dropped cancels the
 //! polls made through its handle, and delivers their completions before it
 //! closes the port: a wait whose poll was cancelled so wakes its task, and
 //! starts again where it is polled next.
 
 use std::cell::UnsafeCell;
+use std::collections::HashMap;
 use std::fmt;
 use std::io;
-use std::mem;
 use std::os::windows::io::{AsRawSocket, BorrowedSocket, RawSocket};
 use std::ptr;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::{Context, Poll, Waker};
 
 use crate::engine::{AFD, Iocp};
+use crate::interests::{Interests, Progress, Update};
 use crate::sys;
 
 /// The events of the AFD driver's poll, which [`ReadyWait::poll_ready`]
@@ -50,7 +52,7 @@ pub mod events {
     /// `AFD_POLL_ABORT`: the connection was reset or aborted.
     pub const ABORT: u32 = 0x0010;
     /// `AFD_POLL_LOCAL_CLOSE`: the socket was closed while polled.
-    pub const LOCAL_CLOSE: u32 = 0x0020;
+    pub const LOCAL_CLOSE: u32 = crate::interests::LOCAL_CLOSE;
     /// `AFD_POLL_ACCEPT`: a connection for a listener to accept.
     pub const ACCEPT: u32 = 0x0080;
     /// `AFD_POLL_CONNECT_FAIL`: a connection that failed to be made.
@@ -106,6 +108,15 @@ pub fn base_socket(socket: BorrowedSocket<'_>) -> RawSocket {
 /// the polls of the waits on its thread are made through.
 pub(crate) struct Afd {
     handle: sys::Handle,
+    registry: Mutex<Registry>,
+    in_flight: AtomicUsize,
+}
+
+#[derive(Default)]
+struct Registry {
+    sockets: HashMap<RawSocket, Weak<PollSlot>>,
+    /// A rearm on another thread cannot race past engine shutdown.
+    closed: bool,
 }
 
 // SAFETY: a handle may be used from any thread; the polls made through it
@@ -160,7 +171,11 @@ impl Afd {
         if opened < sys::STATUS_SUCCESS {
             return Err(status_error(opened));
         }
-        let afd = Self { handle };
+        let afd = Self {
+            handle,
+            registry: Mutex::new(Registry::default()),
+            in_flight: AtomicUsize::new(0),
+        };
         // SAFETY: the handle and the port are open, and the handle is new.
         let associated = unsafe { sys::CreateIoCompletionPort(afd.handle, port, AFD, 0) };
         if associated.is_null() {
@@ -175,9 +190,26 @@ impl Afd {
         Ok(afd)
     }
 
+    fn slot(self: &Arc<Self>, socket: RawSocket) -> Arc<PollSlot> {
+        let sockets = &mut lock(&self.registry).sockets;
+        if let Some(slot) = sockets.get(&socket).and_then(Weak::upgrade) {
+            return slot;
+        }
+        let slot = Arc::new(PollSlot::new(Arc::downgrade(self), socket));
+        sockets.insert(socket, Arc::downgrade(&slot));
+        slot
+    }
+
+    pub(crate) fn in_flight(&self) -> usize {
+        self.in_flight.load(Ordering::Acquire)
+    }
+
     /// Cancels every poll made through the handle, as the engine is
     /// dropped: their completions still come to the port.
     pub(crate) fn cancel_all(&self) {
+        // All submissions that passed this gate have been counted. No
+        // remote waiter may submit behind the engine's final cancellation.
+        lock(&self.registry).closed = true;
         // SAFETY: the handle is open; with no `OVERLAPPED`, the call cancels
         // all that was started on it, on any thread.
         unsafe { sys::CancelIoEx(self.handle, ptr::null_mut()) };
@@ -196,9 +228,9 @@ impl Drop for Afd {
 /// starts, as a poll of the AFD driver's made through that engine's handle
 /// of the driver, which completes to the port once the socket has one of
 /// the events asked for. The socket itself is not touched, so several
-/// waits may poll it at once. Dropped or cancelled on any thread, it
-/// cancels its poll; an engine dropped first cancels the polls made through
-/// its handle, and their waits start again where they are polled next.
+/// waits may share one poll. Dropped or cancelled on any thread, it
+/// withdraws only its own interest. An engine dropped first cancels the
+/// polls made through its handle; waits restart where they are next polled.
 ///
 /// [`poll_ready`](ReadyWait::poll_ready) starts it, and is ready with the
 /// events that the socket has once it has any of those asked for; the wait
@@ -206,17 +238,20 @@ impl Drop for Afd {
 #[derive(Default)]
 pub struct ReadyWait {
     slot: Option<Arc<PollSlot>>,
+    key: Option<usize>,
 }
 
 /// A poll and where it stands, which the wait shares with the system while
 /// the poll is in flight.
 struct PollSlot {
+    afd: Weak<Afd>,
+    socket: RawSocket,
     /// Where the system writes the poll's outcome; its address names the
     /// poll to cancel it.
     status: UnsafeCell<sys::IoStatusBlock>,
     /// The poll, which the system reads, and writes back with the events.
     info: UnsafeCell<sys::AfdPollInfo>,
-    state: Mutex<PollState>,
+    state: Mutex<Interests>,
 }
 
 // SAFETY: the status block and the poll are written by the system while the
@@ -227,23 +262,13 @@ unsafe impl Send for PollSlot {}
 // SAFETY: as for `Send`.
 unsafe impl Sync for PollSlot {}
 
-enum PollState {
-    /// No poll is in flight.
-    Idle,
-    /// The poll is in flight, made through `afd`, to wake `waker` once it
-    /// completes.
-    Polling { afd: Arc<Afd>, waker: Waker },
-    /// The poll was cancelled by its wait, and its completion is to come.
-    Withdrawn,
-    /// The poll completed: the events, or the error, for the next poll of
-    /// the wait to return.
-    Done(io::Result<u32>),
-}
-
 impl ReadyWait {
     /// A wait that has not started.
     pub const fn new() -> Self {
-        Self { slot: None }
+        Self {
+            slot: None,
+            key: None,
+        }
     }
 
     /// Whether the wait has started and has not been ready since: its poll
@@ -251,9 +276,10 @@ impl ReadyWait {
     /// [`poll_ready`](ReadyWait::poll_ready) returns, which so goes on with
     /// it rather than ask the socket.
     pub fn is_waiting(&self) -> bool {
-        self.slot.as_ref().is_some_and(|slot| {
-            matches!(*slot.lock(), PollState::Polling { .. } | PollState::Done(_))
-        })
+        self.slot
+            .as_ref()
+            .zip(self.key)
+            .is_some_and(|(slot, key)| lock(&slot.state).is_waiting(key))
     }
 
     /// Waits for `socket`, a base socket as [`base_socket`] gives it, to have
@@ -280,20 +306,30 @@ impl ReadyWait {
         socket: BorrowedSocket<'_>,
         events: u32,
     ) -> Poll<io::Result<u32>> {
-        if let Some(slot) = &self.slot {
-            let mut state = slot.lock();
-            match &mut *state {
-                PollState::Polling { waker, .. } => {
-                    waker.clone_from(cx.waker());
-                    return Poll::Pending;
+        if let (Some(slot), Some(key)) = (&self.slot, self.key) {
+            // On Pending, this takes the old waker out past the lock.
+            let mut waker = Some(cx.waker().clone());
+            let mut state = lock(&slot.state);
+            let result = match state.progress(key, &mut waker) {
+                Progress::Pending => return Poll::Pending,
+                Progress::Ready(found) => Some(found.map_err(status_error)),
+                Progress::Rearm if slot.socket == socket.as_raw_socket() => {
+                    // A wider poll still belongs on the original port.
+                    // No runtime need be current where this task moved.
+                    match slot.update(&mut state, socket) {
+                        Some(Ok(())) => return Poll::Pending,
+                        Some(Err(err)) => Some(Err(err)),
+                        None => None,
+                    }
                 }
-                PollState::Done(_) => {
-                    let PollState::Done(found) = mem::replace(&mut *state, PollState::Idle) else {
-                        unreachable!("the state was matched as done");
-                    };
-                    return Poll::Ready(found);
-                }
-                PollState::Idle | PollState::Withdrawn => {}
+                Progress::Rearm | Progress::Restart => None,
+            };
+            let saved = state.remove(key);
+            drop(state);
+            drop(saved);
+            self.key = None;
+            if let Some(result) = result {
+                return Poll::Ready(result);
             }
         }
         let engine = Iocp::current().ok_or_else(|| {
@@ -302,27 +338,39 @@ impl ReadyWait {
                 "the thread has no ruio runtime for the wait to run on",
             )
         })?;
+        let afd = engine.afd()?;
+        let raw = socket.as_raw_socket();
         let slot = match &self.slot {
-            Some(slot) if matches!(*slot.lock(), PollState::Idle) => Arc::clone(slot),
-            _ => {
-                let slot = Arc::new(PollSlot::new());
-                self.slot = Some(Arc::clone(&slot));
-                slot
-            }
+            Some(slot) if slot.socket == raw && slot.afd.as_ptr() == Arc::as_ptr(&afd) => slot,
+            _ => self.slot.insert(afd.slot(raw)),
         };
-        slot.start(&engine, socket.as_raw_socket(), events, cx.waker())?;
+        let waker = cx.waker().clone();
+        let mut state = lock(&slot.state);
+        let key = state.add(events, waker);
+        if let Err(err) = slot
+            .update(&mut state, socket)
+            .unwrap_or_else(|| Err(io::Error::other("the socket's completion port is closed")))
+        {
+            let saved = state.remove(key);
+            drop(state);
+            drop(saved);
+            return Poll::Ready(Err(err));
+        }
+        self.key = Some(key);
         Poll::Pending
     }
 
     /// Ends the wait, if its poll is in flight, and forgets what a poll that
     /// completed found: the next poll starts again.
     pub fn cancel(&mut self) {
-        if let Some(slot) = &self.slot
-            && !slot.withdraw()
-        {
-            // The system still has the slot, which the engine lets go of as
-            // it delivers the completion: the next wait makes its own.
-            self.slot = None;
+        if let (Some(slot), Some(key)) = (&self.slot, self.key.take()) {
+            let mut state = lock(&slot.state);
+            let (saved, cancel) = state.withdraw(key);
+            if cancel && let Some(afd) = slot.afd.upgrade() {
+                slot.cancel(&afd);
+            }
+            drop(state);
+            drop(saved);
         }
     }
 }
@@ -342,8 +390,10 @@ impl fmt::Debug for ReadyWait {
 }
 
 impl PollSlot {
-    fn new() -> Self {
+    fn new(afd: Weak<Afd>, socket: RawSocket) -> Self {
         Self {
+            afd,
+            socket,
             status: UnsafeCell::new(sys::IoStatusBlock {
                 status: 0,
                 information: 0,
@@ -358,27 +408,51 @@ impl PollSlot {
                     status: 0,
                 }],
             }),
-            state: Mutex::new(PollState::Idle),
+            state: Mutex::new(Interests::default()),
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, PollState> {
-        lock(&self.state)
+    /// Applies the waiters' mask on their port; `None` if that port has
+    /// closed. The registry gate orders submission against `cancel_all`.
+    fn update(
+        self: &Arc<Self>,
+        state: &mut Interests,
+        socket: BorrowedSocket<'_>,
+    ) -> Option<io::Result<()>> {
+        let afd = self.afd.upgrade()?;
+        match state.update() {
+            Update::Arm(mask) => {
+                let registry = lock(&afd.registry);
+                if registry.closed {
+                    state.refused();
+                    return None;
+                }
+                let result = self.start(&afd, socket, mask);
+                if result.is_err() {
+                    state.refused();
+                }
+                Some(result)
+            }
+            Update::Cancel => {
+                self.cancel(&afd);
+                Some(Ok(()))
+            }
+            Update::None => Some(Ok(())),
+        }
     }
 
-    /// Starts a poll of `socket` for `events` through the handle of
-    /// `engine`, the engine of the calling thread, with `waker` to wake.
+    /// Called with the slot locked, after the preceding completion has
+    /// been delivered. Only the polling caller supplies a live socket:
+    /// completion handling never resubmits I/O using a saved handle value.
     fn start(
         self: &Arc<Self>,
-        engine: &Iocp,
-        socket: RawSocket,
+        afd: &Afd,
+        socket: BorrowedSocket<'_>,
         events: u32,
-        waker: &Waker,
     ) -> io::Result<()> {
-        let afd = engine.afd()?;
-        // SAFETY: no poll is in flight, as the state is idle, so neither the
-        // system nor the engine uses the status block and the poll, which
-        // are written here alone.
+        // SAFETY: only an idle slot can issue Update::Arm, and the caller
+        // holds its lock throughout submission. No previous request can
+        // still use the status block or the poll.
         unsafe {
             *self.status.get() = sys::IoStatusBlock {
                 status: sys::STATUS_PENDING as usize,
@@ -392,16 +466,12 @@ impl PollSlot {
                 number_of_handles: 1,
                 exclusive: 0,
                 handles: [sys::AfdPollHandleInfo {
-                    handle: ptr::without_provenance_mut(socket as usize),
+                    handle: ptr::without_provenance_mut(socket.as_raw_socket() as usize),
                     events,
                     status: 0,
                 }],
             };
         }
-        *self.lock() = PollState::Polling {
-            afd: Arc::clone(&afd),
-            waker: waker.clone(),
-        };
         let context = Arc::into_raw(Arc::clone(self));
         let info = self.info.get();
         let len = size_of::<sys::AfdPollInfo>() as u32;
@@ -428,69 +498,59 @@ impl PollSlot {
         // the system failed the poll with before taking it; anything else
         // has its completion come to the port.
         if (status as u32) < 0xC000_0000 {
-            engine.started();
+            // Delivery takes the slot lock before decrementing the count.
+            afd.in_flight.fetch_add(1, Ordering::Release);
             return Ok(());
         }
         // SAFETY: the reference `into_raw` made for the system, which did
         // not take it.
         drop(unsafe { Arc::from_raw(context) });
-        *self.lock() = PollState::Idle;
         Err(status_error(status))
     }
 
-    /// Cancels the poll, if it is in flight, and says whether the slot is
-    /// idle: false while the system has it, until the completion comes.
-    fn withdraw(&self) -> bool {
-        let mut state = self.lock();
-        match mem::replace(&mut *state, PollState::Idle) {
-            PollState::Polling { afd, .. } => {
-                *state = PollState::Withdrawn;
-                drop(state);
-                // SAFETY: the helper's handle is open, as `afd` holds it, and
-                // the status block names the poll, which stays in the slot
-                // until its completion is delivered. A poll that has
-                // completed meanwhile is not found, and nothing is
-                // cancelled.
-                unsafe { sys::CancelIoEx(afd.handle, self.status.get().cast()) };
-                false
-            }
-            PollState::Withdrawn => {
-                *state = PollState::Withdrawn;
-                false
-            }
-            PollState::Idle | PollState::Done(_) => true,
-        }
+    fn cancel(&self, afd: &Afd) {
+        // SAFETY: the state lock prevents reusing this status block until
+        // the call returns and the port has delivered the old completion.
+        unsafe { sys::CancelIoEx(afd.handle, self.status.get().cast()) };
     }
 
-    /// Records the poll's outcome, which the system has written, and gives
-    /// the waker to wake, if the wait still waits.
-    fn complete(&self) -> Option<Waker> {
+    fn complete(&self, closing: bool) -> impl Iterator<Item = Waker> + use<> {
+        let mut state = lock(&self.state);
+        if let Some(afd) = self.afd.upgrade() {
+            afd.in_flight.fetch_sub(1, Ordering::Release);
+        }
         // SAFETY: the poll has completed, and its completion is being
         // delivered, so the system has finished with the status block,
         // which is read here alone.
         let status = unsafe { (*self.status.get()).status } as u32 as i32;
         // SAFETY: as for the status block.
         let info = unsafe { *self.info.get() };
-        let mut state = self.lock();
-        match mem::replace(&mut *state, PollState::Idle) {
-            // Cancelled by no wait, so by the engine, as it is dropped: the
-            // wait starts again where it is next polled.
-            PollState::Polling { waker, .. } if status == sys::STATUS_CANCELLED => Some(waker),
-            PollState::Polling { waker, .. } => {
-                *state = PollState::Done(if status < sys::STATUS_SUCCESS {
-                    Err(status_error(status))
-                } else if info.number_of_handles == 0 {
-                    Ok(0)
-                } else {
-                    Ok(info.handles[0].events)
-                });
-                Some(waker)
-            }
-            PollState::Withdrawn | PollState::Idle => None,
-            done @ PollState::Done(_) => {
-                *state = done;
-                None
-            }
+        let outcome = if status == sys::STATUS_CANCELLED {
+            None
+        } else if status < sys::STATUS_SUCCESS {
+            Some(Err(status))
+        } else if info.number_of_handles == 0 {
+            Some(Ok(0))
+        } else if info.handles[0].status < sys::STATUS_SUCCESS {
+            Some(Err(info.handles[0].status))
+        } else {
+            Some(Ok(info.handles[0].events))
+        };
+        state.complete(outcome, closing)
+    }
+}
+
+impl Drop for PollSlot {
+    fn drop(&mut self) {
+        let Some(afd) = self.afd.upgrade() else {
+            return;
+        };
+        let sockets = &mut lock(&afd.registry).sockets;
+        if sockets
+            .get(&self.socket)
+            .is_some_and(|entry| ptr::eq(entry.as_ptr(), self))
+        {
+            sockets.remove(&self.socket);
         }
     }
 }
@@ -503,13 +563,11 @@ impl PollSlot {
 ///
 /// `entry` must be the completion of a poll that [`ReadyWait`] started
 /// through a handle of the engine's, which the port hands back once.
-pub(crate) unsafe fn complete(entry: &sys::OverlappedEntry) {
+pub(crate) unsafe fn complete(entry: &sys::OverlappedEntry, closing: bool) {
     // SAFETY: by the caller's promise, the completion carries the reference
     // that the poll's start made for the system, which it hands back once.
     let slot = unsafe { Arc::from_raw(entry.overlapped.cast_const().cast::<PollSlot>()) };
-    let waker = slot.complete();
-    drop(slot);
-    if let Some(waker) = waker {
+    for waker in slot.complete(closing) {
         waker.wake();
     }
 }
@@ -517,7 +575,7 @@ pub(crate) unsafe fn complete(entry: &sys::OverlappedEntry) {
 #[cfg(test)]
 mod tests {
     use std::future::{Future, poll_fn};
-    use std::io::{self, Write};
+    use std::io::{self, Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::os::windows::io::{AsRawSocket, AsSocket, BorrowedSocket};
     use std::pin::pin;
@@ -571,10 +629,14 @@ mod tests {
             if let Poll::Ready(found) = wait.poll_ready(&mut cx, socket, events) {
                 return found.unwrap();
             }
-            while woken.0.swap(0, Ordering::SeqCst) == 0 {
-                assert!(started.elapsed() < Duration::from_secs(5), "never ready");
-                engine.park(Some(Duration::from_millis(50))).unwrap();
-            }
+            turn_until_woken(engine, &woken, started);
+        }
+    }
+
+    fn turn_until_woken(engine: &Iocp, woken: &Woken, started: Instant) {
+        while woken.0.swap(0, Ordering::SeqCst) == 0 {
+            assert!(started.elapsed() < Duration::from_secs(5), "never woken");
+            engine.park(Some(Duration::from_millis(50))).unwrap();
         }
     }
 
@@ -613,6 +675,85 @@ mod tests {
             let found = ready(&engine, &mut wait, base(&server), events::WRITABLE);
             assert_ne!(found & events::SEND, 0, "found {found:#x}");
         }
+    }
+
+    #[test]
+    fn duplex_waits_share_one_native_poll_but_not_their_readiness() {
+        let engine = Builder::new().build().unwrap();
+        let _entered = engine.enter();
+        let (_listener, mut peer, server) = pair();
+        let base = base(&server);
+        // Leave the peer's receive window full. Its marker must wake the
+        // reader without the peer having to drain our writes first.
+        let chunk = [0; 16 << 10];
+        let mut sent = 0;
+        loop {
+            match (&server).write(&chunk) {
+                Ok(0) => panic!("socket closed while filling it"),
+                Ok(n) => sent += n as u64,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                Err(err) => panic!("filling socket: {err}"),
+            }
+        }
+        let (mut read, mut write) = (ReadyWait::new(), ReadyWait::new());
+        let (writer_woken, writer_waker) = task();
+        let mut writer_cx = Context::from_waker(&writer_waker);
+        assert!(
+            write
+                .poll_ready(&mut writer_cx, base, events::WRITABLE)
+                .is_pending()
+        );
+        let (woken, waker) = task();
+        let mut cx = Context::from_waker(&waker);
+        assert!(
+            read.poll_ready(&mut cx, base, events::READABLE)
+                .is_pending()
+        );
+        assert!(in_flight(&engine).contains("in_flight: 1"));
+        turn_until_woken(&engine, &woken, Instant::now());
+        // Rearm the union from a thread without a runtime. The original
+        // port must still deliver its completion.
+        thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    assert!(
+                        read.poll_ready(&mut Context::from_waker(&waker), base, events::READABLE)
+                            .is_pending()
+                    )
+                })
+                .join()
+                .unwrap();
+        });
+        peer.write_all(b"x").unwrap();
+        turn_until_woken(&engine, &woken, Instant::now());
+        let bits = ready(&engine, &mut read, base, events::READABLE);
+        assert_ne!(bits & events::RECEIVE, 0);
+        assert_eq!(bits & events::SEND, 0);
+        let mut marker = [0];
+        (&server).read_exact(&mut marker).unwrap();
+        assert_eq!(marker, *b"x");
+
+        // The earlier cancellation already scheduled the writer. If it
+        // still has no room, only a new wake may let it poll again.
+        assert!(writer_woken.0.swap(0, Ordering::SeqCst) > 0);
+        let writable = write.poll_ready(&mut writer_cx, base, events::WRITABLE);
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        assert_eq!(
+            io::copy(&mut (&peer).take(sent), &mut io::sink()).unwrap(),
+            sent
+        );
+        let bits = match writable {
+            Poll::Ready(result) => result.unwrap(),
+            Poll::Pending => {
+                turn_until_woken(&engine, &writer_woken, Instant::now());
+                ready(&engine, &mut write, base, events::WRITABLE)
+            }
+        };
+        assert_ne!(bits & events::SEND, 0);
+        assert_eq!(bits & events::RECEIVE, 0);
+        (&server).write_all(b"y").unwrap();
+        peer.read_exact(&mut marker).unwrap();
+        assert_eq!(marker, *b"y");
     }
 
     #[test]
