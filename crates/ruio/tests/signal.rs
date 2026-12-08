@@ -4,7 +4,7 @@
 //! that counts arrivals listens for a kind of its own, and the kinds the
 //! tests share are only ever asked "has it arrived at all".
 
-#![cfg(ruio_uring)]
+#![cfg(any(ruio_uring, ruio_kqueue))]
 
 mod support;
 
@@ -43,6 +43,7 @@ async fn receives(signal: &mut Signal) {
         .expect("the listener is open");
 }
 
+#[cfg(ruio_uring)]
 /// Whether `signal` receives within `wait`.
 async fn receives_within(signal: &mut Signal, wait: Duration) -> bool {
     timeout(wait, signal.recv()).await.is_ok()
@@ -58,6 +59,7 @@ fn a_signal_sent_to_the_process_is_received() {
     });
 }
 
+#[cfg(ruio_uring)]
 #[test]
 fn signals_that_arrive_together_coalesce_into_one_receive() {
     ruio::Runtime::new().unwrap().block_on(async {
@@ -199,11 +201,126 @@ fn a_runtime_made_after_another_on_the_thread_dispatches_too() {
 }
 
 #[test]
-fn a_listener_is_send_and_the_kind_converts() {
-    fn is_send<T: Send>() {}
-    is_send::<Signal>();
+fn a_listener_is_send_and_sync_and_the_kind_converts() {
+    fn is_send_sync<T: Send + Sync>() {}
+    is_send_sync::<Signal>();
     assert_eq!(c_int::from(SignalKind::terminate()), libc::SIGTERM);
     assert_eq!(SignalKind::from(libc::SIGQUIT), SignalKind::quit());
     assert_eq!(SignalKind::pipe().as_raw_value(), libc::SIGPIPE);
     assert!(format!("{:?}", SignalKind::interrupt()).contains("SignalKind"));
+}
+
+#[cfg(ruio_kqueue)]
+#[test]
+fn macos_bursts_coalesce_but_are_not_replayed() {
+    use std::task::{Context, Waker};
+
+    let kind = SignalKind::window_change();
+    let mut original = signal(kind).unwrap();
+    let runtime = ruio::Runtime::new().unwrap();
+    // Deliver to this very thread, so the handler has returned before
+    // constructing the late subscriber, independent of dispatcher timing.
+    let deliver = || {
+        // SAFETY: the signal is valid and its handler is installed.
+        assert_eq!(unsafe { libc::raise(kind.as_raw_value()) }, 0);
+    };
+    runtime.block_on(async {
+        for _ in 0..8 {
+            deliver();
+        }
+        let mut late = signal(kind).unwrap();
+        receives(&mut original).await;
+        let cx = &mut Context::from_waker(Waker::noop());
+        assert!(original.poll_recv(cx).is_pending());
+        assert!(late.poll_recv(cx).is_pending());
+        deliver();
+        receives(&mut original).await;
+        receives(&mut late).await;
+    });
+
+    drop(original);
+    deliver();
+    let mut recreated = signal(kind).unwrap();
+    runtime.block_on(async {
+        assert!(
+            recreated
+                .poll_recv(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        deliver();
+        receives(&mut recreated).await;
+    });
+}
+
+#[cfg(ruio_kqueue)]
+#[test]
+fn macos_forwards_siginfo_with_the_previous_mask() {
+    static CALLED: AtomicBool = AtomicBool::new(false);
+    extern "C" fn handler(signum: c_int, info: *mut libc::siginfo_t, _: *mut libc::c_void) {
+        if signum == libc::SIGPROF && !info.is_null() {
+            CALLED.store(true, Ordering::Release);
+        }
+    }
+
+    let kind = SignalKind::from_raw(libc::SIGPROF);
+    let mut custom = libc::sigaction {
+        sa_sigaction: handler as extern "C" fn(c_int, *mut libc::siginfo_t, *mut libc::c_void)
+            as usize,
+        sa_mask: 0,
+        sa_flags: libc::SA_SIGINFO | libc::SA_RESTART,
+    };
+    // SAFETY: sa_mask is valid storage and SIGTERM is a valid signal.
+    let added = unsafe { libc::sigaddset(&mut custom.sa_mask, libc::SIGTERM) };
+    assert_eq!(added, 0);
+    let previous = action(kind, Some(&custom));
+    let installed = action(kind, None);
+    let mut listener = signal(kind).unwrap();
+    let current = action(kind, None);
+    assert_eq!(current.sa_flags & libc::SA_SIGINFO, libc::SA_SIGINFO);
+    assert_eq!(current.sa_mask, installed.sa_mask);
+
+    send(kind);
+    ruio::Runtime::new().unwrap().block_on(async {
+        receives(&mut listener).await;
+        within(async {
+            while !CALLED.load(Ordering::Acquire) {
+                ruio::yield_now().await;
+            }
+        })
+        .await;
+    });
+    drop(listener);
+    action(kind, Some(&previous));
+}
+
+#[cfg(ruio_kqueue)]
+fn action(kind: SignalKind, new: Option<&libc::sigaction>) -> libc::sigaction {
+    use std::{mem, ptr};
+
+    // SAFETY: an all-zero sigaction is valid storage for the result.
+    let mut old = unsafe { mem::zeroed() };
+    let new = new.map_or(ptr::null(), ptr::from_ref);
+    // SAFETY: the non-null arguments point to valid sigaction storage.
+    let changed = unsafe { libc::sigaction(kind.as_raw_value(), new, &mut old) };
+    assert_eq!(changed, 0);
+    old
+}
+
+#[cfg(ruio_kqueue)]
+#[test]
+fn macos_rejects_nsig_and_faults_without_a_runtime() {
+    for signum in [
+        -1,
+        0,
+        32, // Darwin NSIG.
+        libc::SIGILL,
+        libc::SIGTRAP,
+        libc::SIGABRT,
+        libc::SIGEMT,
+        libc::SIGFPE,
+        libc::SIGSYS,
+    ] {
+        let err = signal(SignalKind::from_raw(signum)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput, "signal {signum}");
+    }
 }

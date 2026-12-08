@@ -248,6 +248,9 @@ pub mod process;
 pub mod process;
 #[cfg(ruio_uring)]
 pub mod signal;
+#[cfg(ruio_kqueue)]
+#[path = "signal/kqueue.rs"]
+pub mod signal;
 // The completion port engine's `signal`, the console's control events
 // under io_uring's names.
 #[cfg(ruio_iocp)]

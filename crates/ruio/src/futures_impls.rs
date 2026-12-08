@@ -19,6 +19,7 @@ use futures_core::stream::{FusedStream, Stream};
 use crate::buf::{BufBundle, BufLease};
 use crate::fs::ReadStream;
 use crate::net::{Datagram, Incoming, RecvFromStream, RecvStream};
+use crate::signal::Signal;
 
 #[cfg(ruio_uring)]
 mod uring;
@@ -90,5 +91,23 @@ impl FusedStream for ReadStream<'_> {
     #[inline]
     fn is_terminated(&self) -> bool {
         self.is_ended()
+    }
+}
+
+/// Each item is an arrival of the signal, coalesced with any others
+/// delivered since the previous item.
+impl Stream for Signal {
+    type Item = ();
+
+    #[inline]
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<()>> {
+        self.get_mut().poll_recv(cx)
+    }
+}
+
+impl FusedStream for Signal {
+    #[inline]
+    fn is_terminated(&self) -> bool {
+        false
     }
 }

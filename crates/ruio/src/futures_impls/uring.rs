@@ -6,7 +6,6 @@ use futures_core::stream::{FusedStream, Stream};
 
 use crate::fs::{DirEntry, ReadDir};
 use crate::io::Readiness;
-use crate::signal::Signal;
 
 /// Each item is an entry, or the error that stopped the reading; the stream
 /// ends at the end of the directory, and after an error.
@@ -40,25 +39,6 @@ impl Stream for Readiness<'_> {
 
 /// Never terminated: the descriptor's readiness never ends.
 impl FusedStream for Readiness<'_> {
-    #[inline]
-    fn is_terminated(&self) -> bool {
-        false
-    }
-}
-
-/// Each item is an arrival of the signal, however many arrived together;
-/// the stream never ends.
-impl Stream for Signal {
-    type Item = ();
-
-    #[inline]
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<()>> {
-        self.get_mut().poll_recv(cx)
-    }
-}
-
-/// Never terminated: the signal may always arrive again.
-impl FusedStream for Signal {
     #[inline]
     fn is_terminated(&self) -> bool {
         false
