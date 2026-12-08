@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# Cross-link the tests on Linux and let Cargo run each binary in the guest.
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+if [[ $(uname -sm) != "Linux x86_64" ]]; then
+    echo "These cross-tests need an x86_64 Linux host." >&2
+    exit 1
+fi
+
+case ${1:-} in
+    darling)
+        target=x86_64-apple-darwin
+        export MACOSX_DEPLOYMENT_TARGET=10.15
+        warmup=(darling shell true)
+        suite=(-p ruio-kqueue --test engine --test readiness
+               -p ruio --test fs_kqueue --test network_streams_kqueue)
+        ;;
+    wine)
+        target=x86_64-pc-windows-gnu
+        export WINEPREFIX="${WINEPREFIX:-${XDG_CACHE_HOME:-$HOME/.cache}/ruio-wine}"
+        # Keep Wine errors, without Noble's hint to install a 32-bit loader.
+        export WINEDEBUG="${WINEDEBUG:--all,err+all}"
+        mkdir -p -m 700 -- "$WINEPREFIX"
+        warmup=(wine cmd /d /c exit 0)
+        suite=(-p ruio-iocp --test ready --test pipe -p ruio --test iocp)
+        ;;
+    *)
+        echo "Usage: $0 {darling|wine} [cargo test arguments...]" >&2
+        exit 2
+        ;;
+esac
+shift
+if (( $# == 0 )); then
+    set -- "${suite[@]}" -- --nocapture
+fi
+
+# Initialize the guest before Cargo opens its pipes: on first launch
+# darlingserver inherits its client's descriptors, keeping readers from EOF.
+log=$(mktemp)
+trap 'rm -f "$log"' EXIT
+if ! timeout -k 5s 1m "${warmup[@]}" </dev/null >"$log" 2>&1; then
+    cat "$log" >&2
+    echo "Could not start ${warmup[0]} for $target." >&2
+    exit 1
+fi
+
+cargo-zigbuild test --config ci/cross-test.toml --target "$target" \
+    --locked --all-features "$@"

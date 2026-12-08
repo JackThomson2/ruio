@@ -6,3 +6,6 @@ runner = [
     # alive to turn a signalled test into a normal, nonzero exit for Darling.
     '"/Volumes/SystemRoot$0" "$@"; exit $?',
 ]
+
+[target.x86_64-pc-windows-gnu]
+runner = ["timeout", "-k", "5s", "2m", "wine"]
