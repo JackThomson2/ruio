@@ -1156,6 +1156,15 @@ UDP, descriptor and file I/O described below. Park runs no I/O.
   Registration receipts do not dequeue readiness. A failed install wakes
   its own waiter; cancelling an unsubmitted ticket needs no kernel delete.
   Portable waits still arm directly on their selected queue.
+  A busy turn probes the queue whenever a filter is armed. A probe that
+  does not wait passes `KEVENT_FLAG_IMMEDIATE` and costs some 160 ns on
+  Apple silicon; a zero `timespec` without the flag costs 12 µs. Spacing
+  out empty probes as the completion port does was measured on an M2 Pro:
+  two tasks yielding beside a pending read went from 10 to 34-38 million
+  yields a second, but 64-byte round trips with a runnable task fell from
+  49-56 to 37 thousand a second, and portable exchanges beside a yielding
+  task took half as much CPU again, so kqueue keeps probing on every busy
+  turn.
   Local `AsyncFd` also reads and writes owned buffers on sockets, anonymous
   pipes and nonblocking character devices. A syscall is retried on
   `WouldBlock`; dropping or timing out the operation cancels its filter.
