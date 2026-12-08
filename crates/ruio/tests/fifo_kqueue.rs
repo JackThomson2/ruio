@@ -9,7 +9,7 @@ use std::os::unix::fs::OpenOptionsExt;
 
 #[test]
 fn an_unlinked_filesystem_fifo_is_not_an_anonymous_pipe() -> io::Result<()> {
-    use ruio::io::portable::AsyncFd;
+    use ruio::io::portable::{AsyncFd, Interest};
 
     let path = std::env::temp_dir().join(format!("ruio-fifo-{}", std::process::id()));
     let name = CString::new(path.as_os_str().as_bytes())?;
@@ -23,7 +23,9 @@ fn an_unlinked_filesystem_fifo_is_not_an_anonymous_pipe() -> io::Result<()> {
         .open(&path);
     std::fs::remove_file(path)?;
     assert_eq!(
-        AsyncFd::new(fd?).unwrap_err().kind(),
+        AsyncFd::with_interest(fd?, Interest::READABLE)
+            .unwrap_err()
+            .kind(),
         io::ErrorKind::Unsupported
     );
     Ok(())

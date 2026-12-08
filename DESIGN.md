@@ -1147,7 +1147,11 @@ descriptor and file I/O described below. Park runs no I/O.
   either direction. `EV_EOF` is recorded for the filter that reported it,
   not as a hangup in both directions. Guards retain readiness until it
   is cleared, including by a syscall returning `WouldBlock`. Pending
-  filters move with the polling task to another ruio runtime. Named FIFOs
+  filters move with the polling task to another ruio runtime. A caller
+  can wrap its own kqueue with `AsyncFd::with_interest(queue, Interest::READABLE)`.
+  The runtime watches it without taking its events or changing its flags.
+  For a child-exit queue the owner drains `NOTE_EXIT` with its own `kevent`
+  interface and reaps its child; ruio does neither on its behalf. Named FIFOs
   lack the anonymous pipe's EOF semantics, and priority and error-only
   filters cannot be represented reliably; these requests are unsupported.
   TCP bind resolves on the calling thread; connect resolves hostnames on

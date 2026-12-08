@@ -3,6 +3,9 @@
 
 #![cfg(any(ruio_uring, ruio_kqueue))]
 
+#[cfg(ruio_kqueue)]
+#[path = "async_fd_portable/event_queue.rs"]
+mod event_queue;
 mod support;
 
 use std::cell::Cell;
