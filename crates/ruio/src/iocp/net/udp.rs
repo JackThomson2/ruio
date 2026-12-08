@@ -57,8 +57,10 @@ impl UdpSocket {
     /// scaling (RSS) to deliver a flow (local and remote address and port)
     /// to one socket, not to spread one sender's packets across cores.
     /// On loopback, delivery can follow the sending CPU instead: a local
-    /// sender that moves between CPUs can reach different sockets.
-    /// Sharing is managed by Winsock, not restricted to this process.
+    /// sender that moves between CPUs can reach different sockets. How the
+    /// flows spread among the sockets is Windows' choice, which can send
+    /// nearly all of them to one. Sharing is managed by Winsock, not
+    /// restricted to this process.
     ///
     /// # Errors
     ///

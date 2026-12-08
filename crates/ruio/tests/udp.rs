@@ -102,8 +102,9 @@ async fn reuseport_does_not_share_with_an_ordinary_bind() -> io::Result<()> {
     Ok(())
 }
 
-/// With membership fixed, different senders reach different sockets, but
-/// every datagram from one sender reaches the same socket.
+/// With membership fixed, every datagram from one sender reaches the same
+/// socket, and where flows are spread by a hash, as Linux and ruio's own
+/// routing on macOS spread them, different senders reach different sockets.
 #[test]
 fn reuseport_keeps_a_senders_datagrams_on_one_core() -> io::Result<()> {
     use std::collections::HashMap;
@@ -160,6 +161,10 @@ fn reuseport_keeps_a_senders_datagrams_on_one_core() -> io::Result<()> {
                 Err(err) => return Err(err),
             }
         }
+        // Windows spreads flows by its receive-side scaling, which can send
+        // every flow from loopback to one socket: one machine sent 28 to 32
+        // of the 32 to one, and all 32 in 5 runs of 12.
+        #[cfg(not(ruio_iocp))]
         assert!(!flows.is_empty(), "a core received no datagrams");
         for (peer, rounds) in &flows {
             assert_eq!(*rounds, [1, 1], "split or missing datagrams from {peer}");
