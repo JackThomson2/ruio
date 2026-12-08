@@ -13,21 +13,24 @@
 //! to write once its write has. A [`HandleWait`] waits for the event of
 //! the operation's `OVERLAPPED` on the current or foreign handle port.
 //!
-//! A pipe dropped cancels its read in flight, and leaves its write in
-//! flight to finish on the system's thread pool, which closes the handle
-//! once it has, so that what was written reaches the reader before the end
-//! does.
+//! Drop cancels a pending read. If a staged write has not finished, the
+//! system's thread pool collects its completions and submits any remaining
+//! bytes before closing the handle, unless the write fails. Windows can
+//! cancel pending I/O on an unassociated handle if the submitting thread
+//! exits. Flush before dropping the pipe to observe a write error.
 
+use std::ffi::c_void;
 use std::fmt;
 use std::io::{self, IoSlice};
 use std::mem::{self, MaybeUninit};
 use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, OwnedHandle};
-use std::ptr;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::ptr::{self, NonNull};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::task::{Context, Poll, ready};
 
 use super::HandleWait;
-use super::overlapped::{Slot, Started, finish_later, is_end};
+use super::overlapped::{Slot, Started, is_end};
+use crate::sys;
 
 /// How many bytes one read or write of a pipe moves at most, the size of
 /// each of its buffers.
@@ -48,13 +51,94 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// system's thread pool, which closes the handle after it.
 pub struct Pipe {
     /// Taken as the pipe is dropped, or its handle taken out.
-    inner: Option<Box<Inner>>,
+    inner: Option<Arc<Inner>>,
 }
 
 struct Inner {
+    /// Created before accepting the first write; armed only after detach.
+    drain: OnceLock<DrainWait>,
     handle: OwnedHandle,
     read: Mutex<Side>,
     write: Mutex<Side>,
+}
+
+/// A one-shot wait, rearmed on the same event for each pending suffix.
+/// The pool borrows the stable address of `Inner`; each arm transfers one
+/// strong reference to its callback.
+struct DrainWait(NonNull<c_void>);
+
+// SAFETY: the system pool wait can be used from any thread. Only the
+// last pipe owner or the callback can arm it, under the write-side lock.
+unsafe impl Send for DrainWait {}
+// SAFETY: as for Send; close runs only when no arm owns Inner.
+unsafe impl Sync for DrainWait {}
+
+impl DrainWait {
+    fn new(owner: &Arc<Inner>) -> io::Result<Self> {
+        let context = Arc::as_ptr(owner).cast_mut().cast();
+        // A suffix can outlive the callback that issued it. Do not let
+        // retirement of its issuing worker cancel that I/O.
+        // SAFETY: the environment is read during creation. The wait is
+        // dormant; each future arm keeps its context alive.
+        let wait = unsafe {
+            sys::CreateThreadpoolWait(
+                Self::signaled,
+                context,
+                &sys::CallbackEnvironment::PERSISTENT,
+            )
+        };
+        NonNull::new(wait)
+            .map(Self)
+            .ok_or_else(io::Error::last_os_error)
+    }
+
+    unsafe extern "system" fn signaled(
+        _: *mut c_void,
+        context: *mut c_void,
+        _: *mut c_void,
+        _: u32,
+    ) {
+        // SAFETY: each one-shot arm transfers one Arc to this callback,
+        // for the same allocation passed to CreateThreadpoolWait.
+        let owner = unsafe { Arc::from_raw(context.cast::<Inner>()) };
+        let mut write = lock(&owner.write);
+        if !write.collect_write(&owner.handle) {
+            owner.arm_drain(&write);
+        }
+    }
+}
+
+impl Drop for DrainWait {
+    fn drop(&mut self) {
+        // SAFETY: no outstanding arm remains. When called from its final
+        // callback, Windows releases the wait after the callback returns.
+        unsafe { sys::CloseThreadpoolWait(self.0.as_ptr()) };
+    }
+}
+
+impl Inner {
+    fn prepare_write(self: &Arc<Self>) -> io::Result<()> {
+        // Reserve the wait before accepting any bytes. Later a caller
+        // may drop the pipe without another poll or a way to report an
+        // allocation failure. Writers are serialized by the side lock.
+        if self.drain.get().is_none() {
+            let _ = self.drain.set(DrainWait::new(self)?);
+        }
+        Ok(())
+    }
+
+    fn arm_drain(self: &Arc<Self>, write: &MutexGuard<'_, Side>) {
+        let wait = self.drain.get().expect("a staged write has its drain wait");
+        let event = write.event().as_raw_handle();
+        // The pool calls back once for this arm, even if the event has
+        // signaled already. Keep our own reference and the lock through
+        // SetThreadpoolWait so an immediate callback cannot rearm or
+        // destroy the slot while we are still registering it.
+        let _context = Arc::into_raw(Arc::clone(self));
+        // SAFETY: the transferred owner holds the wait, event, OVERLAPPED,
+        // payload and writing handle until the callback collects the I/O.
+        unsafe { sys::SetThreadpoolWait(wait.0.as_ptr(), event, ptr::null()) };
+    }
 }
 
 /// A way of a pipe: its operation's slot, made as it is first needed, and
@@ -259,7 +343,8 @@ impl Pipe {
     /// ends of a child's pipes.
     pub fn new(handle: OwnedHandle) -> Self {
         Self {
-            inner: Some(Box::new(Inner {
+            inner: Some(Arc::new(Inner {
+                drain: OnceLock::new(),
                 handle,
                 read: Mutex::new(Side::new()),
                 write: Mutex::new(Side::new()),
@@ -267,9 +352,9 @@ impl Pipe {
         }
     }
 
-    fn inner(&self) -> &Inner {
+    fn inner(&self) -> &Arc<Inner> {
         self.inner
-            .as_deref()
+            .as_ref()
             .expect("a pipe has its inner part until dropped")
     }
 
@@ -371,6 +456,7 @@ impl Pipe {
             return Err(io::ErrorKind::WouldBlock.into());
         }
         side.state.take_error()?;
+        inner.prepare_write()?;
         let slot = side.slot()?;
         slot.payload.clear();
         fill(&mut slot.payload);
@@ -489,11 +575,13 @@ impl Pipe {
             .inner
             .take()
             .expect("a pipe has its inner part until dropped");
+        // Before drop detaches a write the pipe is the only Arc owner.
         let Inner {
             handle,
             read,
             write,
-        } = *inner;
+            ..
+        } = Arc::into_inner(inner).expect("a live pipe owns its handle");
         for side in [read, write] {
             let side = side.into_inner().unwrap_or_else(PoisonError::into_inner);
             if side.in_flight()
@@ -522,31 +610,25 @@ impl AsRawHandle for Pipe {
 
 impl Drop for Pipe {
     fn drop(&mut self) {
-        let Some(mut inner) = self.inner.take() else {
+        let Some(inner) = self.inner.take() else {
             return;
         };
-        let raw = inner.handle.as_raw_handle();
-        let read = inner.read.get_mut().unwrap_or_else(PoisonError::into_inner);
-        if read.in_flight()
-            && let Some(slot) = &read.slot
         {
-            // SAFETY: the handle is open, and the read in flight the slot's
-            // last.
-            unsafe { slot.cancel(raw) };
+            let read = lock(&inner.read);
+            if read.in_flight()
+                && let Some(slot) = &read.slot
+            {
+                // SAFETY: the pipe owns the handle and this read's slot.
+                unsafe { slot.cancel(inner.handle.as_raw_handle()) };
+            }
         }
-        let write = inner
-            .write
-            .get_mut()
-            .unwrap_or_else(PoisonError::into_inner);
-        let writing = matches!(write.state, State::Writing { .. }) && write.in_flight();
-        if !writing {
-            return;
+        let write = lock(&inner.write);
+        if matches!(write.state, State::Writing { .. }) {
+            // Even an already-signaled fragment may have a suffix. Submit
+            // it on a pool thread, not on the dropping thread, which may
+            // exit as soon as drop returns.
+            inner.arm_drain(&write);
         }
-        let event = write.event().as_raw_handle();
-        // SAFETY: the event is the write side's, which `inner` holds open
-        // until the thread pool drops it.
-        let event = unsafe { BorrowedHandle::borrow_raw(event) };
-        finish_later(event, inner);
     }
 }
 
@@ -791,6 +873,120 @@ mod tests {
         drop(wait);
         drop(client);
         assert_eq!(read(&engine, &server, usize::MAX), data);
+    }
+
+    /// Stage a full buffer but issue only its first fragment: real I/O
+    /// whose completion leaves an unsent suffix, independent of how the
+    /// pipe provider splits an individual WriteFile.
+    fn dropped_short_write(test: &str, completed: bool) {
+        let (reader, writer) = pair(test, 1024);
+        let data: Vec<_> = (0..super::BUFFER)
+            .map(|i| ((i + i / 251) % 251) as u8)
+            .collect();
+        let prefix = data.len() / 2;
+        {
+            let inner = writer.inner();
+            let mut side = super::lock(&inner.write);
+            inner.prepare_write().unwrap();
+            let slot = side.slot().unwrap();
+            slot.payload.extend_from_slice(&data);
+            // SAFETY: this fresh slot owns the whole buffer; submit only
+            // the prefix and leave the buffer untouched until completion.
+            let started = unsafe {
+                slot.start_write(
+                    inner.handle.as_raw_handle(),
+                    0,
+                    slot.payload.as_ptr(),
+                    prefix as u32,
+                )
+            }
+            .unwrap();
+            assert!(matches!(started, super::Started::Later));
+            side.state = super::State::Writing { done: 0 };
+        }
+
+        let mut received = Vec::new();
+        if completed {
+            read_until(&reader, &mut received, prefix);
+            wait_for_write(&writer);
+        } else {
+            assert!(super::lock(&writer.inner().write).in_flight());
+        }
+        // The dropping thread must not need the reader to make progress.
+        let draining = Arc::downgrade(writer.inner());
+        let (returned, dropped) = std::sync::mpsc::channel();
+        let closer = std::thread::spawn(move || {
+            drop(writer);
+            let _ = returned.send(());
+        });
+        dropped
+            .recv_timeout(Duration::from_secs(5))
+            .expect("drop waited for the reader");
+        closer.join().unwrap();
+
+        if completed {
+            // Hold the peer back until the first callback has issued the
+            // suffix and rearmed. Unlocking the side publishes both.
+            let owner = draining.upgrade().expect("suffix still outstanding");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let write = super::lock(&owner.write);
+                if matches!(write.state, super::State::Writing { done } if done >= prefix) {
+                    assert!(write.in_flight());
+                    break;
+                }
+                drop(write);
+                assert!(Instant::now() < deadline, "suffix not submitted");
+                std::thread::yield_now();
+            }
+        }
+        // Ask for one extra byte: only EOF, not a full buffer, can stop
+        // the read at the expected length.
+        read_until(&reader, &mut received, data.len() + 1);
+        assert_eq!(received.len(), data.len());
+        assert!(received == data, "a fragment was lost or replayed");
+    }
+
+    fn read_until(reader: &Pipe, received: &mut Vec<u8>, limit: usize) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut buf = [MaybeUninit::new(0); 4096];
+        while received.len() < limit {
+            assert!(
+                Instant::now() < deadline,
+                "reader never reached its limit or EOF"
+            );
+            let want = buf.len().min(limit - received.len());
+            match reader.try_read(&mut buf[..want]) {
+                Ok(0) => break,
+                // SAFETY: try_read initialized the first n bytes.
+                Ok(n) => received.extend(buf[..n].iter().map(|b| unsafe { b.assume_init() })),
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => std::thread::yield_now(),
+                Err(err) => panic!("pipe read failed: {err}"),
+            }
+        }
+    }
+
+    #[test]
+    fn drop_drains_a_completed_short_write() {
+        dropped_short_write("drop-completed-prefix", true);
+    }
+
+    #[test]
+    fn drop_drains_a_pending_short_write() {
+        dropped_short_write("drop-pending-prefix", false);
+    }
+
+    #[test]
+    fn a_detached_pipe_releases_its_owner_if_the_peer_closes() {
+        let (writer, reader, _) = full("drop-peer-closed");
+        let draining = Arc::downgrade(writer.inner());
+        drop(writer);
+        drop(reader);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while draining.upgrade().is_some() {
+            assert!(Instant::now() < deadline, "detached write never retired");
+            std::thread::yield_now();
+        }
     }
 
     #[test]

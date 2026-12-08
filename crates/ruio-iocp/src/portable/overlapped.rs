@@ -9,10 +9,10 @@
 //! dropped while its operation is in flight cancels it, and waits there
 //! and then for the cancellation to complete, which takes the system no
 //! longer than it takes to stop, so that its buffer, of a type that may
-//! not be sent to another thread, is dropped where it belongs. What a pipe
-//! leaves in flight as it is dropped finishes on the system's thread pool
-//! instead ([`finish_later`]), as a write behind it must go on, and so does
-//! a write let go of with [`WriteAt::detach`].
+//! not be sent to another thread, is dropped where it belongs. A single
+//! write let go of with [`WriteAt::detach`] finishes on the system's
+//! thread pool instead. A [`Pipe`](super::Pipe) also drains any remaining
+//! fragments of its staged write there.
 
 use std::cell::{Cell, UnsafeCell};
 use std::ffi::c_void;

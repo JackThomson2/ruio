@@ -279,8 +279,10 @@ impl fmt::Debug for Child {
 /// a copy of up to 64 KiB of the caller's bytes, that wait on the port of
 /// the thread polling them only while the last is in flight; [`AsyncWrite`]
 /// writes it all, and the poll methods write from the caller's buffers.
-/// Dropping it closes the pipe once its last write has finished, which the
-/// child reads as the end of its input.
+/// Dropping it drains an accepted write through short completions and
+/// closes the pipe after the write finishes or fails. To observe errors,
+/// flush before drop and before the thread that issued the I/O exits:
+/// Windows can cancel that thread's pending pipe operations on exit.
 pub struct ChildStdin {
     /// Withdraw the poll methods' wait before releasing the pipe event.
     wait: Wait,

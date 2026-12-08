@@ -475,6 +475,38 @@ pub(crate) type WaitCallback = unsafe extern "system" fn(
     result: u32,
 );
 
+/// `TP_CALLBACK_ENVIRON_V3`, as initialized by the inline SDK helpers
+/// `InitializeThreadpoolEnvironment` and `SetThreadpoolCallbackPersistent`.
+#[repr(C)]
+pub(crate) struct CallbackEnvironment {
+    version: u32,
+    pool: *mut c_void,
+    cleanup_group: *mut c_void,
+    cleanup_callback: Option<unsafe extern "system" fn(*mut c_void, *mut c_void)>,
+    race_dll: *mut c_void,
+    activation_context: *mut c_void,
+    finalization_callback: Option<unsafe extern "system" fn(*mut c_void, *mut c_void)>,
+    flags: u32,
+    priority: i32,
+    size: u32,
+}
+
+impl CallbackEnvironment {
+    /// Persistent worker of the default pool, with normal priority.
+    pub(crate) const PERSISTENT: Self = Self {
+        version: 3,
+        pool: ptr::null_mut(),
+        cleanup_group: ptr::null_mut(),
+        cleanup_callback: None,
+        race_dll: ptr::null_mut(),
+        activation_context: ptr::null_mut(),
+        finalization_callback: None,
+        flags: 1 << 1, // u.s.Persistent
+        priority: 1,   // TP_CALLBACK_PRIORITY_NORMAL
+        size: size_of::<Self>() as u32,
+    };
+}
+
 /// `LPFN_GETACCEPTEXSOCKADDRS`: finds the local and remote addresses that
 /// `AcceptEx` wrote to `output`, given the lengths `AcceptEx` was given,
 /// and points `local` and `remote` at them, within `output`, writing
@@ -495,10 +527,14 @@ const _: () = assert!(
     size_of::<Overlapped>() == 32
         && size_of::<OverlappedEntry>() == 32
         && size_of::<WsaBuf>() == 16
+        && size_of::<CallbackEnvironment>() == 72
 );
 #[cfg(target_pointer_width = "32")]
 const _: () = assert!(
-    size_of::<Overlapped>() == 20 && size_of::<OverlappedEntry>() == 16 && size_of::<WsaBuf>() == 8
+    size_of::<Overlapped>() == 20
+        && size_of::<OverlappedEntry>() == 16
+        && size_of::<WsaBuf>() == 8
+        && size_of::<CallbackEnvironment>() == 40
 );
 const _: () = assert!(size_of::<Guid>() == 16);
 
@@ -788,7 +824,7 @@ unsafe extern "system" {
     pub(crate) fn CreateThreadpoolWait(
         callback: WaitCallback,
         context: *mut c_void,
-        environment: *const c_void,
+        environment: *const CallbackEnvironment,
     ) -> *mut c_void;
 
     /// Has the pool's `wait` wait for `handle`, with no timeout if `timeout`
