@@ -304,8 +304,34 @@ In GitHub Actions, select **Linux cross-tests → Run workflow** and choose
 [manual workflow](.github/workflows/darling.yml) runs the target binaries on
 x86_64 Ubuntu 24.04. Native Windows and macOS CI remain the reference.
 
-For a local run, check out the repo inside an **x86_64 Ubuntu 24.04 VM**.
-From the checkout in the VM's normal Linux shell, run:
+**From a Linux host:** install [Lima](https://lima-vm.io/docs/installation/)
+(`limactl`, tested with 2.3.1), QEMU, and an OpenSSH client. On Ubuntu the
+QEMU and SSH packages are `qemu-system-x86`, `qemu-utils`, `ovmf`, and
+`openssh-client`. Run as your normal user, with access to `/dev/kvm` for
+acceleration on x86_64:
+
+```sh
+bash ci/darling-lima.sh
+```
+
+The launcher creates and provisions an **x86_64 Ubuntu 24.04** VM named
+`ruio-darling` on first use. Later runs start it if stopped and reuse its
+installed tools. You can invoke the script by path from any directory.
+It copies the current checkout, including uncommitted edits but not `.git`
+or `target/`, into a temporary guest directory. Neither the checkout nor your
+home is mounted in the VM. Cargo arguments and the test exit status pass
+through:
+
+```sh
+bash ci/darling-lima.sh -p ruio --test kqueue tcp_roundtrip -- --nocapture
+```
+
+Pass `--setup` first to retry an interrupted installation or refresh the
+tools. Use `limactl stop ruio-darling` to free its memory, or stop it and run
+`limactl delete ruio-darling` to reclaim its disk. No VM image is kept in Git.
+
+**With an existing x86_64 Ubuntu 24.04 VM:** from a checkout in the VM's
+normal Linux shell, run:
 
 ```sh
 bash ci/darling.sh --setup
