@@ -23,7 +23,7 @@ case $runtime in
         # Explicit selectors keep the caller's harness settings.
         test_args+=(--test-threads=1)
         suite=(-p ruio-kqueue --test engine --test readiness --test shared_udp
-               -p ruio-executor --test macos_affinity
+               -p ruio-executor --test macos_affinity --test remote_time
                -p ruio --test fs_kqueue --test network_streams_kqueue
                --test tcp_handoff --test udp --test portable_udp --test udp_shared_kqueue
                --test async_fd_kqueue --test async_fd_portable --test fifo_kqueue
@@ -38,6 +38,7 @@ case $runtime in
         mkdir -p -m 700 -- "$WINEPREFIX"
         warmup=(wine cmd /d /c exit 0)
         suite=(-p ruio-iocp --test ready --test pipe --test wait --test foreign_handle_port
+               -p ruio-executor --test remote_time
                -p ruio --test iocp --test fs_portable --test process_iocp --test portable_udp
                -p ruio-compat --test pipes --test portable_file --test tokio_reactor)
         ;;

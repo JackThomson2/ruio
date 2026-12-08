@@ -881,6 +881,13 @@ baseline are used only when probed.
   of the runtimes alive, queues the timer's key beside the wakes from other
   threads, and the runtime's next turn removes it; a runtime that has gone
   has no wheel left to remove it from.
+- `Handle::sleep_until` binds an off-worker sleep to an explicit runtime
+  instead. Its first pending poll sends one ordinary sleep to that runtime,
+  with the original absolute deadline. The remote join wakes the caller on
+  expiry or shutdown. Reset detaches the old join and aborts its task before
+  waking the last poller; an old completion cannot finish the next arm.
+  All such sleeps share the owner's wheel and its one engine timer. There
+  is no process-wide clock to replace, and no change to local sleeps.
 - A task's memory comes from its scheduler's cache of the tasks freed on
   its thread, kept by layout, the first four layouts and up to 64 blocks
   of each, and goes back there; a task's layout is its future's, so a

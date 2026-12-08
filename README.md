@@ -204,6 +204,27 @@ async fn main() -> std::io::Result<()> {
 }
 ```
 
+## Timers outside a ruio worker
+
+Use `ruio::time::sleep` on a ruio worker. For a future polled on a plain
+thread, in a blocking job, or on another executor, pass it the `Handle`
+of a runtime that will keep running `block_on`:
+
+```rust
+use std::{io, time::Instant};
+
+async fn wait_off_worker(clock: &ruio::Handle, deadline: Instant) -> io::Result<()> {
+    clock.sleep_until(deadline).await
+}
+```
+
+The polling thread needs neither Tokio nor a foreign io_uring ring. The
+deadline stays on the chosen runtime even if the future moves. Use
+`clock.sleep(duration)` for a relative delay, or `reset(deadline)` to reuse
+the sleep. Dropping it cancels the pending timer. If the owner shuts down
+before delivering an armed timer, the waiter wakes with `BrokenPipe`.
+This works on io_uring, IOCP, kqueue and the no-I/O park engine.
+
 ## Crates
 
 | Crate | What it has |
