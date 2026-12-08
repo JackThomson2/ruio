@@ -44,6 +44,8 @@ pub use udp::UdpSocket;
 #[path = "kqueue/unix_datagram.rs"]
 mod unix_datagram;
 pub use unix_datagram::UnixDatagram;
+#[path = "kqueue/vectored.rs"]
+mod vectored;
 
 fn socket(domain: Domain) -> io::Result<Socket> {
     let socket = Socket::new(domain, Type::STREAM, None)?;

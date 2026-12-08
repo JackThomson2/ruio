@@ -21,7 +21,7 @@ use socket2::{SockAddr, Socket};
 
 use super::{
     ToSocketAddrs, addr::resolve, finish_connect, inet, initialized, listening_socket, pathname,
-    socket, tcp_pending, unix_addr, unix_pending, writable,
+    socket, tcp_pending, unix_addr, unix_pending, vectored::Cursor, writable,
 };
 use crate::buf::{BufResult, IoBuf, IoBufMut, IoBufs};
 use crate::io::{AsyncRead, AsyncWrite};
@@ -310,8 +310,7 @@ macro_rules! stream {
             ) -> PortableWriteAllVectored<'_, V> {
                 PortableWriteAllVectored {
                     op: Operation::new(&self.socket, bufs),
-                    index: 0,
-                    offset: 0,
+                    cursor: Cursor::default(),
                 }
             }
         }
@@ -626,8 +625,7 @@ impl<B: IoBuf> Future for PortableWriteAll<'_, B> {
 #[must_use = "a write does nothing until polled"]
 pub struct PortableWriteAllVectored<'a, V> {
     op: Operation<'a, V>,
-    index: usize,
-    offset: usize,
+    cursor: Cursor,
 }
 
 impl<V: IoBufs> Future for PortableWriteAllVectored<'_, V> {
@@ -635,55 +633,19 @@ impl<V: IoBufs> Future for PortableWriteAllVectored<'_, V> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         let bufs = this.op.buf.as_ref().expect("polled after completion");
-        while this.index < bufs.buf_count() {
-            let mut slices = [IoSlice::new(&[]); 64];
-            let mut count = 0;
-            let mut end = this.index;
-            let mut offered = 0usize;
-            while end < bufs.buf_count() && count < slices.len() {
-                let (ptr, len) = bufs.buf(end);
-                let skip = if end == this.index { this.offset } else { 0 };
-                if skip < len {
-                    // SAFETY: IoBufs guarantees len initialized, stable bytes.
-                    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
-                    slices[count] = IoSlice::new(&bytes[skip..]);
-                    count += 1;
-                    offered = offered.saturating_add(len - skip);
-                }
-                end += 1;
-            }
-            if count == 0 {
-                break;
-            }
-            let socket = this.op.socket;
-            let n = match ready!(poll_io(
+        let socket = this.op.socket;
+        loop {
+            match ready!(poll_io(
                 cx,
                 &mut this.op.wait,
                 socket.as_fd(),
                 Interest::Writable,
-                || send_vectored(socket, &slices[..count])
+                || this.cursor.send(socket, bufs)
             )) {
-                Ok(0) => return this.op.finish(Err(io::ErrorKind::WriteZero.into())),
-                Ok(n) => n,
+                Ok(true) => return this.op.finish(Ok(())),
+                Ok(false) => continue,
                 Err(e) => return this.op.finish(Err(e)),
-            };
-            if n == offered {
-                this.index = end;
-                this.offset = 0;
-            } else {
-                let mut left = n;
-                while left != 0 {
-                    let rest = bufs.buf(this.index).1 - this.offset;
-                    if left < rest {
-                        this.offset += left;
-                        break;
-                    }
-                    left -= rest;
-                    this.index += 1;
-                    this.offset = 0;
-                }
             }
         }
-        this.op.finish(Ok(()))
     }
 }
