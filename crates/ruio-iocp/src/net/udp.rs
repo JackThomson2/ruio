@@ -17,8 +17,8 @@ use ruio_buf::{BufResult, IoBuf, IoBufMut};
 
 use super::datagrams::{Datagrams, RecvFromStream};
 use super::{
-    RawAddr, RecvStream, bind_to, family, first_bound, handle_of, last_error, open_socket, outcome,
-    socket_of, start_recv, start_send, taken,
+    RawAddr, RecvStream, bind_to, family, first_bound, handle_of, has_system_handle, last_error,
+    open_socket, outcome, socket_of, start_recv, start_send, taken,
 };
 use crate::buf::BufPool;
 use crate::handle::{IoHandle, Raw};
@@ -32,6 +32,14 @@ pub use messages::{RecvMsgStream, SendMsg, UdpMessage};
 impl Raw for net::UdpSocket {
     fn raw(&self) -> sys::Handle {
         handle_of(self.as_raw_socket())
+    }
+
+    /// As a stream's socket may. A receive that cuts a datagram short
+    /// fails the call that starts it with `WSAEMSGSIZE` though the system
+    /// completed it, with a warning, and queues its completion all the
+    /// same: `op` tells that from the status the call left.
+    fn may_skip_port(&self) -> bool {
+        has_system_handle(self.raw())
     }
 }
 

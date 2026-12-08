@@ -351,11 +351,12 @@ unsafe fn start_send_msg<B: IoBuf>(
         control: controls.control.buffer(controls.len),
         flags: 0,
     });
+    let mut sent = 0;
     // SAFETY: the message, address, payload and controls live in the slot
-    // until delivery. Winsock copies the WSABUF descriptor before returning.
-    // UDP sockets never skip the port, so the count comes from completion.
-    let status = unsafe { (controls.send)(socket, message, 0, ptr::null_mut(), overlapped, None) };
-    taken(status == 0, 0)
+    // until delivery. Winsock copies the WSABUF descriptor and writes the
+    // count before returning.
+    let status = unsafe { (controls.send)(socket, message, 0, &mut sent, overlapped, None) };
+    taken(status == 0, sent)
 }
 
 /// A UDP message stream. It waits on the socket's port without holding a

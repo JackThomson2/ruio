@@ -137,25 +137,32 @@ impl Raw for Rc<Socket> {
     }
 
     /// A stream's socket may, if its provider gives it a handle of the
-    /// system's own. A provider layered over that one has to see the
-    /// socket's completions, and would not see those the port is spared.
+    /// system's own, as [`has_system_handle`] says.
     fn may_skip_port(&self) -> bool {
-        let mut info = sys::ProtocolInfo::EMPTY;
-        let mut len = size_of::<sys::ProtocolInfo>() as i32;
-        // SAFETY: the socket is open, and the provider's description has
-        // room for as many bytes as the length says, which are written
-        // during the call.
-        let failed = unsafe {
-            sys::getsockopt(
-                socket_of(self.raw()),
-                sys::SOL_SOCKET,
-                sys::SO_PROTOCOL_INFOW,
-                ptr::from_mut(&mut info).cast(),
-                &mut len,
-            )
-        };
-        failed == 0 && info.service_flags1 & sys::XP1_IFS_HANDLES != 0
+        has_system_handle(self.raw())
     }
+}
+
+/// Whether `socket`'s provider gives it a handle of the system's own, so
+/// that the system may be asked to queue no completion for an operation
+/// that succeeds as it starts. A provider layered over that one has to see
+/// the socket's completions, and would not see those the port is spared.
+fn has_system_handle(socket: sys::Handle) -> bool {
+    let mut info = sys::ProtocolInfo::EMPTY;
+    let mut len = size_of::<sys::ProtocolInfo>() as i32;
+    // SAFETY: the socket is open, as its owner is borrowed, and the
+    // provider's description has room for as many bytes as the length
+    // says, which are written during the call.
+    let failed = unsafe {
+        sys::getsockopt(
+            socket_of(socket),
+            sys::SOL_SOCKET,
+            sys::SO_PROTOCOL_INFOW,
+            ptr::from_mut(&mut info).cast(),
+            &mut len,
+        )
+    };
+    failed == 0 && info.service_flags1 & sys::XP1_IFS_HANDLES != 0
 }
 
 /// A socket as a handle, which it is to the calls that take one.
@@ -1184,6 +1191,7 @@ mod tests {
     use std::future::Future;
     use std::io::{self, Read as _, Write as _};
     use std::net::{self, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
+    use std::os::windows::io::AsRawSocket;
     use std::pin::pin;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1434,6 +1442,46 @@ mod tests {
             panic!("a stream with datagrams waited for more than a turn of the port");
         };
         item?;
+        Ok(())
+    }
+
+    /// Where its provider gives it a handle of the system's own, a datagram
+    /// socket's send, and its receive of a datagram that has arrived, are
+    /// finished by the polls that start them, with nothing left for the
+    /// port; a receive that cuts a datagram short completes through it.
+    #[test]
+    fn datagrams_sent_and_arrived_are_taken_by_the_polls_that_start_them() -> io::Result<()> {
+        let engine = Builder::new().build()?;
+        let _entered = engine.enter();
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let peer = net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+        if !super::has_system_handle(super::handle_of(peer.as_raw_socket())) {
+            skipped("a datagram socket's completions all come through the port");
+            return Ok(());
+        }
+        let to = peer.local_addr()?;
+        let Poll::Ready((sent, _)) = poll_once(socket.send_to(b"hello".to_vec(), to)) else {
+            panic!("a send that the system took at once waited for the port");
+        };
+        assert_eq!(sent?, 5);
+        let mut buf = [0; 8];
+        assert_eq!(peer.recv_from(&mut buf)?, (5, socket.local_addr()?));
+
+        peer.send_to(b"back", socket.local_addr()?)?;
+        peer.send_to(b"longer", socket.local_addr()?)?;
+        std::thread::sleep(Duration::from_millis(50));
+        let Poll::Ready((received, buf)) = poll_once(socket.recv_from(Vec::with_capacity(8)))
+        else {
+            panic!("a receive of a datagram that had arrived waited for the port");
+        };
+        assert_eq!(received?, (4, to));
+        assert_eq!(buf, b"back");
+        assert!(in_flight(&engine).starts_with("in_flight: 0,"));
+
+        let (received, buf) = block_on(&engine, socket.recv_from(Vec::with_capacity(4)));
+        assert_eq!(received?, (4, to));
+        assert_eq!(buf, b"long");
+        assert!(in_flight(&engine).starts_with("in_flight: 0,"));
         Ok(())
     }
 
