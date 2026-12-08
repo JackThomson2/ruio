@@ -529,10 +529,17 @@ impl PollSlot {
             Some(Err(status))
         } else if info.number_of_handles == 0 {
             Some(Ok(0))
-        } else if info.handles[0].status < sys::STATUS_SUCCESS {
-            Some(Err(info.handles[0].status))
         } else {
-            Some(Ok(info.handles[0].events))
+            // The socket's status tells what an event the poll found means,
+            // as a refused connection's comes with `CONNECT_FAIL`, which the
+            // socket's own error then gives; it fails the wait only when the
+            // poll found no event.
+            let socket = info.handles[0];
+            if socket.events == 0 && socket.status < sys::STATUS_SUCCESS {
+                Some(Err(socket.status))
+            } else {
+                Some(Ok(socket.events))
+            }
         };
         state.complete(outcome, closing)
     }
