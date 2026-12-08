@@ -36,6 +36,9 @@ pub use behind::{Flush, WriteBehind};
 #[path = "kqueue/datagram.rs"]
 mod datagram;
 pub use datagram::{RecvFrom, SendTo};
+#[path = "kqueue/eyeballs.rs"]
+mod eyeballs;
+use eyeballs::connect_tcp;
 #[path = "message.rs"]
 mod message;
 pub use message::*;
@@ -362,21 +365,6 @@ async fn connect(addr: SockAddr, pending: impl Fn(&io::Error) -> bool) -> io::Re
     finish_connect(&SockRef::from(&reg), &addr, pending, reg.writable()).await?;
     Ok(reg)
 }
-
-async fn connect_tcp<T, F: Future<Output = io::Result<T>>>(
-    addr: impl ToSocketAddrs,
-    mut connect: impl FnMut(SocketAddr) -> F,
-) -> io::Result<T> {
-    let mut last = None;
-    for addr in addr::resolve(&addr).await? {
-        match connect(addr).await {
-            Ok(stream) => return Ok(stream),
-            Err(e) => last = Some(e),
-        }
-    }
-    Err(last.unwrap_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no peer address")))
-}
-
 /// A nonblocking TCP stream bound to the local kqueue.
 #[derive(Debug)]
 pub struct TcpStream {
@@ -385,11 +373,14 @@ pub struct TcpStream {
 }
 
 impl TcpStream {
-    /// Tries resolved addresses in order. Host names resolve on the blocking
-    /// pool; numeric addresses resolve immediately.
+    /// Connects to the first of `addr`'s addresses to accept, trying them
+    /// as Happy Eyeballs does (RFC 8305): IPv6 and IPv4 take turns, and the
+    /// next address is tried beside the others once the latest attempt has
+    /// gone unanswered for 250 ms, or at once when it fails. Host names
+    /// resolve on the blocking pool; numeric addresses resolve immediately.
     ///
-    /// Returns the resolution error, the last connect error, or
-    /// `InvalidInput` for an empty list.
+    /// Returns the resolution error, the error of the last attempt to fail,
+    /// or `InvalidInput` for an empty list.
     pub async fn connect(addr: impl ToSocketAddrs) -> io::Result<Self> {
         connect_tcp(addr, |addr| connect(addr.into(), tcp_pending))
             .await

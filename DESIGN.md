@@ -1278,8 +1278,18 @@ UDP, descriptor and file I/O described below. Park runs no I/O.
   lack the anonymous pipe's EOF semantics, and priority and error-only
   filters cannot be represented reliably; these requests are unsupported.
   TCP bind resolves on the calling thread; connect resolves hostnames on
-  the blocking pool and tries each address until one connects. Local
-  sockets do I/O on their owning runtime. `TcpListener::bind_reuseport` shares
+  the blocking pool and races the addresses as Happy Eyeballs does (RFC
+  8305), local and portable streams alike: the families take turns in the
+  order `getaddrinfo` sorted them, and the next address is tried beside the
+  others once the latest attempt has gone unanswered for 250 ms, or at
+  once when every attempt has failed; the first to connect wins, and
+  dropping the others closes their sockets. Tried in turn, an address that
+  never answered held a connect up for the kernel's timeout, over a minute
+  of the radio sending the request again; now it holds it up 250 ms. A
+  thread outside a runtime has no timer for the delay, so a portable
+  connect polled there starts an attempt only once those before have
+  failed. Local sockets do I/O on their owning runtime.
+  `TcpListener::bind_reuseport` shares
   one accept queue per address within the process, not a set of independent
   sockets bound with Darwin's `SO_REUSEPORT`. Each runtime registers a
   duplicate descriptor with its own kqueue. A bind to port zero always
