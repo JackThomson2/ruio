@@ -11,7 +11,7 @@ use ruio_executor::blocking::BlockingHandle;
 
 use super::File;
 
-const MAX_BUF: usize = 2 << 20;
+pub(super) const MAX_BUF: usize = 2 << 20;
 
 /// At most one worker owns the staging buffer or advances the descriptor.
 /// When idle, `buf[pos..]` lies between the reader and the kernel cursor.

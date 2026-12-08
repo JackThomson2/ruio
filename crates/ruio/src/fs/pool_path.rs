@@ -145,8 +145,8 @@ pub async fn read_to_string(path: impl AsRef<Path>) -> io::Result<String> {
 }
 
 /// Copies only initialized bytes; even a thread-local buffer can be written.
-pub(super) fn staged<B: IoBuf>(buf: &B) -> Vec<u8> {
-    match buf.bytes_init() {
+pub(super) fn staged<B: IoBuf>(buf: &B, limit: usize) -> Vec<u8> {
+    match buf.bytes_init().min(limit) {
         0 => Vec::new(),
         // SAFETY: IoBuf provides len initialized bytes for this borrow.
         len => unsafe { std::slice::from_raw_parts(buf.stable_ptr(), len) }.to_vec(),
@@ -156,7 +156,7 @@ pub(super) fn staged<B: IoBuf>(buf: &B) -> Vec<u8> {
 /// Replaces the contents of `path`, creating the file if necessary.
 pub async fn write<B: IoBuf>(path: impl AsRef<Path>, contents: B) -> io::Result<()> {
     let path = path.as_ref().to_owned();
-    let bytes = staged(&contents);
+    let bytes = staged(&contents, contents.bytes_init());
     drop(contents);
     pooled(move || std::fs::write(path, bytes)).await
 }

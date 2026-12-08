@@ -8,7 +8,7 @@
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, IntoRawFd, RawFd};
 use std::os::unix::fs::{DirEntryExt, FileExt, FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
@@ -22,6 +22,9 @@ use kqueue_allocate::allocate;
 #[path = "kqueue_read_stream.rs"]
 mod kqueue_read_stream;
 pub use kqueue_read_stream::ReadStream;
+#[path = "kqueue_transfer.rs"]
+mod kqueue_transfer;
+pub use kqueue_transfer::{Read, Write};
 #[path = "pool_call.rs"]
 mod pool_call;
 use pool_call::Call;
@@ -46,7 +49,7 @@ use pool_poll::Polling;
 /// pending operations and seek to the logical position before switching
 /// from buffered reads to sequential I/O through another interface.
 pub mod portable {
-    pub use super::{Allocate, File, SetLen, SyncAll, SyncData};
+    pub use super::{Allocate, File, Read, SetLen, SyncAll, SyncData, Write};
 }
 
 /// The future of [`File::allocate`], which is `Send`.
@@ -110,8 +113,8 @@ impl File {
 
     /// Reads from `offset` into the start of `buf`, up to its capacity,
     /// without changing the file position.
-    pub async fn read_at<B: IoBufMut>(&self, buf: B, offset: u64) -> BufResult<usize, B> {
-        self.read_inner(buf, Some(offset)).await
+    pub fn read_at<B: IoBufMut>(&self, buf: B, offset: u64) -> Read<'_, B> {
+        Read::new(&self.inner, buf, Some(offset))
     }
 
     /// Fills the spare capacity of `buf` from `offset`, preserving its
@@ -137,48 +140,14 @@ impl File {
     }
 
     /// Reads into `buf` at the file position and advances it.
-    pub async fn read<B: IoBufMut>(&self, buf: B) -> BufResult<usize, B> {
-        self.read_inner(buf, None).await
-    }
-
-    async fn read_inner<B: IoBufMut>(
-        &self,
-        mut buf: B,
-        offset: Option<u64>,
-    ) -> BufResult<usize, B> {
-        let file = self.inner.clone();
-        let len = buf.bytes_total();
-        let result = pooled(move || {
-            let mut bytes = vec![0; len];
-            let n = match offset {
-                Some(offset) => file.read_at(&mut bytes, offset),
-                None => (&*file).read(&mut bytes),
-            }?;
-            bytes.truncate(n);
-            Ok(bytes)
-        })
-        .await
-        .map(|bytes| {
-            let n = bytes.len();
-            if n != 0 {
-                // SAFETY: the read returned at most `len` bytes, and IoBufMut
-                // provides that much writable space distinct from `bytes`.
-                unsafe {
-                    buf.stable_mut_ptr()
-                        .copy_from_nonoverlapping(bytes.as_ptr(), n)
-                };
-                // SAFETY: the copy just initialized the first `n` bytes.
-                unsafe { buf.set_init(n) };
-            }
-            n
-        });
-        (result, buf)
+    pub fn read<B: IoBufMut>(&self, buf: B) -> Read<'_, B> {
+        Read::new(&self.inner, buf, None)
     }
 
     /// Writes `buf`'s initialized bytes at `offset` without advancing the
     /// file position. The write may be short.
-    pub async fn write_at<B: IoBuf>(&self, buf: B, offset: u64) -> BufResult<usize, B> {
-        self.write_inner(buf, Some(offset)).await
+    pub fn write_at<B: IoBuf>(&self, buf: B, offset: u64) -> Write<'_, B> {
+        Write::new(&self.inner, buf, Some(offset))
     }
 
     /// Writes all initialized bytes from `offset`, returning the original
@@ -189,7 +158,7 @@ impl File {
             return (Ok(()), buf);
         }
         let file = self.inner.clone();
-        let bytes = pool_path::staged(&buf);
+        let bytes = pool_path::staged(&buf, buf.bytes_init());
         let result = pooled(move || {
             let mut done = 0;
             while done < bytes.len() {
@@ -210,19 +179,8 @@ impl File {
     }
 
     /// Writes `buf`'s initialized bytes at the file position and advances it.
-    pub async fn write<B: IoBuf>(&self, buf: B) -> BufResult<usize, B> {
-        self.write_inner(buf, None).await
-    }
-
-    async fn write_inner<B: IoBuf>(&self, buf: B, offset: Option<u64>) -> BufResult<usize, B> {
-        let file = self.inner.clone();
-        let bytes = pool_path::staged(&buf);
-        let result = pooled(move || match offset {
-            Some(offset) => file.write_at(&bytes, offset),
-            None => (&*file).write(&bytes),
-        })
-        .await;
-        (result, buf)
+    pub fn write<B: IoBuf>(&self, buf: B) -> Write<'_, B> {
+        Write::new(&self.inner, buf, None)
     }
 
     /// Flushes the file's data and metadata to its device.

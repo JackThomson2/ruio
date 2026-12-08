@@ -19,7 +19,6 @@ use std::time::{Duration, Instant};
 
 use ruio::fs::OpenOptions;
 use ruio::fs::portable::File;
-#[cfg(any(ruio_uring, ruio_iocp))]
 use ruio::io::{AsyncRead, AsyncWrite};
 
 use support::{PATIENCE, within};
@@ -141,7 +140,6 @@ async fn files_are_written_and_read_back_at_offsets() -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(any(ruio_uring, ruio_iocp))]
 #[ruio::test]
 async fn reads_and_writes_at_the_position_advance_it() -> io::Result<()> {
     let scratch = Scratch::new("position");

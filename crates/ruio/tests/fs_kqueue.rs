@@ -351,6 +351,27 @@ async fn pooled_stream_yields_a_read_error_once() -> io::Result<()> {
 }
 
 #[ruio::test]
+async fn timing_out_a_file_read_returns_the_untouched_buffer() -> io::Result<()> {
+    use std::io::Write as _;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    let (reader, mut peer) = UnixStream::pair()?;
+    let file = File::from_std(OwnedFd::from(reader).into());
+    let input = vec![9; 3];
+    let ptr = input.as_ptr();
+    let read: fs::portable::Read<'_, _> = file.read(Local(input, PhantomData));
+    let (result, back) = within(read.timeout(Duration::from_millis(10))).await;
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    assert_eq!(back.0.as_ptr(), ptr);
+    assert_eq!(back.0, [9; 3]);
+    // Let the worker finish using its own storage.
+    peer.write_all(b"abc")?;
+    Ok(())
+}
+
+#[ruio::test]
 async fn close_releases_the_handle_but_not_a_pending_workers_descriptor() -> io::Result<()> {
     use std::io::{Read as _, Write as _};
     use std::os::fd::OwnedFd;
