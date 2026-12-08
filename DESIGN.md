@@ -1125,6 +1125,21 @@ descriptor and file I/O described below. Park runs no I/O.
   can coexist; a second pending wait in the same direction fails with
   `AlreadyExists`. Dropping the wait disarms it. Readiness is a hint to
   retry a syscall, including at EOF, not a byte count.
+  Local `AsyncFd` also reads and writes owned buffers on sockets, anonymous
+  pipes and nonblocking character devices. A syscall is retried on
+  `WouldBlock`; dropping or timing out the operation cancels its filter.
+  Socket sends use `MSG_NOSIGNAL`. Pipe writes enable Darwin's
+  `F_SETNOSIGPIPE` on the open file description, including its duplicates.
+  Regular files use `fs::File`, since `O_NONBLOCK` does not make disk I/O
+  safe to run on the runtime thread.
+  `io::portable::AsyncFd` gives the caller a guard for its own syscall.
+  Read and write filters have distinct tickets; a combined wait accepts
+  either direction. `EV_EOF` is recorded for the filter that reported it,
+  not as a hangup in both directions. Guards retain readiness until it
+  is cleared, including by a syscall returning `WouldBlock`. Pending
+  filters move with the polling task to another ruio runtime. Named FIFOs
+  lack the anonymous pipe's EOF semantics, and priority and error-only
+  filters cannot be represented reliably; these requests are unsupported.
   TCP bind resolves on the calling thread; connect resolves hostnames on
   the blocking pool and tries each address until one connects. The local
   sockets stay with their runtime. `TcpListener::bind_reuseport` shares
@@ -1195,6 +1210,16 @@ descriptor and file I/O described below. Park runs no I/O.
   and `sync_data` also run on the pool, as do file metadata, permissions and
   resizing. Path operations use the standard library on the pool, including
   whole-file reads and writes, links, copying, renaming and removal.
+  `File` and `portable::File` implement the owned-buffer I/O traits at the
+  shared position. Single reads and writes stage at most 2 MiB and can complete
+  short. Timing out a submitted job returns the caller's buffer; the worker
+  can still advance the cursor or write its staged bytes.
+  `File::allocate` verifies existing backing with `F_LOG2PHYS_EXT`; it
+  cannot fill a hole in place. Growth uses `F_PREALLOCATE` with
+  `F_ALLOCATEALL` from physical EOF, then extends the logical length and
+  verifies the new tail. A filesystem that cannot report backing may
+  return `Unsupported`, even after growth. Callers must exclude concurrent
+  size and extent changes, and copy-on-write can require more space later.
   `File::read_stream` claims one lease before submitting a sequential
   read. The worker owns a staging allocation, never the thread-local
   lease. On delivery the two exchange allocations, with no payload copy.
@@ -1644,8 +1669,8 @@ to compile there rather than doing something else; the third depends on
 the system, not the engine.
 
 The first column is a roadmap for kqueue, not its current API. The macOS
-subset described above includes buffer pools, streams and foreign socket
-waits, but not portable datagrams, `io::portable::AsyncFd`, `process` or `signal`.
+subset described above includes buffer pools, streams, portable descriptor
+readiness and foreign socket waits, but not portable datagrams, `process` or `signal`.
 
 | Module | Every engine with I/O | io_uring's own | By the system |
 |---|---|---|---|
@@ -1670,8 +1695,8 @@ neither pool wraps the other or pays for dynamic dispatch.
 
 What is left, in order:
 
-1. Extending macOS beyond its current socket, descriptor readiness and file
-   subset, for example to portable waits on arbitrary descriptors.
+1. Extending macOS beyond its current sockets, descriptor and file I/O,
+   for example to child processes and signals.
 2. Pinning `Cores`' threads on macOS, which offers only affinity hints.
 
 

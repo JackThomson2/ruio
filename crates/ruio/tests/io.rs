@@ -1,9 +1,7 @@
 //! The owned-buffer read and write traits, and what is built on them, as
-//! every engine with I/O offers them: but for the one test of a Unix
-//! stream, which is io_uring's, the tests name nothing that only one engine
-//! has, and run on io_uring and on the I/O completion port alike.
+//! offered on io_uring, kqueue and the I/O completion port.
 
-#![cfg(any(ruio_uring, ruio_iocp))]
+#![cfg(any(ruio_uring, ruio_iocp, ruio_kqueue))]
 
 mod support;
 
@@ -17,7 +15,7 @@ use std::time::Duration;
 use ruio::buf::{BufResult, IoBuf, IoBufMut};
 use ruio::fs::{File, OpenOptions};
 use ruio::io::{AsyncRead, AsyncWrite, copy};
-#[cfg(ruio_uring)]
+#[cfg(unix)]
 use ruio::net::UnixStream;
 use ruio::net::{TcpListener, TcpStream};
 
@@ -373,7 +371,7 @@ fn references_and_pointers_to_a_reader_or_writer_are_one() {
 }
 
 /// A Unix stream is a reader and a writer as a TCP stream is.
-#[cfg(ruio_uring)]
+#[cfg(unix)]
 #[test]
 fn a_unix_stream_reads_and_writes_through_the_traits() {
     ruio::Runtime::new().unwrap().block_on(async {

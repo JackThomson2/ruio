@@ -15,6 +15,10 @@
 //! the polling thread's ring. A future polled on a different thread can
 //! finish its wait there. Readiness is level-triggered: after a guard
 //! clears a hint, the next wait can observe the level again.
+//! On macOS a cache miss arms one-shot filters on the current ruio kqueue,
+//! not the socket foreign reactor. `READABLE | WRITABLE` waits for either;
+//! each filter reports its own EOF, which can accompany queued data.
+//! Priority and error interests return `Unsupported`.
 //!
 //! [`ruio::io::AsyncFd`](super::AsyncFd) belongs to one runtime thread
 //! and offers owned-buffer I/O. This wrapper leaves I/O to the owner's
@@ -371,7 +375,7 @@ impl<T: Descriptor> AsyncFd<T> {
     /// # Errors
     ///
     /// On macOS the descriptor must be nonblocking and pollable (for
-    /// example a socket, pipe or terminal). Regular files belong in
+    /// example a socket, anonymous pipe or terminal). Regular files belong in
     /// [`crate::fs`], not a kqueue readiness loop.
     #[inline]
     pub fn new(inner: T) -> io::Result<Self> {
@@ -411,8 +415,9 @@ impl<T: Descriptor> AsyncFd<T> {
         &self.inner
     }
 
-    /// The descriptor's owner, to change. On macOS this first disarms
-    /// retained waits and invalidates hints for the previous descriptor.
+    /// The descriptor's owner, to change. On macOS this disarms retained
+    /// waits and invalidates hints. A replacement must satisfy the same
+    /// nonblocking and descriptor-kind requirements as [`new`](Self::new).
     #[inline]
     pub fn get_mut(&mut self) -> &mut T {
         #[cfg(ruio_kqueue)]
@@ -521,7 +526,7 @@ impl<T: Descriptor> AsyncFd<T> {
     /// guard of the readiness it has.
     ///
     /// Readiness seen before and not cleared answers at once; otherwise the
-    /// wait polls the descriptor once, with a poll of the future's own. A
+    /// wait polls the descriptor with a wait of the future's own. A Linux
     /// poll reports an error or a hang-up whatever it asks for, so the guard
     /// can hold readiness the interest did not ask for, an error, or none at
     /// all: an interest of [`ERROR`](Interest::ERROR) only, answered by a
@@ -530,7 +535,9 @@ impl<T: Descriptor> AsyncFd<T> {
     ///
     /// # Errors
     ///
-    /// What the kernel reports for the poll, such as `EBADF`.
+    /// What the kernel reports for the poll. On macOS `Unsupported` is
+    /// returned for priority or error interests, or when a new filter
+    /// would have to be armed outside a ruio runtime.
     pub async fn ready(&self, interest: Interest) -> io::Result<AsyncFdReadyGuard<'_, T>> {
         let events = self.wait(interest).await?;
         Ok(AsyncFdReadyGuard {

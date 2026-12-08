@@ -142,10 +142,15 @@ Local listeners yield [`net::Incoming`] connections. With a thread-local
 sockets; [`net::RecvFromStream`] also reports the sender and truncation on UDP.
 Dropping the leases returns their buffers. Socket streams hold none while
 waiting for readiness.
-[`io::AsyncFd`] offers readiness waits, not completed reads or writes.
+[`io::AsyncFd`] offers readiness waits and owned-buffer I/O for nonblocking
+sockets, anonymous pipes and supported character devices. [`io::portable::AsyncFd`]
+offers read and write readiness guards for tasks that move between ruio runtimes.
 [`fs::File`] and [`fs::OpenOptions`] use the blocking pool, as do file
 resizing, metadata and path operations such as [`fs::rename`]. Reads and
 writes stage bytes and dropping the future does not cancel a submitted job.
+[`fs::File`] implements [`io::AsyncRead`] and [`io::AsyncWrite`].
+[`fs::File::allocate`] reserves space on regular files where the filesystem
+can verify backing; callers must serialize changes to size and extents.
 [`fs::portable::File`] offers the same owned-buffer operations across threads,
 including [`read_exact_at`](fs::File::read_exact_at) and
 [`write_all_at`](fs::File::write_all_at). Untimed calls need no ruio runtime.

@@ -76,10 +76,20 @@ and returns the supplied buffer, including on error or timeout.
 pairs, with owned-buffer reads, writes and half-close. `UnixDatagram`
 supports connected pairs and pathname-addressed messages. An empty packet
 is one message, not EOF; dropping a pending receive leaves the packet queued.
-`ruio::io::AsyncFd` waits for readiness on nonblocking descriptors.
-`ruio::fs` runs file I/O, metadata, resizing and path operations on the
-blocking pool. Paths can be read, written, renamed, copied, linked and
-removed. Use `fs::read_dir` and `next_entry` to list a directory in batches,
+`ruio::io::AsyncFd` waits for readiness and implements owned-buffer reads
+and writes on nonblocking sockets, anonymous pipes and character devices
+that honor nonblocking I/O. `io::portable::AsyncFd` instead gives a movable
+task a readiness guard for its own syscall. Read and write interests can
+be combined; priority and error interests return `Unsupported`. Its waits
+use the current ruio kqueue, not the foreign socket reactor.
+
+`ruio::fs::File` implements the same `AsyncRead` and `AsyncWrite` traits
+on blocking workers, so it can be used with `ruio::io::copy`.
+`File::allocate(offset, len)` reserves space on regular files where the
+filesystem can verify the extents. It does not fill existing holes.
+Serialize it with file growth or truncation; a dropped or timed-out call
+may still extend the file. Paths can be read, written, renamed, copied,
+linked and removed. Use `fs::read_dir` and `next_entry` to list a directory in batches,
 or consume it as a `Stream` with the `futures` feature. `fs::portable::File`
 supports owned-buffer I/O across threads, including `read_exact_at` and
 `write_all_at`, without a ruio runtime. Dropping a future does not cancel
