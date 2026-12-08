@@ -36,6 +36,9 @@ pub use behind::{Flush, WriteBehind};
 #[path = "kqueue/datagram.rs"]
 mod datagram;
 pub use datagram::{RecvFrom, SendTo};
+#[path = "message.rs"]
+mod message;
+pub use message::*;
 #[path = "kqueue/op.rs"]
 mod op;
 #[path = "kqueue/poll.rs"]

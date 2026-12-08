@@ -143,6 +143,8 @@ use crate::io::Nonblocking;
 
 #[path = "../net/addr.rs"]
 mod addr;
+#[path = "../net/message.rs"]
+mod message;
 #[path = "net/portable.rs"]
 pub mod portable;
 #[path = "net/udp.rs"]
@@ -151,6 +153,7 @@ mod udp;
 use addr::resolve;
 
 pub use addr::{ToSocketAddrs, lookup_host};
+pub use message::*;
 pub use ruio_iocp::net::{Datagram, Flush, RecvFrom, SendTo, WriteAllVectored, WriteBehind};
 pub use ruio_iocp::{Read, ReadExact, Write, WriteAll};
 pub use udp::{RecvFromStream, UdpSocket};

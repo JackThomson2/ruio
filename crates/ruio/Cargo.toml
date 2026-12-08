@@ -19,6 +19,7 @@ libc.workspace = true
 ruio-buf.workspace = true
 ruio-executor.workspace = true
 ruio-macros.workspace = true
+ruio-udp.workspace = true
 
 # The io_uring driver and the kernel's ABI, which the I/O runs on: on Linux,
 # unless built with `--cfg ruio_engine="park"`. build.rs tells the code the

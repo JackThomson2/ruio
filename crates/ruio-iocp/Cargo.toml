@@ -11,6 +11,7 @@ ruio-engine.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 ruio-buf = { workspace = true, features = ["local-pool"] }
+ruio-udp.workspace = true
 
 [dev-dependencies]
 ruio-buf.workspace = true

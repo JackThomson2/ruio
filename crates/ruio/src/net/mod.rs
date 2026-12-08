@@ -104,6 +104,7 @@
 
 mod addr;
 mod behind;
+mod message;
 pub mod portable;
 mod socket;
 mod tcp;
@@ -113,6 +114,7 @@ mod vectored;
 
 pub use addr::{ToSocketAddrs, lookup_host};
 pub use behind::{Flush, WriteBehind};
+pub use message::*;
 pub use socket::{
     Accept, Read, ReadExact, RecvFrom, RecvStream, SendTo, SendZc, SocketOp, Write, WriteAll,
     WriteAllVectored,

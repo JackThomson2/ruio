@@ -530,6 +530,7 @@ dependencies = [
  "ruio-kqueue",
  "ruio-macros",
  "ruio-sys",
+ "ruio-udp",
  "socket2",
  "tokio",
 ]
@@ -583,6 +584,7 @@ dependencies = [
  "ruio-buf",
  "ruio-engine",
  "ruio-sys",
+ "ruio-udp",
 ]
 
 [[package]]
@@ -609,6 +611,7 @@ dependencies = [
  "ruio-buf",
  "ruio-engine",
  "ruio-executor",
+ "ruio-udp",
 ]
 
 [[package]]
@@ -630,6 +633,10 @@ version = "0.0.0"
 dependencies = [
  "libc",
 ]
+
+[[package]]
+name = "ruio-udp"
+version = "0.0.0"
 
 [[package]]
 name = "rusticata-macros"
