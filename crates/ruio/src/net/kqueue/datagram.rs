@@ -7,7 +7,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use ruio_kqueue::Registration;
-use socket2::{SockAddr, SockAddrStorage, SockRef};
+use socket2::{MaybeUninitSlice, SockAddr, SockAddrStorage, SockRef};
 
 use super::{initialized, op::Operation, writable};
 use crate::buf::{BufResult, IoBuf, IoBufMut};
@@ -84,10 +84,58 @@ unsafe fn receive<B: IoBufMut, A>(
     Ok((n, addr))
 }
 
-pub(super) fn recv<B: IoBufMut>(socket: &SockRef<'_>, buf: &mut B) -> io::Result<usize> {
-    // SAFETY: recv without MSG_TRUNC reports the number of bytes copied.
-    let (n, ()) = unsafe { receive(buf, |dst| Ok((socket.recv(dst)?, ())))? };
-    Ok(n)
+/// What a readable registration supplies. A receive always initializes
+/// exactly the copied prefix; only a byte stream interprets zero as EOF.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Input {
+    Stream,
+    Packet,
+}
+
+impl Input {
+    pub(super) fn eof(self, n: usize) -> bool {
+        n == 0 && matches!(self, Self::Stream)
+    }
+
+    pub(super) fn peek(self, socket: &SockRef<'_>) -> io::Result<()> {
+        socket.peek(&mut [MaybeUninit::uninit()]).map(drop)
+    }
+
+    pub(super) fn read<B: IoBufMut>(self, socket: &SockRef<'_>, buf: &mut B) -> io::Result<usize> {
+        if self.eof(buf.bytes_total()) {
+            // A zero-capacity stream read, unlike a datagram, consumes nothing.
+            return Ok(0);
+        }
+        // SAFETY: recv without MSG_TRUNC reports the number of bytes copied.
+        let (n, ()) = unsafe { receive(buf, |dst| Ok((socket.recv(dst)?, ())))? };
+        Ok(n)
+    }
+
+    fn read_from<B: IoBufMut>(
+        self,
+        socket: &SockRef<'_>,
+        buf: &mut B,
+    ) -> io::Result<(usize, SockAddr)> {
+        // SAFETY: recv_from reports the number of bytes copied.
+        unsafe { receive(buf, |dst| recv_from(socket, dst)) }
+    }
+
+    pub(super) fn addressed<B: IoBufMut>(
+        self,
+        socket: &SockRef<'_>,
+        buf: &mut B,
+    ) -> io::Result<(SocketAddr, bool)> {
+        // SAFETY: recvmsg without input MSG_TRUNC reports the copied
+        // length; truncation of the original packet is an output flag.
+        let (_, (addr, truncated)) = unsafe {
+            receive(buf, |dst| {
+                let mut bufs = [MaybeUninitSlice::new(dst)];
+                let (n, flags, addr) = socket.recv_from_vectored(&mut bufs)?;
+                Ok((n, (addr, flags.is_truncated())))
+            })
+        }?;
+        Ok((super::inet(addr)?, truncated))
+    }
 }
 
 /// Sends a datagram to an address, returning the buffer on
@@ -136,6 +184,7 @@ impl<B: IoBuf> Future for SendTo<'_, B> {
 #[derive(Debug)]
 pub struct RecvFrom<'a, B, A = SocketAddr> {
     op: Operation<'a, B>,
+    input: Input,
     decode: fn(SockAddr) -> io::Result<A>,
 }
 
@@ -147,6 +196,7 @@ impl<'a, B: IoBufMut, A> RecvFrom<'a, B, A> {
     ) -> Self {
         Self {
             op: Operation::new(registration, buf),
+            input: Input::Packet,
             decode,
         }
     }
@@ -163,10 +213,9 @@ impl<B: IoBufMut, A> Future for RecvFrom<'_, B, A> {
     type Output = BufResult<(usize, A), B>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let Self { op, decode } = self.get_mut();
+        let Self { op, input, decode } = self.get_mut();
         op.poll_with(cx, Registration::readable, |socket, buf| {
-            // SAFETY: recv_from reports the number of bytes copied.
-            let (n, from) = unsafe { receive(buf, |dst| recv_from(socket, dst))? };
+            let (n, from) = input.read_from(socket, buf)?;
             Ok((n, decode(from)?))
         })
     }

@@ -1,7 +1,6 @@
 use std::fmt;
 use std::future::poll_fn;
 use std::io;
-use std::mem::MaybeUninit;
 use std::net::SocketAddr;
 use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
@@ -9,10 +8,10 @@ use std::task::{Context, Poll, Waker, ready};
 
 use ruio_buf::pool::Claim;
 use ruio_kqueue::{Readiness, Registration};
-use socket2::{MaybeUninitSlice, SockRef};
+use socket2::SockRef;
 
-use super::{inet, writable};
-use crate::buf::{BufBundle, BufLease, BufPool, IoBufMut};
+use super::datagram::Input;
+use crate::buf::{BufBundle, BufLease, BufPool};
 
 /// Data arriving on a TCP or Unix stream, or datagrams arriving on a UDP
 /// or Unix datagram socket, received into a [`BufPool`].
@@ -28,11 +27,11 @@ pub struct RecvStream<'a>(Receiver<'a, Payload>);
 
 impl<'a> RecvStream<'a> {
     pub(super) fn bytes(socket: &'a Registration, pool: &BufPool) -> Self {
-        Self(Receiver::new(socket, pool, Payload { eof_on_zero: true }))
+        Self(Receiver::new(socket, pool, Input::Stream, Payload))
     }
 
     pub(super) fn packets(socket: &'a Registration, pool: &BufPool) -> Self {
-        Self(Receiver::new(socket, pool, Payload { eof_on_zero: false }))
+        Self(Receiver::new(socket, pool, Input::Packet, Payload))
     }
 
     /// The next data, or `None` after EOF or after an error has been yielded.
@@ -88,7 +87,12 @@ impl<'a> RecvFromStream<'a> {
                 "the pool's buffers have no room for a datagram after its header and address",
             ));
         }
-        Ok(Self(Receiver::new(socket, pool, Addressed { headroom })))
+        Ok(Self(Receiver::new(
+            socket,
+            pool,
+            Input::Packet,
+            Addressed { headroom },
+        )))
     }
 
     /// The next datagram, or `None` after an error has been yielded.
@@ -171,24 +175,30 @@ trait Receive {
     type Item;
 
     /// Receives into a lease without waiting. Only byte-stream EOF is `None`.
-    fn recv(&self, socket: &SockRef<'_>, lease: BufLease) -> io::Result<Option<Self::Item>>;
+    fn recv(
+        &self,
+        input: Input,
+        socket: &SockRef<'_>,
+        lease: BufLease,
+    ) -> io::Result<Option<Self::Item>>;
 }
 
 #[derive(Debug)]
-struct Payload {
-    eof_on_zero: bool,
-}
+struct Payload;
 
 impl Receive for Payload {
     type Item = BufBundle;
 
-    fn recv(&self, socket: &SockRef<'_>, mut lease: BufLease) -> io::Result<Option<BufBundle>> {
-        let n = socket.recv(writable(&mut lease))?;
-        if n == 0 && self.eof_on_zero {
+    fn recv(
+        &self,
+        input: Input,
+        socket: &SockRef<'_>,
+        mut lease: BufLease,
+    ) -> io::Result<Option<BufBundle>> {
+        let n = input.read(socket, &mut lease)?;
+        if input.eof(n) {
             return Ok(None);
         }
-        // SAFETY: recv initialized the first n bytes of the lease.
-        unsafe { lease.set_init(n) };
         Ok(Some(BufBundle::of(lease)))
     }
 }
@@ -201,16 +211,18 @@ struct Addressed {
 impl Receive for Addressed {
     type Item = Datagram;
 
-    fn recv(&self, socket: &SockRef<'_>, mut lease: BufLease) -> io::Result<Option<Datagram>> {
+    fn recv(
+        &self,
+        input: Input,
+        socket: &SockRef<'_>,
+        mut lease: BufLease,
+    ) -> io::Result<Option<Datagram>> {
         lease.leave_out(self.headroom);
-        let mut bufs = [MaybeUninitSlice::new(writable(&mut lease))];
-        let (n, flags, from) = socket.recv_from_vectored(&mut bufs)?;
-        // SAFETY: recvmsg initialized the first n bytes of the lease.
-        unsafe { lease.set_init(n) };
+        let (from, truncated) = input.addressed(socket, &mut lease)?;
         Ok(Some(Datagram {
             data: lease,
-            from: inet(from)?,
-            truncated: flags.is_truncated(),
+            from,
+            truncated,
         }))
     }
 }
@@ -220,6 +232,7 @@ impl Receive for Addressed {
 #[derive(Debug)]
 struct Receiver<'a, R> {
     socket: &'a Registration,
+    input: Input,
     claim: Claim,
     wait: Option<Readiness>,
     receive: R,
@@ -227,9 +240,10 @@ struct Receiver<'a, R> {
 }
 
 impl<'a, R: Receive> Receiver<'a, R> {
-    fn new(socket: &'a Registration, pool: &BufPool, receive: R) -> Self {
+    fn new(socket: &'a Registration, pool: &BufPool, input: Input, receive: R) -> Self {
         Self {
             socket,
+            input,
             claim: Claim::new(pool),
             wait: None,
             receive,
@@ -248,7 +262,7 @@ impl<'a, R: Receive> Receiver<'a, R> {
         // Before joining or rejoining the pool queue, check that the socket
         // has data. A previous receive (or readiness notification) need not
         // imply there's still data when the pool runs out.
-        if let Err(err) = SockRef::from(self.socket).peek(&mut [MaybeUninit::uninit()]) {
+        if let Err(err) = self.input.peek(&SockRef::from(self.socket)) {
             if err.kind() == io::ErrorKind::WouldBlock {
                 self.claim.cancel();
             }
@@ -277,7 +291,9 @@ impl<'a, R: Receive> Receiver<'a, R> {
                 cx.as_deref_mut().unwrap_or(&mut noop)
             ));
             let result = match ready!(self.poll_lease(cx.as_deref_mut())) {
-                Ok(lease) => self.receive.recv(&SockRef::from(self.socket), lease),
+                Ok(lease) => self
+                    .receive
+                    .recv(self.input, &SockRef::from(self.socket), lease),
                 Err(err) => Err(err),
             };
             match result {

@@ -9,8 +9,8 @@ use ruio_kqueue::{Readiness, Registration};
 use socket2::{SockRef, Socket};
 
 use super::{
-    Flush, RecvStream, TcpStream, UnixStream, WriteBehind, datagram, initialized, op::Operation,
-    poll_retry, vectored::Cursor, writable,
+    Flush, RecvStream, TcpStream, UnixStream, WriteBehind, datagram::Input, initialized,
+    op::Operation, poll_retry, vectored::Cursor, writable,
 };
 use crate::buf::{BufPool, BufResult, IoBuf, IoBufMut, IoBufs};
 use crate::io::{AsyncRead, AsyncWrite};
@@ -21,14 +21,14 @@ use crate::io::{AsyncRead, AsyncWrite};
 #[derive(Debug)]
 pub struct Read<'a, B> {
     op: Operation<'a, B>,
-    packet: bool,
+    input: Input,
 }
 
 impl<'a, B: IoBufMut> Read<'a, B> {
     pub(super) fn packet(reg: &'a Registration, buf: B) -> Self {
         Self {
             op: Operation::new(reg, buf),
-            packet: true,
+            input: Input::Packet,
         }
     }
 
@@ -43,13 +43,9 @@ impl<B: IoBufMut> Future for Read<'_, B> {
     type Output = BufResult<usize, B>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let Self { op, packet } = self.get_mut();
+        let Self { op, input } = self.get_mut();
         op.poll_with(cx, Registration::readable, |socket, buf| {
-            if !*packet && buf.bytes_total() == 0 {
-                Ok(0)
-            } else {
-                datagram::recv(socket, buf)
-            }
+            input.read(socket, buf)
         })
     }
 }
@@ -263,7 +259,7 @@ macro_rules! stream_io {
             pub fn read<B: IoBufMut>(&self, buf: B) -> Read<'_, B> {
                 Read {
                     op: Operation::new(&self.registration, buf),
-                    packet: false,
+                    input: Input::Stream,
                 }
             }
 
