@@ -268,38 +268,7 @@ impl Socket {
     ///
     /// What `WSAPoll` reports.
     pub fn ready_now(&self, events: u32) -> io::Result<u32> {
-        let mut asked = 0;
-        if events & (events::RECEIVE | events::ACCEPT | events::DISCONNECT) != 0 {
-            asked |= sys::POLLRDNORM;
-        }
-        if events & events::RECEIVE_EXPEDITED != 0 {
-            asked |= sys::POLLRDBAND;
-        }
-        if events & events::SEND != 0 {
-            asked |= sys::POLLWRNORM;
-        }
-        let mut poll = sys::WsaPollFd {
-            fd: self.raw(),
-            events: asked,
-            revents: 0,
-        };
-        // SAFETY: the socket is open, and the call reads and writes the one
-        // `WSAPOLLFD` it is given, and waits for nothing.
-        if unsafe { sys::WSAPoll(&raw mut poll, 1, 0) } < 0 {
-            return Err(last_error());
-        }
-        let found = [
-            (sys::POLLRDNORM, events::RECEIVE),
-            (sys::POLLRDBAND, events::RECEIVE_EXPEDITED),
-            (sys::POLLWRNORM, events::SEND),
-            (sys::POLLHUP, events::DISCONNECT),
-            (sys::POLLERR, events::ABORT),
-            (sys::POLLNVAL, events::LOCAL_CLOSE),
-        ];
-        Ok(found
-            .into_iter()
-            .filter(|&(bit, _)| poll.revents & bit != 0)
-            .fold(0, |events, (_, event)| events | event))
+        ready_now(self.as_socket(), events)
     }
 
     /// Sets `SO_LINGER`: for how long closing the socket waits for what it
@@ -328,6 +297,43 @@ impl Socket {
         let _ = set_nonblocking(&self.socket, false);
         self.socket
     }
+}
+
+/// Tests the current level of the requested [events] on a borrowed
+/// Winsock socket, without taking ownership or transferring data.
+pub fn ready_now(socket: BorrowedSocket<'_>, events: u32) -> io::Result<u32> {
+    let mut asked = 0;
+    if events & (events::RECEIVE | events::ACCEPT | events::DISCONNECT) != 0 {
+        asked |= sys::POLLRDNORM;
+    }
+    if events & events::RECEIVE_EXPEDITED != 0 {
+        asked |= sys::POLLRDBAND;
+    }
+    if events & events::SEND != 0 {
+        asked |= sys::POLLWRNORM;
+    }
+    let mut poll = sys::WsaPollFd {
+        fd: socket.as_raw_socket() as sys::Socket,
+        events: asked,
+        revents: 0,
+    };
+    // SAFETY: the socket is open, and the call reads and writes the one
+    // `WSAPOLLFD` it is given, and waits for nothing.
+    if unsafe { sys::WSAPoll(&raw mut poll, 1, 0) } < 0 {
+        return Err(last_error());
+    }
+    let found = [
+        (sys::POLLRDNORM, events::RECEIVE),
+        (sys::POLLRDBAND, events::RECEIVE_EXPEDITED),
+        (sys::POLLWRNORM, events::SEND),
+        (sys::POLLHUP, events::DISCONNECT),
+        (sys::POLLERR, events::ABORT),
+        (sys::POLLNVAL, events::LOCAL_CLOSE),
+    ];
+    Ok(found
+        .into_iter()
+        .filter(|&(bit, _)| poll.revents & bit != 0)
+        .fold(0, |events, (_, event)| events | event))
 }
 
 impl AsSocket for Socket {

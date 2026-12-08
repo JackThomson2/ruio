@@ -165,6 +165,31 @@ impl Foreign {
         }
     }
 
+    /// A readiness hint from a foreign reactor is confirmed by a level
+    /// poll on the original descriptor. WouldBlock clears a stale edge.
+    pub(crate) fn poll_level(
+        &self,
+        fd: Borrowed<'_>,
+        cx: &mut Context<'_>,
+        subscription: &mut Subscription,
+        interest: Interest,
+        events: u32,
+    ) -> Option<Poll<io::Result<u32>>> {
+        let result = self.here(fd).and_then(|registration| {
+            registration.poll_call(
+                || subscription.subscribe(cx.waker()),
+                interest,
+                0,
+                || level(&fd, events),
+                |n| *n,
+            )
+        });
+        if !matches!(result, Some(Poll::Pending)) {
+            subscription.clear();
+        }
+        result.map(|poll| poll.map_ok(|bits| bits as u32))
+    }
+
     fn install(
         &self,
         register: impl FnOnce() -> Option<io::Result<Box<dyn Registration>>>,
@@ -213,22 +238,6 @@ impl Registered {
             read: Waiters::new(),
             write: Waiters::new(),
         }
-    }
-
-    /// Makes `call` once the reactor says the descriptor may be ready for
-    /// `interest`, as [`Registration::poll_io`] does, waking the subscriber
-    /// then, and every other task that waits on the descriptor so; or
-    /// `None` if the call would have the task wait, and the reactor says
-    /// the thread is none of its, for the task to wait elsewhere.
-    #[cfg(not(ruio_kqueue))]
-    pub(crate) fn poll_io(
-        &self,
-        subscribe: impl FnOnce() -> Task,
-        interest: Interest,
-        len: usize,
-        call: &mut dyn FnMut() -> io::Result<usize>,
-    ) -> Option<Poll<io::Result<usize>>> {
-        self.poll_call(subscribe, interest, len, call, |n| *n)
     }
 
     /// Return the syscall's actual output (which need not be a count).

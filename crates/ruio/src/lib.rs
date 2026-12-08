@@ -249,6 +249,9 @@ pub mod net;
 #[cfg(ruio_kqueue)]
 #[path = "net/kqueue.rs"]
 pub mod net;
+#[cfg(any(ruio_uring, ruio_kqueue, ruio_iocp))]
+#[path = "net/portable/udp.rs"]
+mod portable_udp;
 #[cfg(ruio_kqueue)]
 #[path = "process/kqueue.rs"]
 pub mod process;

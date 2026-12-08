@@ -11,7 +11,7 @@ use std::task::{Context, Poll, ready};
 use ruio_kqueue::{Handle, Interest, PortableReadiness};
 
 use crate::buf::{IoBuf, IoBufMut};
-use crate::io::foreign::{Foreign, Subscription, level};
+use crate::io::foreign::{Foreign, Subscription};
 use crate::io::portable::Interest as ForeignInterest;
 
 fn foreign_interest(interest: Interest) -> (ForeignInterest, u32) {
@@ -131,28 +131,29 @@ impl<T: AsFd> Portable<T> {
 
     pub(crate) async fn readiness(&self, interest: Interest) -> io::Result<()> {
         let mut wait = Wait::default();
-        poll_fn(|cx| {
-            let fd = self.as_fd();
-            if Handle::current().is_some() {
-                wait.foreign.clear();
-                return wait.native.poll_ready(cx, fd, interest);
-            }
-            wait.native = PortableReadiness::new();
-            let (interest, events) = foreign_interest(interest);
-            if let Some(registered) = self.foreign.here(fd)
-                && let Some(result) = registered.poll_call(
-                    || wait.foreign.subscribe(cx.waker()),
-                    interest,
-                    0,
-                    || level(&fd, events),
-                    |_| 0,
-                )
-            {
-                return result.map_ok(|_| ());
-            }
-            Poll::Ready(Err(io::ErrorKind::Unsupported.into()))
-        })
-        .await
+        poll_fn(|cx| self.poll_readiness(cx, &mut wait, interest)).await
+    }
+
+    pub(crate) fn poll_readiness(
+        &self,
+        cx: &mut Context<'_>,
+        wait: &mut Wait,
+        interest: Interest,
+    ) -> Poll<io::Result<()>> {
+        let fd = self.as_fd();
+        if Handle::current().is_some() {
+            wait.foreign.clear();
+            return wait.native.poll_ready(cx, fd, interest);
+        }
+        wait.native = PortableReadiness::new();
+        let (interest, events) = foreign_interest(interest);
+        if let Some(result) = self
+            .foreign
+            .poll_level(fd, cx, &mut wait.foreign, interest, events)
+        {
+            return result.map_ok(|_| ());
+        }
+        Poll::Ready(Err(io::ErrorKind::Unsupported.into()))
     }
 }
 

@@ -57,14 +57,14 @@ use std::task::{Context, Poll, ready};
 use ruio_driver::buf::{BufResult, IoBuf, IoBufMut, IoBufs};
 use ruio_driver::{PortableFd, ReadyWait};
 
-use super::foreign::{Foreign, Subscription, Task, interest, level};
+use super::foreign::{Foreign, Subscription, Task, interest};
 use crate::coop;
 
 /// The events a read waits for.
-const READABLE: u32 = libc::POLLIN as u32;
+pub(crate) const READABLE: u32 = libc::POLLIN as u32;
 
 /// The events a write waits for.
-const WRITABLE: u32 = libc::POLLOUT as u32;
+pub(crate) const WRITABLE: u32 = libc::POLLOUT as u32;
 
 /// The most buffers one vectored write takes, as Linux's `IOV_MAX`; a write
 /// given more writes what the first of them hold.
@@ -284,19 +284,11 @@ impl Nonblocking {
         foreign: &mut Subscription,
     ) -> Poll<io::Result<u32>> {
         if !wait.is_waiting()
-            && let Some(registered) = self.foreign.here(self.fd.as_fd())
-            && let Some(polled) = registered.poll_io(
-                || foreign.subscribe(cx.waker()),
-                interest(events),
-                0,
-                &mut || level(&self.fd, events),
-            )
+            && let Some(polled) =
+                self.foreign
+                    .poll_level(self.fd.as_fd(), cx, foreign, interest(events), events)
         {
-            // The `POLL*` bits of a `short`.
-            if polled.is_ready() {
-                foreign.clear();
-            }
-            return polled.map_ok(|events| events as u32);
+            return polled;
         }
         foreign.clear();
         self.fd.poll_ready(cx, events, wait)

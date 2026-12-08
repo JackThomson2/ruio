@@ -1,6 +1,7 @@
 use std::io;
+use std::os::windows::io::AsSocket;
 
-use ruio_iocp::portable::{Socket, events};
+use ruio_iocp::portable::{events, ready_now};
 
 use super::Interest;
 
@@ -12,8 +13,8 @@ pub(crate) fn interest(events: u32) -> Interest {
     }
 }
 
-pub(crate) fn level(socket: &Socket, events: u32) -> io::Result<usize> {
-    match socket.ready_now(events)? {
+pub(crate) fn level(socket: &impl AsSocket, events: u32) -> io::Result<usize> {
+    match ready_now(socket.as_socket(), events)? {
         0 => Err(io::ErrorKind::WouldBlock.into()),
         found => Ok(found as usize),
     }

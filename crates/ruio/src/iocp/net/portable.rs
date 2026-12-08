@@ -82,6 +82,8 @@ use std::time::Duration;
 
 use ruio_iocp::portable::Socket;
 
+pub use crate::portable_udp::UdpSocket;
+
 use super::addr::{ToSocketAddrs, resolve};
 use crate::buf::{IoBuf, IoBufMut, IoBufs};
 use crate::io::{

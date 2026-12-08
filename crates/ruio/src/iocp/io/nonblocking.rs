@@ -65,7 +65,7 @@ use std::task::{Context, Poll, ready};
 
 use ruio_iocp::portable::{HandleWait, Pipe, ReadyWait, Socket, events};
 
-use super::foreign::{Foreign, Subscription, Task, interest, level};
+use super::foreign::{Foreign, Subscription, Task, interest};
 use crate::buf::{BufResult, IoBuf, IoBufMut, IoBufs};
 use crate::coop;
 
@@ -320,19 +320,11 @@ impl Nonblocking {
     ) -> Poll<io::Result<u32>> {
         if !wait.is_waiting()
             && let Io::Socket(socket) = &self.io
-            && let Some(registered) = self.foreign.here(socket.as_socket())
-            && let Some(polled) = registered.poll_io(
-                || foreign.subscribe(cx.waker()),
-                interest(events),
-                0,
-                &mut || level(socket, events),
-            )
+            && let Some(polled) =
+                self.foreign
+                    .poll_level(socket.as_socket(), cx, foreign, interest(events), events)
         {
-            // The AFD bits, which fit a `u32`.
-            if polled.is_ready() {
-                foreign.clear();
-            }
-            return polled.map_ok(|events| events as u32);
+            return polled;
         }
         foreign.clear();
         self.poll_port(cx, events, wait)

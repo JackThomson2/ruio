@@ -81,14 +81,8 @@ use std::task::{Context, Poll};
 
 use ruio_driver::{ReadyWait, SockAddr};
 
-use crate::io::{Kind, Nonblocking};
+use crate::io::{Kind, Nonblocking, READABLE, WRITABLE};
 use crate::net::socket::getsockopt;
-
-/// The events a read, and an accept, wait for.
-const READABLE: u32 = libc::POLLIN as u32;
-
-/// The events a write, and a connect, wait for.
-const WRITABLE: u32 = libc::POLLOUT as u32;
 
 /// The methods every portable stream has, on its `stream`, a [`Stream`].
 macro_rules! stream_methods {
@@ -279,6 +273,7 @@ macro_rules! stream_impls {
 mod tcp;
 mod unix;
 
+pub use crate::portable_udp::UdpSocket;
 pub use tcp::{TcpListener, TcpStream};
 pub use unix::{UnixListener, UnixStream};
 

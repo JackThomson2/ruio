@@ -28,6 +28,8 @@ use crate::buf::{BufResult, IoBuf, IoBufMut, IoBufs};
 use crate::io::kqueue_portable::{Portable, Wait};
 use crate::io::{AsyncRead, AsyncWrite};
 
+pub use crate::portable_udp::UdpSocket;
+
 type PortableSocket = Portable<Socket>;
 
 fn poll_recv(

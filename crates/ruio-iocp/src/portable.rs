@@ -46,5 +46,5 @@ pub(crate) mod wait;
 pub use overlapped::{ReadAt, WriteAt, read_at, write_at};
 pub use pipe::Pipe;
 pub use ready::{ReadyWait, base_socket, events};
-pub use socket::Socket;
+pub use socket::{Socket, ready_now};
 pub use wait::{HandleWait, clear_foreign_handle_port, set_foreign_handle_port};

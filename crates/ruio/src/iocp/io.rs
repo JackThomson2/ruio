@@ -74,6 +74,7 @@ pub mod portable;
 #[path = "../io/traits.rs"]
 mod traits;
 
+pub(crate) use foreign::{Foreign, Subscription};
 pub use foreign::{
     Reactor, Registration, clear_foreign_reactor, foreign_reactor, set_foreign_reactor,
 };

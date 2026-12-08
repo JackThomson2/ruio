@@ -68,10 +68,11 @@ mod splice;
 mod traits;
 
 pub use async_fd::{AsyncFd, FdOp, FdRead, FdWrite, Readiness, Ready};
+pub(crate) use foreign::{Foreign, Subscription};
 pub use foreign::{
     Reactor, Registration, clear_foreign_reactor, foreign_reactor, set_foreign_reactor,
 };
-pub(crate) use nonblocking::{Kind, Nonblocking};
+pub(crate) use nonblocking::{Kind, Nonblocking, READABLE, WRITABLE};
 pub use nonblocking::{
     PortableRead, PortableReadExact, PortableWrite, PortableWriteAll, PortableWriteAllVectored,
 };
