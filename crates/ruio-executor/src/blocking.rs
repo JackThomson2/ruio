@@ -394,10 +394,12 @@ impl Pool {
         R: Send + 'static,
     {
         let job = Arc::new(Job {
-            state: AtomicUsize::new(0),
             closure: UnsafeCell::new(Some(f)),
-            output: UnsafeCell::new(None),
-            waker: UnsafeCell::new(None),
+            completion: Completion {
+                state: AtomicUsize::new(0),
+                output: UnsafeCell::new(None),
+                waker: UnsafeCell::new(None),
+            },
         });
         let raw = RawJob {
             job: Arc::into_raw(Arc::clone(&job)).cast(),
@@ -444,10 +446,15 @@ impl fmt::Debug for Pool {
 /// A job: its closure, until a worker takes it; its output, once the worker
 /// is done; and the waker of the task awaiting it.
 struct Job<F, R> {
-    /// The [`CANCELLED`], [`COMPLETE`] and [`RX_TASK`] bits.
-    state: AtomicUsize,
     /// Accessed only by the worker that took the job from the queue.
     closure: UnsafeCell<Option<F>>,
+    completion: Completion<R>,
+}
+
+/// The part of the allocation the handle needs, independent of the closure.
+struct Completion<R> {
+    /// The [`CANCELLED`], [`COMPLETE`] and [`RX_TASK`] bits.
+    state: AtomicUsize,
     /// Written by the worker before `COMPLETE`; then the handle's.
     output: UnsafeCell<Option<Result<R, JoinError>>>,
     /// The task awaiting the output: written by the handle only while
@@ -456,12 +463,9 @@ struct Job<F, R> {
     waker: UnsafeCell<Option<Waker>>,
 }
 
-// SAFETY: the closure, the output and the waker are each reached by one side
-// at a time, as the state hands them over, so they only move between
-// threads; the closure and the output are `Send`, as `Pool::spawn`
-// requires, and a `Waker` is.
-unsafe impl<F: Send, R: Send> Send for Job<F, R> {}
-// SAFETY: as above.
+// SAFETY: the queue hands the closure to one worker. The completion state
+// hands off the output and ensures that borrows of the waker overlap only
+// when both sides are reading it. Neither F nor R is shared by reference.
 unsafe impl<F: Send, R: Send> Sync for Job<F, R> {}
 
 impl<F, R> Job<F, R>
@@ -488,7 +492,7 @@ where
     fn run(&self) {
         // This load decides cancellation; an abort after it is too late.
         // Relaxed: abort publishes only a bit, not the closure.
-        let state = self.state.load(Ordering::Relaxed);
+        let state = self.completion.state.load(Ordering::Relaxed);
         // SAFETY: only one worker can remove the job from the queue.
         let closure = unsafe { (*self.closure.get()).take() };
         let closure = closure.expect("a job runs once");
@@ -501,14 +505,14 @@ where
             panic::catch_unwind(AssertUnwindSafe(closure)).map_err(JoinError::panicked)
         };
         // SAFETY: until `COMPLETE` the output is the worker's alone.
-        unsafe { *self.output.get() = Some(result) };
+        unsafe { *self.completion.output.get() = Some(result) };
         // Release: the handle that sees `COMPLETE` sees the output. Acquire:
         // the waker read is the one registered.
-        let state = self.state.fetch_or(COMPLETE, Ordering::AcqRel);
+        let state = self.completion.state.fetch_or(COMPLETE, Ordering::AcqRel);
         if state & RX_TASK != 0 {
             // SAFETY: with `COMPLETE` set the handle no longer writes the
             // waker, and `RX_TASK` says it wrote one.
-            let waker = unsafe { &*self.waker.get() };
+            let waker = unsafe { &*self.completion.waker.get() };
             if let Some(waker) = waker {
                 waker.wake_by_ref();
             }
@@ -518,22 +522,12 @@ where
 
 /// What a handle reaches of its job, whatever the closure.
 trait Reach<R>: Send + Sync {
-    fn state(&self) -> &AtomicUsize;
-    fn output(&self) -> &UnsafeCell<Option<Result<R, JoinError>>>;
-    fn waker(&self) -> &UnsafeCell<Option<Waker>>;
+    fn completion(&self) -> &Completion<R>;
 }
 
 impl<F: Send, R: Send> Reach<R> for Job<F, R> {
-    fn state(&self) -> &AtomicUsize {
-        &self.state
-    }
-
-    fn output(&self) -> &UnsafeCell<Option<Result<R, JoinError>>> {
-        &self.output
-    }
-
-    fn waker(&self) -> &UnsafeCell<Option<Waker>> {
-        &self.waker
+    fn completion(&self) -> &Completion<R> {
+        &self.completion
     }
 }
 
@@ -556,13 +550,16 @@ impl<R> BlockingHandle<R> {
     /// runs to its end, as a thread in a blocking call cannot be stopped.
     pub fn abort(&self) {
         // Relaxed: the bit carries no other data.
-        self.job.state().fetch_or(CANCELLED, Ordering::Relaxed);
+        self.job
+            .completion()
+            .state
+            .fetch_or(CANCELLED, Ordering::Relaxed);
     }
 
     /// Whether the job is over: run, or cancelled before it ran.
     pub fn is_finished(&self) -> bool {
         // Acquire: as in `poll`.
-        self.job.state().load(Ordering::Acquire) & COMPLETE != 0
+        self.job.completion().state.load(Ordering::Acquire) & COMPLETE != 0
     }
 }
 
@@ -573,16 +570,16 @@ impl<R> Future for BlockingHandle<R> {
     ///
     /// If polled again after it completed.
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let job = &*self.get_mut().job;
         let proceed = ready!(coop::poll_proceed(cx));
-        let state = job.state();
+        let completion = self.job.completion();
+        let state = &completion.state;
         // Acquire: the output written before `COMPLETE` is seen, and the
         // waker this registered before is the one in the cell.
         let mut current = state.load(Ordering::Acquire);
         if current & COMPLETE == 0 && current & RX_TASK != 0 {
             // SAFETY: the handle alone writes the waker, so reading it races
             // only with the worker's reading.
-            let waker = unsafe { &*job.waker().get() };
+            let waker = unsafe { &*completion.waker.get() };
             if waker.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
                 return Poll::Pending;
             }
@@ -594,7 +591,7 @@ impl<R> Future for BlockingHandle<R> {
             // SAFETY: `RX_TASK` is clear and the job has not completed, so
             // the worker does not read the waker until this sets `RX_TASK`
             // again.
-            let old = unsafe { (*job.waker().get()).replace(cx.waker().clone()) };
+            let old = unsafe { (*completion.waker.get()).replace(cx.waker().clone()) };
             // Release: a worker that finds `RX_TASK` reads the new waker.
             // Acquire: as above.
             current = state.fetch_or(RX_TASK, Ordering::AcqRel);
@@ -608,14 +605,14 @@ impl<R> Future for BlockingHandle<R> {
         proceed.made_progress();
         // SAFETY: `COMPLETE` is set, after which only the handle touches the
         // output.
-        let output = unsafe { (*job.output().get()).take() };
+        let output = unsafe { (*completion.output.get()).take() };
         Poll::Ready(output.expect("`BlockingHandle` polled after it completed"))
     }
 }
 
 impl<R> Drop for BlockingHandle<R> {
     fn drop(&mut self) {
-        let state = self.job.state();
+        let state = &self.job.completion().state;
         // Only the handle registers a waker. If none is registered, or
         // completion already decided the wake, there is nothing to undo.
         if state.load(Ordering::Relaxed) & (RX_TASK | COMPLETE) == RX_TASK {
