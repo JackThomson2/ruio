@@ -21,6 +21,15 @@ use crate::sys;
 mod allocation;
 pub use allocation::allocate;
 
+/// Whether writes through `file` must append: the handle grants
+/// `FILE_APPEND_DATA` but not `FILE_WRITE_DATA`. Returns false if its
+/// access cannot be queried. No runtime or port association is needed.
+pub fn is_append_only(file: &fs::File) -> bool {
+    query_file(file.as_raw_handle(), sys::FILE_ACCESS_INFORMATION).is_ok_and(|access| {
+        access & sys::FILE_APPEND_DATA != 0 && access & sys::FILE_WRITE_DATA == 0
+    })
+}
+
 impl Raw for Arc<fs::File> {
     fn raw(&self) -> sys::Handle {
         self.as_raw_handle()
@@ -127,9 +136,7 @@ impl File {
     /// Whether the file was opened to append, so that its writes go to its
     /// end whatever offset they name. Not if the system cannot say.
     pub fn appends(&self) -> bool {
-        query_file(self.handle.raw(), sys::FILE_ACCESS_INFORMATION).is_ok_and(|access| {
-            access & sys::FILE_APPEND_DATA != 0 && access & sys::FILE_WRITE_DATA == 0
-        })
+        is_append_only(self.as_std())
     }
 
     /// Reads into `buf`, up to its `bytes_total`, from `offset`; see

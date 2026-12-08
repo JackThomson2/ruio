@@ -173,12 +173,15 @@ impl File {
     /// [`open_portable`](OpenOptions::open_portable) opens one, is read and
     /// written as the module says. Of a file opened as the standard library
     /// opens one, for I/O that waits, each read or write is made as it is
-    /// first polled, waiting for the disk there. Of a file opened to append,
-    /// the position after a write at it is where the write would have gone
-    /// in a file not opened to append, as the file cannot tell.
+    /// first polled, waiting for the disk there.
+    ///
+    /// On an append-only handle a successful write at the position leaves
+    /// it at the end of the file. If Windows cannot report the handle's
+    /// access, the position advances only by the number of bytes written.
     pub fn from_std(file: std::fs::File) -> Self {
         let at = (&file).stream_position().unwrap_or(0);
-        Self::new(file, at, false)
+        let append = ruio_iocp::fs::is_append_only(&file);
+        Self::new(file, at, append)
     }
 
     /// The standard library's file, moved to the file's position. A write

@@ -290,6 +290,43 @@ async fn files_convert_to_and_from_the_standard_library() -> io::Result<()> {
     Ok(())
 }
 
+/// Import an append-only handle off-runtime, with its cursor inside the
+/// file. Positioned writes leave that cursor alone; sequential writes
+/// leave it at the end. Export after flushing a buffered append.
+#[cfg(any(ruio_uring, ruio_iocp))]
+#[test]
+fn an_imported_append_file_keeps_its_cursor_through_export() -> io::Result<()> {
+    use std::io::Seek as _;
+
+    let scratch = Scratch::new("std-append");
+    let path = scratch.path("file");
+    std::fs::write(&path, b"prefix")?;
+    let mut original = std::fs::OpenOptions::new()
+        .read(true)
+        .append(true)
+        .open(&path)?;
+    original.seek(SeekFrom::Start(2))?;
+    let mut file = File::from_std(original);
+
+    ruio::Runtime::new()?.block_on(async {
+        assert_eq!(within(file.write_at("!", 0)).await.0?, 1);
+        let (read, byte) = within(file.read(Vec::with_capacity(1))).await;
+        assert_eq!(read?, 1);
+        assert_eq!(byte, b"e");
+
+        assert_eq!(within(file.write("A")).await.0?, 1);
+        let (read, _) = within(file.read(byte)).await;
+        assert_eq!(read?, 0, "a sequential append leaves the reader at EOF");
+
+        within(seek(&mut file, SeekFrom::Start(1))).await?;
+        within(poll_write_all(&mut file, b"BC")).await?;
+        let at = file.into_std().stream_position()?;
+        assert_eq!(std::fs::read(&path)?, b"prefix!ABC");
+        assert_eq!(at, 10);
+        Ok(())
+    })
+}
+
 /// Writes to a file opened to append go to its end, at an offset too, and
 /// leave the position there, where a read at it then finds nothing.
 #[cfg(any(ruio_uring, ruio_iocp))]
