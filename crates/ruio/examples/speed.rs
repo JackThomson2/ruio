@@ -9,9 +9,11 @@
 
 #[cfg(any(ruio_uring, ruio_iocp))]
 mod timed {
+    use std::cell::Cell;
     use std::future::Future;
     use std::io;
     use std::net::Shutdown;
+    use std::rc::Rc;
     use std::time::{Duration, Instant};
 
     use ruio::buf::{BufPool, IoBuf};
@@ -104,6 +106,23 @@ mod timed {
         drop(client);
         echo.await.map_err(io::Error::other)?;
         Ok(TRIPS as f64 / elapsed.as_secs_f64())
+    }
+
+    /// The same exchange while another task keeps the runtime runnable.
+    /// Faster yielding beside a silent peer must not mask slower delivery
+    /// of real completions.
+    async fn busy_round_trips() -> io::Result<f64> {
+        let running = Rc::new(Cell::new(true));
+        let run = Rc::clone(&running);
+        let other = ruio::spawn(async move {
+            while run.get() {
+                ruio::yield_now().await;
+            }
+        });
+        let trips = round_trips().await;
+        running.set(false);
+        other.await.map_err(io::Error::other)?;
+        trips
     }
 
     /// How many MiB a second go through a connection that one task writes
@@ -205,9 +224,9 @@ mod timed {
     }
 
     /// How many million times a second two tasks yield to each other while
-    /// a read on a connection waits for data that does not come. A turn of
-    /// the engine between them then has an operation in flight to ask the
-    /// system about, where with none it has nothing to ask.
+    /// a read on a connection waits for data that does not come. Unlike
+    /// the idle-I/O case, the engine must keep checking for a completion
+    /// while the tasks run, even though it never needs to park.
     async fn yields_beside_a_read() -> io::Result<f64> {
         let (client, server) = pair().await?;
         let waiting = ruio::spawn(async move {
@@ -237,6 +256,8 @@ mod timed {
         );
         let trips = best(round_trips).await?;
         println!("round trips of 64 bytes: {trips:.0} a second");
+        let busy = best(busy_round_trips).await?;
+        println!("round trips of 64 bytes while a task yields: {busy:.0} a second");
         let plain = best(|| stream(false)).await?;
         println!("stream: {plain:.0} MiB/s");
         let pooled = best(|| stream(true)).await?;

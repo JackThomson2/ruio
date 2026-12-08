@@ -39,7 +39,10 @@
 //! completion for an operation that succeeds during the call that starts
 //! it. Such an operation is finished by the poll that started it, and
 //! costs no turn of the port; and a turn that would not wait asks the port
-//! for nothing while no operation is in flight.
+//! for nothing while no operation or wait is outstanding and no wake has
+//! been posted. While tasks remain runnable, an empty dequeue also lets the
+//! engine space out further probes briefly, even with I/O in flight.
+//! Explicit submits and parks do not defer to that pacing.
 //!
 //! `portable` has what any thread may hold and poll, for the I/O that is
 //! `Send`: a wait for a handle to be signaled (`HandleWait`), which a wait

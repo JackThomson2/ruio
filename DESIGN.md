@@ -1079,7 +1079,8 @@ descriptor and file I/O described below. Park runs no I/O.
   traits: `Engine::park(&engine, None)`, not `engine.park(None)`, which
   would reach the driver's inherent method first, and so let the executor
   come to need more than the contract unnoticed until another engine's
-  build.
+  build. Between runnable batches it calls `turn_while_busy`, which
+  defaults to `submit`; the explicit submit before spinning remains eager.
 - **Nothing to pay.** `Native` is a type alias, not a trait object, an
   enum or a generic parameter, so every call is resolved as the executor
   is compiled, and the driver's implementations are `#[inline]` forwards
@@ -1337,9 +1338,22 @@ descriptor and file I/O described below. Park runs no I/O.
   million; a stream moves 6,930 MiB a second where it moved 6,050, and
   6,710 into a pool where it moved 5,955; round trips of 64 bytes are 88
   thousand a second as they were, and a file is written and read as
-  fast as it was. With a read in flight the tasks still yield 5.4
-  million times a second: a turn then asks the port, and that call is
-  what is left to save.
+  fast as it was. With a read in flight, probing on every turn in that
+  comparison gave only 5.4 million yields a second.
+  Between runnable task batches, IOCP now spaces out probes after an
+  actual empty dequeue. With an unchanged count of pending operations
+  and handle waits, it skips at most 15 successive probes. At the first
+  batch boundary 32 µs or more from the start of the last probe, it
+  checks again even if it has not spent those turns. A stashed
+  completion, a posted wake or a due deadline ends the delay.
+  This trades a bounded delay in noticing new packets under load for
+  fewer empty kernel calls; it is not a user-space test that the port is
+  empty: Windows [updates the status block on dequeue](https://learn.microsoft.com/en-us/windows/win32/fileio/i-o-completion-ports),
+  so polling `OVERLAPPED.Internal` cannot replace the port probe.
+  `submit`, `has_work`, all parks and the shutdown drain stay
+  eager. Windows CI compares the two yield rows of `examples/speed.rs`
+  and 64-byte round trips both with and without a runnable task against
+  the preceding revision on the same runner.
 - **`net`, `fs`, `io` and `buf` on Windows.** `ruio::net`, `ruio::fs`
   and `ruio::io` are there in part, in `src/iocp/net.rs`,
   `src/iocp/fs.rs` and `src/iocp/io.rs`, which `lib.rs` names `net`,
@@ -1645,12 +1659,9 @@ neither pool wraps the other or pays for dynamic dispatch.
 
 What is left, in order:
 
-1. The I/O completion port engine from a proof of concept to ruio's I/O
-   on Windows: avoid a call to the port on a nonblocking turn while an
-   operation is in flight.
-2. Extending macOS beyond its current socket, descriptor readiness and file
+1. Extending macOS beyond its current socket, descriptor readiness and file
    subset, for example to foreign reactor support.
-3. Pinning `Cores`' threads on macOS, which offers only affinity hints.
+2. Pinning `Cores`' threads on macOS, which offers only affinity hints.
 
 
 ## Networking

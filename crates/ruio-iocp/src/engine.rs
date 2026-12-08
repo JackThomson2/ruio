@@ -48,6 +48,20 @@ pub(crate) const AT_ONCE: u32 = 64;
 /// The most completions a turn takes from the port at once.
 const BATCH: usize = 64;
 
+/// After an empty probe, check at least every sixteenth busy turn. A slow
+/// batch must not buy another fifteen slow batches before I/O is serviced:
+/// probe at the first scheduling point past the time limit as well.
+const MAX_SKIPS: u8 = 15;
+const MAX_PROBE_DELAY: Duration = Duration::from_micros(32);
+
+/// A skip spends a turn; it never extends the time measured from the probe.
+#[derive(Clone, Copy)]
+struct Quiet {
+    until: Duration,
+    remaining: u8,
+    pending: usize,
+}
+
 /// The ID of the next engine.
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -82,6 +96,10 @@ struct Inner {
     /// Completions that a check for work took from the port, which the next
     /// turn delivers.
     stash: RefCell<Vec<sys::OverlappedEntry>>,
+    /// Only an empty nonblocking dequeue while tasks are runnable sets this.
+    quiet: Cell<Option<Quiet>>,
+    #[cfg(test)]
+    dequeues: Cell<usize>,
     /// The deadline the timer is armed for, if it is.
     armed: Cell<Option<Duration>>,
     /// Whether the timer has fired since `timer_fired` last asked.
@@ -172,6 +190,9 @@ pub(crate) fn now() -> Duration {
 /// clock, rounded up so that a wait for them does not end early, and short
 /// of `INFINITE`.
 fn milliseconds_until(deadline: Duration) -> u32 {
+    if deadline.is_zero() {
+        return 0;
+    }
     let left = deadline
         .saturating_sub(now())
         .as_nanos()
@@ -343,6 +364,9 @@ impl Iocp {
                     waits: Waits::default(),
                 }),
                 stash: RefCell::default(),
+                quiet: Cell::new(None),
+                #[cfg(test)]
+                dequeues: Cell::new(0),
                 armed: Cell::new(None),
                 fired: Cell::new(false),
                 fine: FineTimer::new(),
@@ -432,6 +456,8 @@ impl Inner {
         entries: &mut [sys::OverlappedEntry; BATCH],
         milliseconds: u32,
     ) -> io::Result<usize> {
+        #[cfg(test)]
+        self.dequeues.set(self.dequeues.get() + 1);
         let mut removed: u32 = 0;
         // SAFETY: the port is open, and `entries` has room for the count it
         // is given.
@@ -497,10 +523,15 @@ impl Inner {
     /// The first of those deadlines ends a wait too. A turn that would not
     /// wait asks the port for nothing when the port can hold nothing for
     /// it, which it cannot while an operation has a deadline.
-    fn turn(&self, deadline: Option<Duration>) -> io::Result<()> {
+    ///
+    /// Returns true only after a zero-time dequeue found the queue empty
+    /// without delivering stashed packets. The idle shortcut is not a probe.
+    fn turn(&self, deadline: Option<Duration>) -> io::Result<bool> {
+        self.quiet.set(None);
         self.at_once.set(0);
         let mut deadline = earlier(deadline, self.deadlines.first());
-        if !self.stash.borrow().is_empty() {
+        let had_stash = !self.stash.borrow().is_empty();
+        if had_stash {
             let stashed = mem::take(&mut *self.stash.borrow_mut());
             self.deliver(&stashed);
             deadline = Some(Duration::ZERO);
@@ -509,10 +540,10 @@ impl Inner {
         // which is what the executor makes between its tasks.
         if self.idle() && deadline.is_some_and(|deadline| deadline.is_zero() || deadline <= now()) {
             self.check_timer();
-            return Ok(());
+            return Ok(false);
         }
         let mut entries = [sys::OverlappedEntry::EMPTY; BATCH];
-        loop {
+        let probed_empty = loop {
             let milliseconds = deadline.map_or(sys::INFINITE, milliseconds_until);
             // A wait with a deadline ends by the fine timer's packet when
             // the deadline comes; its own timeout, which Windows counts in
@@ -530,11 +561,49 @@ impl Inner {
             // it was set for another, so one that delivered nothing waits
             // out the rest.
             if delivered > 0 || milliseconds == 0 {
-                break;
+                break taken == 0 && !had_stash;
             }
-        }
+        };
         self.check_timer();
         self.deadlines.expire();
+        Ok(probed_empty)
+    }
+
+    /// IOCP has no user-space indication that a kernel packet has arrived.
+    /// An empty probe is a reason to space out further probes, not proof
+    /// that the port is still empty. Only the runnable scheduler path
+    /// accepts this bounded delay; it must not need a park to make progress.
+    fn busy_turn(&self, clock: impl FnOnce() -> Duration) -> io::Result<()> {
+        let pending = self.pending();
+        if pending == 0 {
+            return self.turn(Some(Duration::ZERO)).map(drop);
+        }
+        // Measure from before the probe: time in the kernel or servicing
+        // deadlines afterwards must not extend the window. A deadline that
+        // expires on this turn must not buy a delay after its cancellation.
+        let at = clock();
+        let deadline = self.first_deadline().unwrap_or(Duration::MAX);
+        if let Some(mut quiet) = self.quiet.take()
+            && pending == quiet.pending
+            && at < quiet.until.min(deadline)
+            && self.stash.borrow().is_empty()
+            && !self.shared.notified.load(Ordering::SeqCst)
+        {
+            self.at_once.set(0);
+            quiet.remaining -= 1;
+            if quiet.remaining != 0 {
+                self.quiet.set(Some(quiet));
+            }
+            return Ok(());
+        }
+        let probed_empty = self.turn(Some(Duration::ZERO))?;
+        if probed_empty && at < deadline {
+            self.quiet.set(Some(Quiet {
+                until: at.saturating_add(MAX_PROBE_DELAY).min(deadline),
+                remaining: MAX_SKIPS,
+                pending,
+            }));
+        }
         Ok(())
     }
 
@@ -542,14 +611,16 @@ impl Inner {
         self.in_flight.get() + self.afd.get().map_or(0, |afd| afd.in_flight())
     }
 
+    fn pending(&self) -> usize {
+        self.in_flight() + self.shared.waits.count()
+    }
+
     /// Whether the port holds nothing for a turn to deliver: no operation
     /// is in flight, no wait's packet is to come, and no unpark has posted
     /// a packet. A packet of the fine timer's may lie there, which is no
     /// work, and which the next turn that waits takes.
     fn idle(&self) -> bool {
-        self.in_flight() == 0
-            && self.shared.waits.count() == 0
-            && !self.shared.notified.load(Ordering::SeqCst)
+        self.pending() == 0 && !self.shared.notified.load(Ordering::SeqCst)
     }
 
     /// Records that the timer fired, if its deadline has passed.
@@ -562,9 +633,14 @@ impl Inner {
         }
     }
 
+    fn first_deadline(&self) -> Option<Duration> {
+        earlier(self.armed.get(), self.deadlines.first())
+    }
+
     /// Whether the timer's deadline or an operation's has passed.
     fn due(&self) -> bool {
-        earlier(self.armed.get(), self.deadlines.first()).is_some_and(|deadline| deadline <= now())
+        self.first_deadline()
+            .is_some_and(|deadline| deadline <= now())
     }
 }
 
@@ -588,14 +664,13 @@ impl Drop for Inner {
             afd.cancel_all();
         }
         let deadline = now().saturating_add(self.shutdown_timeout);
-        let pending = || self.in_flight() + self.shared.waits.count();
-        while pending() > 0 {
-            let before = pending();
+        while self.pending() > 0 {
+            let before = self.pending();
             let waits = now() < deadline;
             if self.turn(Some(deadline)).is_err() {
                 break;
             }
-            if !waits && pending() == before {
+            if !waits && self.pending() == before {
                 break;
             }
         }
@@ -616,7 +691,11 @@ impl Engine for Iocp {
     }
 
     fn submit(&self) -> io::Result<()> {
-        self.inner.turn(Some(Duration::ZERO))
+        self.inner.turn(Some(Duration::ZERO)).map(drop)
+    }
+
+    fn turn_while_busy(&self) -> io::Result<()> {
+        self.inner.busy_turn(now)
     }
 
     fn has_work(&self) -> bool {
@@ -629,7 +708,7 @@ impl Engine for Iocp {
         }
         // No unpark has posted, so with no operation in flight and no wait's
         // packet to come the port holds no work, and is not asked.
-        if inner.in_flight() == 0 && inner.shared.waits.count() == 0 {
+        if inner.pending() == 0 {
             return false;
         }
         let mut entries = [sys::OverlappedEntry::EMPTY; BATCH];
@@ -654,7 +733,9 @@ impl Engine for Iocp {
 
     fn park(&self, timeout: Option<Duration>) -> io::Result<()> {
         let after = timeout.map(|timeout| now().saturating_add(timeout));
-        self.inner.turn(earlier(after, self.inner.armed.get()))
+        self.inner
+            .turn(earlier(after, self.inner.armed.get()))
+            .map(drop)
     }
 
     fn wake_at(&self, deadline: Duration) -> io::Result<()> {
@@ -797,11 +878,24 @@ pub(crate) fn skipped(reason: &str) {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{self, Write};
+    use std::net;
+    use std::pin::pin;
+    use std::task::{Context, Poll, Waker};
     use std::time::{Duration, Instant};
 
     use ruio_engine::{Build, Engine, Unpark};
 
-    use super::{Builder, Iocp};
+    use super::{AT_ONCE, Builder, Iocp, MAX_PROBE_DELAY, MAX_SKIPS};
+    use crate::net::TcpStream;
+
+    /// A port-owned stream and a peer that sends only when the test asks.
+    fn pair() -> io::Result<(TcpStream, net::TcpStream)> {
+        let listener = net::TcpListener::bind((net::Ipv4Addr::LOCALHOST, 0))?;
+        let peer = net::TcpStream::connect(listener.local_addr()?)?;
+        let (socket, _) = listener.accept()?;
+        Ok((TcpStream::from_std(socket), peer))
+    }
 
     #[test]
     fn the_engine_keeps_the_contract() {
@@ -834,6 +928,141 @@ mod tests {
         let started = Instant::now();
         engine.park(Some(Duration::from_millis(20))).unwrap();
         assert!(started.elapsed() >= Duration::from_millis(20));
+    }
+
+    #[test]
+    fn busy_turns_space_empty_dequeues_but_do_not_need_a_park_to_deliver_io() -> io::Result<()> {
+        let engine = Builder::new().build()?;
+        let _entered = engine.enter();
+        let (stream, mut peer) = pair()?;
+        let mut read = pin!(stream.read(Vec::with_capacity(1)));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(read.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(engine.inner.pending(), 1);
+
+        // Freeze only the pacing clock. Count real port calls, independently
+        // of how long the host takes to run a batch.
+        let at = Iocp::monotonic_now();
+        let busy = |at| engine.inner.busy_turn(|| at);
+        let calls = || engine.inner.dequeues.get();
+        let before = calls();
+        busy(at)?;
+        assert_eq!(calls(), before + 1, "first probe is eager");
+        for _ in 0..AT_ONCE {
+            engine.finished_at_once();
+        }
+        for _ in 0..MAX_SKIPS {
+            busy(at)?;
+        }
+        assert!(
+            !engine.at_once_spent(),
+            "a skipped probe is still a task turn"
+        );
+        assert_eq!(calls(), before + 1);
+        busy(at)?;
+        assert_eq!(calls(), before + 2, "turn bound forces a probe");
+        busy(at + MAX_PROBE_DELAY / 2)?;
+        assert_eq!(calls(), before + 2, "a skip must not renew the window");
+        let later = at + MAX_PROBE_DELAY;
+        busy(later)?;
+        assert_eq!(calls(), before + 3, "time bound forces a probe");
+
+        peer.write_all(b"x")?;
+        let limit = Instant::now() + Duration::from_secs(5);
+        loop {
+            busy(later)?;
+            if let Poll::Ready((result, buf)) = read.as_mut().poll(&mut cx) {
+                assert_eq!(result?, 1);
+                assert_eq!(buf, b"x");
+                break;
+            }
+            assert!(
+                Instant::now() < limit,
+                "busy turns starved a ready completion"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn known_work_and_explicit_probes_bypass_busy_pacing() -> io::Result<()> {
+        let engine = Builder::new().build()?;
+        let _entered = engine.enter();
+        let (stream, mut peer) = pair()?;
+        let mut read = pin!(stream.read(Vec::with_capacity(1)));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(read.as_mut().poll(&mut cx).is_pending());
+        let at = Iocp::monotonic_now();
+        let busy = || engine.inner.busy_turn(|| at);
+        let calls = || engine.inner.dequeues.get();
+
+        busy()?;
+        engine.unparker().unpark();
+        busy()?;
+        assert!(
+            !engine
+                .inner
+                .shared
+                .notified
+                .load(std::sync::atomic::Ordering::SeqCst)
+        );
+        busy()?;
+        engine.wake_at(at)?;
+        busy()?;
+        assert!(engine.timer_fired());
+
+        busy()?;
+        let before = calls();
+        engine.submit()?;
+        assert_eq!(calls(), before + 1);
+        busy()?;
+        let before = calls();
+        engine.park(Some(Duration::ZERO))?;
+        assert_eq!(calls(), before + 1);
+
+        busy()?;
+        peer.write_all(b"s")?;
+        let limit = Instant::now() + Duration::from_secs(5);
+        while !engine.has_work() {
+            assert!(Instant::now() < limit, "has_work did not find the read");
+            std::thread::yield_now();
+        }
+        busy()?;
+        let Poll::Ready((result, buf)) = read.as_mut().poll(&mut cx) else {
+            panic!("busy turn skipped a stashed completion");
+        };
+        assert_eq!(result?, 1);
+        assert_eq!(buf, b"s");
+        Ok(())
+    }
+
+    #[test]
+    fn an_operation_deadline_cuts_short_a_busy_window() -> io::Result<()> {
+        let engine = Builder::new().build()?;
+        let _entered = engine.enter();
+        let (stream, _peer) = pair()?;
+        let mut read = pin!(
+            stream
+                .read(Vec::with_capacity(1))
+                .timeout(Duration::from_secs(60))
+        );
+        assert!(
+            read.as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        let due = engine.inner.deadlines.first().expect("the read is timed");
+        // Advance the pacing clock without needing the OS to schedule two
+        // turns within microseconds of an actual cancellation.
+        let before = due - MAX_PROBE_DELAY / 2;
+        engine.inner.busy_turn(|| before)?;
+        let calls = engine.inner.dequeues.get();
+        engine.inner.busy_turn(|| before)?;
+        assert_eq!(engine.inner.dequeues.get(), calls);
+        engine.inner.busy_turn(|| due)?;
+        assert_eq!(engine.inner.dequeues.get(), calls + 1);
+        assert!(engine.inner.quiet.get().is_none());
+        Ok(())
     }
 
     #[test]
