@@ -30,7 +30,7 @@ hyper = ["dep:hyper"]
 # none of tokio's runtime.
 tokio = ["dep:tokio"]
 # `TokioReactor`, tokio's reactor as ruio's foreign one, which the portable
-# sockets, and on Linux a child's pipes, wait on from the threads of a tokio
+# sockets, and on Unix a child's pipes, wait on from the threads of a tokio
 # runtime. It brings tokio's `net` and `rt`, the reactor's own. Available on
 # io_uring, kqueue and the completion port; park exposes no reactor.
 tokio-reactor = ["tokio", "tokio/net", "tokio/rt"]

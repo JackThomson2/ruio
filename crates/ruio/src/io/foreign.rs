@@ -43,7 +43,7 @@ pub(crate) use platform::interest;
 pub(crate) use platform::level;
 
 /// An executor's reactor, used by portable sockets and listeners (and on
-/// Linux, child pipes) on that executor's threads. See [`set_foreign_reactor`].
+/// Unix, child pipes) on that executor's threads. See [`set_foreign_reactor`].
 pub trait Reactor: Send + Sync {
     /// Registers a nonblocking descriptor (a socket on Windows) for
     /// readiness both ways. Return `None` on threads the reactor does not

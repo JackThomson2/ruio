@@ -148,7 +148,6 @@ mod sealed {
         writer!(TcpStream, stream => stream.shutdown(Shutdown::Write));
         #[cfg(any(ruio_uring, ruio_kqueue))]
         writer!(UnixStream, stream => stream.shutdown(Shutdown::Write));
-        #[cfg(any(ruio_uring, ruio_iocp))]
         mod pipes {
             use super::*;
             use ruio::process::{ChildStderr, ChildStdin, ChildStdout};

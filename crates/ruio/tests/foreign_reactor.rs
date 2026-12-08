@@ -9,7 +9,6 @@ use std::future::{Future, poll_fn};
 use std::io::{self, Write as _};
 use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::pin::pin;
-#[cfg(ruio_uring)]
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -17,12 +16,10 @@ use std::task::{Context, Poll, Waker};
 use std::thread;
 use std::time::Duration;
 
-#[cfg(ruio_uring)]
 use ruio::io::AsyncWrite;
 use ruio::io::portable::Interest;
 use ruio::io::{Reactor, Registration};
 use ruio::net::portable::{TcpListener, TcpStream};
-#[cfg(ruio_uring)]
 use ruio::process::Command;
 
 /// How long a test waits for anything before it is considered hung.
@@ -298,7 +295,6 @@ fn every_task_waiting_on_a_descriptor_is_woken() {
 
 /// A child's pipes wait on the reactor: input written to `cat` comes back
 /// on its output, and the end once its input closes.
-#[cfg(ruio_uring)]
 #[test]
 fn a_childs_pipes_wait_on_the_reactor() {
     on_reactor(|| async {
@@ -331,8 +327,7 @@ fn a_childs_pipes_wait_on_the_reactor() {
         let (written, back) = join(writing, reading).await;
         written?;
         assert!(back? == data);
-        // Its wait would go to the foreign ring, which this binary has none
-        // of: the reaper waits for it once it is dropped.
+        // Child lifetime does not depend on the descriptor reactor.
         drop(child);
         Ok(())
     });

@@ -1,4 +1,4 @@
-//! ruio's portable streams, listeners and, on Linux, a child's pipes
+//! ruio's portable streams, listeners and, on Unix, a child's pipes
 //! polled by tokio's runtimes with `TokioReactor` as the foreign reactor:
 //! their waits go to tokio's reactor. No foreign ring is set in this test
 //! binary, so a wait that went to one would fail with `Unsupported` instead;
@@ -9,14 +9,12 @@
 use std::future::Future;
 use std::io;
 use std::pin::pin;
-#[cfg(any(ruio_uring, ruio_iocp))]
 use std::process::Stdio;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use ruio::net::portable::{TcpListener, TcpStream};
-#[cfg(any(ruio_uring, ruio_iocp))]
 use ruio::process::Command;
 use ruio_compat::{PortableCompat, TokioReactor};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -151,7 +149,7 @@ fn many_tasks_wait_on_one_listener_across_workers() {
 
 /// A child's pipes wait on tokio's reactor: what is written to `cat` comes
 /// back, through tokio's traits.
-#[cfg(ruio_uring)]
+#[cfg(unix)]
 #[test]
 fn a_childs_pipes_wait_on_tokios_reactor() {
     on_current_thread(async {

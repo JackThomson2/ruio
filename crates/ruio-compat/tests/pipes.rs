@@ -6,7 +6,7 @@
     feature = "tokio",
     feature = "futures-io",
     feature = "hyper",
-    any(ruio_uring, ruio_iocp)
+    any(ruio_uring, ruio_iocp, ruio_kqueue)
 ))]
 
 mod support;
@@ -20,14 +20,14 @@ use ruio_compat::PortableCompat;
 use support::within;
 
 /// The end of a line, as the copying child copies it byte for byte.
-#[cfg(ruio_uring)]
+#[cfg(unix)]
 const EOL: &str = "\n";
 /// The end of a line, as the copying child copies it byte for byte.
 #[cfg(ruio_iocp)]
 const EOL: &str = "\r\n";
 
 /// A `cat`, its input and output piped.
-#[cfg(ruio_uring)]
+#[cfg(unix)]
 fn cat() -> io::Result<Child> {
     Command::new("cat")
         .stdin(Stdio::piped())
@@ -49,7 +49,7 @@ fn cat() -> io::Result<Child> {
 }
 
 /// `len` bytes that differ with `seed`, for the child to copy.
-#[cfg(ruio_uring)]
+#[cfg(unix)]
 fn payload(len: usize, seed: usize) -> Vec<u8> {
     support::pattern(len, seed)
 }
@@ -93,6 +93,7 @@ fn the_adapters_have_the_traits_of_their_direction() {
 
 /// Register the child's exit and its stdout from distinct foreign tasks.
 /// Neither can complete before the parent writes and closes stdin.
+#[cfg(any(ruio_uring, ruio_iocp, feature = "tokio-reactor"))]
 #[test]
 fn foreign_tasks_are_woken_for_a_child_and_its_pipe() -> io::Result<()> {
     use std::future::poll_fn;
@@ -116,9 +117,13 @@ fn foreign_tasks_are_woken_for_a_child_and_its_pipe() -> io::Result<()> {
     }
 
     support::with_foreign_io(|| {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()?;
+        let mut builder = tokio::runtime::Builder::new_current_thread();
+        #[cfg(ruio_kqueue)]
+        {
+            ruio::io::set_foreign_reactor(&ruio_compat::TokioReactor);
+            builder.enable_io();
+        }
+        let runtime = builder.enable_time().build()?;
         runtime.block_on(async {
             let mut child = cat()?;
             let (mut stdin, mut stdout) = adapt(&mut child);
@@ -222,7 +227,7 @@ async fn futures_io_traits_carry_data_through_a_child() -> io::Result<()> {
 
 /// tokio's `BufReader` over the output reads it line by line, as each line
 /// is written.
-#[cfg(ruio_uring)]
+#[cfg(unix)]
 #[ruio::test]
 async fn a_buffered_reader_reads_a_child_line_by_line() -> io::Result<()> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -281,7 +286,7 @@ async fn a_buffered_reader_reads_a_child_line_by_line() -> io::Result<()> {
 async fn standard_error_is_read_through_the_adapter() -> io::Result<()> {
     use tokio::io::AsyncReadExt;
 
-    #[cfg(ruio_uring)]
+    #[cfg(unix)]
     let mut child = Command::new("sh")
         .args(["-c", "echo out; echo err >&2"])
         .stdout(Stdio::null())
@@ -324,7 +329,7 @@ async fn hyper_traits_carry_data_through_a_child() -> io::Result<()> {
     within(poll_fn(|cx| Pin::new(&mut stdin).poll_flush(cx))).await?;
     within(poll_fn(|cx| Pin::new(&mut stdin).poll_shutdown(cx))).await?;
     // Still open: the child copies what is written after the shutdown.
-    #[cfg(ruio_uring)]
+    #[cfg(unix)]
     let last = "!";
     // The line's end too, which findstr copies a line by.
     #[cfg(ruio_iocp)]
