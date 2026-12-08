@@ -50,7 +50,8 @@ impl UdpSocket {
 
     /// Enables the requested receive controls when available. Options already
     /// enabled on the socket are left in place. Reuseport members receive
-    /// through an inbox that does not carry optional controls.
+    /// through an inbox that does not carry optional controls. Darling uses
+    /// payloads and peer addresses only; its controls do not use the native ABI.
     pub fn configure_messages(&mut self, options: UdpRecvOptions) -> io::Result<UdpCapabilities> {
         let (socket, options) = match &self.0 {
             Binding::Plain(socket) => (socket, Some(options)),
@@ -162,9 +163,9 @@ impl UdpSocket {
     }
 
     /// Sends one datagram to the given destination, with per-packet source
-    /// and ECN controls if supported. Segmentation is unsupported. On older
-    /// macOS releases that can ignore IPv4 ECN controls the send fails
-    /// rather than transmitting without the requested marking.
+    /// and ECN controls if supported. Segmentation is unsupported. The
+    /// send fails rather than transmitting without a requested control
+    /// on providers known not to honor it.
     /// Like [`send_to`](Self::send_to), this uses a native addressed send;
     /// use [`send`](Self::send) for a connected socket.
     pub fn send_msg<B: IoBuf>(&self, buf: B, meta: UdpSendMeta) -> SendMsg<'_, B> {

@@ -4,7 +4,7 @@ runner = [
     "darling", "shell", "/bin/sh", "-c",
     # Cargo supplies the absolute host executable as $0. Keep the guest shell
     # alive to turn a signalled test into a normal, nonzero exit for Darling.
-    '"/Volumes/SystemRoot$0" "$@"; exit $?',
+    'RUIO_TEST_EMULATOR=darling "/Volumes/SystemRoot$0" "$@"; exit $?',
 ]
 
 [target.x86_64-pc-windows-gnu]

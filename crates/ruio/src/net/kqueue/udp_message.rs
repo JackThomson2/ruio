@@ -22,12 +22,25 @@ use crate::buf::{BufResult, IoBuf, IoBufMut};
 // The legacy RFC 2292 option can be inherited from an adopted socket.
 const IPV6_2292PKTINFO: libc::c_int = 19;
 
+fn is_darling() -> bool {
+    static DARLING: OnceLock<bool> = OnceLock::new();
+    *DARLING.get_or_init(|| {
+        // Darling reports a macOS release via uname. Its libsystem_kernel
+        // exports this kqueue hook, which is not part of native Darwin.
+        let name = c"__darling_kqueue_register_listen";
+        // SAFETY: RTLD_DEFAULT is a valid pseudo-handle and the name is a C string.
+        !unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) }.is_null()
+    })
+}
+
 pub(super) fn configure(
     socket: &SockRef<'_>,
     options: Option<UdpRecvOptions>,
 ) -> io::Result<UdpCapabilities> {
     let ipv4 = socket.local_addr()?.is_ipv4();
-    if let Some(options) = options {
+    // Darling's socket option and cmsg translations don't provide the Darwin
+    // UDP metadata ABI. Don't enable controls that we can't decode.
+    if let Some(options) = options.filter(|_| !is_darling()) {
         if options.dst_ip {
             if ipv4 {
                 enable(socket, libc::IPPROTO_IP, libc::IP_PKTINFO)?;
@@ -143,6 +156,9 @@ pub(super) fn check_adoption(socket: &SockRef<'_>) -> io::Result<()> {
             "SO_DONTTRUNC is incompatible with UDP message boundaries",
         )),
         Err(err) if unavailable(&err) => Ok(()),
+        // Darling's SOL_SOCKET translator returns EINVAL for unimplemented
+        // options. SO_DONTTRUNC has no Linux equivalent there.
+        Err(err) if err.raw_os_error() == Some(libc::EINVAL) && is_darling() => Ok(()),
         Err(err) => Err(err),
     }
 }
@@ -233,12 +249,12 @@ fn ipv4_send_ecn() -> bool {
     *SUPPORTED.get_or_init(|| {
         // Early Catalina's udp_output used only the socket TOS, silently
         // ignoring the cmsg. Darwin 19.2 and later read the per-packet TOS.
-        let mut name = MaybeUninit::<libc::utsname>::uninit();
+        let mut name = MaybeUninit::<libc::utsname>::zeroed();
         // SAFETY: uname has room to write the complete structure.
         if unsafe { libc::uname(name.as_mut_ptr()) } != 0 {
             return false;
         }
-        // SAFETY: uname succeeded.
+        // SAFETY: uname wrote the strings; unused array bytes remain zeroed.
         let name = unsafe { name.assume_init() };
         // SAFETY: uname NUL-terminates release.
         let release = unsafe { CStr::from_ptr(name.release.as_ptr()) };
@@ -255,6 +271,11 @@ fn ipv4_send_ecn() -> bool {
 
 fn send(socket: &SockRef<'_>, data: &[u8], meta: UdpSendMeta) -> io::Result<usize> {
     if meta.segment_size.is_some() {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    // Darling forwards the Darwin cmsg type as a Linux type. A successful
+    // send need not have applied the requested source or traffic class.
+    if (meta.src_ip.is_some() || meta.ecn.is_some()) && is_darling() {
         return Err(io::ErrorKind::Unsupported.into());
     }
     let ipv4 = meta.destination.ip().to_canonical().is_ipv4();
@@ -347,10 +368,17 @@ pub(super) fn recv<B: IoBufMut>(socket: &Registration, buf: &mut B) -> io::Resul
         msg_namelen: size_of_val(&peer) as _,
         msg_iov: &mut iov,
         msg_iovlen: 1,
-        msg_control: control.0.as_mut_ptr().cast(),
-        msg_controllen: control.0.len() as _,
+        msg_control: ptr::null_mut(),
+        msg_controllen: 0,
         msg_flags: 0,
     };
+    // Linux control types can collide with Darwin types under Darling.
+    // Leave the control buffer absent but still honor MSG_CTRUNC.
+    if !is_darling() {
+        msg.msg_control = control.0.as_mut_ptr().cast();
+        msg.msg_controllen = control.0.len() as _;
+    }
+    let control_len = msg.msg_controllen as usize;
     // SAFETY: each pointer in msg covers writable storage for the length
     // supplied; this nonblocking call does not retain any of them.
     let n = unsafe { libc::recvmsg(socket.as_fd().as_raw_fd(), &mut msg, libc::MSG_DONTWAIT) };
@@ -367,8 +395,8 @@ pub(super) fn recv<B: IoBufMut>(socket: &Registration, buf: &mut B) -> io::Resul
     meta.payload_truncated =
         msg.msg_flags & (libc::MSG_TRUNC | libc::MSG_RCVMORE) != 0 || n > copied;
     let len = msg.msg_controllen as usize;
-    meta.control_truncated = msg.msg_flags & libc::MSG_CTRUNC != 0 || len > control.0.len();
-    decode_controls(&control.0[..len.min(control.0.len())], &mut meta);
+    meta.control_truncated = msg.msg_flags & libc::MSG_CTRUNC != 0 || len > control_len;
+    decode_controls(&control.0[..len.min(control_len)], &mut meta);
     Ok(meta)
 }
 
