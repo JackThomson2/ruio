@@ -55,7 +55,10 @@ position, with the stream's own reads and writes, which the traits of
   caller's takes; the rest waits for the next read, and `AsyncBufRead`
   lends it out as it is. A read stays in flight from one poll to the
   next, however long the caller takes to poll again, so nothing it reads
-  is lost; dropping the adapter cancels it.
+  is lost; dropping the adapter cancels it. [`Compat::with_pool`] instead
+  receives through the socket's [`recv_stream`](ruio::net::TcpStream::recv_stream).
+  `AsyncBufRead` borrows the current lease directly; consuming its last
+  byte returns the buffer to the pool.
 - A write copies the caller's bytes and starts the stream's write of
   them, which for a socket sees them all out by itself: it is done, as
   far as the caller can tell, once the write is on its way, and the next
@@ -191,12 +194,12 @@ mod hyper_impls;
 mod kqueue;
 #[cfg(any(ruio_uring, ruio_iocp, ruio_kqueue))]
 mod portable;
-#[cfg(ruio_compat_ring)]
+#[cfg(any(ruio_compat_ring, ruio_compat_generic))]
 mod reader;
 #[cfg(ruio_compat_ring)]
 mod ring;
 #[cfg(all(
-    any(ruio_compat_generic, ruio_kqueue),
+    ruio_kqueue,
     any(feature = "futures-io", feature = "hyper", feature = "tokio")
 ))]
 mod single_buffer;
@@ -212,7 +215,7 @@ mod write_buf;
 #[cfg(feature = "hyper")]
 pub use executor::Executor;
 #[cfg(ruio_compat_generic)]
-pub use generic::{Adaptable, Compat};
+pub use generic::{Adaptable, Compat, StreamSocket};
 #[cfg(ruio_kqueue)]
 pub use kqueue::{Adaptable, Compat};
 #[cfg(any(ruio_uring, ruio_iocp, ruio_kqueue))]

@@ -10,24 +10,20 @@
 use std::fmt;
 use std::future::Future;
 use std::io::{self, IoSlice};
-use std::mem;
 use std::net::Shutdown;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker, ready};
 
-use ruio::buf::BufResult;
+use ruio::buf::{BufPool, BufResult};
 use ruio::fs::File;
 use ruio::io::{AsyncRead, AsyncWrite};
 #[cfg(ruio_uring)]
 use ruio::net::UnixStream;
 use ruio::net::{self, TcpStream};
 
+use crate::reader::{Buffer, DEFAULT_CAPACITY, Pooled, Reader};
 use crate::write_buf::{MAX_WRITE, WriteBuf};
-
-/// How many bytes a read asks the system for, unless the adapter was made
-/// [`with_capacity`](Compat::with_capacity).
-const DEFAULT_CAPACITY: usize = 16 << 10;
 
 /// What a [`Compat`] adapts: a [`TcpStream`], or a [`File`], read and
 /// written at its position. Its reads are the type's own, as the traits of
@@ -42,11 +38,37 @@ impl Adaptable for File {}
 #[cfg(ruio_uring)]
 impl Adaptable for UnixStream {}
 
+/// A stream socket that can receive into a [`BufPool`] through
+/// [`Compat::with_pool`].
+pub trait StreamSocket: Adaptable + sealed::Socket {}
+
+impl StreamSocket for TcpStream {}
+#[cfg(ruio_uring)]
+impl StreamSocket for UnixStream {}
+
+/// Called only when the first read arms the socket's pooled receive.
+type StartRecv<S> = for<'s> fn(&'s S, &BufPool) -> net::RecvStream<'s>;
+// Only a pooled adapter pays for the larger receive state.
+type Reading<S> = Reader<<S as sealed::Sealed>::Read, Box<Pooled<(BufPool, StartRecv<S>)>>>;
+
 /// The future that shuts down the writing half of a connection.
 type Shut = Pin<Box<dyn Future<Output = io::Result<()>>>>;
 
 mod sealed {
     use super::*;
+
+    pub trait Socket: Sized {
+        const RECV: StartRecv<Self>;
+    }
+
+    impl Socket for TcpStream {
+        const RECV: StartRecv<Self> = TcpStream::recv_stream;
+    }
+
+    #[cfg(ruio_uring)]
+    impl Socket for UnixStream {
+        const RECV: StartRecv<Self> = UnixStream::recv_stream;
+    }
 
     /// What an adapter needs of what it adapts: its reads and writes, into
     /// and from a vector the adapter owns, with the stream lent to them
@@ -150,8 +172,9 @@ mod sealed {
 ///
 /// Reads go through a buffer of the adapter's, 16 KiB unless made
 /// [`with_capacity`](Compat::with_capacity), which a read fills with
-/// whatever has arrived. Writes copy up to 256 KiB at a time, and start
-/// the stream's write without waiting for it.
+/// whatever has arrived. A socket adapted [`with_pool`](Compat::with_pool)
+/// reads into leases from that pool instead. Writes copy up to 256 KiB at
+/// a time, and start the stream's write without waiting for it.
 ///
 /// The adapter keeps the stream where its reads and writes borrow it, so
 /// it lends the stream out ([`get_ref`](Compat::get_ref)) and does not give
@@ -159,13 +182,7 @@ mod sealed {
 pub struct Compat<S: Adaptable> {
     // Fields drop in order: the operations, which borrow the stream, then
     // the stream.
-    /// The read in flight, which holds the buffer meanwhile.
-    read: Option<S::Read>,
-    /// What was read and not yet taken: `buf[pos..]`.
-    buf: Vec<u8>,
-    pos: usize,
-    /// How many bytes a read asks for.
-    capacity: usize,
+    pub(super) reader: Reading<S>,
     writer: Writer<S>,
     /// The shutdown in flight.
     shutdown: Option<Shut>,
@@ -193,7 +210,10 @@ impl<S: Adaptable> Compat<S> {
     ///
     /// If `capacity` is 0.
     pub fn with_capacity(capacity: usize, stream: S) -> Self {
-        assert!(capacity > 0, "a read buffer holds at least one byte");
+        Self::with_reader(Reader::Buffer(Buffer::new(capacity)), stream)
+    }
+
+    fn with_reader(reader: Reading<S>, stream: S) -> Self {
         let stream = Rc::new(stream);
         // SAFETY: the `Rc` keeps the stream where it is, shared and never
         // borrowed mutably, until the last `Rc` of it is dropped. The
@@ -205,10 +225,7 @@ impl<S: Adaptable> Compat<S> {
         // is gone.
         let lent = unsafe { &*Rc::as_ptr(&stream) };
         Self {
-            read: None,
-            buf: Vec::new(),
-            pos: 0,
-            capacity,
+            reader,
             writer: Writer::default(),
             shutdown: None,
             closed: false,
@@ -222,35 +239,16 @@ impl<S: Adaptable> Compat<S> {
         &self.stream
     }
 
-    /// The data read and not yet taken.
-    pub fn buffer(&self) -> &[u8] {
-        &self.buf[self.pos..]
-    }
-
     /// The data read and not yet taken, reading some first if there is
     /// none; empty once the stream has ended.
     pub(crate) fn poll_fill_buf(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<&[u8]>> {
-        if self.pos >= self.buf.len() {
-            if self.read.is_none() {
-                let mut buf = mem::take(&mut self.buf);
-                buf.clear();
-                buf.reserve(self.capacity);
-                self.pos = 0;
-                self.read = Some(S::read(self.lent, buf));
+        match &mut self.reader {
+            Reader::Buffer(reader) => ready!(reader.poll_fill(cx, |buf| S::read(self.lent, buf)))?,
+            Reader::Pool(reader) => {
+                ready!(reader.poll_fill(cx, |(pool, start)| start(self.lent, pool)))?;
             }
-            let read = self.read.as_mut().expect("a read is in flight");
-            let (received, filled) = ready!(Pin::new(read).poll(cx));
-            self.read = None;
-            self.buf = filled;
-            received?;
         }
-        Poll::Ready(Ok(&self.buf[self.pos..]))
-    }
-
-    /// Takes `amount` bytes of what [`poll_fill_buf`](Self::poll_fill_buf)
-    /// gave.
-    pub(crate) fn consume(&mut self, amount: usize) {
-        self.pos = (self.pos + amount).min(self.buf.len());
+        Poll::Ready(Ok(self.buffer()))
     }
 
     /// Writes as many of the bytes of `bufs`, one after another, as one
@@ -301,6 +299,18 @@ impl<S: Adaptable> Compat<S> {
         self.shutdown = None;
         self.closed = result.is_ok();
         Poll::Ready(result)
+    }
+}
+
+impl<S: StreamSocket> Compat<S> {
+    /// Adapts `stream` to receive into `pool` on its first read. The pool
+    /// can be shared by sockets on this thread. While a socket waits for
+    /// data it holds no lease; while all buffers are leased a read waits
+    /// for one to return. Each buffer goes back as soon as its last byte
+    /// is consumed or the adapter is dropped.
+    pub fn with_pool(pool: &BufPool, stream: S) -> Self {
+        let reader = Pooled::new((pool.clone(), S::RECV));
+        Self::with_reader(Reader::Pool(Box::new(reader)), stream)
     }
 }
 

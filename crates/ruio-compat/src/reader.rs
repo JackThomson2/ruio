@@ -8,6 +8,9 @@ use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
 use ruio::buf::{BufBundle, BufLease, BufResult};
+#[cfg(ruio_compat_generic)]
+type RecvStream = ruio::net::RecvStream<'static>;
+#[cfg(ruio_compat_ring)]
 use ruio::uring::ops::RecvStream;
 
 use crate::{Adaptable, Compat};
