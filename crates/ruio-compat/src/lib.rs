@@ -110,12 +110,11 @@ and seeking; file operations use the blocking pool without a reactor."#
     doc = r#"
 [`PortableCompat`] adapts ruio's portable streams, of
 [`ruio::net::portable`], and a child's pipes, of [`ruio::process`], to
-the same traits with no buffers of its own: they read and write with
-system calls made at once on whichever thread polls them, so a read goes
-into the caller's buffer and a write comes from the caller's, and the
-adapter, as the stream, is `Send` and `Sync`, for what needs a connection
-that is, as hyper-util's client does. A child's standard output and
-error are read through it, and its standard input written."#
+the same traits with no buffers of its own. Portable sockets transfer
+directly to or from caller buffers. Windows child pipes stage transfers
+in a buffer of the pipe's own; flushing or shutting down child stdin
+waits for its accepted write and leaves the pipe open until drop. The
+adapter, like the stream, is `Send` and `Sync`."#
 )]
 #![cfg_attr(
     all(feature = "client", any(ruio_uring, ruio_iocp, ruio_kqueue)),

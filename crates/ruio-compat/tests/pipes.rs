@@ -142,6 +142,7 @@ fn foreign_tasks_are_woken_for_a_child_and_its_pipe() -> io::Result<()> {
                 waiting.await.unwrap();
                 let data = payload(256 << 10, 17);
                 stdin.write_all(&data).await?;
+                stdin.flush().await?;
                 drop(stdin);
                 assert!(reader.await.unwrap()? == data);
                 assert!(waiter.await.unwrap()?.success());
@@ -154,8 +155,8 @@ fn foreign_tasks_are_woken_for_a_child_and_its_pipe() -> io::Result<()> {
 }
 
 /// tokio's traits: a megabyte written by one task while another reads it,
-/// so that both pipes fill and both sides wait; shutting the input down is
-/// ready at once, and dropping it ends the child's input.
+/// so that both pipes fill and both sides wait. Dropping the writer, not
+/// flushing or shutting it down, ends the child's input.
 #[ruio::test]
 async fn tokio_traits_carry_data_through_a_child() -> io::Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -195,8 +196,8 @@ async fn tokio_traits_carry_data_through_a_child() -> io::Result<()> {
     Ok(())
 }
 
-/// futures-io's traits, likewise; closing the input is ready at once, and
-/// the pipe closes as the adapter is dropped.
+/// futures-io's traits, likewise; closing drains staged writes, and the
+/// pipe closes as the adapter is dropped.
 #[ruio::test]
 async fn futures_io_traits_carry_data_through_a_child() -> io::Result<()> {
     use futures_util::{AsyncReadExt, AsyncWriteExt};

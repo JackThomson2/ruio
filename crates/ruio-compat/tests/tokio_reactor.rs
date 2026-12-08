@@ -233,6 +233,49 @@ fn a_childs_pipe_does_not_wait_on_tokios_reactor() {
     });
 }
 
+/// With only a socket reactor, flushing an idle pipe succeeds, but an
+/// accepted write that still needs a handle wait must not report success.
+#[cfg(ruio_iocp)]
+#[test]
+fn adapter_flush_and_close_do_not_hide_a_pending_stdin_write() {
+    on_current_thread(async {
+        // Holds stdin open without reading. Kill the process directly
+        // (no shell or grandchildren), also on an assertion failure.
+        let mut child = Command::new("ping")
+            .args(["-t", "127.0.0.1"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut stdin = PortableCompat::new(child.stdin.take().unwrap());
+        stdin.flush().await?;
+        let data = vec![7; 64 << 10];
+        let mut sent = 0;
+        loop {
+            match stdin.get_ref().try_write(&data) {
+                Ok(n) => {
+                    assert!(n > 0);
+                    sent += n;
+                    assert!(sent < 4 << 20, "no pipe backpressure");
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                Err(err) => return Err(err),
+            }
+        }
+        assert!(sent > 0);
+        for result in [stdin.flush().await, stdin.shutdown().await] {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Unsupported);
+        }
+        child.start_kill()?;
+        // Collect status without a handle port.
+        while child.try_wait()?.is_none() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        Ok(())
+    });
+}
+
 /// A stream handed out after waiting on tokio's reactor has left it: tokio
 /// registers it again as its own, which it could not were it still there.
 #[cfg(unix)]

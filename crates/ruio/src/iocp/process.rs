@@ -32,14 +32,12 @@
 //! operation that completes, so each keeps a read, or a write, of its own in
 //! flight, with a buffer of 64 KiB, as mio's pipes do: a read takes what the
 //! pipe's read brought, with no call to the system unless the next read is
-//! to start; a write copies the caller's bytes into the pipe's buffer and
-//! starts writing them, done as far as the caller can tell, and the next
-//! write waits for it to finish, and fails with its error if it failed.
-//! Only a read that finds nothing brought, or a write that finds the last
-//! still in flight, waits for that operation to complete on the current
-//! or foreign handle port. Each read and write that moves data spends a
-//! step of the task's budget ([`coop`](crate::coop)), so a pipe a child
-//! keeps full cannot hold up the runtime's other tasks.
+//! to start. A write copies bytes into the pipe's buffer and starts
+//! writing them. The next write or [`ChildStdin::poll_flush`] waits for
+//! completion and reports a deferred error. A pending pipe operation
+//! waits on the current or foreign handle port. Each transfer that moves
+//! data spends a step of the task's budget ([`coop`](crate::coop)), so a
+//! pipe a child keeps full cannot hold up the runtime's other tasks.
 //!
 //! The pipes read into and write from owned buffers, and also, through
 //! their poll methods, [`ChildStdout::poll_read`] and
@@ -284,9 +282,9 @@ impl fmt::Debug for Child {
 /// Dropping it closes the pipe once its last write has finished, which the
 /// child reads as the end of its input.
 pub struct ChildStdin {
-    pipe: Nonblocking,
-    /// The wait of `poll_write` and `poll_write_vectored`.
+    /// Withdraw the poll methods' wait before releasing the pipe event.
     wait: Wait,
+    pipe: Nonblocking,
 }
 
 impl ChildStdin {
@@ -294,8 +292,8 @@ impl ChildStdin {
     /// opens for overlapped I/O, and no port has.
     fn from_std(stdin: std::process::ChildStdin) -> Self {
         Self {
-            pipe: Nonblocking::pipe(Pipe::new(OwnedHandle::from(stdin))),
             wait: Wait::new(),
+            pipe: Nonblocking::pipe(Pipe::new(OwnedHandle::from(stdin))),
         }
     }
 
@@ -339,6 +337,19 @@ impl ChildStdin {
         self.pipe.poll_write_vectored(cx, bufs, &mut self.wait)
     }
 
+    /// Finishes any staged write and reports a deferred write error once.
+    /// Success means Windows completed the write, not that the child read
+    /// it. The pipe stays open. No handle port is needed if nothing is
+    /// pending; abandoning a flush does not cancel the accepted write.
+    ///
+    /// # Errors
+    ///
+    /// The write's error, or what [`HandleWait::poll_wait`] reports if a
+    /// wait is needed and cannot be armed.
+    pub fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.pipe.poll_flush(cx, &mut self.wait)
+    }
+
     /// Writes as much of `buf` as the pipe's buffer takes, up to 64 KiB, by
     /// copying it there and starting a write of it, with no wait:
     /// `WouldBlock` while the last write is in flight.
@@ -375,9 +386,10 @@ impl ChildStdin {
     }
 
     /// The pipe's handle, with its write in flight, if one is, cancelled,
-    /// so that what it held may not reach the child: wait until the pipe is
-    /// [`writable`](Self::writable) first to have it all written.
+    /// so that what it held may not reach the child. To ensure the staged
+    /// bytes were written, finish [`poll_flush`](Self::poll_flush) first.
     pub fn into_owned_handle(self) -> OwnedHandle {
+        drop(self.wait);
         self.pipe.into_owned_handle()
     }
 }

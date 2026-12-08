@@ -193,6 +193,18 @@ impl Nonblocking {
         }
     }
 
+    /// A socket holds nothing back; a pipe must finish its staged write.
+    pub(crate) fn poll_flush(
+        &mut self,
+        cx: &mut Context<'_>,
+        wait: &mut Wait,
+    ) -> Poll<io::Result<()>> {
+        match &mut self.io {
+            Io::Pipe(pipe) => pipe.poll_flush(cx, &mut wait.handle),
+            Io::Socket(_) => Poll::Ready(Ok(())),
+        }
+    }
+
     /// The socket, blocking again, as the standard library's sockets are.
     ///
     /// # Panics

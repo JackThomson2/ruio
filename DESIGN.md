@@ -2406,14 +2406,17 @@ the portable ones are.
 tokio's, futures-io's and hyper's traits with no buffers of its own. The
 sealed `PortableReader` and `PortableWriter` say which way each goes: a
 stream and a file both, a child's standard output and error only reading,
-and its standard input only writing. A stream's and a pipe's reads and
-writes are system calls made at once, so a read goes into the caller's
+and its standard input only writing. On Unix a stream's and a pipe's
+reads and writes are system calls made at once, so a read goes into the caller's
 buffer, uninitialized memory included, and a write comes from the caller's
 buffers, a vectored one as one `sendmsg(2)` or `writev(2)`, hyper's head and
 body together, with no copy either way. A flush has nothing to wait for,
 and a shutdown shuts a connection's writing half down at once, and is
-ready at once for a child's standard input, as tokio's is, which closes
-as it is dropped. A file reads and writes through its own poll methods,
+ready at once for a child's standard input, which closes as it is dropped.
+On Windows a child pipe stages up to 64 KiB: flush, shutdown and close
+wait for the accepted write and report any deferred error. None closes
+stdin or waits for the child to read the bytes. A file reads and writes
+through its own poll methods,
 whose buffer is the file's: a flush waits for its write gone behind, a
 shutdown flushes, and tokio's and futures-io's `AsyncSeek` seek it, so code
 written for tokio's `File`, made with `File::create` or with `create_new`,

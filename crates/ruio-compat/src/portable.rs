@@ -60,12 +60,14 @@ mod sealed {
         ) -> Poll<io::Result<usize>>;
         /// Whether the buffers of a vectored write go together.
         fn is_write_vectored(&self) -> bool;
-        /// Waits for what the writer holds back: nothing, but for a file's
-        /// write gone behind.
-        fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>>;
-        /// Shuts the writing half of a connection down; a pipe has none, and
-        /// a file flushes.
-        fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>>;
+        /// Writers without a staging buffer have nothing to flush.
+        fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        /// A pipe or file flushes without closing. A connection half-closes.
+        fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.poll_flush(cx)
+        }
     }
 
     impl Sealed for File {}
@@ -99,44 +101,40 @@ mod sealed {
         #[cfg(any(ruio_uring, ruio_kqueue))]
         impl Sealed for UnixStream {}
 
-        /// The writing poll methods of `$writer`, which hold nothing back, and
-        /// `$shutdown`, which shuts its writing half down with the writer bound
-        /// to `$this`.
-        macro_rules! writer {
-            ($writer:ty, $this:pat => $shutdown:expr) => {
-                impl Write for $writer {
-                    #[inline]
-                    fn poll_write(
-                        &mut self,
-                        cx: &mut Context<'_>,
-                        buf: &[u8],
-                    ) -> Poll<io::Result<usize>> {
-                        <$writer>::poll_write(self, cx, buf)
-                    }
+        /// Forward the writes that can take a whole vector in one call.
+        macro_rules! vectored_writer {
+            ($writer:ty) => {
+                #[inline]
+                fn poll_write(
+                    &mut self,
+                    cx: &mut Context<'_>,
+                    buf: &[u8],
+                ) -> Poll<io::Result<usize>> {
+                    <$writer>::poll_write(self, cx, buf)
+                }
 
-                    #[inline]
-                    fn poll_write_vectored(
-                        &mut self,
-                        cx: &mut Context<'_>,
-                        bufs: &[IoSlice<'_>],
-                    ) -> Poll<io::Result<usize>> {
-                        <$writer>::poll_write_vectored(self, cx, bufs)
-                    }
+                #[inline]
+                fn poll_write_vectored(
+                    &mut self,
+                    cx: &mut Context<'_>,
+                    bufs: &[IoSlice<'_>],
+                ) -> Poll<io::Result<usize>> {
+                    <$writer>::poll_write_vectored(self, cx, bufs)
+                }
 
-                    #[inline]
-                    fn is_write_vectored(&self) -> bool {
-                        true
-                    }
+                #[inline]
+                fn is_write_vectored(&self) -> bool {
+                    true
+                }
+            };
+        }
 
-                    #[inline]
-                    fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-                        Poll::Ready(Ok(()))
-                    }
-
-                    #[inline]
+        macro_rules! stream_writer {
+            ($stream:ty) => {
+                impl Write for $stream {
+                    vectored_writer!($stream);
                     fn poll_shutdown(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-                        let $this = self;
-                        Poll::Ready($shutdown)
+                        Poll::Ready(self.shutdown(Shutdown::Write))
                     }
                 }
             };
@@ -145,9 +143,9 @@ mod sealed {
         reader!(TcpStream);
         #[cfg(any(ruio_uring, ruio_kqueue))]
         reader!(UnixStream);
-        writer!(TcpStream, stream => stream.shutdown(Shutdown::Write));
+        stream_writer!(TcpStream);
         #[cfg(any(ruio_uring, ruio_kqueue))]
-        writer!(UnixStream, stream => stream.shutdown(Shutdown::Write));
+        stream_writer!(UnixStream);
         mod pipes {
             use super::*;
             use ruio::process::{ChildStderr, ChildStdin, ChildStdout};
@@ -157,8 +155,14 @@ mod sealed {
             impl Sealed for ChildStderr {}
 
             reader!(ChildStdout, ChildStderr);
-            // Dropping the pipe closes it; there is no writing half to shut.
-            writer!(ChildStdin, _ => Ok(()));
+            impl Write for ChildStdin {
+                vectored_writer!(ChildStdin);
+
+                #[cfg(ruio_iocp)]
+                fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                    ChildStdin::poll_flush(self, cx)
+                }
+            }
         }
     }
 
@@ -191,11 +195,6 @@ mod sealed {
 
         #[inline]
         fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            File::poll_flush(self, cx)
-        }
-
-        #[inline]
-        fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             File::poll_flush(self, cx)
         }
     }
@@ -251,15 +250,13 @@ copy either way. A child's pipe gives no sign that it has data, or room,
 short of an operation that completes, so it keeps a read and a write of
 its own in flight, with a buffer of its own, as [`ruio::process`] says: a
 read copies out what the pipe's read brought, and a write copies the
-caller's bytes into the pipe's buffer and starts writing them, done as
-far as the caller can tell, and the next write waits for it. A flush has
-nothing to wait for, and is ready at once, a pipe's write still in flight
-or not; shutting down (tokio's `poll_shutdown`, futures-io's
-`poll_close`) shuts a connection's writing half down, and is ready at
-once for a child's standard input, as tokio's own `ChildStdin` is, which
-closes as the adapter, or the pipe, is dropped. A read or a write that
-waits keeps its wait in the stream until it is polled again, as the
-poll-based traits poll it.
+caller's bytes into the pipe's buffer and starts writing them. Flushing
+child stdin waits for the accepted write to complete and reports its
+error, not whether the child has read those bytes. Shutdown or close
+flushes stdin but does not send EOF: drop the writer for that. An idle
+pipe needs no port; a pending pipe wait needs a current or designated
+foreign handle port, not the socket reactor. A socket still flushes
+immediately and shutdown closes only its writing half.
 
 A file reads and writes through its own poll methods instead, as
 tokio's `File` does: a read goes into the file's buffer, with an
@@ -456,14 +453,12 @@ no for a file, which writes the first."#
             self.stream.is_write_vectored()
         }
 
-        /// Ready at once for a stream or a pipe, which hold nothing back; a
-        /// file waits for its write gone behind.
+        /// Finishes staged writes, if any.
         fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             self.get_mut().stream.poll_flush(cx)
         }
 
-        /// Shuts the writing half of a connection down, at once; a pipe has
-        /// none to shut, and closes as it is dropped; a file flushes.
+        /// Half-closes a connection, or flushes a pipe or file without closing it.
         fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             self.get_mut().stream.poll_shutdown(cx)
         }
@@ -523,14 +518,12 @@ mod futures_impls {
             self.get_mut().stream.poll_write_vectored(cx, bufs)
         }
 
-        /// Ready at once for a stream or a pipe, which hold nothing back; a
-        /// file waits for its write gone behind.
+        /// Finishes staged writes, if any.
         fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             self.get_mut().stream.poll_flush(cx)
         }
 
-        /// Shuts the writing half of a connection down, at once; a pipe has
-        /// none to shut, and closes as it is dropped; a file flushes.
+        /// Half-closes a connection, or flushes a pipe or file without closing it.
         fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             self.get_mut().stream.poll_shutdown(cx)
         }
@@ -613,14 +606,12 @@ buffer; no for a file, which writes the first."#
             self.stream.is_write_vectored()
         }
 
-        /// Ready at once for a stream or a pipe, which hold nothing back; a
-        /// file waits for its write gone behind.
+        /// Finishes staged writes, if any.
         fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             self.get_mut().stream.poll_flush(cx)
         }
 
-        /// Shuts the writing half of a connection down, at once; a pipe has
-        /// none to shut, and closes as it is dropped; a file flushes.
+        /// Half-closes a connection, or flushes a pipe or file without closing it.
         fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             self.get_mut().stream.poll_shutdown(cx)
         }
