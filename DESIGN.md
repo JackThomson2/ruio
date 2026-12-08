@@ -1148,15 +1148,26 @@ UDP, descriptor and file I/O described below. Park runs no I/O.
   timer deadline, or an unpark via `EVFILT_USER`. `ruio::io::AsyncFd`
   registers a nonblocking descriptor. One read wait and one write wait
   can coexist; a second pending wait in the same direction fails with
-  `AlreadyExists`. Dropping the wait disarms it. Readiness is a hint to
-  retry a syscall, including at EOF, not a byte count.
-  The first local filter install between engine turns is eager. In a burst,
+  `AlreadyExists`. Readiness is a hint to retry a syscall, including at
+  EOF, not a byte count.
+  A registration's first read wait installs an edge-triggered read filter
+  (`EV_CLEAR`), which stays until the descriptor closes or is taken back,
+  so the registration knows whether a read may make progress:
+  `clear_ready` records that one would block, and the filter's next event
+  says that one may again. A wait for that event costs no call to the
+  kernel once the filter is installed, and dropping it leaves the filter
+  in place. `readable()` keeps its level meaning: it has the kernel
+  evaluate the installed filter anew under a new key, so that no event the
+  engine took before can complete it. Writes are not tracked, as an
+  installed write filter reports every acknowledgement of a send: each
+  write wait arms a one-shot filter, which dropping the wait disarms.
+  The first install or re-arm between engine turns is eager. In a burst,
   the entered engine reserves each later ticket immediately and submits up
   to 32 installs together before probing, parking or leaving its scope.
   Registration receipts do not dequeue readiness. A failed install wakes
   its own waiter; cancelling an unsubmitted ticket needs no kernel delete.
   Portable waits still arm directly on their selected queue.
-  A busy turn probes the queue whenever a filter is armed. A probe that
+  A busy turn probes the queue whenever a wait is pending. A probe that
   does not wait passes `KEVENT_FLAG_IMMEDIATE` and costs some 160 ns on
   Apple silicon; a zero `timespec` without the flag costs 12 µs. Spacing
   out empty probes as the completion port does was measured on an M2 Pro:

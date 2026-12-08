@@ -1,9 +1,11 @@
 //! A thread-local [kqueue](Kqueue) engine for macOS and iOS. Elsewhere this
 //! crate is empty.
 //!
-//! A socket operation tries its nonblocking syscall first. On `WouldBlock`,
-//! await the corresponding [`Registration`] readiness and retry the syscall:
-//! readiness is a hint, including at EOF, not the result of the operation.
+//! A socket operation tries its nonblocking syscall unless the registration
+//! knows that it would block. On `WouldBlock`, record that with
+//! [`Registration::clear_ready`], await [`Registration::ready`] and retry the
+//! syscall: readiness is a hint, including at EOF, not the result of the
+//! operation.
 //! No thread blocks on the socket and no user buffer is handed to kqueue.
 #![cfg(any(target_os = "macos", target_os = "ios"))]
 

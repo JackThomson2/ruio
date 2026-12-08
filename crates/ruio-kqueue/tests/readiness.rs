@@ -175,6 +175,37 @@ fn taking_back_a_descriptor_leaves_a_live_wait_alone() {
 }
 
 #[test]
+fn readiness_reported_without_a_wait_is_kept() {
+    let (engine, socket, mut peer) = setup();
+    let reg = engine.handle().register_owned(socket.into()).unwrap();
+    reg.clear_ready(Interest::Readable);
+    assert!(poll(&mut reg.ready(Interest::Readable), Waker::noop()).is_pending());
+    // The read filter stays installed with no wait to deliver to.
+    peer.write_all(b"x").unwrap();
+    engine.park(Some(LIMIT)).unwrap();
+    assert!(reg.is_ready(Interest::Readable));
+    assert!(matches!(
+        poll(&mut reg.ready(Interest::Readable), Waker::noop()),
+        Poll::Ready(Ok(()))
+    ));
+}
+
+#[test]
+fn taking_back_a_descriptor_deletes_its_read_filter() {
+    let (engine, socket, mut peer) = setup();
+    let reg = engine.handle().register_owned(socket.into()).unwrap();
+    reg.clear_ready(Interest::Readable);
+    assert!(poll(&mut reg.ready(Interest::Readable), Waker::noop()).is_pending());
+    let fd = reg.try_into_owned_fd().unwrap();
+    peer.write_all(b"x").unwrap();
+    assert!(
+        !engine.has_work(),
+        "the queue reports a descriptor taken back"
+    );
+    drop(fd);
+}
+
+#[test]
 fn shutdown_wakes_pending_waits_and_late_handles_fail() {
     let (engine, socket, _peer) = setup();
     let handle = engine.handle();
