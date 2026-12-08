@@ -86,16 +86,12 @@
 //! }
 //! ```
 
-use std::ffi::OsStr;
 use std::fmt;
-use std::future::{Future, poll_fn};
 use std::io::{self, IoSlice};
 use std::mem::{ManuallyDrop, MaybeUninit};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::path::Path;
-use std::pin::pin;
-use std::process::{ExitStatus, Output, Stdio};
+use std::os::unix::process::ExitStatusExt;
+use std::process::ExitStatus;
 use std::ptr;
 use std::task::{Context, Poll};
 
@@ -105,7 +101,9 @@ use ruio_driver::{PortableFd, ReadyWait};
 
 use crate::io::{AsyncRead, AsyncWrite, Kind, Nonblocking, PortableRead, PortableWrite};
 
+mod command;
 mod reaper;
+pub use command::Command;
 
 /// The flag of `pidfd_send_signal(2)` that sends the signal to the process
 /// group the pidfd's process leads (Linux 6.9).
@@ -117,174 +115,7 @@ const READABLE: u32 = libc::POLLIN as u32;
 /// The events a write to a pipe waits for.
 const WRITABLE: u32 = libc::POLLOUT as u32;
 
-/// A process to spawn: the standard library's [`Command`](std::process::Command),
-/// with its child waited for on the ring.
-///
-/// Every setting is the standard library's, as are the defaults: the child
-/// inherits the parent's standard streams unless told otherwise, except for
-/// [`output`](Command::output).
-pub struct Command {
-    std: std::process::Command,
-    kill_on_drop: bool,
-    /// Whether stdin, stdout and stderr have been set, for the defaults of
-    /// `output`.
-    stdio_set: [bool; 3],
-}
-
 impl Command {
-    /// A command to run `program`, found on the `PATH` if it is a bare
-    /// name, as the standard library finds it.
-    pub fn new(program: impl AsRef<OsStr>) -> Self {
-        std::process::Command::new(program).into()
-    }
-
-    /// Adds an argument.
-    pub fn arg(&mut self, arg: impl AsRef<OsStr>) -> &mut Self {
-        self.std.arg(arg);
-        self
-    }
-
-    /// Adds arguments.
-    pub fn args<I, S>(&mut self, args: I) -> &mut Self
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<OsStr>,
-    {
-        self.std.args(args);
-        self
-    }
-
-    /// Sets an environment variable of the child.
-    pub fn env(&mut self, key: impl AsRef<OsStr>, value: impl AsRef<OsStr>) -> &mut Self {
-        self.std.env(key, value);
-        self
-    }
-
-    /// Sets environment variables of the child.
-    pub fn envs<I, K, V>(&mut self, vars: I) -> &mut Self
-    where
-        I: IntoIterator<Item = (K, V)>,
-        K: AsRef<OsStr>,
-        V: AsRef<OsStr>,
-    {
-        self.std.envs(vars);
-        self
-    }
-
-    /// Leaves an environment variable out of the child's environment.
-    pub fn env_remove(&mut self, key: impl AsRef<OsStr>) -> &mut Self {
-        self.std.env_remove(key);
-        self
-    }
-
-    /// Gives the child no environment but what is set after this.
-    pub fn env_clear(&mut self) -> &mut Self {
-        self.std.env_clear();
-        self
-    }
-
-    /// Sets the child's working directory.
-    pub fn current_dir(&mut self, dir: impl AsRef<Path>) -> &mut Self {
-        self.std.current_dir(dir);
-        self
-    }
-
-    /// Sets the child's standard input: [`Stdio::piped`] gives the `Child`
-    /// a [`ChildStdin`] to write it with.
-    pub fn stdin(&mut self, cfg: impl Into<Stdio>) -> &mut Self {
-        self.std.stdin(cfg);
-        self.stdio_set[0] = true;
-        self
-    }
-
-    /// Sets the child's standard output: [`Stdio::piped`] gives the `Child`
-    /// a [`ChildStdout`] to read it with.
-    pub fn stdout(&mut self, cfg: impl Into<Stdio>) -> &mut Self {
-        self.std.stdout(cfg);
-        self.stdio_set[1] = true;
-        self
-    }
-
-    /// Sets the child's standard error: [`Stdio::piped`] gives the `Child`
-    /// a [`ChildStderr`] to read it with.
-    pub fn stderr(&mut self, cfg: impl Into<Stdio>) -> &mut Self {
-        self.std.stderr(cfg);
-        self.stdio_set[2] = true;
-        self
-    }
-
-    /// Whether dropping the `Child` before it has been reaped kills it: the
-    /// process group it leads, if it leads one, with what that holds, as
-    /// [`Child::signal_group`] reaches it, and the child itself. Off unless
-    /// set, as for the standard library's children, which are left to run.
-    pub fn kill_on_drop(&mut self, kill_on_drop: bool) -> &mut Self {
-        self.kill_on_drop = kill_on_drop;
-        self
-    }
-
-    /// Puts the child in the process group `pgroup`, or, if it is 0, in a
-    /// group of its own, which it leads: what it starts joins the group,
-    /// and [`Child::signal_group`] reaches them all. The child is spawned
-    /// the fast way all the same.
-    pub fn process_group(&mut self, pgroup: i32) -> &mut Self {
-        self.std.process_group(pgroup);
-        self
-    }
-
-    /// Runs the child as the user `id`, which makes it a forked one.
-    pub fn uid(&mut self, id: u32) -> &mut Self {
-        self.std.uid(id);
-        self
-    }
-
-    /// Runs the child as the group `id`, which makes it a forked one.
-    pub fn gid(&mut self, id: u32) -> &mut Self {
-        self.std.gid(id);
-        self
-    }
-
-    /// Sets the name the child sees itself run as, its `argv[0]`.
-    pub fn arg0(&mut self, arg: impl AsRef<OsStr>) -> &mut Self {
-        self.std.arg0(arg);
-        self
-    }
-
-    /// Runs `f` in the child after it is forked and before it execs the
-    /// program, as the standard library's `pre_exec` does: to call
-    /// `setsid(2)`, say. The child is then always forked, which costs more
-    /// than the clone it is otherwise spawned with, the more so the more
-    /// memory the parent has mapped; [`process_group`](Command::process_group)
-    /// is the cheaper way to a group of the child's own.
-    ///
-    /// # Safety
-    ///
-    /// As for [`CommandExt::pre_exec`]: `f` runs in a copy of the parent
-    /// with one thread, where only what is async-signal-safe may be called.
-    pub unsafe fn pre_exec<F>(&mut self, f: F) -> &mut Self
-    where
-        F: FnMut() -> io::Result<()> + Send + Sync + 'static,
-    {
-        // SAFETY: the caller's contract, which is the standard library's.
-        unsafe { self.std.pre_exec(f) };
-        self
-    }
-
-    /// The program the command runs.
-    pub fn get_program(&self) -> &OsStr {
-        self.std.get_program()
-    }
-
-    /// The standard library's command, as configured.
-    pub fn as_std(&self) -> &std::process::Command {
-        &self.std
-    }
-
-    /// The standard library's command, to configure what this has no method
-    /// for.
-    pub fn as_std_mut(&mut self) -> &mut std::process::Command {
-        &mut self.std
-    }
-
     /// Spawns the child, as the standard library does, and opens its pidfd.
     ///
     /// # Errors
@@ -319,49 +150,6 @@ impl Command {
         spawned.stdout = child.stdout.take().map(ChildStdout::try_from).transpose()?;
         spawned.stderr = child.stderr.take().map(ChildStderr::try_from).transpose()?;
         Ok(spawned)
-    }
-
-    /// Spawns the child and waits for it, as [`Child::wait`] does. The child
-    /// is spawned as this is called, not as the future is first polled.
-    pub fn status(&mut self) -> impl Future<Output = io::Result<ExitStatus>> + Send + use<> {
-        let child = self.spawn();
-        async move { child?.wait().await }
-    }
-
-    /// Spawns the child, collects what it writes to its standard output and
-    /// error, and waits for it, as [`Child::wait_with_output`] does. As for
-    /// the standard library's `output`, its standard input is null and its
-    /// output and error piped unless they are set; unlike it, they stay so
-    /// for the command's later spawns. The child is spawned as this is
-    /// called.
-    pub fn output(&mut self) -> impl Future<Output = io::Result<Output>> + Send + use<> {
-        if !self.stdio_set[0] {
-            self.stdin(Stdio::null());
-        }
-        if !self.stdio_set[1] {
-            self.stdout(Stdio::piped());
-        }
-        if !self.stdio_set[2] {
-            self.stderr(Stdio::piped());
-        }
-        let child = self.spawn();
-        async move { child?.wait_with_output().await }
-    }
-}
-
-impl From<std::process::Command> for Command {
-    fn from(std: std::process::Command) -> Self {
-        Self {
-            std,
-            kill_on_drop: false,
-            stdio_set: [false; 3],
-        }
-    }
-}
-
-impl fmt::Debug for Command {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.std.fmt(f)
     }
 }
 
@@ -505,27 +293,6 @@ impl Child {
     pub fn signal_group(&self, signal: i32) -> io::Result<()> {
         send_signal(&self.pidfd, signal, PIDFD_SIGNAL_PROCESS_GROUP)
     }
-
-    /// Collects what the child writes to its standard output and error, if
-    /// they are piped, until they are closed, both at once so that a child
-    /// that fills one pipe while the other is read cannot stall; and waits
-    /// for it, as [`wait`](Child::wait) does, closing its standard input
-    /// first.
-    ///
-    /// # Errors
-    ///
-    /// What reading the pipes and waiting report.
-    pub async fn wait_with_output(mut self) -> io::Result<Output> {
-        drop(self.stdin.take());
-        let (stdout, stderr) = (self.stdout.take(), self.stderr.take());
-        let (stdout, stderr) = join(read_all(stdout.as_ref()), read_all(stderr.as_ref())).await;
-        let status = self.wait().await?;
-        Ok(Output {
-            status,
-            stdout: stdout?,
-            stderr: stderr?,
-        })
-    }
 }
 
 impl Drop for Child {
@@ -628,41 +395,6 @@ fn reap(pidfd: RawFd) -> io::Result<Option<ExitStatus>> {
         _ => status & 0x7f,
     };
     Ok(Some(ExitStatus::from_raw(raw)))
-}
-
-/// Everything `reader` has, to its end, or nothing if there is none.
-async fn read_all<R: AsyncRead>(reader: Option<&R>) -> io::Result<Vec<u8>> {
-    let Some(reader) = reader else {
-        return Ok(Vec::new());
-    };
-    let (read, data) = reader.read_to_end(Vec::new()).await;
-    read.map(|_| data)
-}
-
-/// Runs two futures at once, to both their ends.
-async fn join<A: Future, B: Future>(a: A, b: B) -> (A::Output, B::Output) {
-    let (mut a, mut b) = (pin!(a), pin!(b));
-    let (mut a_out, mut b_out) = (None, None);
-    poll_fn(|cx| {
-        if a_out.is_none()
-            && let Poll::Ready(out) = a.as_mut().poll(cx)
-        {
-            a_out = Some(out);
-        }
-        if b_out.is_none()
-            && let Poll::Ready(out) = b.as_mut().poll(cx)
-        {
-            b_out = Some(out);
-        }
-        match (a_out.take(), b_out.take()) {
-            (Some(a), Some(b)) => Poll::Ready((a, b)),
-            (a, b) => {
-                (a_out, b_out) = (a, b);
-                Poll::Pending
-            }
-        }
-    })
-    .await
 }
 
 /// Writes to a child's standard input, with system calls made at once that
