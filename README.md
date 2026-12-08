@@ -122,10 +122,15 @@ workers still run normally. `spawn_on` always selects a runtime, not a CPU.
 
 On macOS and iOS, `Builder::qos` puts a runtime's thread, or each of a
 `Cores` run's, in a quality-of-service class, after any affinity hint. A
-thread the program starts runs at the default class, whose timers the
-system may put off under load: on a busy M2 Pro, a 1 ms kqueue timeout
-averaged 2.1 ms and once took 17 ms, and at `Qos::UserInteractive` 1.13 ms
-at most 1.18. A higher class costs energy, so it is the program's choice.
+thread the program starts runs at the default class, which waits longer
+for a core under load: on a busy M2 Pro, a 1 ms kqueue timeout averaged
+2.1 ms and once took 17 ms, and at `Qos::UserInteractive` 1.13 ms at most
+1.18. A higher class costs energy, so it is the program's choice. At
+`Qos::Utility` and `Qos::Background` a runtime's timers fire as late as
+the system lets those classes' own, so that the runtime wakes less often:
+a 1 ms sleep takes about 4 ms and 30 ms, and a thousand tasks sleeping 1
+to 50 ms woke the runtime 60% and 97% less often than at the default
+class.
 
 iOS has the same engine and the same `net`, `io`, `fs`, `process` and
 `signal`, built for `aarch64-apple-ios` or, for the simulator,

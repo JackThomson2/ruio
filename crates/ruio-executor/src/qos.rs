@@ -15,9 +15,12 @@ pub enum Qos {
     UserInitiated,
     /// The class of a thread that asks for none.
     Default,
-    /// Long-running work the user need not watch.
+    /// Long-running work the user need not watch. Its timers may fire
+    /// milliseconds late, so that the thread wakes less often; see
+    /// [`Builder::qos`](crate::Builder::qos).
     Utility,
-    /// Work the user does not see.
+    /// Work the user does not see. Its timers may fire tens of
+    /// milliseconds late.
     Background,
 }
 

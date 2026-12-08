@@ -36,6 +36,7 @@ pub(crate) struct Inner {
     ready: RefCell<VecDeque<io::Result<Event>>>,
     armed: Cell<Option<Duration>>,
     fired: Cell<bool>,
+    deadline_wake: DeadlineWake,
 }
 
 #[derive(Debug)]
@@ -45,6 +46,39 @@ pub(crate) struct Shared {
     // The permit is consumed by park even when it serves buffered I/O.
     // EVFILT_USER only interrupts kevent; it may arrive after consumption.
     permit: AtomicBool,
+}
+
+/// How a park wakes for the engine's deadline.
+enum DeadlineWake {
+    /// By the wait's timeout, which the kernel puts off by at most an
+    /// eighth of the wait, and a millisecond, whatever the thread's class.
+    Timeout,
+    /// By the queue's own timer, set for the deadline held here while it is
+    /// set, which the kernel puts off as it does the timers of the thread's
+    /// quality-of-service class.
+    Timer(Cell<Option<Duration>>),
+}
+
+impl DeadlineWake {
+    /// The calling thread's: by the queue's timer for a thread whose class
+    /// is utility or background, the classes whose timers the kernel gathers
+    /// into fewer wake-ups, at the cost of firing late, and by the timeout
+    /// otherwise.
+    fn of_thread() -> Self {
+        use libc::qos_class_t::{QOS_CLASS_BACKGROUND, QOS_CLASS_UNSPECIFIED, QOS_CLASS_UTILITY};
+
+        let mut class = QOS_CLASS_UNSPECIFIED;
+        let mut priority = 0;
+        // SAFETY: pthread_self has no preconditions.
+        let thread = unsafe { libc::pthread_self() };
+        // SAFETY: the thread is the caller, live, and both outputs are writable.
+        let read = unsafe { libc::pthread_get_qos_class_np(thread, &mut class, &mut priority) };
+        if read == 0 && matches!(class, QOS_CLASS_UTILITY | QOS_CLASS_BACKGROUND) {
+            Self::Timer(Cell::new(None))
+        } else {
+            Self::Timeout
+        }
+    }
 }
 
 fn now() -> Duration {
@@ -101,7 +135,12 @@ impl Inner {
         match sys::wait(self.queue(), &mut events, timeout) {
             Ok(events) => {
                 for &event in events {
-                    if event.udata & PORTABLE == 0 && event.flags & libc::EV_ERROR != 0 {
+                    if event.filter == libc::EVFILT_TIMER {
+                        // The queue's timer fired, which a one-shot leaves unset.
+                        if let DeadlineWake::Timer(set) = &self.deadline_wake {
+                            set.set(None);
+                        }
+                    } else if event.udata & PORTABLE == 0 && event.flags & libc::EV_ERROR != 0 {
                         ready.push_back(Err(io::Error::from_raw_os_error(event.data as i32)));
                     } else if event.filter != libc::EVFILT_USER {
                         ready.push_back(Ok(event));
@@ -125,6 +164,9 @@ impl Inner {
                 } else {
                     until.map(|d| d.saturating_sub(now()))
                 };
+                if left != Some(Duration::ZERO) {
+                    self.set_timer()?;
+                }
                 self.receive(left);
                 // A probe that did not wait leaves nothing to wait for.
                 if left == Some(Duration::ZERO)
@@ -140,6 +182,25 @@ impl Inner {
             self.shared.permit.swap(false, Ordering::AcqRel);
         }
         self.dispatch()
+    }
+
+    /// Before a wait, sets the queue's timer, if the engine wakes by it, for
+    /// the deadline armed, unless it is set for it, or stops it once none is
+    /// armed, so that it wakes no park for a deadline already served.
+    fn set_timer(&self) -> io::Result<()> {
+        let DeadlineWake::Timer(set) = &self.deadline_wake else {
+            return Ok(());
+        };
+        let armed = self.armed.get();
+        if armed == set.get() {
+            return Ok(());
+        }
+        match armed {
+            Some(deadline) => sys::set_timer(self.queue(), deadline.saturating_sub(now()))?,
+            None => sys::stop_timer(self.queue()),
+        }
+        set.set(armed);
+        Ok(())
     }
 
     fn dispatch(&self) -> io::Result<()> {
@@ -216,9 +277,11 @@ impl Engine for Kqueue {
 
     fn park(&self, timeout: Option<Duration>) -> io::Result<()> {
         let after = timeout.map(|d| now().saturating_add(d));
-        let until = match (after, self.inner.armed.get()) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
+        let until = match (&self.inner.deadline_wake, after, self.inner.armed.get()) {
+            // The queue's timer wakes the park for the deadline.
+            (DeadlineWake::Timer(_), after, _) => after,
+            (DeadlineWake::Timeout, Some(a), Some(b)) => Some(a.min(b)),
+            (DeadlineWake::Timeout, a, b) => a.or(b),
         };
         self.inner.turn(true, until)
     }
@@ -289,6 +352,7 @@ impl Build for Builder {
                 ready: RefCell::default(),
                 armed: Cell::default(),
                 fired: Cell::default(),
+                deadline_wake: DeadlineWake::of_thread(),
             }),
         })
     }
@@ -363,7 +427,9 @@ impl Unpark for Unparker {
 #[cfg(test)]
 mod tests {
     use std::os::fd::AsFd;
+    use std::sync::mpsc;
     use std::task::{Context, Waker};
+    use std::thread;
 
     use super::*;
     use crate::{Interest, PortableReadiness};
@@ -404,5 +470,41 @@ mod tests {
         engine.park(Some(Duration::ZERO))?;
         assert!(!engine.has_work());
         Ok(())
+    }
+
+    /// Parks an engine built on a thread of `class` until a deadline 5 ms
+    /// away, and gives how many changes the queue took for the wait, and
+    /// whether the park ended past the deadline and with the timer fired.
+    fn park_until_a_deadline_at(class: libc::qos_class_t) -> (usize, bool) {
+        let (done, parked) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            // SAFETY: the call changes the calling thread alone.
+            assert_eq!(unsafe { libc::pthread_set_qos_class_self_np(class, 0) }, 0);
+            let engine = Builder::new().build().unwrap();
+            let deadline = now() + Duration::from_millis(5);
+            engine.wake_at(deadline).unwrap();
+            let changes = sys::CHANGE_CALLS.get();
+            engine.park(None).unwrap();
+            let ended = now() >= deadline && engine.timer_fired();
+            done.send((sys::CHANGE_CALLS.get() - changes, ended))
+                .unwrap();
+        });
+        let result = parked
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the park ended");
+        worker.join().unwrap();
+        result
+    }
+
+    #[test]
+    fn utility_and_background_threads_wait_for_the_deadline_by_the_queue_timer() {
+        use libc::qos_class_t::*;
+
+        for class in [QOS_CLASS_UTILITY, QOS_CLASS_BACKGROUND] {
+            assert_eq!(park_until_a_deadline_at(class), (1, true), "{class:?}");
+        }
+        for class in [QOS_CLASS_USER_INTERACTIVE, QOS_CLASS_DEFAULT] {
+            assert_eq!(park_until_a_deadline_at(class), (0, true), "{class:?}");
+        }
     }
 }

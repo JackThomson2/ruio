@@ -74,8 +74,15 @@ impl Builder {
     /// [`Cores`](crate::Cores) builds with it, after any affinity hint,
     /// which could clear the class. On macOS and iOS a class above
     /// [`Qos::Default`](crate::Qos::Default) keeps the thread on the
-    /// faster cores under load and lets the system delay its wake-ups
-    /// less, at a cost in energy that matters most on a phone.
+    /// faster cores under load and runs it sooner when it wakes, at a cost
+    /// in energy that matters most on a phone. At
+    /// [`Qos::Utility`](crate::Qos::Utility) and
+    /// [`Qos::Background`](crate::Qos::Background) the runtime's timers fire
+    /// as late as the system lets those classes' own, so that the thread
+    /// wakes less often: a sleep of a millisecond takes some 4 ms at
+    /// `Utility` and 30 ms at `Background`, where it takes 1.2 ms at the
+    /// other classes. So does a runtime whose thread has one of those
+    /// classes when it is built, however it came by it.
     ///
     /// The thread keeps its class unless set.
     #[cfg(any(target_os = "macos", target_os = "ios"))]

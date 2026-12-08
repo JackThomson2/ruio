@@ -970,12 +970,28 @@ baseline are used only when probed.
   leaves the choice to the scheduler; other placement errors fail startup.
   On macOS and iOS, `Builder::qos` puts the thread that builds a runtime in
   a quality-of-service class, after any hint, so that the class stands. A
-  thread the program starts has the default class, at which the system
-  delays timers under load: with the host busy, a 1 ms kqueue timeout ran
-  2.1 ms on average and up to 17 ms, and 100 µs ones up to 3 ms, against
-  1.13 ms and 126 µs at most at `Qos::UserInteractive`; a single
+  thread the program starts has the default class, at which it waits
+  longer for a core under load: with the host busy, a 1 ms kqueue timeout
+  ran 2.1 ms on average and up to 17 ms, and 100 µs ones up to 3 ms,
+  against 1.13 ms and 126 µs at most at `Qos::UserInteractive`; a single
   connection's loopback round trips rose from 39-45k a second to 47-51k.
   The class is the program's to choose, as a higher one costs energy.
+  The kernel lets a `kevent` wait's timeout fire late by an eighth of the
+  wait, at most a millisecond, whatever the thread's class, where it lets
+  a timer of the thread's own fire as late as the class allows, and
+  gathers the timers due within those windows into one wake-up: on an M2
+  Pro a quarter of the wait and 5 ms at the default and higher classes,
+  four times the wait and 75 ms at utility, and 32 times and 100 ms in
+  the background (`kern.timer_coalesce_*`). A kqueue engine made on a
+  thread at utility or background class so waits for its deadline by a
+  one-shot `EVFILT_TIMER` of its queue, set before a wait for the deadline
+  armed and stopped once none is, and at the other classes by the wait's
+  timeout, the tighter. With a thousand tasks sleeping 1 to 50 ms at a
+  time for 2 s, the runtime parked 5,860 times at either class with the
+  timeout, and with the timer 2,310 times at utility and 164 in the
+  background, its sleeps ending 1.1 and 10 ms late on average where they
+  ended 0.55 ms late; a 1 ms sleep takes 4.0 and 29 ms where it took
+  1.2.
   The cores meet before any `main` starts, each putting in its `Handle`, so
   that every core can reach every other (`spawn_on`, `handle_of`). A core
   whose `main` has returned keeps running what the others spawn onto it

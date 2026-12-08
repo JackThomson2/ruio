@@ -24,6 +24,39 @@ pub(crate) const USER: Event = Event {
     ..EMPTY
 };
 
+/// The queue's own timer, which fires once a deadline set with
+/// [`set_timer`] has passed.
+const TIMER: Event = Event {
+    filter: libc::EVFILT_TIMER,
+    ..EMPTY
+};
+
+/// Sets the queue's timer to fire once, `after` from now, with the leeway
+/// the kernel gives the calling thread's own timers.
+pub(crate) fn set_timer(queue: &OwnedFd, after: Duration) -> io::Result<()> {
+    change(
+        queue,
+        Event {
+            flags: libc::EV_ADD | libc::EV_ONESHOT,
+            fflags: libc::NOTE_NSECONDS,
+            data: i64::try_from(after.as_nanos()).unwrap_or(i64::MAX),
+            ..TIMER
+        },
+    )
+}
+
+/// Stops the queue's timer, if it is set.
+pub(crate) fn stop_timer(queue: &OwnedFd) {
+    // The timer may have fired since: then there is nothing to stop.
+    let _ = change(
+        queue,
+        Event {
+            flags: libc::EV_DELETE,
+            ..TIMER
+        },
+    );
+}
+
 pub(crate) fn trigger(queue: &OwnedFd) -> io::Result<()> {
     change(
         queue,
