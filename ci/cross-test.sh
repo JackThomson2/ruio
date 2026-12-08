@@ -23,6 +23,7 @@ case $runtime in
         # Explicit selectors keep the caller's harness settings.
         test_args+=(--test-threads=1)
         suite=(-p ruio-kqueue --test engine --test readiness --test shared_udp
+               -p ruio-executor --test macos_affinity
                -p ruio --test fs_kqueue --test network_streams_kqueue
                --test udp --test udp_shared_kqueue
                --test async_fd_kqueue --test async_fd_portable --test fifo_kqueue

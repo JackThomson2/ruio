@@ -89,6 +89,17 @@ jobs:
           CARGO_TARGET_DIR: target/park
         run: cargo test -p ruio-executor -p ruio --all-features --locked --no-fail-fast
 
+  macos-intel-affinity:
+    # An Apple Silicon runner covers the unsupported policy, not Intel tag readback.
+    runs-on: macos-15-intel
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Test core threads and Mach affinity policy on Intel
+        run: cargo test -p ruio-executor --all-features --locked --test cores --test macos_affinity
+
   windows:
     runs-on: windows-latest
     # A hung engine would otherwise hold the runner for six hours.

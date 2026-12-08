@@ -68,11 +68,77 @@ fn cores_are_cpus_the_process_may_run_on() {
         let err = Cores::first(count).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err}");
     }
-    // A core's thread runs on its own CPU alone, but the process on all.
+    // Enumerating from a worker must still describe the process, not the worker.
     let seen = few()
         .run(|_| async { Cores::all().unwrap().cpu_list().to_vec() })
         .unwrap();
     assert!(seen.iter().all(|cpus| cpus == all.cpu_list()), "{seen:?}");
+}
+
+/// Compare with a direct request on an ordinary pthread on the same host.
+/// A system may reject this flavor, disable it, or accept but ignore it.
+/// Check the recorded tag, never the CPU on which the getter happens to run.
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_workers_request_the_selected_affinity_tag() -> std::io::Result<()> {
+    fn tag(request: Option<libc::integer_t>) -> Option<libc::integer_t> {
+        // SAFETY: pthread_self has no preconditions.
+        let pthread = unsafe { libc::pthread_self() };
+        // SAFETY: this pthread is live throughout both operations.
+        let port = unsafe { libc::pthread_mach_thread_np(pthread) };
+        let flavor = libc::THREAD_AFFINITY_POLICY as libc::thread_policy_flavor_t;
+        let mut count = libc::THREAD_AFFINITY_POLICY_COUNT;
+        let mut policy = libc::thread_affinity_policy { affinity_tag: 0 };
+        if let Some(value) = request {
+            policy.affinity_tag = value;
+            // SAFETY: this is the flavor's one-integer policy on a live port.
+            let result =
+                unsafe { libc::thread_policy_set(port, flavor, (&raw mut policy).cast(), count) };
+            assert!(
+                matches!(
+                    result,
+                    libc::KERN_SUCCESS | libc::KERN_NOT_SUPPORTED | libc::KERN_INVALID_POLICY
+                ),
+                "Mach set: {result}"
+            );
+        }
+        let mut default = 0;
+        // Ask for the current tag, not the default. Discard the input value
+        // so only the getter can supply the answer.
+        policy.affinity_tag = -1;
+        // SAFETY: policy and count provide the flavor's full output storage.
+        let result = unsafe {
+            libc::thread_policy_get(
+                port,
+                flavor,
+                (&raw mut policy).cast(),
+                &mut count,
+                &mut default,
+            )
+        };
+        match result {
+            libc::KERN_NOT_SUPPORTED | libc::KERN_INVALID_POLICY => None,
+            libc::KERN_SUCCESS => {
+                assert_eq!(count, libc::THREAD_AFFINITY_POLICY_COUNT);
+                Some(policy.affinity_tag)
+            }
+            code => panic!("Mach get: {code}"),
+        }
+    }
+
+    let last = Cores::all()?.count() - 1;
+    let cpus = [last, 0, last];
+    let cores = Cores::cpus(cpus);
+    let observed = |_: Core| async { tag(None) };
+    let unhinted = std::thread::spawn(|| tag(None)).join().unwrap();
+    assert_eq!(cores.clone().run(observed)?, [unhinted; 3]);
+    let expected = cpus.map(|cpu| {
+        std::thread::spawn(move || tag(Some(i32::try_from(cpu + 1).unwrap())))
+            .join()
+            .unwrap()
+    });
+    assert_eq!(cores.affinity_hints(true).run(observed)?, expected);
+    Ok(())
 }
 
 #[cfg(any(target_os = "linux", windows))]
