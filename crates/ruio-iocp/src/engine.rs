@@ -674,6 +674,9 @@ impl Drop for Inner {
                 break;
             }
         }
+        if self.shared.waits.count() != 0 {
+            self.shared.waits.retire_remaining();
+        }
     }
 }
 

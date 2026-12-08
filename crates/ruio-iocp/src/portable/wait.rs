@@ -89,8 +89,9 @@ enum State {
     Waiting { engine: Arc<Shared>, waker: Waker },
     /// The handle was signaled, which the wait's next poll returns.
     Signaled,
-    /// The engine the packet waited on was dropped first, and cancelled it.
-    Abandoned,
+    /// The port stopped draining before retirement of this packet could
+    /// be confirmed. Never rearm or pool it.
+    Retired,
 }
 
 impl HandleWait {
@@ -129,17 +130,23 @@ impl HandleWait {
         handle: BorrowedHandle<'_>,
     ) -> Poll<io::Result<()>> {
         if let Some(slot) = &self.slot {
+            let mut next = cx.waker().clone();
             let mut state = slot.lock();
             match &mut *state {
                 State::Waiting { waker, .. } => {
-                    waker.clone_from(cx.waker());
+                    // Drop the replaced waker after releasing the lock.
+                    std::mem::swap(waker, &mut next);
                     return Poll::Pending;
                 }
                 State::Signaled => {
                     *state = State::Idle;
                     return Poll::Ready(Ok(()));
                 }
-                State::Idle | State::Abandoned => *state = State::Idle,
+                State::Idle => {}
+                State::Retired => {
+                    drop(state);
+                    self.slot = None;
+                }
             }
         }
         let engine = Iocp::current().ok_or_else(no_runtime)?;
@@ -226,9 +233,8 @@ impl Slot {
         Arc::as_ptr(self).addr()
     }
 
-    /// Starts the wait for `handle` on the port of `engine`, the engine of
-    /// the calling thread, with `waker` to wake, and says whether the handle
-    /// was signaled already, when no packet follows.
+    /// Associates the packet and publishes its slot under the same gate
+    /// that shutdown closes and delivery uses to look up the key.
     fn start(
         self: &Arc<Self>,
         engine: &Arc<Shared>,
@@ -236,11 +242,39 @@ impl Slot {
         waker: &Waker,
     ) -> io::Result<bool> {
         let key = self.key();
-        engine.waits.add(key, Arc::clone(self));
-        *self.lock() = State::Waiting {
-            engine: Arc::clone(engine),
-            waker: waker.clone(),
-        };
+        let waker = waker.clone();
+        let mut registry = engine.waits.lock();
+        if registry.closed {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "the wait's completion port has shut down",
+            ));
+        }
+        // Count the possible packet before the system can post it: the
+        // engine checks this count without taking the registry lock.
+        registry.armed.insert(key, Arc::clone(self));
+        engine
+            .waits
+            .count
+            .store(registry.armed.len(), Ordering::SeqCst);
+        let result = self.associate(engine, handle);
+        if matches!(result, Ok(false)) {
+            *self.lock() = State::Waiting {
+                engine: Arc::clone(engine),
+                waker,
+            };
+        } else {
+            engine.waits.remove(&mut registry, key);
+        }
+        result
+    }
+
+    /// True if the handle was already signaled and no delivery is needed.
+    fn associate(
+        self: &Arc<Self>,
+        engine: &Shared,
+        handle: BorrowedHandle<'_>,
+    ) -> io::Result<bool> {
         let mut signaled = 0;
         // SAFETY: the packet is idle, and the port and the handle are open,
         // as the engine and the borrow are; the packet carries the slot's
@@ -252,22 +286,29 @@ impl Slot {
                 engine.port(),
                 handle.as_raw_handle(),
                 ptr::without_provenance_mut(SIGNALED),
-                ptr::without_provenance_mut(key),
+                ptr::without_provenance_mut(self.key()),
                 sys::STATUS_SUCCESS,
                 0,
                 &mut signaled,
             )
         };
         if status < sys::STATUS_SUCCESS {
-            engine.waits.remove(key);
-            *self.lock() = State::Idle;
             return Err(io::Error::from_raw_os_error(
                 sys::RtlNtStatusToDosError(status) as i32,
             ));
         }
-        // A handle signaled already has the packet posted at once, which
-        // is taken back here, before the turn it would cost.
-        Ok(signaled != 0 && self.withdraw())
+        // If the port dequeued an immediate packet first, delivery will
+        // find the registration and wake its task.
+        Ok(signaled != 0 && self.retract())
+    }
+
+    /// True if the packet is idle and will not be delivered. Call under
+    /// its port's registry lock, so a successful withdrawal and removal
+    /// of the key cannot race delivery.
+    fn retract(&self) -> bool {
+        // SAFETY: the slot owns this packet. The call removes a signaled
+        // packet from the port too, unless a thread already dequeued it.
+        unsafe { (self.api.cancel)(self.packet, 1) == sys::STATUS_SUCCESS }
     }
 
     /// Takes the packet back from the system, if it waits or lies in the
@@ -278,63 +319,50 @@ impl Slot {
             let mut state = self.lock();
             match &*state {
                 State::Waiting { engine, .. } => Arc::clone(engine),
-                State::Signaled | State::Abandoned => {
+                State::Signaled => {
                     *state = State::Idle;
                     return true;
                 }
                 State::Idle => return true,
+                State::Retired => return false,
             }
         };
-        let mut armed = engine.waits.lock();
-        // SAFETY: the packet is open. The engine, whose turn would take it,
-        // waits for the lock to take it from the list, so whether it has
-        // taken it is settled while this runs.
-        let status = unsafe { (self.api.cancel)(self.packet, 1) };
-        if status != sys::STATUS_SUCCESS {
+        let mut registry = engine.waits.lock();
+        // Delivery may have removed the key while we acquired the gate.
+        // In that case it owns the final state transition: don't reuse
+        // the slot for another wait.
+        if !registry.armed.contains_key(&self.key()) || !self.retract() {
             return false;
         }
-        engine.waits.forget(&mut armed, self.key());
-        drop(armed);
-        *self.lock() = State::Idle;
+        engine.waits.remove(&mut registry, self.key());
+        drop(registry);
+        drop(self.finish(State::Idle));
         true
     }
 
-    /// Records that the handle was signaled, and gives the waker to wake.
-    fn signal(&self) -> Option<Waker> {
-        let mut state = self.lock();
-        match std::mem::replace(&mut *state, State::Signaled) {
+    /// Called by the owner of the removed registration. Return the waker
+    /// so neither waking nor dropping it runs under an internal lock.
+    fn finish(&self, next: State) -> Option<Waker> {
+        let old = std::mem::replace(&mut *self.lock(), next);
+        match old {
             State::Waiting { waker, .. } => Some(waker),
-            other => {
-                *state = other;
-                None
-            }
-        }
-    }
-
-    /// Records that the engine the wait was on cancelled it, and gives the
-    /// waker to wake.
-    fn abandon(&self) -> Option<Waker> {
-        let mut state = self.lock();
-        match std::mem::replace(&mut *state, State::Abandoned) {
-            State::Waiting { waker, .. } => Some(waker),
-            other => {
-                *state = other;
-                None
-            }
+            _ => None,
         }
     }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        // Nothing has the slot, so its packet is idle: kept for the next
-        // wait, unless enough are.
-        let mut spare = lock(&SPARE);
-        if spare.len() < SPARE_PACKETS {
-            spare.push(self.packet.addr());
-            return;
+        if matches!(
+            self.state.get_mut().unwrap_or_else(PoisonError::into_inner),
+            State::Idle | State::Signaled
+        ) {
+            let mut spare = lock(&SPARE);
+            if spare.len() < SPARE_PACKETS {
+                spare.push(self.packet.addr());
+                return;
+            }
         }
-        drop(spare);
         // SAFETY: the packet is open, and the slot's alone.
         unsafe { sys::CloseHandle(self.packet) };
     }
@@ -344,14 +372,20 @@ impl Drop for Slot {
 /// or lie in it, by their keys.
 #[derive(Default)]
 pub(crate) struct Waits {
-    armed: Mutex<HashMap<usize, Arc<Slot>>>,
+    registry: Mutex<Registry>,
     /// How many there are, which the engine's turn reads without the lock.
     count: AtomicUsize,
 }
 
+#[derive(Default)]
+struct Registry {
+    closed: bool,
+    armed: HashMap<usize, Arc<Slot>>,
+}
+
 impl Waits {
-    fn lock(&self) -> MutexGuard<'_, HashMap<usize, Arc<Slot>>> {
-        lock(&self.armed)
+    fn lock(&self) -> MutexGuard<'_, Registry> {
+        lock(&self.registry)
     }
 
     /// How many waits the engine has.
@@ -359,31 +393,22 @@ impl Waits {
         self.count.load(Ordering::SeqCst)
     }
 
-    fn add(&self, key: usize, slot: Arc<Slot>) {
-        self.lock().insert(key, slot);
-        self.count.fetch_add(1, Ordering::SeqCst);
-    }
-
-    fn remove(&self, key: usize) -> Option<Arc<Slot>> {
-        let mut armed = self.lock();
-        self.forget(&mut armed, key)
-    }
-
-    fn forget(&self, armed: &mut HashMap<usize, Arc<Slot>>, key: usize) -> Option<Arc<Slot>> {
-        let slot = armed.remove(&key)?;
-        self.count.fetch_sub(1, Ordering::SeqCst);
+    fn remove(&self, registry: &mut Registry, key: usize) -> Option<Arc<Slot>> {
+        let slot = registry.armed.remove(&key)?;
+        self.count.store(registry.armed.len(), Ordering::SeqCst);
         Some(slot)
     }
 
     /// Delivers the packet of the wait `key`, which a turn took from the
     /// port: its task is woken, and the engine lets go of it.
     pub(crate) fn signaled(&self, key: usize) {
-        let Some(slot) = self.remove(key) else {
+        let slot = self.remove(&mut self.lock(), key);
+        let Some(slot) = slot else {
             return;
         };
         // Woken once the slot's lock is let go of, as the wake may run code
         // of its own.
-        if let Some(waker) = slot.signal() {
+        if let Some(waker) = slot.finish(State::Signaled) {
             waker.wake();
         }
     }
@@ -394,20 +419,37 @@ impl Waits {
     pub(crate) fn cancel_all(&self) {
         let mut woken = Vec::new();
         {
-            let mut armed = self.lock();
-            armed.retain(|_, slot| {
-                // SAFETY: the packet is open.
-                let status = unsafe { (slot.api.cancel)(slot.packet, 1) };
-                if status != sys::STATUS_SUCCESS {
+            let mut registry = self.lock();
+            registry.closed = true;
+            registry.armed.retain(|_, slot| {
+                if !slot.retract() {
                     return true;
                 }
-                woken.extend(slot.abandon());
+                woken.extend(slot.finish(State::Idle));
                 false
             });
-            self.count.store(armed.len(), Ordering::SeqCst);
+            self.count.store(registry.armed.len(), Ordering::SeqCst);
         }
         for waker in woken {
             waker.wake();
+        }
+    }
+
+    /// A failed or timed-out final drain has nobody left to deliver these
+    /// packets. The closed registry can no longer reuse their keys, which
+    /// the kernel merely copies; the packets themselves must not be pooled.
+    pub(crate) fn retire_remaining(&self) {
+        let remaining = {
+            let mut registry = self.lock();
+            debug_assert!(registry.closed);
+            let remaining = std::mem::take(&mut registry.armed);
+            self.count.store(0, Ordering::SeqCst);
+            remaining
+        };
+        for slot in remaining.into_values() {
+            if let Some(waker) = slot.finish(State::Retired) {
+                waker.wake();
+            }
         }
     }
 }
@@ -426,7 +468,7 @@ mod tests {
 
     use ruio_engine::{Build, Engine};
 
-    use super::HandleWait;
+    use super::{HandleWait, Slot};
     use crate::engine::{Builder, Iocp};
 
     /// A waker that counts its wakes.
@@ -604,6 +646,22 @@ mod tests {
             second.park(Some(Duration::from_millis(50))).unwrap();
         }
         assert!(wait.poll_wait(&mut cx, thread.as_handle()).is_ready());
+        thread.join().unwrap();
+    }
+
+    #[test]
+    fn retaining_the_port_does_not_admit_waits_after_engine_shutdown() {
+        let engine = Builder::new().build().unwrap();
+        let port = Arc::clone(engine.shared());
+        drop(engine);
+        let (thread, end) = thread_to_end();
+        let slot = Arc::new(Slot::new().unwrap());
+        let error = slot
+            .start(&port, thread.as_handle(), Waker::noop())
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+        assert_eq!(port.waits.count(), 0);
+        end.send(()).unwrap();
         thread.join().unwrap();
     }
 
