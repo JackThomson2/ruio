@@ -355,8 +355,8 @@ pub(crate) fn finish_later(event: BorrowedHandle<'_>, payload: Box<dyn Send>) {
 /// which any thread may poll: [`read_at`] makes it.
 ///
 /// The read starts as it is first polled, and may complete there; one that
-/// waits does so with a [`HandleWait`], on the port of the engine current on
-/// the thread that polls it. The output is how many bytes were read, 0 at
+/// waits does so with a [`HandleWait`], on the current or configured
+/// foreign handle port. The output is how many bytes were read, 0 at
 /// the end of a file or a pipe, and the buffer, of which that many are then
 /// initialized from its start. Dropped while the read is in flight, it
 /// cancels the read, and waits for the cancellation to complete.

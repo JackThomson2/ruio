@@ -10,7 +10,7 @@
 //! - [`HandleWait`] waits for a handle to be signaled, as a process is once
 //!   it has exited, or an event once an operation that names it has
 //!   completed, with a wait completion packet that the system posts to the
-//!   port.
+//!   port. Off-runtime it can use an explicitly selected port instead.
 //! - [`ReadyWait`] waits for a socket to be ready, with a poll of the AFD
 //!   driver's that completes to the port, through a handle of the driver's
 //!   that each engine opens: so a socket that no port has, read and written
@@ -28,9 +28,10 @@
 //!   nonblocking, with Winsock's calls made at once, and connects and
 //!   accepts the same way; a [`ReadyWait`] waits for it to be ready.
 //!
-//! Polled on a thread with no engine current, a wait fails with
-//! [`io::ErrorKind::Unsupported`](std::io::ErrorKind::Unsupported), as one
-//! of io_uring's portable operations does with no foreign ring set.
+//! Without a current engine, a handle wait can start on the port installed
+//! by [`set_foreign_handle_port`]. With no such live port it fails with
+//! [`io::ErrorKind::Unsupported`](std::io::ErrorKind::Unsupported).
+//! This setting does not route [`ReadyWait`]s.
 
 mod overlapped;
 mod pipe;
@@ -42,4 +43,4 @@ pub use overlapped::{ReadAt, WriteAt, read_at, write_at};
 pub use pipe::Pipe;
 pub use ready::{ReadyWait, base_socket, events};
 pub use socket::Socket;
-pub use wait::HandleWait;
+pub use wait::{HandleWait, clear_foreign_handle_port, set_foreign_handle_port};

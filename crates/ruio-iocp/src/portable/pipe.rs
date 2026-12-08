@@ -375,8 +375,7 @@ impl Pipe {
     ///
     /// # Errors
     ///
-    /// What the wait reports: `Unsupported` if the thread has no engine
-    /// current and the pipe is not readable.
+    /// What [`HandleWait::poll_wait`] reports if the pipe is not readable.
     pub fn poll_read_ready(
         &self,
         cx: &mut Context<'_>,
@@ -411,8 +410,7 @@ impl Pipe {
     ///
     /// # Errors
     ///
-    /// What the wait reports: `Unsupported` if the thread has no engine
-    /// current and a write is in flight.
+    /// What [`HandleWait::poll_wait`] reports if a write is in flight.
     pub fn poll_write_ready(
         &self,
         cx: &mut Context<'_>,
