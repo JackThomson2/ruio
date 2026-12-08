@@ -2,6 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::fmt;
 use std::io;
+use std::mem::MaybeUninit;
 use std::os::fd::OwnedFd;
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -95,11 +96,11 @@ impl Inner {
     }
 
     fn receive(&self, timeout: Option<Duration>) {
-        let mut events = [sys::EMPTY; 32];
+        let mut events = [MaybeUninit::uninit(); 32];
         let mut ready = self.ready.borrow_mut();
         match sys::wait(self.queue(), &mut events, timeout) {
-            Ok(n) => {
-                for &event in &events[..n] {
+            Ok(events) => {
+                for &event in events {
                     if event.udata & PORTABLE == 0 && event.flags & libc::EV_ERROR != 0 {
                         ready.push_back(Err(io::Error::from_raw_os_error(event.data as i32)));
                     } else if event.filter != libc::EVFILT_USER {
@@ -391,12 +392,10 @@ mod tests {
 
         // A receive, even a zero-timeout probe, would take this EV_CLEAR
         // event. The sticky permit belongs to park independently of it.
-        let mut events = [sys::EMPTY];
-        assert_eq!(
-            sys::wait(engine.inner.queue(), &mut events, Some(Duration::ZERO))?,
-            1
-        );
-        assert_eq!(events[0].filter, libc::EVFILT_USER);
+        let mut events = [MaybeUninit::uninit()];
+        let taken = sys::wait(engine.inner.queue(), &mut events, Some(Duration::ZERO))?;
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].filter, libc::EVFILT_USER);
         assert!(engine.has_work());
         engine.park(Some(Duration::ZERO))?;
         assert!(!engine.has_work());

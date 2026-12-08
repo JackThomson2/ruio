@@ -1,4 +1,5 @@
 use std::io;
+use std::mem::MaybeUninit;
 use std::os::fd::OwnedFd;
 use std::time::Duration;
 
@@ -38,13 +39,13 @@ impl ProcessQueue {
     /// Delivers up to one batch of process notifications, ignoring user
     /// wakeups. Returns the total number of events (including wakeups).
     pub fn wait(&self, timeout: Duration, mut exited: impl FnMut(u32)) -> io::Result<usize> {
-        let mut events = [sys::EMPTY; 32];
-        let n = sys::wait(&self.0, &mut events, Some(timeout))?;
-        for event in &events[..n] {
+        let mut events = [MaybeUninit::uninit(); 32];
+        let events = sys::wait(&self.0, &mut events, Some(timeout))?;
+        for event in events {
             if event.filter == libc::EVFILT_PROC {
                 exited(event.ident as u32);
             }
         }
-        Ok(n)
+        Ok(events.len())
     }
 }

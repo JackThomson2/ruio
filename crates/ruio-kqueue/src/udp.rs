@@ -320,10 +320,10 @@ impl Group {
 
     fn run(&self) {
         let mut scratch = native::Scratch::new();
-        let mut events = [sys::EMPTY; 32];
+        let mut events = [MaybeUninit::uninit(); 32];
         loop {
-            let n = match sys::wait(&self.queue, &mut events, None) {
-                Ok(n) => n,
+            let taken = match sys::wait(&self.queue, &mut events, None) {
+                Ok(taken) => taken,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) => {
                     let mut state = lock(&self.state);
@@ -334,7 +334,7 @@ impl Group {
                     return;
                 }
             };
-            for event in &events[..n] {
+            for event in taken {
                 let mut state = lock(&self.state);
                 if state.members.is_empty() {
                     return;

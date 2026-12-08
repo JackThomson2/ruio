@@ -2,6 +2,7 @@
 //! thread takes them. `udata` is an integer ticket, never a pointer.
 
 use std::io;
+use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::ptr;
 use std::time::Duration;
@@ -114,11 +115,13 @@ pub(crate) fn receipts(queue: &OwnedFd, changes: &[Event], out: &mut [Event]) ->
     Ok(())
 }
 
-pub(crate) fn wait(
+/// Takes up to `events.len()` events, waiting at most `timeout` for one,
+/// and returns those the kernel wrote.
+pub(crate) fn wait<'a>(
     queue: &OwnedFd,
-    events: &mut [Event],
+    events: &'a mut [MaybeUninit<Event>],
     timeout: Option<Duration>,
-) -> io::Result<usize> {
+) -> io::Result<&'a [Event]> {
     let flags = if timeout == Some(Duration::ZERO) {
         libc::KEVENT_FLAG_IMMEDIATE
     } else {
@@ -137,15 +140,13 @@ pub(crate) fn wait(
             queue.as_raw_fd(),
             ptr::null(),
             0,
-            events.as_mut_ptr(),
+            events.as_mut_ptr().cast(),
             events.len() as i32,
             flags,
             timeout.as_ref().map_or(ptr::null(), ptr::from_ref),
         )
     };
-    if n < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(n as usize)
-    }
+    let n = usize::try_from(n).map_err(|_| io::Error::last_os_error())?;
+    // SAFETY: the kernel wrote the first `n` events.
+    Ok(unsafe { events[..n].assume_init_ref() })
 }
