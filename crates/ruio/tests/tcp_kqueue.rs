@@ -7,10 +7,9 @@ use std::io::{self, ErrorKind};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::mpsc;
 use std::thread;
-use std::time::Instant;
 
 use futures_util::future::try_join;
-use ruio::net::{TcpListener, TcpStream, ToSocketAddrs, portable};
+use ruio::net::{TcpListener, TcpStream, ToSocketAddrs};
 use socket2::{Domain, Socket, Type};
 use support::{PATIENCE, within};
 
@@ -108,24 +107,6 @@ async fn bind_and_connect_try_addresses_in_order() -> io::Result<()> {
         TcpStream::connect(none).await.unwrap_err().kind(),
         ErrorKind::InvalidInput
     );
-    Ok(())
-}
-
-/// An address that does not answer, as one of TEST-NET-1 (RFC 5737) goes
-/// unanswered where a route sends it anywhere, holds the connection up for
-/// Happy Eyeballs' attempt delay rather than the kernel's connect timeout,
-/// over a minute.
-#[ruio::test]
-async fn an_unanswered_address_holds_up_a_connect_briefly() -> io::Result<()> {
-    let listener = TcpListener::bind("127.0.0.1:0")?;
-    let addr = listener.local_addr()?;
-    let unanswered = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 9));
-    let started = Instant::now();
-    let client = within(TcpStream::connect(&[unanswered, addr][..])).await?;
-    assert_eq!(client.peer_addr().await?, addr);
-    let portable = within(portable::TcpStream::connect(&[unanswered, addr][..])).await?;
-    assert_eq!(portable.peer_addr()?, addr);
-    assert!(started.elapsed() < PATIENCE / 2, "{:?}", started.elapsed());
     Ok(())
 }
 

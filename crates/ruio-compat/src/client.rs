@@ -69,7 +69,8 @@ pub fn builder() -> Builder {
 /// documentation](self).
 ///
 /// A host name is resolved on ruio's blocking pool, and an address in the
-/// URI costs no lookup; the addresses a name resolves to are tried in turn.
+/// URI costs no lookup; the addresses a name resolves to are raced as
+/// [`TcpStream::connect`] races them.
 /// The port is the URI's, or 80 for `http` and 443 for `https`.
 #[derive(Clone, Debug)]
 pub struct Connector {

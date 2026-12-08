@@ -84,7 +84,8 @@ use ruio_iocp::portable::Socket;
 
 pub use crate::portable_udp::UdpSocket;
 
-use super::addr::{ToSocketAddrs, resolve};
+use super::addr::ToSocketAddrs;
+use super::eyeballs::connect_tcp;
 use crate::buf::{IoBuf, IoBufMut, IoBufs};
 use crate::io::{
     AsyncRead, AsyncWrite, Nonblocking, PortableRead, PortableReadExact, PortableWrite,
@@ -127,33 +128,27 @@ pub struct TcpStream {
 }
 
 impl TcpStream {
-    /// Connects to `addr`, or to the first address it resolves to that
-    /// accepts the connection.
+    /// Connects to the first of the addresses `addr` resolves to that
+    /// accepts a connection, trying them as Happy Eyeballs does (RFC 8305):
+    /// IPv6 and IPv4 take turns, and the next address is tried beside the
+    /// others once the latest attempt has gone unanswered for 250 ms, or at
+    /// once when it fails.
     ///
     /// A host name is resolved on the blocking pool, so the thread's other
     /// tasks run meanwhile; an address, or a string that parses as one,
     /// costs no lookup, no allocation and no thread. See [`ToSocketAddrs`].
     ///
+    /// Polled where no runtime runs, it has no timer for the delay, and
+    /// tries an address only once those before it have failed.
+    ///
     /// # Errors
     ///
-    /// What resolving `addr` reports, the error of the last address tried,
+    /// What resolving `addr` reports, the error of the last attempt to fail,
     /// or `InvalidInput` if `addr` resolves to no address;
     /// [`io::ErrorKind::Unsupported`] if the connection must wait and
     /// neither a port nor a reactor can drive the wait.
     pub async fn connect(addr: impl ToSocketAddrs) -> io::Result<Self> {
-        let mut last = None;
-        for addr in resolve(&addr).await? {
-            match Self::connect_to(addr).await {
-                Ok(stream) => return Ok(stream),
-                Err(err) => last = Some(err),
-            }
-        }
-        Err(last.unwrap_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "could not resolve to any addresses",
-            )
-        }))
+        connect_tcp(addr, Self::connect_to).await
     }
 
     /// Connects to `addr`: a `connect` made at once, which connects at once

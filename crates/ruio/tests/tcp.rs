@@ -7,7 +7,7 @@ mod support;
 #[cfg(ruio_uring)]
 use std::io::Write as _;
 use std::io::{self, ErrorKind};
-use std::net::Shutdown;
+use std::net::{Ipv4Addr, Shutdown, SocketAddr};
 #[cfg(ruio_uring)]
 use std::sync::mpsc;
 use std::sync::{Barrier, Mutex, OnceLock};
@@ -985,5 +985,22 @@ async fn an_incremental_stream_receives_everything() -> io::Result<()> {
     }
     within(writer).await.unwrap()?;
     assert_eq!(received, sent);
+    Ok(())
+}
+
+/// An address that does not answer, as one of TEST-NET-1 (RFC 5737) goes
+/// unanswered where a route sends it anywhere, holds a connect up for
+/// Happy Eyeballs' attempt delay rather than the kernel's connect timeout,
+/// a minute or more.
+#[ruio::test]
+async fn an_unanswered_address_holds_up_a_connect_briefly() -> io::Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let unanswered = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 9));
+    let started = Instant::now();
+    let client = within(TcpStream::connect(&[unanswered, addr][..])).await?;
+    assert_eq!(client.peer_addr().await?, addr);
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(5), "{took:?}");
     Ok(())
 }

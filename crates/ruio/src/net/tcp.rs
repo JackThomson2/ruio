@@ -14,8 +14,9 @@ use ruio_driver::buf::{BufPool, IoBuf, IoBufMut, IoBufs};
 use ruio_driver::ops::{self, AcceptMulti, AcceptStream, Connect, Socket};
 use ruio_driver::{Descriptor, Driver, Fd};
 
-use super::addr::{ToSocketAddrs, resolve};
+use super::addr::ToSocketAddrs;
 use super::behind::{Flush, StreamSock, WriteBehind};
+use super::eyeballs::connect_tcp;
 use super::socket::{
     Accept, Plain, Read, ReadExact, RecvStream, SendZc, Sent, Sock, SocketOp, ThreadBound, Write,
     WriteAll, WriteAllVectored, bind_reuseport,
@@ -257,8 +258,11 @@ impl TcpStream {
         }
     }
 
-    /// Connects to `addr`, or to the first address it resolves to that
-    /// accepts the connection.
+    /// Connects to the first of the addresses `addr` resolves to that
+    /// accepts a connection, trying them as Happy Eyeballs does (RFC 8305):
+    /// IPv6 and IPv4 take turns, and the next address is tried beside the
+    /// others once the latest attempt has gone unanswered for 250 ms, or at
+    /// once when it fails.
     ///
     /// A host name is resolved on the blocking pool, so the thread's other
     /// tasks run meanwhile; an address, or a string that parses as one,
@@ -266,22 +270,10 @@ impl TcpStream {
     ///
     /// # Errors
     ///
-    /// What resolving `addr` reports, the error of the last address tried,
+    /// What resolving `addr` reports, the error of the last attempt to fail,
     /// or `InvalidInput` if `addr` resolves to no address.
     pub async fn connect(addr: impl ToSocketAddrs) -> io::Result<Self> {
-        let mut last = None;
-        for addr in resolve(&addr).await? {
-            match Self::connect_to(addr).await {
-                Ok(stream) => return Ok(stream),
-                Err(err) => last = Some(err),
-            }
-        }
-        Err(last.unwrap_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "could not resolve to any addresses",
-            )
-        }))
+        connect_tcp(addr, Self::connect_to).await
     }
 
     async fn connect_to(addr: SocketAddr) -> io::Result<Self> {

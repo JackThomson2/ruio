@@ -143,6 +143,8 @@ use crate::io::Nonblocking;
 
 #[path = "../net/addr.rs"]
 mod addr;
+#[path = "../net/eyeballs.rs"]
+mod eyeballs;
 #[path = "../net/message.rs"]
 mod message;
 #[path = "net/portable.rs"]
@@ -150,7 +152,7 @@ pub mod portable;
 #[path = "net/udp.rs"]
 mod udp;
 
-use addr::resolve;
+use eyeballs::connect_tcp;
 
 pub use addr::{ToSocketAddrs, lookup_host};
 pub use message::*;
@@ -563,8 +565,11 @@ pub struct TcpStream {
     reason = "the signatures are io_uring's, where these wait for the ring"
 )]
 impl TcpStream {
-    /// Connects to `addr`, or to the first address it resolves to that
-    /// accepts the connection.
+    /// Connects to the first of the addresses `addr` resolves to that
+    /// accepts a connection, trying them as Happy Eyeballs does (RFC 8305):
+    /// IPv6 and IPv4 take turns, and the next address is tried beside the
+    /// others once the latest attempt has gone unanswered for 250 ms, or at
+    /// once when it fails.
     ///
     /// A host name is resolved on the blocking pool, so the thread's other
     /// tasks run meanwhile; an address, or a string that parses as one,
@@ -572,23 +577,13 @@ impl TcpStream {
     ///
     /// # Errors
     ///
-    /// What resolving `addr` reports, the error of the last address tried,
+    /// What resolving `addr` reports, the error of the last attempt to fail,
     /// `InvalidInput` if `addr` resolves to no address, and an error of
     /// kind `Other` where no runtime runs.
     pub async fn connect(addr: impl ToSocketAddrs) -> io::Result<Self> {
-        let mut last = None;
-        for addr in resolve(&addr).await? {
-            match iocp::TcpStream::connect(addr).await {
-                Ok(stream) => return Ok(Self { stream }),
-                Err(err) => last = Some(err),
-            }
-        }
-        Err(last.unwrap_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "could not resolve to any addresses",
-            )
-        }))
+        connect_tcp(addr, iocp::TcpStream::connect)
+            .await
+            .map(|stream| Self { stream })
     }
 
     /// Wraps a connected socket from the standard library, for the port of

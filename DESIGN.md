@@ -1278,17 +1278,9 @@ UDP, descriptor and file I/O described below. Park runs no I/O.
   lack the anonymous pipe's EOF semantics, and priority and error-only
   filters cannot be represented reliably; these requests are unsupported.
   TCP bind resolves on the calling thread; connect resolves hostnames on
-  the blocking pool and races the addresses as Happy Eyeballs does (RFC
-  8305), local and portable streams alike: the families take turns in the
-  order `getaddrinfo` sorted them, and the next address is tried beside the
-  others once the latest attempt has gone unanswered for 250 ms, or at
-  once when every attempt has failed; the first to connect wins, and
-  dropping the others closes their sockets. Tried in turn, an address that
-  never answered held a connect up for the kernel's timeout, over a minute
-  of the radio sending the request again; now it holds it up 250 ms. A
-  thread outside a runtime has no timer for the delay, so a portable
-  connect polled there starts an attempt only once those before have
-  failed. Local sockets do I/O on their owning runtime.
+  the blocking pool and races the addresses as Happy Eyeballs does, local
+  and portable streams alike, as on every engine (see
+  [Networking](#networking)). Local sockets do I/O on their owning runtime.
   `TcpListener::bind_reuseport` shares
   one accept queue per address within the process, not a set of independent
   sockets bound with Darwin's `SO_REUSEPORT`. Each runtime registers a
@@ -2067,6 +2059,19 @@ performance or efficiency core.
   sent to a path that makes no address goes to the kernel as the unnamed
   address, which fails with `EINVAL`, so the buffer comes back with the
   error.
+- `TcpStream::connect`, the local stream's and the portable one's, races
+  the addresses a host resolves to as Happy Eyeballs does (RFC 8305), on
+  every engine, with one driver: the families take turns in the order
+  `getaddrinfo` sorted them, and the next address is tried beside the
+  others once the latest attempt has gone unanswered for 250 ms, or at
+  once when every attempt has failed; the first to connect wins, and
+  dropping the others closes their sockets. Tried in turn, an address that
+  never answered, as an IPv6 address does where its route is broken, held
+  a connect up for the kernel's timeout, over a minute of the radio
+  sending the request again; now it holds it up 250 ms. A single address
+  takes no timer. A thread outside a runtime has no timer for the delay,
+  so a portable connect polled there starts an attempt only once those
+  before it have failed.
 - On Linux, `TcpListener::bind_reuseport` and `UdpSocket::bind_reuseport` set
   `SO_REUSEPORT` before binding, so that a socket on each core can bind one
   address, and the kernel spreads the connections, or the datagrams, among
@@ -2649,9 +2654,9 @@ without I/O enabled cannot take it, and making it there panics. The
 feature brings tokio's `net` and `rt`, and is off unless asked for.
 
 With the `client` feature, `ruio_compat::client` runs hyper-util's legacy
-client on them. `Connector` is a `tower::Service<Uri>` that resolves the
-URI's host on the blocking pool, tries its addresses in turn, connects a
-portable `TcpStream` with `TCP_NODELAY`, and gives it to the client through
+client on them. `Connector` is a `tower::Service<Uri>` that connects a
+portable `TcpStream` to the URI's host, looked up on the blocking pool and
+its addresses raced, with `TCP_NODELAY`, and gives it to the client through
 `PortableCompat`, which has hyper-util's `Connection`; its future is boxed,
 one a connection. `client::builder` gives the client ruio's `Executor`,
 which runs each connection's task on the core that made it, and ruio's

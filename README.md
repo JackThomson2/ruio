@@ -107,13 +107,15 @@ treating a sparse hole or an unavailable reservation as allocated space.
 Serialize allocation with changes to size or backing, including after a
 blocking-pool call times out.
 
-On macOS and iOS the default engine is kqueue. Local and portable TCP
-connects resolve hostnames on the blocking pool and race the addresses as
-Happy Eyeballs does (RFC 8305): IPv6 and IPv4 take turns, and the next
-address starts once the latest has gone unanswered for 250 ms, so an
+TCP connects, local and portable, race the addresses a host name resolves
+to as Happy Eyeballs does (RFC 8305): IPv6 and IPv4 take turns, and the
+next address starts once the latest has gone unanswered for 250 ms, so an
 address that never answers holds a connect up a quarter of a second
-rather than over a minute. Listener binds resolve synchronously and try
-addresses in order. `TcpListener::bind_reuseport` lets runtime threads
+rather than over a minute.
+
+On macOS and iOS the default engine is kqueue. Local TCP connects resolve
+hostnames on the blocking pool; listener binds resolve synchronously and
+try addresses in order. `TcpListener::bind_reuseport` lets runtime threads
 in one process accept from a single listening socket. An idle runtime does
 not strand connections in a private queue.
 

@@ -8,7 +8,7 @@ mod support;
 use std::future::{Future, poll_fn};
 use std::io::{self, ErrorKind, IoSlice, Read as _, Write as _};
 use std::mem::MaybeUninit;
-use std::net::{Shutdown, SocketAddr};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr};
 #[cfg(any(ruio_uring, ruio_kqueue))]
 use std::os::fd::AsRawFd;
 #[cfg(ruio_uring)]
@@ -17,7 +17,7 @@ use std::os::linux::net::SocketAddrExt;
 use std::os::windows::io::AsRawSocket;
 use std::pin::Pin;
 use std::task::Poll;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ruio::net::portable::{TcpListener, TcpStream};
 #[cfg(any(ruio_uring, ruio_kqueue))]
@@ -592,5 +592,22 @@ async fn a_stream_dropped_on_another_thread_closes() -> io::Result<()> {
     std::thread::spawn(move || drop(client)).join().unwrap();
     let (read, _) = within(server.read(Vec::with_capacity(8))).await;
     assert_eq!(read?, 0);
+    Ok(())
+}
+
+/// An address that does not answer, as one of TEST-NET-1 (RFC 5737) goes
+/// unanswered where a route sends it anywhere, holds a connect up for
+/// Happy Eyeballs' attempt delay rather than the kernel's connect timeout,
+/// a minute or more.
+#[ruio::test]
+async fn an_unanswered_address_holds_up_a_connect_briefly() -> io::Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let unanswered = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 9));
+    let started = Instant::now();
+    let client = within(TcpStream::connect(&[unanswered, addr][..])).await?;
+    assert_eq!(client.peer_addr()?, addr);
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(5), "{took:?}");
     Ok(())
 }

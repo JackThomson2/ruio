@@ -60,7 +60,10 @@ pub(super) async fn connect_tcp<T, F: Future<Output = io::Result<T>>>(
                     return Poll::Pending;
                 }
                 let err = last.take().unwrap_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "no peer address")
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "could not resolve to any addresses",
+                    )
                 });
                 return Poll::Ready(Err(err));
             }

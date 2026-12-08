@@ -36,7 +36,7 @@ pub use behind::{Flush, WriteBehind};
 #[path = "kqueue/datagram.rs"]
 mod datagram;
 pub use datagram::{RecvFrom, SendTo};
-#[path = "kqueue/eyeballs.rs"]
+#[path = "eyeballs.rs"]
 mod eyeballs;
 use eyeballs::connect_tcp;
 #[path = "message.rs"]

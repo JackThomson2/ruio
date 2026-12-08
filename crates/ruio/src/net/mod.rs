@@ -104,6 +104,7 @@
 
 mod addr;
 mod behind;
+mod eyeballs;
 mod message;
 pub mod portable;
 mod socket;
