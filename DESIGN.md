@@ -807,7 +807,8 @@ baseline are used only when probed.
   connection, its client a blocking thread, made 45k round trips a second
   without spinning, 18 µs the median one, and 37k with a 20 µs budget
   (24 µs) and 35k with 50 µs, at two and three times the CPU per round
-  trip, on an M2 Pro.
+  trip, on an M2 Pro. So the kqueue engine says it cannot be spun on
+  (`Engine::SPINS`), and its runtime parks at once whatever the budget.
 - Every io_uring operation yields at least once, as its completion comes
   through the ring, but a channel or a lock can be ready every time it is
   polled. So each poll of a task, and of the future given to `block_on`,

@@ -176,6 +176,10 @@ impl Engine for Kqueue {
     type Unparker = Unparker;
     type Entered = Entered;
 
+    // The queue's events stay in the kernel: each look for them is a
+    // kevent call.
+    const SPINS: bool = false;
+
     fn id(&self) -> u64 {
         self.inner.id
     }

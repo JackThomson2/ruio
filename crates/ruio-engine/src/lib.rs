@@ -53,6 +53,12 @@ pub trait Engine: Sized + 'static {
     /// [`Engine::enter`].
     type Entered;
 
+    /// Whether a thread may poll [`has_work`](Engine::has_work) in a loop
+    /// before it parks, as an executor that spins does: true for an engine
+    /// that finds its work in memory the system writes, false for one whose
+    /// every look is a system call, which costs more than spinning saves.
+    const SPINS: bool = true;
+
     /// A number that identifies the engine among every one of its kind the
     /// process has had.
     fn id(&self) -> u64;

@@ -377,7 +377,8 @@ pub(crate) struct Scheduler {
     tasks: RefCell<Tasks>,
     timers: Timers,
     /// How long a wait for work polls the ring before it parks; see
-    /// [`Builder::spin`](crate::Builder::spin). Zero parks at once.
+    /// [`Builder::spin`](crate::Builder::spin). Zero parks at once, as on an
+    /// engine that cannot be spun on.
     spin: Duration,
     /// How long the last wait for work took, polling and parking together.
     /// A wait polls only if the one before ended within the budget.
@@ -428,7 +429,11 @@ impl Scheduler {
             running: Cell::new(ptr::null()),
             tasks: RefCell::new(Tasks::default()),
             timers: Timers::new(),
-            spin,
+            spin: if <Native as Engine>::SPINS {
+                spin
+            } else {
+                Duration::ZERO
+            },
             last_wait: Cell::new(Duration::ZERO),
             now: Cell::new(None),
             tasks_freed: Box::new(RefCell::new(TaskCache::default())),

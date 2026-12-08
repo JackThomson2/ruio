@@ -6,9 +6,9 @@ use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use ruio_executor::{Runtime, spawn, time::sleep};
+use ruio_executor::{Builder, Runtime, spawn, time::sleep};
 use ruio_kqueue::Handle;
 
 #[test]
@@ -38,4 +38,31 @@ fn timer_driven_write_wakes_readable_socket() {
     });
     finished.recv_timeout(Duration::from_secs(5)).unwrap();
     worker.join().unwrap();
+}
+
+/// The time the calling thread has run.
+fn thread_cpu() -> Duration {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: the clock is the calling thread's, and `now` is writable.
+    let read = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut now) };
+    assert_eq!(read, 0);
+    Duration::new(now.tv_sec.unsigned_abs(), now.tv_nsec.unsigned_abs() as u32)
+}
+
+/// Each look for work on kqueue is a system call, so a runtime parks at
+/// once, whatever spin budget it was built with.
+#[test]
+fn a_spin_budget_does_not_keep_the_thread_polling() {
+    let runtime = Builder::new().spin(Duration::from_secs(1)).build().unwrap();
+    let (cpu, wall) = runtime.block_on(async {
+        let (cpu, wall) = (thread_cpu(), Instant::now());
+        for _ in 0..20 {
+            sleep(Duration::from_millis(2)).await;
+        }
+        (thread_cpu() - cpu, wall.elapsed())
+    });
+    assert!(cpu < wall / 10, "{cpu:?} of CPU in {wall:?}");
 }

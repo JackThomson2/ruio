@@ -55,9 +55,9 @@ impl Builder {
     /// them, and for work whose turns come within the budget: a single
     /// connection's round trip, say.
     ///
-    /// On macOS and iOS it does not pay. kqueue keeps its events in the
-    /// kernel, so each look for work is a system call, and a server on one
-    /// loopback connection, its client on another thread, made a fifth
+    /// On macOS and iOS the budget is ignored. kqueue keeps its events in
+    /// the kernel, so each look for work is a system call, and a server on
+    /// one loopback connection, its client on another thread, made a fifth
     /// fewer round trips with a budget of 20 µs than without, at twice the
     /// CPU.
     ///
