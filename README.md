@@ -63,6 +63,12 @@ To wait for portable files, child pipes or child exit from another
 executor, call `ruio::io::set_foreign_handle_port()` inside a ruio
 runtime that will keep driving its port. This is opt-in and separate
 from socket readiness; ruio starts no dedicated waiter thread.
+For protocols that make their own UDP message calls, use
+`net::portable::UdpSocket::from_std` on Windows, Linux or macOS. It keeps
+the original socket and its options. `poll_recv_ready` and `writable().await`
+report readiness; `try_io` runs the caller's nonblocking call and clears
+only its direction on `WouldBlock`. The socket implements `AsSocket` on
+Windows and `AsFd` on Unix. No packet or metadata is copied by the adapter.
 On `fs::portable::File`, `read`, `write`, `read_at` and `write_at` accept
 `.timeout(duration)`. If Windows cancels the transfer at its deadline,
 it returns `TimedOut` with the original buffer. A timed-out write is not

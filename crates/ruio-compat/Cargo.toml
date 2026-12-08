@@ -33,7 +33,7 @@ tokio = ["dep:tokio"]
 # sockets, and on Unix a child's pipes, wait on from the threads of a tokio
 # runtime. It brings tokio's `net` and `rt`, the reactor's own. Available on
 # io_uring, kqueue and the completion port; park exposes no reactor.
-tokio-reactor = ["tokio", "tokio/net", "tokio/rt"]
+tokio-reactor = ["tokio", "tokio/net", "tokio/rt", "dep:socket2"]
 
 [dependencies]
 futures-io = { version = "0.3.34", optional = true }
@@ -46,6 +46,10 @@ tower-service = { version = "0.3.3", optional = true }
 # The flags and error numbers of the ring's adapter, which is Linux's.
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
+
+# Inspect SO_TYPE once when registering a Winsock socket with Tokio.
+[target.'cfg(windows)'.dependencies]
+socket2 = { version = "0.6.5", optional = true }
 
 [dev-dependencies]
 futures-util = { version = "0.3.34", default-features = false, features = ["io"] }

@@ -4190,8 +4190,10 @@ Since M7:
   of it into the caller's, and a send through the ring a write behind whose
   order holds when the stream moves between rings; whether that beats a
   system call made at once, and from how many connections, is unmeasured.
-- Portable datagram sockets. `UdpSocket` and `UnixDatagram` have no
-  portable form yet.
+- Portable datagram transfers. `net::portable::UdpSocket` supports readiness
+  around the caller's own send/receive calls on an adopted IP socket.
+  It does not implement the local socket's owned-buffer or pooled receive
+  APIs. Portable Unix datagrams are a separate question.
 - The receive stream's stall. While the ask of a buffer less (see
   [Networking](#networking)) was built, the test of many re-arms once hung
   within a few hundred cycles: a capped receive, issued at submission

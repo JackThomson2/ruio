@@ -567,6 +567,7 @@ dependencies = [
  "rcgen",
  "ruio",
  "rustls",
+ "socket2",
  "tokio",
  "tokio-rustls",
  "tower-service",

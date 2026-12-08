@@ -30,7 +30,7 @@ from the threads of a tokio runtime once it is the foreign reactor:"#
 #[cfg_attr(
     ruio_kqueue,
     doc = r#"
-On macOS this registers a portable TCP or Unix socket or a child pipe with Tokio's
+On macOS this registers a portable TCP, UDP or Unix socket or a child pipe with Tokio's
 `AsyncFd` without transferring descriptor ownership. The registration
 lasts until the descriptor closes or is handed back to its owner. It belongs
 to the first Tokio runtime that registered it; that runtime must keep
@@ -82,7 +82,7 @@ wait costs what it costs a tokio socket, where it would otherwise have no
 port to wait on.
 
 tokio registers no socket but its own on Windows, having no `AsyncFd`
-there, so the registration is a tokio `TcpStream` of a duplicate of the
+there, so the registration is a tokio TCP or UDP socket on a duplicate of the
 socket's handle, made with `WSADuplicateSocketW`, as
 [`try_clone_to_owned`](std::os::windows::io::BorrowedSocket::try_clone_to_owned)
 makes it: the duplicate names the same socket, which tokio's reactor
@@ -135,11 +135,7 @@ impl Reactor for TokioReactor {
 impl Reactor for TokioReactor {
     fn register(&self, socket: BorrowedSocket<'_>) -> Option<io::Result<Box<dyn Registration>>> {
         tokio::runtime::Handle::try_current().ok()?;
-        // Readable and writable, as tokio registers its own sockets.
-        let registered = socket
-            .try_clone_to_owned()
-            .and_then(|duplicate| tokio::net::TcpStream::from_std(duplicate.into()));
-        Some(registered.map(|socket| Box::new(Registered(socket)) as Box<dyn Registration>))
+        Some(Registered::new(socket).map(|socket| Box::new(socket) as Box<dyn Registration>))
     }
 }
 
@@ -161,12 +157,50 @@ impl AsRawFd for Number {
 struct Registered(AsyncFd<Number>);
 
 /// A socket of ruio's registered with a tokio runtime's reactor, through a
-/// duplicate of its handle that tokio takes for a stream of its own, and
-/// closes as this is dropped, as it leaves the reactor; the socket stays
-/// open on ruio's handle. Only the readiness and `try_io` of the stream are
-/// used: ruio makes its calls on its own handle.
+/// duplicate used only for readiness. A caller's message syscall always
+/// operates on the original socket, including its per-socket configuration.
 #[cfg(ruio_iocp)]
-struct Registered(tokio::net::TcpStream);
+enum Registered {
+    Stream(tokio::net::TcpStream),
+    Datagram(tokio::net::UdpSocket),
+}
+
+#[cfg(ruio_iocp)]
+impl Registered {
+    fn new(socket: BorrowedSocket<'_>) -> io::Result<Self> {
+        let kind = socket2::SockRef::from(&socket).r#type()?;
+        let duplicate = socket.try_clone_to_owned()?;
+        match kind {
+            socket2::Type::DGRAM => {
+                tokio::net::UdpSocket::from_std(duplicate.into()).map(Self::Datagram)
+            }
+            socket2::Type::STREAM => {
+                tokio::net::TcpStream::from_std(duplicate.into()).map(Self::Stream)
+            }
+            _ => Err(io::ErrorKind::Unsupported.into()),
+        }
+    }
+
+    fn poll_ready(&self, cx: &mut Context<'_>, writable: bool) -> Poll<io::Result<()>> {
+        match (self, writable) {
+            (Self::Stream(s), false) => s.poll_read_ready(cx),
+            (Self::Stream(s), true) => s.poll_write_ready(cx),
+            (Self::Datagram(s), false) => s.poll_recv_ready(cx),
+            (Self::Datagram(s), true) => s.poll_send_ready(cx),
+        }
+    }
+
+    fn try_io<R>(
+        &self,
+        way: tokio::io::Interest,
+        call: impl FnOnce() -> io::Result<R>,
+    ) -> io::Result<R> {
+        match self {
+            Self::Stream(socket) => socket.try_io(way, call),
+            Self::Datagram(socket) => socket.try_io(way, call),
+        }
+    }
+}
 
 #[cfg(unix)]
 impl Registration for Registered {
@@ -228,21 +262,17 @@ impl Registration for Registered {
             tokio::io::Interest::READABLE
         };
         loop {
-            ready!(if interest.is_writable() {
-                self.0.poll_write_ready(cx)
-            } else {
-                self.0.poll_read_ready(cx)
-            })?;
+            ready!(self.poll_ready(cx, interest.is_writable()))?;
             // Made under the readiness, and through mio, which watches the
             // socket again once a call would block.
-            match self.0.try_io(way, &mut *call) {
+            match self.try_io(way, &mut *call) {
                 Ok(done) => {
                     // Drained, or filled: the next call would only find so.
                     // tokio forgets the readiness for a call that would
                     // block, and mio then watches for more, which a call
                     // that says so without one asks of them both.
                     if 0 < done && done < len {
-                        let forgotten = self.0.try_io(way, || {
+                        let forgotten = self.try_io(way, || {
                             io::Result::<()>::Err(io::ErrorKind::WouldBlock.into())
                         });
                         debug_assert!(forgotten.is_err());

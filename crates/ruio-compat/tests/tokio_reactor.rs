@@ -1,4 +1,4 @@
-//! ruio's portable streams, listeners and, on Unix, a child's pipes
+//! ruio's portable streams, listeners, UDP sockets and, on Unix, a child's pipes
 //! polled by tokio's runtimes with `TokioReactor` as the foreign reactor:
 //! their waits go to tokio's reactor. No foreign ring is set in this test
 //! binary, so a wait that went to one would fail with `Unsupported` instead;
@@ -6,15 +6,17 @@
 
 #![cfg(all(feature = "tokio-reactor", any(ruio_uring, ruio_iocp, ruio_kqueue)))]
 
-use std::future::Future;
+use std::future::{Future, poll_fn};
 use std::io;
+use std::net::UdpSocket as StdUdp;
 use std::pin::pin;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
-use ruio::net::portable::{TcpListener, TcpStream};
+use ruio::io::portable::Interest;
+use ruio::net::portable::{TcpListener, TcpStream, UdpSocket};
 use ruio::process::Command;
 use ruio_compat::{PortableCompat, TokioReactor};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -78,6 +80,116 @@ async fn echo(stream: TcpStream) -> io::Result<()> {
         }
         stream.write_all(&buf[..read]).await?;
     }
+}
+
+/// The UDP receive driver drains on its own handle, not through Tokio.
+/// Replacing its waker and clearing a stale hint must both reach the
+/// underlying registration, including for an unconnected Winsock socket.
+#[test]
+fn udp_receive_rearms_on_tokios_reactor() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Wake, ready};
+
+    struct Old(AtomicBool);
+    impl Wake for Old {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    // The reactor cannot deliver a wake between installing and replacing
+    // `old_waker`. A wake already in flight would legitimately reach it.
+    on_current_thread(async {
+        let original = StdUdp::bind("127.0.0.1:0")?;
+        let calls = original.try_clone()?;
+        let socket = Arc::new(UdpSocket::from_std(original)?);
+        let addr = socket.local_addr()?;
+        let sender = UdpSocket::from_std(StdUdp::bind("127.0.0.1:0")?)?;
+        for packet in [&b"one"[..], &b""[..], &b"two"[..]] {
+            let old = Arc::new(Old(AtomicBool::new(false)));
+            let calls = calls.try_clone()?;
+            let (armed, waiting) = ruio::sync::oneshot::channel();
+            let rx = socket.clone();
+            let old_waker = Waker::from(old.clone());
+            let reader = tokio::spawn(async move {
+                let mut buf = [0; 16];
+                let mut recv = || rx.try_io(Interest::READABLE, |_| calls.recv_from(&mut buf));
+                assert_eq!(recv().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+                assert!(
+                    rx.poll_recv_ready(&mut Context::from_waker(&old_waker))
+                        .is_pending()
+                );
+                assert!(poll_fn(|cx| Poll::Ready(rx.poll_recv_ready(cx).is_pending())).await);
+                armed.send(()).unwrap();
+                let (len, peer) = poll_fn(|cx| {
+                    loop {
+                        ready!(rx.poll_recv_ready(cx))?;
+                        match recv() {
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                            result => return Poll::Ready(result),
+                        }
+                    }
+                })
+                .await?;
+                io::Result::Ok((buf[..len].to_vec(), peer))
+            });
+            waiting.await.unwrap();
+            sender.writable().await?;
+            assert_eq!(
+                sender.try_io(Interest::WRITABLE, |s| s.send_to(packet, addr))?,
+                packet.len()
+            );
+            let (data, peer) = reader.await.unwrap()?;
+            assert_eq!(data, packet);
+            assert_eq!(peer, sender.local_addr()?);
+            assert!(!old.0.load(Ordering::Relaxed));
+        }
+        Ok(())
+    });
+}
+
+/// Until the current-thread reactor takes a turn, all three senders can
+/// register against the same writable edge. Cancel one before that turn.
+#[test]
+fn udp_senders_have_independent_foreign_wakes() {
+    use ruio::sync::oneshot;
+    use std::sync::Mutex;
+    use std::task::Wake;
+
+    struct Signal(Mutex<Option<oneshot::Sender<()>>>);
+    impl Wake for Signal {
+        fn wake(self: Arc<Self>) {
+            if let Some(sender) = self.0.lock().unwrap().take() {
+                let _ = sender.send(());
+            }
+        }
+    }
+    on_current_thread(async {
+        let socket = UdpSocket::from_std(StdUdp::bind("127.0.0.1:0")?)?;
+        let mut senders = Vec::new();
+        for _ in 0..3 {
+            let (send, recv) = oneshot::channel();
+            let waker = Waker::from(Arc::new(Signal(Mutex::new(Some(send)))));
+            let mut future = Box::pin(socket.writable());
+            assert!(
+                future
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+            senders.push((future, recv));
+        }
+        let (cancel, notified) = senders.pop().unwrap();
+        drop(cancel);
+        assert!(
+            notified.await.is_err(),
+            "cancelled sender's waker is still retained"
+        );
+        for (future, notified) in senders {
+            notified.await.expect("live sender not woken");
+            future.await?;
+        }
+        Ok(())
+    });
 }
 
 /// Sends `data` over a new connection to `addr` and reads the echo back,
