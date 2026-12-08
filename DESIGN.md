@@ -1191,6 +1191,10 @@ UDP, descriptor and file I/O described below. Park runs no I/O.
   streams make no read while their registration knows it would block,
   and wait for the filter's next event after one that does; a
   64-byte request and reply then makes no change to the queue.
+  `AsyncFd::async_io` runs the owner's own call the same way, tokio's
+  `async_io` in shape, where a `readable()` wait before each read made two
+  changes to the queue a round trip over a Unix socket pair: it makes none,
+  and 410k round trips a second where the other made 345k.
   A TCP or Unix stream read that comes back short, or takes the last of
   the bytes the filter's latest event reported, has drained the socket:
   any byte that arrives after the event brings another, so the next read

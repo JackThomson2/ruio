@@ -1,9 +1,10 @@
 //! Descriptor readiness and the owned-buffer I/O traits on macOS and iOS.
 
+use std::future::poll_fn;
 use std::io;
 use std::os::fd::AsFd;
 
-use ruio_kqueue::{Handle, Registration as NativeRegistration};
+use ruio_kqueue::{Handle, Interest, Registration as NativeRegistration};
 
 #[path = "kqueue/descriptor.rs"]
 mod descriptor;
@@ -91,6 +92,48 @@ impl<T: AsFd> AsyncFd<T> {
     /// Waits until a write is worth retrying, including on socket errors.
     pub async fn writable(&self) -> io::Result<()> {
         self.registration.writable().await
+    }
+
+    /// Makes `f`, a nonblocking call on the descriptor in the direction of
+    /// `interest`, [`READABLE`](portable::Interest::READABLE) or
+    /// [`WRITABLE`](portable::Interest::WRITABLE), until it does not fail
+    /// with [`WouldBlock`](io::ErrorKind::WouldBlock) or
+    /// [`Interrupted`](io::ErrorKind::Interrupted), and gives what it
+    /// returns.
+    ///
+    /// A [`readable`](Self::readable) wait arms the read filter anew each
+    /// time. This waits instead on the readiness the registration keeps:
+    /// `f` is not called while a read is known to block, and once the read
+    /// filter is installed, waiting on it asks nothing of the kernel. So
+    /// `f` must fail with `WouldBlock` when its call would block, as the
+    /// call itself does, which records that the descriptor would.
+    ///
+    /// # Errors
+    ///
+    /// What `f` returns, or what the wait reports. Any other interest is
+    /// `Unsupported`.
+    pub async fn async_io<R>(
+        &self,
+        interest: portable::Interest,
+        mut f: impl FnMut(&T) -> io::Result<R>,
+    ) -> io::Result<R> {
+        let interest = if interest == portable::Interest::READABLE {
+            Interest::Readable
+        } else if interest == portable::Interest::WRITABLE {
+            Interest::Writable
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "async_io waits in one direction, READABLE or WRITABLE",
+            ));
+        };
+        let mut wait = None;
+        poll_fn(|cx| {
+            kqueue_op::poll_retry(cx, &mut wait, &self.registration, interest, || {
+                f(&self.inner)
+            })
+        })
+        .await
     }
 }
 

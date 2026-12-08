@@ -73,6 +73,30 @@ async fn pipe_read_timeout_and_drop_release_the_wait() -> io::Result<()> {
 }
 
 #[ruio::test]
+async fn async_io_waits_for_the_owner_call_to_make_progress() -> io::Result<()> {
+    use std::io::{Read, Write};
+
+    use ruio::io::portable::Interest;
+
+    within(async {
+        let (reader, writer) = pipe()?;
+        let read = |pipe: &PipeReader| {
+            let mut buf = [0; 8];
+            (&*pipe).read(&mut buf).map(|n| buf[..n].to_vec())
+        };
+        let mut pending = Box::pin(reader.async_io(Interest::READABLE, read));
+        assert!(pending.as_mut().now_or_never().is_none());
+        let wrote = writer.async_io(Interest::WRITABLE, |pipe| (&*pipe).write(b"abc"));
+        assert_eq!(wrote.await?, 3);
+        assert_eq!(pending.await?, b"abc");
+        let priority = reader.async_io(Interest::PRIORITY, read).await;
+        assert_eq!(priority.unwrap_err().kind(), ErrorKind::Unsupported);
+        Ok(())
+    })
+    .await
+}
+
+#[ruio::test]
 async fn pipe_short_write_and_backpressure_preserve_unsent_bytes() -> io::Result<()> {
     within(async {
         let (reader, writer) = pipe()?;

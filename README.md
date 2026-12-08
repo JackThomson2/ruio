@@ -157,11 +157,14 @@ supports connected pairs and pathname-addressed messages. An empty packet
 is one message, not EOF; dropping a pending receive leaves the packet queued.
 `ruio::io::AsyncFd` waits for readiness and implements owned-buffer reads
 and writes on nonblocking sockets, anonymous pipes and character devices
-that honor nonblocking I/O. `io::portable::AsyncFd` instead gives a movable
-task a readiness guard for its own syscall. Read and write interests can
-be combined; priority and error interests return `Unsupported`. It can also
-observe a caller-owned kqueue for `READABLE` alone. Its guards use native
-kqueue filters, not the foreign socket reactor.
+that honor nonblocking I/O. Its `async_io` runs the owner's own
+nonblocking call, waiting only after one would block, on readiness kept
+without a change to the queue for each wait, which `readable()` makes.
+`io::portable::AsyncFd` instead gives a movable task a readiness guard for
+its own syscall. Read and write interests can be combined; priority and
+error interests return `Unsupported`. It can also observe a caller-owned
+kqueue for `READABLE` alone. Its guards use native kqueue filters, not the
+foreign socket reactor.
 
 `ruio::fs::File` implements the same `AsyncRead` and `AsyncWrite` traits
 on blocking workers, so it can be used with `ruio::io::copy`.
