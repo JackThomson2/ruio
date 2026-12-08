@@ -117,14 +117,19 @@ channels' receivers and intervals implement the `Stream` and
 )]
 #![cfg_attr(
     ruio_kqueue,
-    doc = r#"On macOS, [`net::TcpListener`] and [`net::TcpStream`] take numeric socket
-addresses and use the local runtime's kqueue to retry nonblocking operations.
+    doc = r#"On macOS, [`net::TcpListener`] resolves addresses on the calling thread;
+[`net::TcpStream::connect`] resolves hostnames on the blocking pool.
+[`net::TcpListener::bind_reuseport`] shares an accept queue across runtimes
+in the same process. Local sockets use kqueue to retry nonblocking operations.
 [`net::portable::TcpStream`], [`net::portable::TcpListener`],
 [`net::portable::UnixStream`] and [`net::portable::UnixListener`] are
 `Send` and `Sync`. A pending read, write or accept can be repolled on
 another runtime without driving the original kqueue.
 [`net::UnixListener`] and [`net::UnixStream`] offer pathname connections
 and connected pairs with the same owned-buffer I/O and half-close as TCP.
+Accepts, reads, writes and whole-buffer transfers can have deadlines.
+[`net::TcpStream::write_all_vectored`] returns the buffers after sending
+them; [`net::TcpStream::write_behind`] lets the runtime finish the send.
 [`net::UdpSocket`] sends and receives individual datagrams with owned buffers
 through `send_to` and `recv_from`, or `send` and `recv` after selecting a
 peer with [`connect`](net::UdpSocket::connect). [`net::UnixDatagram`] supports

@@ -1,8 +1,7 @@
 //! Resolving addresses: literals at once, host names on the blocking pool.
-//! The tests name nothing that only one engine has, and run on io_uring and
-//! on the I/O completion port alike.
+//! Shared by the io_uring, kqueue and I/O completion port builds.
 
-#![cfg(any(ruio_uring, ruio_iocp))]
+#![cfg(any(ruio_uring, ruio_iocp, ruio_kqueue))]
 
 mod support;
 

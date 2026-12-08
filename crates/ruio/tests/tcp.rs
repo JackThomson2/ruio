@@ -1,6 +1,6 @@
 //! TCP sockets inside the runtime.
 
-#![cfg(any(ruio_uring, ruio_iocp))]
+#![cfg(any(ruio_uring, ruio_iocp, ruio_kqueue))]
 
 mod support;
 
@@ -464,9 +464,8 @@ fn a_fragmented_write_behind_that_times_out_fails_its_gate() -> io::Result<()> {
         })
 }
 
-/// Listeners bound with `SO_REUSEPORT` share an address, which a listener
-/// without it cannot bind, and the kernel spreads the connections among
-/// them. On the completion port, they share one socket.
+/// Per-core listeners share an address which an ordinary listener cannot
+/// bind. On kqueue and the completion port they share one listening socket.
 #[ruio::test]
 async fn listeners_bound_with_reuseport_share_an_address() -> io::Result<()> {
     let first = TcpListener::bind_reuseport("127.0.0.1:0")?;
@@ -572,6 +571,9 @@ fn a_server_on_several_cores_shares_out_the_connections() {
     let mut serving = served.clone();
     serving.sort_unstable();
     serving.dedup();
+    // kqueue runtimes compete for one queue, with no minimum share.
+    // tcp_kqueue also exercises each acceptor while its peer stays idle.
+    #[cfg(any(ruio_uring, ruio_iocp))]
     assert!(serving.len() > 1, "{served:?}");
     assert!(serving.iter().all(|&index| index < count));
 }
@@ -579,6 +581,7 @@ fn a_server_on_several_cores_shares_out_the_connections() {
 /// A connection accepted on one core moves to another, which serves it: as
 /// a plain descriptor, and, with io_uring, as a direct one, from ring to
 /// ring; with the completion port, from port to port.
+#[cfg(any(ruio_uring, ruio_iocp))]
 #[test]
 fn a_stream_moves_to_another_core() {
     let all = ruio::Cores::all().unwrap();
@@ -681,6 +684,7 @@ async fn connecting_to_a_closed_port_is_refused() {
 
 /// Sockets of the standard library's, taken with `from_std` and `From`,
 /// accept and carry data as the runtime's own do.
+#[cfg(any(ruio_uring, ruio_iocp))]
 #[ruio::test]
 async fn sockets_from_the_standard_library_carry_data() -> io::Result<()> {
     let listener = TcpListener::from_std(std::net::TcpListener::bind("127.0.0.1:0")?);

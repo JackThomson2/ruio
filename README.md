@@ -56,8 +56,19 @@ another, and sockets on different cores share a local address with
 `ruio-compat` adapts the streams and files, its portable adapter, client
 and tokio's reactor included, so that hyper and rustls run there.
 
-On macOS the default engine is kqueue. `ruio::net` offers thread-local
-TCP with numeric `SocketAddr`s and both unconnected and connected UDP.
+On macOS the default engine is kqueue. Local TCP connects resolve hostnames
+on the blocking pool and try addresses in order; listener binds resolve
+synchronously. `TcpListener::bind_reuseport` lets runtime threads in one
+process accept from a single listening socket. An idle runtime does not
+strand connections in a private queue.
+
+Local TCP and Unix streams offer `read_exact`, `write_all` and
+`write_all_vectored`. Accepts and owned-buffer transfers support `.timeout()`;
+a timed-out transfer returns its buffer, including any prefix already read.
+`write_behind` admits one ordered write at a time on the socket's runtime.
+Later writes, `flush` and `shutdown` wait for it and report a send failure.
+
+`ruio::net` also offers both unconnected and connected UDP.
 Use `send_to` and `recv_from` for individual addresses, or `connect` to
 select a peer for `send` and `recv`. Each operation transfers one datagram
 and returns the supplied buffer, including on error or timeout.
@@ -105,14 +116,12 @@ use ruio::net::TcpListener;
 
 #[ruio::main]
 async fn main() -> std::io::Result<()> {
-    let listener = TcpListener::bind(([127, 0, 0, 1], 7878).into())?;
+    let listener = TcpListener::bind("127.0.0.1:7878")?;
     let (stream, _) = listener.accept().await?;
     let pool = BufPool::new(4, 4096)?;
     let mut received = stream.recv_stream(&pool);
     while let Some(chunk) = received.next().await {
-        for lease in chunk? {
-            stream.write_all(lease).await.0?;
-        }
+        stream.write_all_vectored(chunk?).await.0?;
     }
     Ok(())
 }

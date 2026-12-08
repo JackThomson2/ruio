@@ -1124,11 +1124,14 @@ descriptor and file I/O described below. Park runs no I/O.
   can coexist; a second pending wait in the same direction fails with
   `AlreadyExists`. Dropping the wait disarms it. Readiness is a hint to
   retry a syscall, including at EOF, not a byte count.
-  `net::TcpListener` binds a `SocketAddr`, reports its local address and
-  accepts one stream at a time per `accept` call. `net::TcpStream` offers
-  connect, owned-buffer read, write and write_all, and shutdown. The sockets
-  stay with their runtime; local TCP does not resolve hostnames. TCP and Unix
-  listeners also offer `incoming()`, which retries nonblocking accepts on
+  TCP bind resolves on the calling thread; connect resolves hostnames on
+  the blocking pool and tries each address until one connects. The local
+  sockets stay with their runtime. `TcpListener::bind_reuseport` shares
+  one accept queue per address within the process, not a set of independent
+  sockets bound with Darwin's `SO_REUSEPORT`. Each runtime registers a
+  duplicate descriptor with its own kqueue. A bind to port zero always
+  chooses a new endpoint; an ordinary listener cannot join it.
+  TCP and Unix listeners offer `incoming()`, which retries nonblocking accepts on
   readiness and yields accept errors without ending the stream.
   The TCP and Unix streams and listeners in `net::portable` instead own
   nonblocking sockets independent of a runtime. TCP connect resolves
@@ -1144,10 +1147,19 @@ descriptor and file I/O described below. Park runs no I/O.
   A `net::UnixStream` connects by pathname or comes from a socket pair;
   both use the same owned-buffer I/O and shutdown as TCP. The listener
   never unlinks its pathname.
+  Accept, read and write futures can be timed. `read_exact`, `write_all`
+  and `write_all_vectored` have a single deadline across short transfers;
+  timeout disarms the readiness wait and hands the buffer back. A vector
+  send keeps a cursor, not borrowed iovecs, between attempts.
+  `write_behind` sends one bounded batch inline. If bytes remain, a local
+  task owns the buffers and a descriptor for the tail. Only one detached
+  write is admitted per stream; `try_flush` returns `None` while it runs.
+  A failed detached send leaves a gap in the byte stream, so later writes,
+  flushes and shutdown report its error. Reads do not wait for it.
   `ruio_compat::Compat` on either stream buffers reads for `AsyncBufRead` but
   sends directly from the caller's slices. A short write reports what the
-  socket took; after `WouldBlock` only a readiness wait survives the poll.
-  Nothing needs to drive the write after it has reported success.
+  socket took. It does not leave its own writes behind; its writes,
+  flushes and close still observe a `write_behind` on the underlying stream.
   `net::UdpSocket` binds standard socket addresses and reports its local
   address. `send_to` and `recv_from` take or return the peer address for
   each datagram. `connect` selects the peer for `send` and `recv` and

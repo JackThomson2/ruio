@@ -93,8 +93,9 @@ On macOS, [`Compat`] adapts a local [`ruio::net::TcpStream`] or
 `AsyncBufRead` can lend out. Writes send the
 caller's slices directly and report only the bytes accepted by the socket.
 If it would block, the adapter waits on the stream's kqueue; it retains no
-unsent bytes. Flush therefore has nothing to do, and close shuts down just
-the writing half. The adapter does not move the stream to a Tokio reactor.
+unsent bytes. Writes, flush and close respect any explicit `write_behind`
+on the underlying stream. Close shuts down just the writing half. The
+adapter does not move the stream to a Tokio reactor.
 
 [`PortableCompat`] adapts [`ruio::net::portable::TcpStream`] and
 [`ruio::net::portable::UnixStream`] for reading and writing across ruio
