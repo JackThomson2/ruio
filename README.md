@@ -79,6 +79,13 @@ synchronously. `TcpListener::bind_reuseport` lets runtime threads in one
 process accept from a single listening socket. An idle runtime does not
 strand connections in a private queue.
 
+On macOS, `Cores::all()?.affinity_hints(true)` asks the scheduler for
+cache locality. Workers with the same selected CPU number request the same
+tag; the number does **not** identify a physical CPU. This is opt-in because
+changing Mach thread policy can clear a worker's requested QoS class.
+If the kernel does not support affinity sets, as on current Apple Silicon,
+workers still run normally. `spawn_on` always selects a runtime, not a CPU.
+
 Local TCP and Unix streams offer `read_exact`, `write_all` and
 `write_all_vectored`. Accepts and owned-buffer transfers support `.timeout()`;
 a timed-out transfer returns its buffer, including any prefix already read.
@@ -424,13 +431,15 @@ weakening the assertions for Wine.
 To check the runtime itself, `darling shell uname -sm` should print
 `Darwin x86_64` as your normal user. The tests don't need Xcode or a macOS SDK.
 
-The default covers kqueue engine conformance, descriptor readiness, file
-I/O, network streams, UDP port sharing, child processes and signals,
-including Tokio I/O on child pipes. It omits DWARF debug info by default:
+The default covers kqueue engine conformance, hinted `Cores` runs, descriptor
+readiness, file I/O, network streams, UDP port sharing, child processes and
+signals, including Tokio I/O on child pipes. It omits DWARF debug info by default:
 Darling can fail to launch a test executable before the harness starts.
 Debug assertions remain enabled. Test cases run serially: when independent
 tests spawn children concurrently, Darling can miss pipe EOF and time out.
 The tests still exercise concurrent I/O and multiple runtimes within each case.
+The guest exercises the affinity request, not its effect on the scheduler.
+The native macOS `cores` suite checks Mach policy readback.
 To select other tests or set parallelism, pass Cargo selectors and harness
 arguments:
 

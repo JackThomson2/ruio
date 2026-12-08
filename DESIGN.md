@@ -920,10 +920,18 @@ baseline are used only when probed.
 - `Cores` runs a runtime on each of several CPUs, thread per core: every
   CPU the process may run on (its main thread's, as `taskset` or a cgroup's
   cpuset limit them, whichever thread asks), the first few, or a list.
-  Each core's thread is pinned to its CPU before its runtime is built, so
-  that the ring is local to it and has the thread as its one submitter.
-  Linux and Windows pin; on Windows, where processors come in groups of
+  Each worker sets up its placement before building its runtime. Linux and
+  Windows pin it to its selected CPU; on Linux this keeps the ring local
+  to its submitter. On Windows, where processors come in groups of
   64, a CPU's number is 64 times its group's plus its own within it.
+  On macOS the selection is a logical slot, validated against the standard
+  library's available parallelism. `Cores::affinity_hints(true)` requests
+  a [Mach thread affinity tag](https://developer.apple.com/library/archive/releasenotes/Performance/RN-AffinityAPI/)
+  of `slot + 1`; zero means no affinity. Equal tags suggest sharing a
+  cache, not a processor. Different tags do not guarantee separation.
+  Hints are off by default because setting thread policy can clear the
+  worker's requested QoS class. A disabled or unsupported affinity policy
+  leaves the choice to the scheduler; other placement errors fail startup.
   The cores meet before any `main` starts, each putting in its `Handle`, so
   that every core can reach every other (`spawn_on`, `handle_of`). A core
   whose `main` has returned keeps running what the others spawn onto it
@@ -1109,9 +1117,9 @@ descriptor and file I/O described below. Park runs no I/O.
   variable of the standard library until an unpark, its timeout or its
   timer, and runs no I/O. On it the executor's tasks, timers, channels,
   locks, blocking pool and `Cores` work wherever the standard library
-  does, though `Cores` pins its threads on Linux and Windows alone. It is
-  the smallest engine that keeps the contract, the one to start a new engine
-  from. CI runs executor and facade tests with park forced on Linux
+  does. Worker placement, including optional macOS hints, is independent
+  of the I/O engine. Park is the smallest engine that keeps the contract,
+  the one to start a new engine from. CI runs executor and facade tests with park forced on Linux
   and macOS; the facade has shared buffers but no I/O modules in that build.
 - **Checking an engine.** `ruio_engine::conformance::check` turns an
   engine through the contract alone and fails where it breaks the
@@ -1756,9 +1764,10 @@ userspace free list with a FIFO of waiting readers, enabled by
 `ruio-buf`'s `local-pool` feature. The choice is made at build time;
 neither pool wraps the other or pays for dynamic dispatch.
 
-`Cores` still does not pin its threads on macOS, which offers only affinity
-hints. UDP port sharing assigns senders to runtime-local sockets, not to
-physical CPUs.
+macOS has no public API for hard CPU pinning. `Core::cpu()` reports the
+selected logical slot even when an affinity hint is ignored. Neither the
+hint nor UDP port sharing binds a worker to a physical CPU or to a
+performance or efficiency core.
 
 
 ## Networking

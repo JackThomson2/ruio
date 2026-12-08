@@ -18,9 +18,11 @@
 //! so the engine is chosen when the crate is built, and no engine pays at
 //! run time for the others being possible.
 //!
-//! [`Cores`] runs a runtime on each of several CPUs, each on a thread pinned
-//! to its CPU: thread per core. [`spawn_on`] sends a `Send` future from one
-//! core to another, and the channels of [`sync`] carry values between them.
+//! [`Cores`] runs a runtime on each of several threads. Linux and Windows
+//! pin each thread to its selected CPU. On macOS the selection is logical;
+//! workers can request cache-locality hints but cannot be pinned.
+//! [`spawn_on`] sends a `Send` future from one runtime to another, and the
+//! channels of [`sync`] carry values between them.
 //!
 //! Wakers are `Send + Sync`: a task woken on another thread goes to its
 //! runtime's queue of remote wakes, and the runtime's engine is unparked.

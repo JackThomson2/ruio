@@ -46,8 +46,9 @@ entries.
 "#
 )]
 //!
-//! Thread per core: [`Cores`] starts a runtime thread for each selected CPU,
-//! pinned to it on Linux and Windows, as `#[ruio::main(cores = "all")]` runs `main`.
+//! Thread per core: [`Cores`] starts a runtime thread for each CPU selection,
+//! as `#[ruio::main(cores = "all")]` runs `main`. Linux and Windows pin
+//! workers; macOS offers opt-in cache-locality hints instead.
 //! [`spawn_on`] spawns a `Send` future from one core onto another, and the
 //! channels of [`sync`] carry values between cores.
 #![cfg_attr(
@@ -194,9 +195,8 @@ Built for a system whose engine ruio offers no I/O on yet, ruio has the
 executor's API alone. This also holds wherever it is built with
 `--cfg ruio_engine="park"`, on the park engine of `ruio-engine`, which
 runs no I/O. That is runtimes, tasks, timers, the channels and locks of
-[`sync`], the blocking pool and [`Cores`], whose threads are pinned on
-Linux and Windows alone, and the buffer traits of [`buf`], which every
-engine shares.
+[`sync`], the blocking pool, [`Cores`] with the same platform-specific
+placement as on the I/O engines, and the shared buffer traits of [`buf`].
 This build has no `net`, `fs`, `io`, `process`, `signal`, buffer pools,
 registered buffers, `uring` or `driver`. With the
 `futures` feature, the channels' receivers and intervals implement the
