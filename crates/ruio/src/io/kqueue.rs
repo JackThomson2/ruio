@@ -38,10 +38,22 @@ pub(crate) fn current() -> io::Result<Handle> {
 /// Readiness is a hint to retry I/O, not an event mask. One read and one
 /// write wait can be pending together; another wait in the same direction
 /// fails with `AlreadyExists`. Dropping a pending wait cancels it.
+///
+/// [`AsyncRead`] and [`AsyncWrite`] transfer owned buffers on sockets,
+/// anonymous pipes and character devices that honor nonblocking I/O.
+/// They wait for readiness only when the syscall would
+/// block; the buffer is never lent to the kernel across a wait. Other
+/// descriptor types return `Unsupported` for nonempty transfers; use
+/// [`crate::fs::File`] for regular files.
+/// A nonempty pipe write enables `F_SETNOSIGPIPE` on its open file
+/// description. This also applies to duplicates, including the descriptor
+/// returned by [`into_inner`](Self::into_inner); do not clear it while
+/// registered.
 #[derive(Debug)]
 pub struct AsyncFd<T> {
     inner: T,
     registration: NativeRegistration,
+    descriptor: owned_fd::Descriptor,
 }
 
 impl<T: AsFd> AsyncFd<T> {
@@ -54,6 +66,7 @@ impl<T: AsFd> AsyncFd<T> {
         Ok(Self {
             inner,
             registration,
+            descriptor: Default::default(),
         })
     }
 
@@ -77,3 +90,9 @@ impl<T: AsFd> AsyncFd<T> {
         self.registration.writable().await
     }
 }
+
+#[path = "kqueue/op.rs"]
+pub(crate) mod kqueue_op;
+#[path = "kqueue/owned_fd.rs"]
+mod owned_fd;
+pub use owned_fd::{FdRead, FdWrite};

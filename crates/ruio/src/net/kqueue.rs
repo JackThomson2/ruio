@@ -24,6 +24,7 @@ use socket2::{Domain, SockAddr, SockRef, Socket, Type};
 
 use crate::buf::{IoBuf, IoBufMut};
 use crate::io::current;
+use crate::io::kqueue_op::{MAX_BYTES, poll_retry};
 
 #[path = "addr.rs"]
 mod addr;
@@ -57,9 +58,6 @@ mod unix_datagram;
 pub use unix_datagram::UnixDatagram;
 #[path = "kqueue/vectored.rs"]
 mod vectored;
-
-/// Darwin rejects socket syscall lengths of INT_MAX or greater.
-const MAX_BYTES: usize = libc::c_int::MAX as usize - 1;
 
 fn socket(domain: Domain) -> io::Result<Socket> {
     let socket = Socket::new(domain, Type::STREAM, None)?;
@@ -104,31 +102,6 @@ fn unix_addr(addr: SockAddr) -> io::Result<UnixAddr> {
     let path = CStr::from_bytes_until_nul(bytes).map_or(bytes, CStr::to_bytes);
     UnixAddr::from_pathname(OsStr::from_bytes(path))
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
-}
-
-fn poll_retry<T>(
-    cx: &mut Context<'_>,
-    wait: &mut Option<Readiness>,
-    registration: &Registration,
-    ready: fn(&Registration) -> Readiness,
-    mut op: impl FnMut() -> io::Result<T>,
-) -> Poll<io::Result<T>> {
-    loop {
-        if let Some(pending) = wait {
-            let result = ready!(Pin::new(pending).poll(cx));
-            *wait = None;
-            result?;
-        }
-        let budget = ready!(crate::coop::poll_proceed(cx));
-        match op() {
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => *wait = Some(ready(registration)),
-            result => {
-                budget.made_progress();
-                return Poll::Ready(result);
-            }
-        }
-    }
 }
 
 fn initialized<B: IoBuf>(buf: &B) -> &[u8] {
