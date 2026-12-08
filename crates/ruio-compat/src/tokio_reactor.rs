@@ -30,12 +30,12 @@ from the threads of a tokio runtime once it is the foreign reactor:"#
 #[cfg_attr(
     ruio_kqueue,
     doc = r#"
-On macOS this registers a portable TCP, UDP or Unix socket or a child pipe with Tokio's
-`AsyncFd` without transferring descriptor ownership. The registration
-lasts until the descriptor closes or is handed back to its owner. It belongs
-to the first Tokio runtime that registered it; that runtime must keep
-driving I/O for waits on Tokio threads, even if a task subsequently moves
-to another Tokio runtime.
+On macOS and iOS this registers a portable TCP, UDP or Unix socket or a
+child pipe with Tokio's `AsyncFd` without transferring descriptor ownership.
+The registration lasts until the descriptor closes or is handed back to its
+owner. It belongs to the first Tokio runtime that registered it; that
+runtime must keep driving I/O for waits on Tokio threads, even if a task
+subsequently moves to another Tokio runtime.
 
 Inside ruio, portable waits prefer the native kqueue. A thread belonging
 to neither runtime can still perform immediate I/O, but an operation

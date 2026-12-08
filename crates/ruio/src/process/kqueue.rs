@@ -1,12 +1,15 @@
-//! Child processes on macOS. A shared reaper waits for exits independently
-//! of any runtime. Off-runtime, pipes wait on an applicable
+//! Child processes on macOS and iOS. A shared reaper waits for exits
+//! independently of any runtime. Off-runtime, pipes wait on an applicable
 //! [foreign reactor](crate::io::Reactor) or the configured
 //! [foreign kqueue](crate::io::set_foreign_kqueue).
 //!
 //! Do not reap these children separately, including with `waitpid(-1)`,
-//! or configure `SIGCHLD` to auto-reap children. macOS does not provide a
+//! or configure `SIGCHLD` to auto-reap children. Darwin does not provide a
 //! process descriptor: only ownership of the unreaped child prevents its
 //! PID from being reused.
+//!
+//! An iOS app's sandbox does not let it start other processes, so
+//! [`Command::spawn`] fails there; the iOS simulator allows it.
 
 use std::fmt;
 use std::io;

@@ -115,8 +115,8 @@ enum Direction {
 /// a configured foreign ring, kqueue or completion port. A wait with no
 /// target returns `Unsupported`. Immediate calls through [`try_io`](Self::try_io)
 /// need no runtime. A pending Linux or Windows native wait stays on the engine
-/// that armed it; keep that engine running. On macOS the wait follows the
-/// polling runtime. On Windows the socket itself is not attached to a port.
+/// that armed it; keep that engine running. On macOS and iOS the wait follows
+/// the polling runtime. On Windows the socket itself is not attached to a port.
 ///
 /// ```
 /// use std::future::poll_fn;

@@ -19,8 +19,8 @@
 //! run time for the others being possible.
 //!
 //! [`Cores`] runs a runtime on each of several threads. Linux and Windows
-//! pin each thread to its selected CPU. On macOS the selection is logical;
-//! workers can request cache-locality hints but cannot be pinned.
+//! pin each thread to its selected CPU. Elsewhere the selection is logical;
+//! macOS workers can request cache-locality hints but cannot be pinned.
 //! [`spawn_on`] sends a `Send` future from one runtime to another, and the
 //! channels of [`sync`] carry values between them.
 //!

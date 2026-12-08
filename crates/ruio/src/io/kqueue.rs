@@ -1,4 +1,4 @@
-//! Descriptor readiness and the owned-buffer I/O traits on macOS.
+//! Descriptor readiness and the owned-buffer I/O traits on macOS and iOS.
 
 use std::io;
 use std::os::fd::AsFd;

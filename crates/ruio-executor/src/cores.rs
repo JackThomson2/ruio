@@ -137,7 +137,7 @@ impl Cores {
     /// cgroup's cpuset limits; on Windows those of the process's affinity
     /// mask, or, on a machine with several processor groups, where a
     /// thread may be given to any of them, every processor of every group.
-    /// On macOS the numbers are logical slots, starting at zero.
+    /// Elsewhere the numbers are logical slots, starting at zero.
     ///
     /// # Errors
     ///

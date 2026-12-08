@@ -67,7 +67,7 @@ thread can use the selected port without entering either runtime; ruio
 starts no dedicated waiter thread. With no live backend, a new wait
 returns `Unsupported`.
 For protocols that make their own UDP message calls, use
-`net::portable::UdpSocket::from_std` on Windows, Linux or macOS. It keeps
+`net::portable::UdpSocket::from_std` on Windows, Linux, macOS or iOS. It keeps
 the original socket and its options. `poll_recv_ready` and `writable().await`
 report readiness; `try_io` runs the caller's nonblocking call and clears
 only its direction on `WouldBlock`. The socket implements `AsSocket` on
@@ -107,11 +107,11 @@ treating a sparse hole or an unavailable reservation as allocated space.
 Serialize allocation with changes to size or backing, including after a
 blocking-pool call times out.
 
-On macOS the default engine is kqueue. Local TCP connects resolve hostnames
-on the blocking pool and try addresses in order; listener binds resolve
-synchronously. `TcpListener::bind_reuseport` lets runtime threads in one
-process accept from a single listening socket. An idle runtime does not
-strand connections in a private queue.
+On macOS and iOS the default engine is kqueue. Local TCP connects resolve
+hostnames on the blocking pool and try addresses in order; listener binds
+resolve synchronously. `TcpListener::bind_reuseport` lets runtime threads
+in one process accept from a single listening socket. An idle runtime does
+not strand connections in a private queue.
 
 On macOS, `Cores::all()?.affinity_hints(true)` asks the scheduler for
 cache locality. Workers with the same selected CPU number request the same
@@ -119,6 +119,12 @@ tag; the number does **not** identify a physical CPU. This is opt-in because
 changing Mach thread policy can clear a worker's requested QoS class.
 If the kernel does not support affinity sets, as on current Apple Silicon,
 workers still run normally. `spawn_on` always selects a runtime, not a CPU.
+
+iOS has the same engine and the same `net`, `io`, `fs`, `process` and
+`signal`, built for `aarch64-apple-ios` or, for the simulator,
+`aarch64-apple-ios-sim`. The affinity hints are macOS's alone. An app's
+sandbox does not let it start other processes, so `process::Command`
+fails on a device; the simulator allows it.
 
 Local TCP and Unix streams offer `read_exact`, `write_all` and
 `write_all_vectored`. Accepts and owned-buffer transfers support `.timeout()`;
@@ -157,7 +163,7 @@ filesystem can verify the extents. It does not fill existing holes.
 Serialize it with file growth or truncation; a dropped or timed-out call
 may still extend the file. Paths can be read, written, renamed, copied,
 linked and removed. Use `fs::read_dir` and `next_entry` to list a directory in batches,
-or consume it as a `Stream` with the `futures` feature. On macOS, use
+or consume it as a `Stream` with the `futures` feature. On macOS and iOS, use
 `fs::read_dir_with_file_type` when you also need types. Each result carries
 the ordinary `entry` and its non-following `file_type` snapshot (or its
 lookup error), collected in the same refill job. A type error does not
@@ -190,7 +196,7 @@ ruio::io::set_foreign_reactor(&ruio_compat::TokioReactor);
 
 The socket registers on its first wait on an I/O-enabled Tokio runtime,
 not on construction. For threads with no reactor, call
-`ruio::io::set_foreign_kqueue()?` **inside a macOS ruio runtime that you keep
+`ruio::io::set_foreign_kqueue()?` **inside a ruio runtime that you keep
 driving**. This designates its kqueue process-wide; it does not start a
 thread. Portable sockets and child pipes use it when no reactor takes a new
 wait. Portable `AsyncFd` uses it directly off-runtime, including on Tokio.
@@ -224,7 +230,8 @@ multishot operations.
 On any target, building with `RUSTFLAGS='--cfg ruio_engine="park"'` selects
 the executor and shared buffer types, but no `ruio::net`, `io` or `fs`.
 
-On macOS, to echo one TCP connection until EOF, reusing the received buffers:
+On macOS and iOS, to echo one TCP connection until EOF, reusing the received
+buffers:
 
 ```rust
 use ruio::buf::BufPool;
@@ -270,8 +277,8 @@ This works on io_uring, IOCP, kqueue and the no-I/O park engine.
 |---|---|
 | [`ruio`](crates/ruio) | The runtime: `Runtime`, `Cores`, `spawn`, `spawn_on`, `spawn_blocking`, `JoinSet`, which holds tasks of other cores too, `time`, `sync`, `net` and `fs`, whose I/O runs on the thread's ring, links, allocation, range syncs and advice included, `io`, the owned-buffer traits they share, with `copy`, `splice` and `AsyncFd` for any other descriptor, `signal`, and `process`, which spawns child processes and waits for them on the ring; the path functions of `fs`, `read_dir` among them, everything in `process`, the sockets of `net::portable`, the file of `fs::portable`, which also reads, writes and seeks through poll methods as tokio's file does, and `io::portable::AsyncFd`, shaped as tokio's, are `Send`, running on the ring of whichever thread polls them, and where no runtime runs, on a tokio worker say, on the foreign ring `uring::set_foreign_ring` sets, failing with `Unsupported` if none is set, while the portable sockets and a child's pipes wait there on the executor's own reactor once `io::set_foreign_reactor` sets one, as `ruio-compat`'s `TokioReactor`; with the `futures` feature, every stream implements futures-core's `Stream`; on Windows, `net`, `fs` and `io` but for what only a ring or Unix has, with the portable sockets and file and the foreign reactor, `process`, `signal`, which delivers the console's control events, and `buf`'s pool of buffers, on the I/O completion port, under the same names and signatures |
 | [`ruio-compat`](crates/ruio-compat) | `Compat`, which gives ruio's streams, files and `AsyncFd`s the `AsyncRead`, `AsyncBufRead` and `AsyncWrite` of `tokio::io` and of futures-io, and hyper's own I/O traits, for hyper, rustls and the rest of the ecosystem; `Executor`, which runs hyper's HTTP/2 on ruio's tasks; `Timer`, which gives hyper ruio's timers for its timeouts; `PortableCompat`, which gives the portable streams and a child's pipes those traits with no buffers of its own, and the portable file them and `AsyncSeek`; and, with the `client` feature, a connector that runs hyper-util's client on them; on Windows, a `Compat` for TCP streams and files, built on the traits of `io`, with `Executor` and `Timer`, and `PortableCompat`, the client and `TokioReactor` as on Linux |
-| [`ruio-executor`](crates/ruio-executor) | The per-thread scheduler, tasks, timers and the thread-per-core builder, over the engine chosen at build time: io_uring on Linux, kqueue on macOS, IOCP on Windows, park elsewhere or when forced |
-| [`ruio-kqueue`](crates/ruio-kqueue) | The macOS engine and its descriptor readiness registrations |
+| [`ruio-executor`](crates/ruio-executor) | The per-thread scheduler, tasks, timers and the thread-per-core builder, over the engine chosen at build time: io_uring on Linux, kqueue on macOS and iOS, IOCP on Windows, park elsewhere or when forced |
+| [`ruio-kqueue`](crates/ruio-kqueue) | The engine of macOS and iOS and its descriptor readiness registrations |
 | [`ruio-engine`](crates/ruio-engine) | The contract between the executor and its I/O engine, a check that an engine keeps it, and the park engine |
 | [`ruio-iocp`](crates/ruio-iocp) | The I/O completion port engine of Windows, files, named pipes and TCP and UDP sockets that read and write through it with owned buffers, operations that time out, streams that move from one engine's port to another's, and a pool of buffers that streams, UDP sockets and files read into; and, in `portable`, waits for handles and sockets that any thread may hold and poll, and the sockets, pipes and file reads and writes that any thread makes: a proof of concept |
 | [`ruio-buf`](crates/ruio-buf) | The buffer traits, slices and aligned buffers shared by every engine; the optional thread-local pool used by kqueue and IOCP |
@@ -489,12 +496,38 @@ payload admission limits have not changed.
 ```text
 ci/check.sh     formatting, clippy, tests and documentation, as CI runs them
 ci/asan.sh      the tests under AddressSanitizer with leak detection (nightly)
+ci/ios-simulator.sh    the macos job's tests on the iOS simulator (a Mac with Xcode)
 cargo run -p ruio-driver --example probe    what the kernel supports
 cargo run --release -p ruio-bench -- echo   the echo benchmark; also http, randread, scale, micro, cold-read
 ```
 
 [DESIGN.md](DESIGN.md) describes the design, its soundness model, and what
 the benchmarks found.
+
+### Run the iOS tests on the simulator
+
+On a Mac with Xcode, install the simulator's target and run the suite of
+the `macos` CI job on the iOS simulator:
+
+```sh
+rustup target add aarch64-apple-ios-sim  # x86_64-apple-ios on an Intel Mac
+ci/ios-simulator.sh
+```
+
+The script runs each test on the booted simulator with `xcrun simctl
+spawn`, first booting an iPhone if none is booted. Cargo arguments select
+other tests:
+
+```sh
+ci/ios-simulator.sh -p ruio --test kqueue -- --nocapture
+```
+
+simctl passes a test only the environment variables named with the
+prefix `SIMCTL_CHILD_`, less the prefix: set `SIMCTL_CHILD_RUST_BACKTRACE=1`
+for backtraces. A simulator program runs on the Mac's own kernel, so the
+suite checks the build for iOS, its link and the iOS userland, not the
+kernel of a device. The process tests spawn the Mac's own `cat` and `sh`,
+which the simulator allows and an iOS app's sandbox does not.
 
 ### Run Windows and macOS tests on Linux
 

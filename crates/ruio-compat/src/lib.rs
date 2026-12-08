@@ -88,7 +88,7 @@ it adapts a `UnixStream` too."#
 #![cfg_attr(
     ruio_kqueue,
     doc = r#"
-On macOS, [`Compat`] adapts a local [`ruio::net::TcpStream`] or
+On macOS and iOS, [`Compat`] adapts a local [`ruio::net::TcpStream`] or
 [`ruio::net::UnixStream`]. Reads fill the adapter's buffer, which
 `AsyncBufRead` can lend out. Writes send the
 caller's slices directly and report only the bytes accepted by the socket.

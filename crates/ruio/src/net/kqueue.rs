@@ -1,5 +1,5 @@
-//! Thread-local TCP, UDP and Unix sockets on macOS. TCP takes IP addresses
-//! or host names; Unix sockets use pathnames or connected pairs.
+//! Thread-local TCP, UDP and Unix sockets on macOS and iOS. TCP takes IP
+//! addresses or host names; Unix sockets use pathnames or connected pairs.
 //! Operations use nonblocking system calls and wait on the socket's runtime.
 //! One read-side and one write-side wait may be pending per socket;
 //! competing waits in the same direction fail with `AlreadyExists`.

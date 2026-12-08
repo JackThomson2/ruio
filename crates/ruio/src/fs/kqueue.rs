@@ -1,4 +1,4 @@
-//! Basic file I/O on macOS, using the executor's blocking pool.
+//! Basic file I/O on macOS and iOS, using the executor's blocking pool.
 //!
 //! Dropping a future after it submits its job does not cancel the job. A
 //! write can still modify the file, and sequential I/O can still advance
@@ -41,7 +41,7 @@ pub use pool_path::*;
 mod pool_poll;
 use pool_poll::Polling;
 
-/// File I/O that can move between threads. On macOS regular
+/// File I/O that can move between threads. On macOS and iOS regular
 /// files are not registered with a kqueue: this module re-exports
 /// [`crate::fs::File`]. Untimed operations need no ruio runtime.
 /// Operation futures are `Send` when their inputs are; buffers used only
@@ -205,11 +205,11 @@ impl File {
     /// to the end of the range and extends the file with zeros. It does not
     /// overwrite existing bytes, shrink the file or change its position.
     ///
-    /// On macOS, this only accepts existing ranges that the filesystem can
-    /// show are backed. It can return `Unsupported` for interior holes or
-    /// filesystems that cannot fully reserve or report the backing. It is
-    /// not equivalent to Linux `fallocate`: physical backing does not
-    /// guarantee that a later write needs no more space (for example, with
+    /// On macOS and iOS, this only accepts existing ranges that the filesystem
+    /// can show are backed. It can return `Unsupported` for interior holes or
+    /// filesystems that cannot fully reserve or report the backing. It is not
+    /// equivalent to Linux `fallocate`: physical backing does not guarantee
+    /// that a later write needs no more space (for example, with
     /// copy-on-write).
     ///
     /// Serialize this operation with writes, truncation and other changes
@@ -336,7 +336,7 @@ impl OpenOptions {
         pooled(move || options.open(path).map(File::from_std)).await
     }
 
-    /// Opens a [`portable::File`] with these options. On macOS this is
+    /// Opens a [`portable::File`] with these options. On macOS and iOS this is
     /// the same as [`open`](Self::open).
     pub async fn open_portable(&self, path: impl AsRef<Path>) -> io::Result<portable::File> {
         self.open(path).await

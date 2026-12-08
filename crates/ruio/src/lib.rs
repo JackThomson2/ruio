@@ -119,8 +119,8 @@ channels' receivers and intervals implement the `Stream` and
 )]
 #![cfg_attr(
     ruio_kqueue,
-    doc = r#"On macOS, [`net::TcpListener`] resolves addresses on the calling thread;
-[`net::TcpStream::connect`] resolves hostnames on the blocking pool.
+    doc = r#"On macOS and iOS, [`net::TcpListener`] resolves addresses on the calling
+thread; [`net::TcpStream::connect`] resolves hostnames on the blocking pool.
 [`net::TcpListener::bind_reuseport`] shares an accept queue across runtimes
 in the same process. [`net::UdpSocket::bind_reuseport`] routes unicast packets
 from a sender to one member while group membership and peers are unchanged.
@@ -190,7 +190,7 @@ Its `PortableCompat` adapts portable TCP and Unix streams, child pipes and files
 seeking on files. Datagrams remain thread-local. The socket streams use
 nonblocking system calls and readiness, not kernel multishot operations.
 Building with `--cfg ruio_engine="park"` disables
-the macOS I/O modules."#
+the kqueue I/O modules."#
 )]
 #![cfg_attr(
     not(any(ruio_uring, ruio_iocp, ruio_kqueue)),
