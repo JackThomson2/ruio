@@ -19,21 +19,16 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::io;
-use std::os::windows::io::{AsRawHandle, BorrowedHandle};
-use std::ptr;
+use std::os::windows::io::BorrowedHandle;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::{Context, Poll, Waker};
 
-use crate::engine::{Iocp, SIGNALED, Shared};
+use crate::engine::{Iocp, Shared};
 use crate::sys;
 
-/// The most idle packets kept for the waits to come.
-const SPARE_PACKETS: usize = 64;
-
-/// Packets of waits since dropped, idle, by their handles' values, for the
-/// next waits to take rather than make packets of their own.
-static SPARE: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+mod native;
+use native::Native;
 
 /// A routing choice, not an owner of a runtime or port.
 static FOREIGN: Mutex<Weak<Shared>> = Mutex::new(Weak::new());
@@ -98,18 +93,10 @@ pub struct HandleWait {
 /// A wait's packet, and where it stands, which the wait shares with the
 /// engine that has it.
 pub(crate) struct Slot {
-    api: &'static sys::WaitPacketApi,
-    /// The wait completion packet; a `Retired` packet is never used again.
-    packet: sys::Handle,
+    /// Taken on drop only when the packet is safe to recycle.
+    packet: Option<Native>,
     state: Mutex<State>,
 }
-
-// SAFETY: a wait completion packet's handle may be used from any thread,
-// and the state is behind a lock.
-unsafe impl Send for Slot {}
-
-// SAFETY: as for `Send`; the calls on a packet are the system's to order.
-unsafe impl Sync for Slot {}
 
 enum State {
     /// The packet is idle.
@@ -246,27 +233,14 @@ impl Slot {
                 "wait completion packets unavailable",
             )
         })?;
-        let spare = lock(&SPARE).pop();
-        let packet = match spare {
-            Some(packet) => ptr::without_provenance_mut(packet),
-            None => {
-                let mut packet = ptr::null_mut();
-                // SAFETY: the handle is written to `packet` during the call,
-                // and the packet gets the default attributes.
-                let status = unsafe { (api.create)(&mut packet, sys::GENERIC_ALL, ptr::null()) };
-                if status < sys::STATUS_SUCCESS {
-                    return Err(io::Error::from_raw_os_error(
-                        sys::RtlNtStatusToDosError(status) as i32,
-                    ));
-                }
-                packet
-            }
-        };
         Ok(Self {
-            api,
-            packet,
+            packet: Some(Native::new(api)?),
             state: Mutex::new(State::Idle),
         })
+    }
+
+    fn packet(&self) -> &Native {
+        self.packet.as_ref().expect("a live wait owns its packet")
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -302,7 +276,7 @@ impl Slot {
             .waits
             .count
             .store(registry.armed.len(), Ordering::SeqCst);
-        let result = self.associate(engine, handle);
+        let result = self.packet().associate(engine, handle, key);
         if matches!(result, Ok(false)) {
             *self.lock() = State::Waiting {
                 engine: Arc::clone(engine),
@@ -313,48 +287,6 @@ impl Slot {
         }
         drop(registry);
         result
-    }
-
-    /// True if the handle was already signaled and no delivery is needed.
-    fn associate(
-        self: &Arc<Self>,
-        engine: &Shared,
-        handle: BorrowedHandle<'_>,
-    ) -> io::Result<bool> {
-        let mut signaled = 0;
-        // SAFETY: the packet is idle, and the port and the handle are open,
-        // as the engine and the borrow are; the packet carries the slot's
-        // address, which is no pointer the system follows, and the call
-        // writes `signaled`.
-        let status = unsafe {
-            (self.api.associate)(
-                self.packet,
-                engine.port(),
-                handle.as_raw_handle(),
-                ptr::without_provenance_mut(SIGNALED),
-                ptr::without_provenance_mut(self.key()),
-                sys::STATUS_SUCCESS,
-                0,
-                &mut signaled,
-            )
-        };
-        if status < sys::STATUS_SUCCESS {
-            return Err(io::Error::from_raw_os_error(
-                sys::RtlNtStatusToDosError(status) as i32,
-            ));
-        }
-        // If the port dequeued an immediate packet first, delivery will
-        // find the registration and wake its task.
-        Ok(signaled != 0 && self.retract(true))
-    }
-
-    /// True if the packet is idle and will not be delivered. Call under
-    /// its port's registry lock, so a successful withdrawal and removal
-    /// of the key cannot race delivery.
-    fn retract(&self, remove_signaled: bool) -> bool {
-        // SAFETY: the slot owns this packet. If requested, the call also
-        // removes a posted packet unless a thread already dequeued it.
-        unsafe { (self.api.cancel)(self.packet, u8::from(remove_signaled)) == sys::STATUS_SUCCESS }
     }
 
     /// Takes the packet back from the system, if it waits or lies in the
@@ -380,7 +312,7 @@ impl Slot {
         if !registry.armed.contains_key(&self.key()) {
             return false;
         }
-        let retracted = self.retract(true);
+        let retracted = self.packet().retract(true);
         let state = if retracted {
             engine.waits.remove(&mut registry, self.key());
             State::Idle
@@ -409,15 +341,10 @@ impl Drop for Slot {
         if matches!(
             self.state.get_mut().unwrap_or_else(PoisonError::into_inner),
             State::Idle | State::Signaled
-        ) {
-            let mut spare = lock(&SPARE);
-            if spare.len() < SPARE_PACKETS {
-                spare.push(self.packet.addr());
-                return;
-            }
+        ) && let Some(packet) = self.packet.take()
+        {
+            packet.recycle();
         }
-        // SAFETY: the packet is open, and the slot's alone.
-        unsafe { sys::CloseHandle(self.packet) };
     }
 }
 
@@ -477,7 +404,7 @@ impl Waits {
             registry.armed.retain(|_, slot| {
                 // Leave already posted signals for the final drain. Their
                 // targets need not still be signaled when the task repolls.
-                if !slot.retract(false) {
+                if !slot.packet().retract(false) {
                     return true;
                 }
                 woken.extend(slot.finish(State::Idle));
