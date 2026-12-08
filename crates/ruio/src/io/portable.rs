@@ -56,9 +56,10 @@ use std::task::{Context, Poll, ready};
 
 use crate::coop;
 
-#[path = "portable_uring.rs"]
+#[cfg_attr(ruio_uring, path = "portable_uring.rs")]
+#[cfg_attr(ruio_kqueue, path = "portable_kqueue.rs")]
 mod backend;
-use backend::{Descriptor, Fd, POLLRDHUP, Wait, descriptor};
+use backend::{Descriptor, Fd, POLLRDHUP, POLLWRHUP, Wait, descriptor};
 
 #[path = "interest.rs"]
 mod interest;
@@ -90,7 +91,7 @@ impl Interest {
             events |= POLLIN | POLLRDHUP;
         }
         if self.is_writable() {
-            events |= POLLOUT;
+            events |= POLLOUT | POLLWRHUP;
         }
         if self.is_priority() {
             events |= POLLPRI;
@@ -185,7 +186,7 @@ impl Ready {
             if events & POLLOUT != 0 {
                 ready |= Self::WRITABLE.0;
             }
-            if events & POLLHUP != 0 {
+            if events & (POLLWRHUP | POLLHUP) != 0 {
                 ready |= Self::WRITE_CLOSED.0;
             }
         }
@@ -216,7 +217,7 @@ impl Ready {
             events |= POLLRDHUP | POLLHUP;
         }
         if self.is_write_closed() {
-            events |= POLLHUP;
+            events |= POLLWRHUP | POLLHUP;
         }
         if self.is_priority() {
             events |= POLLPRI;
@@ -302,6 +303,8 @@ fn poll_events<W: DerefMut<Target = Option<Wait>>>(
     wait: impl FnOnce() -> W,
 ) -> Poll<io::Result<u32>> {
     let proceed = ready!(coop::poll_proceed(cx));
+    #[cfg(ruio_kqueue)]
+    backend::check_interest(interest)?;
     let matching = interest.matching();
     // Relaxed: the cache only says which calls are worth making; what they
     // take is the kernel's, which orders it itself.
@@ -336,6 +339,9 @@ fn lock(slot: &Mutex<Option<Wait>>) -> MutexGuard<'_, Option<Wait>> {
 /// [`into_inner`](AsyncFd::into_inner) hands it back. The wrapper does not
 /// make the descriptor nonblocking, which the owner's calls in
 /// [`try_io`](AsyncFdReadyGuard::try_io) need it to be.
+/// Do not replace the descriptor through shared access or change its file
+/// status flags while a wait or a nonblocking call is pending. Use
+/// [`get_mut`](Self::get_mut) before replacing the owner.
 ///
 /// The futures of [`readable`](AsyncFd::readable) and its kin each keep
 /// their own wait, so multiple tasks can wait at once. Dropping a pending
@@ -364,8 +370,9 @@ impl<T: Descriptor> AsyncFd<T> {
     ///
     /// # Errors
     ///
-    /// None: the result is the shape of tokio's, whose registration can
-    /// fail. A wait reports what the kernel says of the descriptor.
+    /// On macOS the descriptor must be nonblocking and pollable (for
+    /// example a socket, pipe or terminal). Regular files belong in
+    /// [`crate::fs`], not a kqueue readiness loop.
     #[inline]
     pub fn new(inner: T) -> io::Result<Self> {
         Self::with_interest(inner, Interest::READABLE | Interest::WRITABLE)
@@ -373,15 +380,23 @@ impl<T: Descriptor> AsyncFd<T> {
 
     /// Wraps `inner`, whose descriptor the waits poll, for `interest`.
     ///
-    /// The interest is tokio's shape: each wait polls for the interest it is
-    /// given, so this is the same as [`new`](AsyncFd::new).
+    /// Each wait polls for the interest it is given. On macOS only readable,
+    /// writable or both are supported. Priority and error interests are
+    /// rejected, even in combinations, rather than waiting indefinitely.
     ///
     /// # Errors
     ///
-    /// None, as for [`new`](AsyncFd::new).
+    /// As for [`new`](AsyncFd::new); `Unsupported` on macOS for an
+    /// unsupported interest.
     #[inline]
     pub fn with_interest(inner: T, interest: Interest) -> io::Result<Self> {
+        #[cfg(ruio_uring)]
         let _ = interest;
+        #[cfg(ruio_kqueue)]
+        {
+            backend::check_interest(interest)?;
+            backend::check_fd(inner.as_fd())?;
+        }
         Ok(Self {
             cache: AtomicU32::new(0),
             read: Mutex::new(None),
@@ -396,14 +411,21 @@ impl<T: Descriptor> AsyncFd<T> {
         &self.inner
     }
 
-    /// The descriptor's owner, to change.
+    /// The descriptor's owner, to change. On macOS this first disarms
+    /// retained waits and invalidates hints for the previous descriptor.
     #[inline]
     pub fn get_mut(&mut self) -> &mut T {
+        #[cfg(ruio_kqueue)]
+        {
+            *self.read.get_mut().unwrap_or_else(PoisonError::into_inner) = None;
+            *self.write.get_mut().unwrap_or_else(PoisonError::into_inner) = None;
+            *self.cache.get_mut() = 0;
+        }
         &mut self.inner
     }
 
     /// The descriptor's owner, back, with the descriptor open; a poll the
-    /// wrapper kept is let go of, and its ring cancels it.
+    /// wrapper kept is cancelled.
     pub fn into_inner(self) -> T {
         self.inner
     }
@@ -792,7 +814,17 @@ impl<T: Descriptor> AsyncFdReadyMutGuard<'_, T> {
         &mut self,
         f: impl FnOnce(&mut AsyncFd<T>) -> io::Result<R>,
     ) -> Result<io::Result<R>, TryIoError> {
-        match f(self.async_fd) {
+        #[cfg(ruio_kqueue)]
+        {
+            self.events = 0;
+        }
+        let result = f(self.async_fd);
+        // get_mut invalidates the cache before the owner can be replaced.
+        #[cfg(ruio_kqueue)]
+        {
+            self.events = *self.async_fd.cache.get_mut() & self.interest.matching();
+        }
+        match result {
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                 self.clear_ready();
                 Err(TryIoError(()))
@@ -808,6 +840,10 @@ impl<T: Descriptor> AsyncFdReadyMutGuard<'_, T> {
 
     /// The wrapper, mutably.
     pub fn get_mut(&mut self) -> &mut AsyncFd<T> {
+        #[cfg(ruio_kqueue)]
+        {
+            self.clear_ready();
+        }
         self.async_fd
     }
 
@@ -818,6 +854,10 @@ impl<T: Descriptor> AsyncFdReadyMutGuard<'_, T> {
 
     /// The descriptor's owner, mutably.
     pub fn get_inner_mut(&mut self) -> &mut T {
+        #[cfg(ruio_kqueue)]
+        {
+            self.events = 0;
+        }
         self.async_fd.get_mut()
     }
 }

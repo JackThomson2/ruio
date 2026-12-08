@@ -1,12 +1,14 @@
 //! Descriptor readiness and the owned-buffer I/O traits on macOS.
 
 use std::io;
-use std::os::fd::{AsFd, AsRawFd};
+use std::os::fd::AsFd;
 
 use ruio_kqueue::{Handle, Registration as NativeRegistration};
 
+#[path = "kqueue/descriptor.rs"]
+mod descriptor;
 pub(crate) mod foreign;
-#[path = "interest.rs"]
+#[path = "portable.rs"]
 pub mod portable;
 #[path = "traits.rs"]
 mod traits;
@@ -47,14 +49,7 @@ impl<T: AsFd> AsyncFd<T> {
     /// runtime or if `inner` does not have `O_NONBLOCK` set.
     pub fn new(inner: T) -> io::Result<Self> {
         let handle = current()?;
-        // SAFETY: F_GETFL only queries the live descriptor's flags.
-        let flags = unsafe { libc::fcntl(inner.as_fd().as_raw_fd(), libc::F_GETFL) };
-        if flags == -1 {
-            return Err(io::Error::last_os_error());
-        }
-        if flags & libc::O_NONBLOCK == 0 {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "blocking fd"));
-        }
+        descriptor::nonblocking(inner.as_fd())?;
         let registration = handle.register(inner.as_fd())?;
         Ok(Self {
             inner,

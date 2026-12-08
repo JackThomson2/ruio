@@ -7,6 +7,8 @@ use ruio_driver::PortableOp;
 use ruio_driver::ops::PollAdd;
 
 pub(super) const POLLRDHUP: u32 = super::event(libc::POLLRDHUP);
+// POLLHUP is reported to both directions on Linux.
+pub(super) const POLLWRHUP: u32 = 0;
 
 pub(super) use std::os::fd::AsRawFd as Descriptor;
 pub(super) type Fd<'a> = RawFd;

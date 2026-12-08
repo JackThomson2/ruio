@@ -1,7 +1,7 @@
 //! The portable `AsyncFd`: readiness waits with tokio's API, `Send` and
-//! `Sync`, on the ring of the thread that polls them.
+//! `Sync`, on io_uring or kqueue.
 
-#![cfg(ruio_uring)]
+#![cfg(any(ruio_uring, ruio_kqueue))]
 
 mod support;
 
@@ -43,6 +43,7 @@ async fn pending_once<F: Future + Unpin>(future: &mut F) -> bool {
 }
 
 /// How many operations the thread's ring has queued.
+#[cfg(ruio_uring)]
 fn operations() -> u64 {
     ruio::driver().stats().operations
 }
@@ -78,6 +79,7 @@ async fn readable_waits_for_data_and_try_io_reads_it() -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(ruio_uring)]
 #[ruio::test]
 async fn a_wait_that_polls_costs_one_poll() -> io::Result<()> {
     let (a, mut b) = pair();
@@ -124,9 +126,11 @@ async fn clear_ready_makes_the_next_wait_poll_again() -> io::Result<()> {
     b.write_all(b"left")?;
     within(a.readable()).await?.clear_ready();
     // Cleared while the data is still there: the poll finds it at once.
+    #[cfg(ruio_uring)]
     let before = operations();
     let mut readable = pin!(a.readable());
     assert!(pending_once(&mut readable).await, "polls again");
+    #[cfg(ruio_uring)]
     assert_eq!(operations() - before, 1);
     let mut guard = within(readable).await?;
     assert!(guard.ready().is_readable());
@@ -143,6 +147,7 @@ async fn a_guard_dropped_without_clearing_answers_the_next_wait_at_once() -> io:
     let a = AsyncFd::new(a)?;
     b.write_all(b"kept")?;
     drop(within(a.readable()).await?);
+    #[cfg(ruio_uring)]
     let before = operations();
     let mut readable = pin!(a.readable());
     assert!(!pending_once(&mut readable).await, "answered at once");
@@ -151,6 +156,7 @@ async fn a_guard_dropped_without_clearing_answers_the_next_wait_at_once() -> io:
     drop(retained);
     let guard = a.readable().await?;
     assert!(guard.ready().is_readable());
+    #[cfg(ruio_uring)]
     assert_eq!(operations(), before, "without a poll");
     Ok(())
 }
@@ -209,13 +215,17 @@ async fn a_wait_the_cache_answers_spends_the_tasks_budget() -> io::Result<()> {
 async fn poll_read_ready_keeps_its_wait_in_the_wrapper() -> io::Result<()> {
     let (a, mut b) = pair();
     let a = AsyncFd::new(a)?;
+    #[cfg(ruio_uring)]
     let before = operations();
     let mut first = poll_fn(|cx| a.poll_read_ready(cx).map(|guard| guard.map(drop)));
     assert!(pending_once(&mut first).await);
     let mut second = poll_fn(|cx| a.poll_read_ready(cx).map(|guard| guard.map(drop)));
     assert!(pending_once(&mut second).await);
-    assert_eq!(operations() - before, 1, "one poll, kept across calls");
-    assert_eq!(ruio::driver().in_flight(), 1);
+    #[cfg(ruio_uring)]
+    {
+        assert_eq!(operations() - before, 1, "one poll, kept across calls");
+        assert_eq!(ruio::driver().in_flight(), 1);
+    }
     b.write_all(b"polled")?;
     let mut guard = within(poll_fn(|cx| a.poll_read_ready(cx))).await?;
     let mut buf = [0; 16];
@@ -378,6 +388,7 @@ async fn the_wrapper_its_guards_and_its_waits_are_send() -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(ruio_uring)]
 #[ruio::test]
 async fn a_pending_wait_dropped_leaves_nothing_in_flight() -> io::Result<()> {
     let (a, _b) = pair();
@@ -422,4 +433,80 @@ fn a_wait_moved_to_another_core_completes_there() {
         .unwrap();
     let (data, ran_on) = outputs.into_iter().next().flatten().unwrap().unwrap();
     assert_eq!((&data[..], ran_on), (&b"moved"[..], 1));
+}
+
+#[cfg(ruio_kqueue)]
+#[ruio::test]
+async fn combined_wait_takes_either_direction_without_consuming_data() -> io::Result<()> {
+    let (socket, mut peer) = pair();
+    let fd = AsyncFd::new(socket)?;
+    let both = Interest::READABLE | Interest::WRITABLE;
+    let mut guard = within(fd.ready(both)).await?;
+    assert!(guard.ready().is_writable());
+    assert!(!guard.ready().is_readable(), "nothing sent");
+    guard.clear_ready();
+    drop(guard);
+
+    // No writable event can win the next wait: fill this end's send queue.
+    let chunk = [7; 16 << 10];
+    loop {
+        match fd.get_ref().write(&chunk) {
+            Ok(n) => assert_ne!(n, 0),
+            Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+            Err(err) => return Err(err),
+        }
+    }
+    let mut read = pin!(fd.ready(both));
+    assert!(pending_once(&mut read).await);
+    peer.write_all(b"x")?;
+    let guard = within(read).await?;
+    assert!(guard.ready().is_readable());
+    assert!(!guard.ready().is_writable());
+    let mut byte = [0];
+    fd.get_ref().read_exact(&mut byte)?;
+    assert_eq!(byte, *b"x");
+    Ok(())
+}
+
+#[cfg(ruio_kqueue)]
+#[ruio::test]
+async fn replacing_the_owner_invalidates_old_readiness() -> io::Result<()> {
+    let (first, mut a) = pair();
+    let (second, mut b) = pair();
+    let mut fd = AsyncFd::new(first)?;
+    a.write_all(b"a")?;
+    let mut guard = within(fd.readable_mut()).await?;
+    *guard.get_inner_mut() = second;
+    assert!(guard.ready().is_empty());
+    drop(guard);
+    let mut replacement = pin!(fd.readable());
+    assert!(pending_once(&mut replacement).await);
+    b.write_all(b"b")?;
+    let mut guard = within(replacement).await?;
+    let mut byte = [0];
+    guard
+        .try_io(|fd| fd.get_ref().read_exact(&mut byte))
+        .unwrap()?;
+    assert_eq!(byte, *b"b");
+    Ok(())
+}
+
+#[cfg(ruio_kqueue)]
+#[ruio::test]
+async fn unsupported_interests_do_not_fall_through_to_cached_readiness() -> io::Result<()> {
+    let (socket, _peer) = pair();
+    let fd = AsyncFd::new(socket)?;
+    drop(within(fd.writable()).await?);
+    for extra in [Interest::ERROR, Interest::PRIORITY] {
+        let err = within(fd.ready(Interest::WRITABLE | extra))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Unsupported);
+    }
+    let (blocking, _peer) = UnixStream::pair()?;
+    assert_eq!(
+        AsyncFd::new(blocking).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+    Ok(())
 }
