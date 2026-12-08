@@ -161,7 +161,13 @@ fn dropping_a_pending_handle_retracts_its_wake() {
     let waker = Waker::from(woken.clone());
     let mut cx = Context::from_waker(&waker);
     assert!(Pin::new(&mut job).poll(&mut cx).is_pending());
+    drop(waker);
     drop(job);
+    assert_eq!(
+        Arc::strong_count(&woken),
+        1,
+        "the blocked job kept its waker"
+    );
     release.send(()).unwrap();
 
     // The same worker has finished the first job, including its wake.

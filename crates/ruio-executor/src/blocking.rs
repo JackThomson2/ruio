@@ -457,10 +457,25 @@ struct Completion<R> {
     state: AtomicUsize,
     /// Written by the worker before `COMPLETE`; then the handle's.
     output: UnsafeCell<Option<Result<R, JoinError>>>,
-    /// The task awaiting the output: written by the handle only while
-    /// `RX_TASK` is clear and `COMPLETE` is not set, read by the worker once
-    /// it set `COMPLETE` and found `RX_TASK`.
+    /// The handle's slot unless the worker set `COMPLETE` and found
+    /// `RX_TASK`. In that case the worker may still be borrowing the waker
+    /// even after another thread sees `COMPLETE`.
     waker: UnsafeCell<Option<Waker>>,
+}
+
+impl<R> Completion<R> {
+    /// Withdraws a registration that dropping the handle found pending.
+    fn retract_waker(&self) {
+        // Relaxed: the order of the two RMWs decides who owns the slot.
+        // Completion may have won since Drop's load; the worker that found
+        // RX_TASK then has the right to read the waker.
+        if self.state.fetch_and(!RX_TASK, Ordering::Relaxed) & COMPLETE == 0 {
+            // SAFETY: only the handle sets RX_TASK, and the worker cannot
+            // find it now. Release the waker outside the slot borrow.
+            let waker = unsafe { (*self.waker.get()).take() };
+            drop(waker);
+        }
+    }
 }
 
 // SAFETY: the queue hands the closure to one worker. The completion state
@@ -612,12 +627,11 @@ impl<R> Future for BlockingHandle<R> {
 
 impl<R> Drop for BlockingHandle<R> {
     fn drop(&mut self) {
-        let state = &self.job.completion().state;
+        let completion = self.job.completion();
         // Only the handle registers a waker. If none is registered, or
         // completion already decided the wake, there is nothing to undo.
-        if state.load(Ordering::Relaxed) & (RX_TASK | COMPLETE) == RX_TASK {
-            // Relaxed: retract the wake, without touching the waker itself.
-            state.fetch_and(!RX_TASK, Ordering::Relaxed);
+        if completion.state.load(Ordering::Relaxed) & (RX_TASK | COMPLETE) == RX_TASK {
+            completion.retract_waker();
         }
     }
 }
@@ -633,6 +647,20 @@ impl<R> fmt::Debug for BlockingHandle<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completion_keeps_the_waker_if_it_beats_retraction() {
+        let mut done = Completion::<()> {
+            state: AtomicUsize::new(RX_TASK),
+            waker: UnsafeCell::new(Some(Waker::noop().clone())),
+            output: UnsafeCell::new(Some(Ok(()))),
+        };
+        // Completion falls between Drop's pending check and its retraction.
+        let worker = done.state.fetch_or(COMPLETE, Ordering::AcqRel);
+        done.retract_waker();
+        assert_ne!(worker & RX_TASK, 0);
+        assert!(done.waker.get_mut().is_some(), "the worker can still wake");
+    }
 
     #[test]
     fn spinners_do_not_park_over_a_push_or_close() {
