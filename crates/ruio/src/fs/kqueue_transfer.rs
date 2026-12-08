@@ -2,7 +2,7 @@
 //! thread-local; only the bounded staging allocation crosses threads.
 
 use std::fs;
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, Write as _};
 use std::os::unix::fs::FileExt;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use ruio_executor::blocking::BlockingHandle;
 
-use super::{File, pool_path::staged, pool_poll::MAX_BUF};
+use super::{File, pool_path::staged, pool_poll::MAX_BUF, read_into_spare};
 use crate::buf::{BufResult, IoBuf, IoBufMut};
 use crate::io::{AsyncRead, AsyncWrite};
 use crate::time::{Sleep, sleep};
@@ -106,12 +106,8 @@ impl<B: IoBufMut> Future for Read<'_, B> {
             |file, offset, buf| {
                 let len = buf.bytes_total().min(MAX_BUF);
                 crate::spawn_blocking(move || {
-                    let mut bytes = vec![0; len];
-                    let n = match offset {
-                        Some(at) => file.read_at(&mut bytes, at),
-                        None => (&*file).read(&mut bytes),
-                    }?;
-                    bytes.truncate(n);
+                    let mut bytes = Vec::with_capacity(len);
+                    read_into_spare(&file, &mut bytes, len, offset)?;
                     Ok(bytes)
                 })
             },

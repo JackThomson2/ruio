@@ -63,6 +63,38 @@ async fn pooled<R: Send + 'static>(
     crate::spawn_blocking(f).await.map_err(io::Error::other)?
 }
 
+/// Reads up to `len` bytes into the spare capacity of `buf`, at `offset` or
+/// at the file's position, and returns how many it read, which now end
+/// `buf`. The capacity is not initialized first: zeroes the kernel is about
+/// to overwrite are wasted, and macOS's allocator clears a zeroed
+/// allocation of a staging buffer's size by `madvise` on every request.
+fn read_into_spare(
+    file: &fs::File,
+    buf: &mut Vec<u8>,
+    len: usize,
+    offset: Option<u64>,
+) -> io::Result<usize> {
+    buf.reserve(len);
+    let spare = buf.spare_capacity_mut()[..len].as_mut_ptr().cast();
+    let fd = file.as_raw_fd();
+    let read = match offset {
+        Some(at) => {
+            let at = libc::off_t::try_from(at).map_err(|_| io::ErrorKind::InvalidInput)?;
+            // SAFETY: the kernel writes at most `len` bytes to `spare`, the
+            // capacity `buf` reserved, which it owns throughout the call.
+            unsafe { libc::pread(fd, spare, len, at) }
+        }
+        None => {
+            // SAFETY: as for `pread`.
+            unsafe { libc::read(fd, spare, len) }
+        }
+    };
+    let n = usize::try_from(read).map_err(|_| io::Error::last_os_error())?;
+    // SAFETY: the call initialized the first `n` bytes of the spare capacity.
+    unsafe { buf.set_len(buf.len() + n) };
+    Ok(n)
+}
+
 /// An open file. Sequential operations share its position; await each in
 /// turn if their order matters.
 pub struct File {

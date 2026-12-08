@@ -1,7 +1,7 @@
 //! Buffered, poll-based I/O at the open file's shared position.
 
 use std::fs;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Seek, SeekFrom, Write};
 use std::mem::{self, MaybeUninit};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -9,7 +9,7 @@ use std::task::{Context, Poll, ready};
 
 use ruio_executor::blocking::BlockingHandle;
 
-use super::File;
+use super::{File, read_into_spare};
 
 pub(super) const MAX_BUF: usize = 2 << 20;
 
@@ -120,14 +120,11 @@ impl File {
         let len = dst.len().min(MAX_BUF);
         let file = Arc::clone(&self.inner);
         state.job = Some(crate::spawn_blocking(move || {
-            buf.resize(len, 0);
-            let n = loop {
-                match (&*file).read(&mut buf) {
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    result => break result?,
+            while let Err(e) = read_into_spare(&file, &mut buf, len, None) {
+                if e.kind() != io::ErrorKind::Interrupted {
+                    return Err(e);
                 }
-            };
-            buf.truncate(n);
+            }
             Ok(Transfer::Read(buf))
         }));
         ready!(state.settle(cx))?;
@@ -192,6 +189,7 @@ impl File {
 mod tests {
     use super::*;
     use std::future::poll_fn;
+    use std::io::Read as _;
     use std::sync::mpsc;
     use std::task::Waker;
 
