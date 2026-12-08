@@ -1393,10 +1393,17 @@ descriptor and file I/O described below. Park runs no I/O.
   of 800 connections, and the others 221, 266 and 313. The first
   listener to bind an address makes the socket, the others find it in a
   registry of the process's by address, and it closes with the last of
-  them; a shared accept's timeout runs on the runtime's timer. Not there
-  yet: `UdpSocket::bind_reuseport`, whose cores, sharing one socket so,
-  would scatter a sender's datagrams where Linux keeps them on one
-  socket, and of `io`, `splice` and the two `AsyncFd`s.
+  them; a shared accept's timeout runs on the runtime's timer.
+  `UdpSocket::bind_reuseport` instead sets Winsock's
+  [`SIO_CPU_AFFINITY`](https://learn.microsoft.com/en-us/windows/win32/winsock/winsock-ioctls#sio_cpu_affinity-opcode-setting-i-t3)
+  before binding. Each core binds a separate socket for its processor,
+  on its own completion port. Receive-side scaling steers each network
+  flow to one socket; it need not give every core equal traffic. On
+  [loopback](https://github.com/microsoft/msquic/issues/1234), delivery
+  can follow the sending CPU instead, so a local
+  sender that migrates can reach different sockets. The Winsock option
+  does not reserve the port for the process. `io` has neither Linux's
+  `splice` nor the two Unix `AsyncFd`s.
 - **Send I/O, processes and signals on Windows.** What is `Send` on
   io_uring is on the port too, built on `ruio_iocp::portable`: waits
   that any thread may hold and poll, each running on the port of the
@@ -1581,7 +1588,7 @@ datagrams, a foreign reactor, `process` or `signal`.
 | Module | Every engine with I/O | io_uring's own | By the system |
 |---|---|---|---|
 | `buf` | `BufPool::new`, `BufLease`, `BufBundle`, each engine's own types with io_uring's API; and on every engine, I/O or none, `ruio-buf`'s `IoBuf`, `IoBufMut`, `IoBufs`, `Slice`, `BufResult`, `AlignedBuf` | `BufPool::with_driver`; registered buffers: `FixedBuffers`, `FixedBuf`, `FixedIoBuf` | |
-| `net` | The TCP, UDP and Unix sockets: binding, connecting, `accept` and `incoming`, `read`, `write`, `read_exact`, `write_all`, `write_all_vectored`, `write_behind`, `flush`, `shutdown`, `recv_stream`, the datagrams' `send_to`, `recv_from` and `recv_from_stream`, the options and addresses, `TcpListener::bind_reuseport`, and moving a stream to another core with a plain descriptor; the futures' `timeout`; `ToSocketAddrs` and `lookup_host`; `net::portable` | `fd()`; direct descriptors (`set_direct`, `is_direct`), and moving one to another core's ring; `send_zc`; `recv_stream_incremental`; `UdpSocket::bind_reuseport` | Unix sockets on Unix |
+| `net` | The TCP, UDP and Unix sockets: binding, connecting, `accept` and `incoming`, `read`, `write`, `read_exact`, `write_all`, `write_all_vectored`, `write_behind`, `flush`, `shutdown`, `recv_stream`, the datagrams' `send_to`, `recv_from` and `recv_from_stream`, the options and addresses, `TcpListener::bind_reuseport`, `UdpSocket::bind_reuseport`, and moving a stream to another core with a plain descriptor; the futures' `timeout`; `ToSocketAddrs` and `lookup_host`; `net::portable` | `fd()`; direct descriptors (`set_direct`, `is_direct`), and moving one to another core's ring; `send_zc`; `recv_stream_incremental` | Unix sockets on Unix |
 | `fs` | `File` and `OpenOptions` as the standard library's; reads and writes at an offset and at the position, `read_exact_at`, `write_all_at`, `sync_all`, `sync_data`, `set_len`, `allocate`, `metadata`, `close` and `read_stream`; the path functions and `read_dir`; `fs::portable` | `fd()`; `read_fixed_at` and `write_fixed_at`; chains (`FileOp::link`); polled I/O (`OpenOptions::polled`); direct descriptors (`OpenOptions::direct_descriptor`); `read_stream_incremental` | `fallocate`, `sync_range`, `start_sync_range` and `advise` on Linux |
 | `io` | `AsyncRead`, `AsyncWrite`, `copy` and the futures built on them; the foreign reactor | | `AsyncFd` and `io::portable::AsyncFd` on Unix; `splice` on Linux |
 | `process`, `signal` | Spawning and waiting for children, their pipes; signals to tasks, `ctrl_c` among them | | `Child::pidfd`, `signal` and `signal_group`, and `Command::process_group`, `uid`, `gid`, `arg0` and `pre_exec`, on Linux; the signals Unix has; `Command::creation_flags` and `raw_arg`, and the console's control events, on Windows |
@@ -1606,9 +1613,7 @@ is built.
 What is left, in order:
 
 1. The I/O completion port engine from a proof of concept to ruio's I/O
-   on Windows: `UdpSocket::bind_reuseport`, for which cores sharing one
-   socket would scatter a sender's datagrams, where Linux keeps them on
-   one socket; `ruio-compat`'s adapter there receiving into the pool the
+   on Windows: `ruio-compat`'s adapter there receiving into the pool the
    port now has; the large bodies that hyper echoes over the portable
    adapter under ruio's own runtime, which hang at times on the port; and
    a turn that costs no call to the port while an operation is in flight.
@@ -1748,7 +1753,8 @@ What is left, in order:
   option before it binds, so these make the socket themselves. On the
   completion port, `TcpListener::bind_reuseport`'s listeners share one
   socket of the process's instead, whose connections each core takes as
-  it is free to; see the engines' section.
+  it is free to; UDP uses Winsock's per-processor sockets
+  (see [Engines](#engines)).
 - `TcpStream::send_to(core)` moves a stream to another core, once a write
   behind in flight has finished, so that what that core writes comes after
   it: a plain descriptor as it is, and a direct one with `MSG_RING`. The

@@ -121,7 +121,8 @@
 //! taken, where io_uring finds its ring at a socket's first operation: so
 //! taking one where no runtime runs panics.
 //!
-//! Not here yet, of what `net` has on io_uring: `UdpSocket::bind_reuseport`.
+//! [`UdpSocket::bind_reuseport`] binds a socket per processor to the same
+//! address so Winsock can steer incoming flows to their receiving cores.
 //! Unix sockets are Unix's.
 
 use std::fmt;

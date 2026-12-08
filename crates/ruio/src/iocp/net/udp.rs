@@ -43,6 +43,28 @@ impl UdpSocket {
         })
     }
 
+    /// Binds one socket per processor to the same local address. Call this
+    /// on each of the distinct CPUs of a [`Cores`](crate::Cores) run.
+    /// To let Windows choose the port, bind port zero on one core and pass
+    /// its [`local_addr`](Self::local_addr) to the others.
+    ///
+    /// Each socket belongs to its own runtime. Windows uses receive-side
+    /// scaling (RSS) to deliver a flow (local and remote address and port)
+    /// to one socket, not to spread one sender's packets across cores.
+    /// On loopback, delivery can follow the sending CPU instead: a local
+    /// sender that moves between CPUs can reach different sockets.
+    /// Sharing is managed by Winsock, not restricted to this process.
+    ///
+    /// # Errors
+    ///
+    /// As for [`bind`](Self::bind), or the Winsock error if the provider
+    /// does not support per-processor UDP port sharing.
+    pub fn bind_reuseport(addr: impl net::ToSocketAddrs) -> io::Result<Self> {
+        Ok(Self {
+            socket: iocp::UdpSocket::bind_reuseport(addr)?,
+        })
+    }
+
     /// Wraps a socket from the standard library, for the port of the
     /// thread's runtime.
     ///

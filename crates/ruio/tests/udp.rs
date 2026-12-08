@@ -4,9 +4,11 @@
 
 mod support;
 
+use std::collections::HashMap;
 use std::io;
 use std::io::ErrorKind;
 use std::net::SocketAddr;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use ruio::buf::BufPool;
@@ -67,36 +69,78 @@ async fn sockets_from_the_standard_library_send_and_receive() -> io::Result<()> 
     Ok(())
 }
 
-/// Sockets bound with `SO_REUSEPORT` share an address, which a socket
-/// without it cannot bind, and the kernel spreads the datagrams among them
-/// by sender.
-#[cfg(ruio_uring)]
+/// Neither kind of bind can join a socket bound with the other.
 #[ruio::test]
-async fn sockets_bound_with_reuseport_share_an_address() -> io::Result<()> {
-    let first = UdpSocket::bind_reuseport("127.0.0.1:0")?;
-    let addr = first.local_addr()?;
-    let second = UdpSocket::bind_reuseport(addr)?;
-    assert_eq!(second.local_addr()?, addr);
-    let err = UdpSocket::bind(addr).unwrap_err();
+async fn reuseport_does_not_share_with_an_ordinary_bind() -> io::Result<()> {
+    let shared = UdpSocket::bind_reuseport("127.0.0.1:0")?;
+    let err = UdpSocket::bind(shared.local_addr()?).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::AddrInUse, "{err}");
 
-    let senders = (0..32)
-        .map(|_| std::net::UdpSocket::bind("127.0.0.1:0"))
-        .collect::<io::Result<Vec<_>>>()?;
-    for sender in &senders {
-        sender.send_to(b"hi", addr)?;
+    let plain = UdpSocket::bind("127.0.0.1:0")?;
+    let err = UdpSocket::bind_reuseport(plain.local_addr()?).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::AddrInUse, "{err}");
+    Ok(())
+}
+
+/// With membership fixed, different senders reach different sockets, but
+/// every datagram from one sender reaches the same socket.
+#[test]
+fn reuseport_keeps_a_senders_datagrams_on_one_core() -> io::Result<()> {
+    const SENDERS_PER_CORE: usize = 16;
+    let all = ruio::Cores::all()?;
+    if all.count() < 2 {
+        eprintln!("per-core UDP port sharing needs two distinct CPUs");
+        return Ok(());
     }
-    let mut received = [0; 2];
-    for (count, socket) in received.iter_mut().zip([&first, &second]) {
-        // Past the last datagram waiting, a receive waits.
-        let wait = Duration::from_millis(100);
-        while let (Ok((len, _)), _) = socket.recv_from(Vec::with_capacity(8)).timeout(wait).await {
-            assert_eq!(len, 2);
-            *count += 1;
+    let cores = ruio::Cores::cpus(all.cpu_list().iter().take(2).copied());
+    let address = Mutex::new(SocketAddr::from(([127, 0, 0, 1], 0)));
+    let barrier = ruio::sync::Barrier::new(cores.count());
+    let counts = cores.run(|_| async {
+        let (socket, addr) = {
+            let mut addr = address.lock().unwrap();
+            let socket = UdpSocket::bind_reuseport(*addr)?;
+            if addr.port() == 0 {
+                *addr = socket.local_addr()?;
+            }
+            (socket, *addr)
+        };
+        assert_eq!(socket.local_addr()?, addr);
+        let senders = (0..SENDERS_PER_CORE)
+            .map(|_| std::net::UdpSocket::bind("127.0.0.1:0"))
+            .collect::<io::Result<Vec<_>>>()?;
+        within(barrier.wait()).await;
+        // Windows can steer loopback by sending CPU, so send from both
+        // pinned cores and keep each sender on its CPU for both rounds.
+        for round in [0, 1] {
+            for sender in &senders {
+                sender.send_to(&[round], addr)?;
+            }
         }
-    }
-    assert_eq!(received.iter().sum::<usize>(), senders.len());
-    assert!(received.iter().all(|&count| count > 0), "{received:?}");
+        within(barrier.wait()).await;
+
+        let mut flows = HashMap::new();
+        loop {
+            let recv = socket.recv_from(Vec::with_capacity(1));
+            let (result, buf) = recv.timeout(Duration::from_millis(100)).await;
+            match result {
+                Ok((len, peer)) => {
+                    assert_eq!(len, 1);
+                    flows.entry(peer).or_insert([0; 2])[usize::from(buf[0])] += 1;
+                }
+                Err(err) if err.kind() == ErrorKind::TimedOut => break,
+                Err(err) => return Err(err),
+            }
+        }
+        assert!(!flows.is_empty(), "a core received no datagrams");
+        for (peer, rounds) in &flows {
+            assert_eq!(*rounds, [1, 1], "split or missing datagrams from {peer}");
+        }
+        Ok(flows.len())
+    })?;
+    assert_eq!(
+        counts.into_iter().sum::<io::Result<usize>>()?,
+        cores.count() * SENDERS_PER_CORE
+    );
     Ok(())
 }
 
