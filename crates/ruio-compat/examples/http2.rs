@@ -13,8 +13,7 @@
 //! HTTP/2 runs each stream of a connection as a task, which hyper spawns
 //! through an executor: `ruio_compat::Executor` spawns them on the core's
 //! runtime, where they need not be `Send`. The connection's I/O goes through
-//! `Compat`, which has hyper's own traits, receiving into a pool of the
-//! core's with a multishot receive.
+//! `Compat`, which has hyper's own traits and receives into the core's pool.
 
 use std::io;
 

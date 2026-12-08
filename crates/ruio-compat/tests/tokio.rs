@@ -40,7 +40,7 @@ async fn data_crosses_the_adapters_both_ways() -> io::Result<()> {
     cross_both_ways(Reads::Buffer(1000)).await
 }
 
-#[cfg(ruio_compat_ring)]
+#[cfg(ruio_uring)]
 #[ruio::test]
 async fn data_crosses_the_adapters_through_a_pool() -> io::Result<()> {
     cross_both_ways(Reads::Pool(4, 1000)).await
@@ -85,7 +85,7 @@ async fn vectored_writes_gather_their_buffers() -> io::Result<()> {
 async fn lines_are_read_from_the_buffers() -> io::Result<()> {
     let ways = [
         Reads::Buffer(5),
-        #[cfg(ruio_compat_ring)]
+        #[cfg(ruio_uring)]
         Reads::Pool(2, 5),
     ];
     for reads in ways {

@@ -1481,7 +1481,11 @@ descriptor and file I/O described below. Park runs no I/O.
   the adapter starts a write and leaves it, with nobody to poll it: a
   plain write the system cut short would leave the rest unsent until the
   next write, flush or close, and its reader waiting. It adapts a
-  `TcpStream` and a `File`, and has no pool to receive into.
+  `TcpStream` and a `File`. For TCP, `Compat::with_pool` starts the
+  socket's `recv_stream` at the first read. The two adapters share the
+  code that lends out a lease, copies its unread suffix, and returns it
+  as soon as the caller consumes the last byte. On IOCP a socket waiting
+  for data does not take a lease until it has something to read.
   `PortableCompat` and the client build on both engines, as the port's
   portable streams, pipes and file have the names and the poll methods
   of io_uring's. `TokioReactor` registers a socket with tokio as a
@@ -1492,16 +1496,16 @@ descriptor and file I/O described below. Park runs no I/O.
   their waits on a tokio thread fail as unsupported. Four tests of hyper
   echoing large bodies over the portable streams under ruio's own
   runtime hang at times on the port, and are ignored there for now. The
-  crate's examples stay io_uring's. The implementations of the traits,
-  `Executor` and `Timer`, are shared. `build.rs` chooses by the engine,
+  implementations of the traits, `Executor` and `Timer`, are shared.
+  `build.rs` chooses by the engine,
   and a build for io_uring that asks with `--cfg ruio_compat="generic"`
   gets the second adapter, for Unix streams too: there it runs before a
   change reaches a Windows machine.
 - **Testing the Windows engine.** CI's `windows` job lints and tests the
   four crates that build whole on Windows, on a `windows-latest` runner,
   `cargo test -p ruio-engine -p ruio-iocp -p ruio-executor -p ruio`, and
-  the library and tests of `ruio-compat`, whose examples receive into
-  pools. The other crates are Linux's, so `cargo test --workspace` does
+  all targets of `ruio-compat`, including its pooled server examples.
+  The other crates are Linux's, so `cargo test --workspace` does
   not build there. Most of `ruio`'s test files name nothing one engine
   alone has, or keep what does to its build test by test:
   `tests/sockets.rs`, `tests/files.rs`, `tests/addr.rs` and
@@ -1527,10 +1531,10 @@ descriptor and file I/O described below. Park runs no I/O.
   writes behind a stream, are plain Rust, whose unit tests, 19 of them,
   run on Linux too, with the workspace's. `ci/check.sh` runs
   `ruio-compat`'s tests a second time on io_uring with the completion
-  port's adapter, 67 of them, and `ci/asan.sh` runs them so under
+  port's adapter, and `ci/asan.sh` runs them so under
   AddressSanitizer. On Linux, `cargo xwin test --no-run` for
-  `x86_64-pc-windows-msvc` and the same crates links those tests, with
-  `--lib --tests` for `ruio-compat`; `cargo-xwin` downloads Microsoft's C
+  `x86_64-pc-windows-msvc` and the same crates links those tests;
+  `cargo-xwin` downloads Microsoft's C
   runtime and Windows SDK for that, under Microsoft's licence, which
   using it accepts. `examples/speed.rs` of `ruio` times an engine through
   the API both have: a sleep, round trips, streams, a file, and tasks
@@ -1625,10 +1629,9 @@ neither pool wraps the other or pays for dynamic dispatch.
 What is left, in order:
 
 1. The I/O completion port engine from a proof of concept to ruio's I/O
-   on Windows: `ruio-compat`'s adapter there receiving into the pool the
-   port now has; the large bodies that hyper echoes over the portable
-   adapter under ruio's own runtime, which hang at times on the port; and
-   a turn that costs no call to the port while an operation is in flight.
+   on Windows: fix the intermittent hang when hyper echoes large bodies
+   over the portable adapter under ruio's own runtime, and avoid a call
+   to the port on a nonblocking turn while an operation is in flight.
 2. Extending macOS beyond its current socket, descriptor readiness and file
    subset, for example to foreign reactor support.
 3. Pinning `Cores`' threads on macOS, which offers only affinity hints.
@@ -2231,8 +2234,8 @@ same traits and, as far as a caller can tell, the same behaviour: a read
 kept in flight into a buffer of its own, writes copied and started
 without waiting, a flush that waits for nothing, a close that waits for
 the write. It adapts a `TcpStream` or a `File`, has `new`,
-`with_capacity`, `get_ref` and `buffer`, and no pool; a write in flight
-as it is dropped is seen out by a task (see [Engines](#engines)).
+`with_capacity`, `get_ref` and `buffer`, and supports `with_pool` for TCP.
+A write in flight as it is dropped is seen out by a task (see [Engines](#engines)).
 
 With the `hyper` feature, on by default, an adapter has hyper's own I/O
 traits, `hyper::rt::Read` and `Write`: a read copies what the adapter has

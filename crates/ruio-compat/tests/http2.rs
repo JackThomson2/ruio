@@ -1,7 +1,7 @@
 //! hyper serves HTTP/2 through the adapters, with ruio's executor running
 //! the streams, to hyper's own client through them too.
 
-#![cfg(all(feature = "hyper", ruio_compat_ring))]
+#![cfg(all(feature = "hyper", any(ruio_uring, ruio_iocp)))]
 
 mod support;
 

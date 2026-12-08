@@ -144,8 +144,9 @@ HTTP/2 on ruio's tasks, and tokio-rustls runs TLS over it.
 `PortableCompat` does the same for the portable streams, which are `Send`,
 with no buffers of its own, and with the `client` feature
 `ruio_compat::client` runs hyper-util's client on them. On Windows
-`Compat` adapts a `TcpStream` or a `File`, with a buffer of its own and no
-pool, and hyper and tokio-rustls run over it the same way;
+`Compat` adapts a `TcpStream` or a `File` with a buffer of its own.
+Use `Compat::with_pool(&pool, stream)` to receive TCP data into a shared
+buffer pool instead. Hyper and tokio-rustls run over either adapter;
 `PortableCompat`, the client and `TokioReactor` are there too. `Timer`
 gives hyper ruio's timers, with which it times out a client that is slow
 to send a request's head:

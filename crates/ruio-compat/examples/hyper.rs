@@ -10,9 +10,9 @@
 //!
 //! hyper takes its I/O through traits of its own, which `Compat` gives to
 //! ruio's streams, so hyper serves an adapter as it is. Each connection is a
-//! task of its core, which need not be `Send`, and receives into a pool of
-//! the core's with a multishot receive, which costs the ring no request for
-//! each read. hyper reads what arrives at once, into buffers of its own, so
+//! task of its core, which need not be `Send`, and receives into that core's
+//! pool. On io_uring one multishot receive serves successive reads.
+//! hyper reads what arrives at once, into buffers of its own, so
 //! a connection holds a buffer of the pool only while a request waits for
 //! hyper, except while hyper has stopped reading a request's body to send
 //! an echo that the client is slow to read.

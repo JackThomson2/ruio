@@ -22,12 +22,11 @@ park=(env RUSTFLAGS='--cfg ruio_engine="park"' CARGO_TARGET_DIR=target/park)
 
 # ruio-compat's adapter for the engines whose streams lend themselves to
 # their own operations, which is the adapter on Windows, built for io_uring,
-# where it can be run: its library, its tests and its documentation. The
-# examples receive into pools, which only the ring's adapter has. The cfg
-# changes every unit's flags, so it builds in a target directory of its own.
+# where it can be run. The cfg changes every unit's flags, so it builds in
+# a target directory of its own.
 generic=(env RUSTFLAGS='--cfg ruio_compat="generic"' CARGO_TARGET_DIR=target/generic)
-"${generic[@]}" cargo clippy -p ruio-compat --lib --tests --all-features --locked -- -D warnings
-"${generic[@]}" cargo test -p ruio-compat --lib --tests --all-features --locked
+"${generic[@]}" cargo clippy -p ruio-compat --all-targets --all-features --locked -- -D warnings
+"${generic[@]}" cargo test -p ruio-compat --all-targets --all-features --locked
 "${generic[@]}" cargo test -p ruio-compat --doc --all-features --locked
 "${generic[@]}" RUSTDOCFLAGS="-D warnings" cargo doc -p ruio-compat --all-features --no-deps --locked
 

@@ -7,13 +7,13 @@ use std::io;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-#[cfg(ruio_compat_ring)]
+#[cfg(any(ruio_uring, ruio_iocp))]
 use ruio::buf::BufPool;
 use ruio::net::{TcpListener, TcpStream};
-#[cfg(any(ruio_compat_generic, ruio_kqueue))]
+#[cfg(ruio_kqueue)]
 use ruio_compat::Adaptable;
 use ruio_compat::Compat;
-#[cfg(ruio_compat_ring)]
+#[cfg(any(ruio_uring, ruio_iocp))]
 use ruio_compat::StreamSocket;
 
 /// How long a test waits for anything before it is considered hung.
@@ -60,15 +60,14 @@ pub(crate) async fn pair(direct: bool) -> io::Result<(TcpStream, TcpStream)> {
 pub(crate) enum Reads {
     /// Into a buffer of its own, this many bytes at a time.
     Buffer(usize),
-    /// Into a pool of its own, of this many buffers of this many bytes,
-    /// which the ring's adapter alone can.
-    #[cfg(ruio_compat_ring)]
+    /// Into a pool of its own, of this many buffers of this many bytes.
+    #[cfg(any(ruio_uring, ruio_iocp))]
     Pool(u16, u32),
 }
 
 impl Reads {
     /// Adapts `stream` to read so.
-    #[cfg(ruio_compat_ring)]
+    #[cfg(any(ruio_uring, ruio_iocp))]
     pub(crate) fn adapt<S: StreamSocket>(self, stream: S) -> Compat<S> {
         match self {
             Reads::Buffer(capacity) => Compat::with_capacity(capacity, stream),
@@ -80,7 +79,7 @@ impl Reads {
     }
 
     /// Adapts `stream` to read so.
-    #[cfg(any(ruio_compat_generic, ruio_kqueue))]
+    #[cfg(ruio_kqueue)]
     pub(crate) fn adapt<S: Adaptable>(self, stream: S) -> Compat<S> {
         let Reads::Buffer(capacity) = self;
         Compat::with_capacity(capacity, stream)
