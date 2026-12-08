@@ -9,7 +9,7 @@ use std::time::Duration;
 use ruio_kqueue::{Registration, SharedUdp};
 use socket2::{MaybeUninitSlice, SockAddr, SockAddrStorage, SockRef};
 
-use super::{initialized, op::Operation, writable};
+use super::{UdpRecvMeta, initialized, op::Operation, udp_message, writable};
 use crate::buf::{BufResult, IoBuf, IoBufMut};
 
 /// Darwin can report the full, untruncated length of a Unix address that
@@ -154,6 +154,19 @@ impl<'a> Input<'a> {
             })
         }?;
         Ok((super::inet(addr)?, truncated))
+    }
+
+    pub(super) fn message<B: IoBufMut>(self, buf: &mut B) -> io::Result<UdpRecvMeta> {
+        match self {
+            Self::Packet(reg) => udp_message::recv(reg, buf),
+            Self::Shared(member) => {
+                let (_, from, cut) = shared_packet(member, buf)?;
+                let mut meta = UdpRecvMeta::new(from);
+                meta.payload_truncated = cut;
+                Ok(meta)
+            }
+            Self::Stream(_) => Err(io::ErrorKind::Unsupported.into()),
+        }
     }
 }
 

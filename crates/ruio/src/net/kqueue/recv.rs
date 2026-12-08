@@ -9,6 +9,7 @@ use std::task::{Context, Poll, Waker, ready};
 use ruio_buf::pool::Claim;
 use ruio_kqueue::{Readiness, Registration};
 
+use super::UdpMessage;
 use super::datagram::Input;
 use crate::buf::{BufBundle, BufLease, BufPool};
 
@@ -107,6 +108,54 @@ impl<'a> RecvFromStream<'a> {
     }
 }
 
+/// UDP datagrams and available ancillary data, received into a [`BufPool`].
+/// An empty datagram is an item, and an error is the last item. A socket
+/// without pending data does not reserve a buffer.
+#[derive(Debug)]
+pub struct RecvMsgStream<'a>(Receiver<'a, Message>);
+
+impl<'a> RecvMsgStream<'a> {
+    pub(super) fn new(input: Input<'a>, pool: &BufPool) -> Self {
+        Self(Receiver::new(input, pool, Message))
+    }
+
+    /// The next message, or `None` after an error has been yielded.
+    pub fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<io::Result<UdpMessage>>> {
+        self.0.step(Some(cx))
+    }
+
+    /// The next message; cancelling releases the readiness wait or pool claim.
+    pub async fn next(&mut self) -> Option<io::Result<UdpMessage>> {
+        self.0.next().await
+    }
+
+    /// Takes the next item without waiting or registering interest in it.
+    pub fn next_ready(&mut self) -> Option<io::Result<UdpMessage>> {
+        self.0.next_ready()
+    }
+
+    /// Whether the stream has ended after yielding an error.
+    pub fn is_ended(&self) -> bool {
+        self.0.ended
+    }
+}
+
+#[cfg(feature = "futures")]
+impl futures_core::Stream for RecvMsgStream<'_> {
+    type Item = io::Result<UdpMessage>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        RecvMsgStream::poll_next(self.get_mut(), cx)
+    }
+}
+
+#[cfg(feature = "futures")]
+impl futures_core::stream::FusedStream for RecvMsgStream<'_> {
+    fn is_terminated(&self) -> bool {
+        self.is_ended()
+    }
+}
+
 /// A pooled UDP datagram with its sender address. It dereferences to the
 /// payload, and returns the buffer to the pool when dropped.
 pub struct Datagram {
@@ -199,6 +248,18 @@ impl Receive for Addressed {
             from,
             truncated,
         }))
+    }
+}
+
+#[derive(Debug)]
+struct Message;
+
+impl Receive for Message {
+    type Item = UdpMessage;
+
+    fn recv(&self, input: Input<'_>, mut data: BufLease) -> io::Result<Option<UdpMessage>> {
+        let meta = input.message(&mut data)?;
+        Ok(Some(UdpMessage { data, meta }))
     }
 }
 

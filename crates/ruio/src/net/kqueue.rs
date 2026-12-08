@@ -48,7 +48,7 @@ pub use poll::{PollStream, StreamSocket};
 pub mod portable;
 #[path = "kqueue/recv.rs"]
 mod recv;
-pub use recv::{Datagram, RecvFromStream, RecvStream};
+pub use recv::{Datagram, RecvFromStream, RecvMsgStream, RecvStream};
 #[path = "kqueue/shared.rs"]
 mod shared;
 #[path = "kqueue/stream.rs"]
@@ -57,6 +57,9 @@ pub use stream::*;
 #[path = "kqueue/udp.rs"]
 mod udp;
 pub use udp::UdpSocket;
+#[path = "kqueue/udp_message.rs"]
+mod udp_message;
+pub use udp_message::SendMsg;
 #[path = "kqueue/unix_datagram.rs"]
 mod unix_datagram;
 pub use unix_datagram::UnixDatagram;

@@ -6,7 +6,8 @@ use socket2::SockRef;
 
 use super::datagram::Input;
 use super::{
-    Read, RecvFrom, RecvFromStream, RecvStream, SendTo, Write, current, first_bound, inet,
+    Read, RecvFrom, RecvFromStream, RecvMsgStream, RecvStream, SendMsg, SendTo, UdpCapabilities,
+    UdpRecvOptions, UdpSendMeta, Write, current, first_bound, inet, udp_message,
 };
 use crate::buf::{BufPool, IoBuf, IoBufMut};
 
@@ -28,6 +29,34 @@ impl UdpSocket {
         let socket = net::UdpSocket::bind(addr)?;
         socket.set_nonblocking(true)?;
         Ok(Self(Binding::Plain(handle.register_owned(socket.into())?)))
+    }
+
+    /// Adopts the original socket, keeping its binding, peer and queued data.
+    /// The socket becomes nonblocking and is registered on the current runtime.
+    /// Returns `Unsupported` if `SO_DONTTRUNC` is enabled, since its reads
+    /// can leave a partial datagram queued.
+    pub fn from_std_with_messages(
+        socket: net::UdpSocket,
+        options: UdpRecvOptions,
+    ) -> io::Result<(Self, UdpCapabilities)> {
+        let handle = current()?;
+        let sock = SockRef::from(&socket);
+        udp_message::check_adoption(&sock)?;
+        let capabilities = udp_message::configure(&sock, Some(options))?;
+        socket.set_nonblocking(true)?;
+        let socket = Self(Binding::Plain(handle.register_owned(socket.into())?));
+        Ok((socket, capabilities))
+    }
+
+    /// Enables the requested receive controls when available. Options already
+    /// enabled on the socket are left in place. Reuseport members receive
+    /// through an inbox that does not carry optional controls.
+    pub fn configure_messages(&mut self, options: UdpRecvOptions) -> io::Result<UdpCapabilities> {
+        let (socket, options) = match &self.0 {
+            Binding::Plain(socket) => (socket, Some(options)),
+            Binding::Shared(member) => (member.socket(), None),
+        };
+        udp_message::configure(&SockRef::from(socket), options)
     }
 
     /// Binds one UDP socket per caller to the same local address. With group
@@ -123,6 +152,23 @@ impl UdpSocket {
     /// payload after leaving out the header and address.
     pub fn recv_from_stream(&self, pool: &BufPool) -> io::Result<RecvFromStream<'_>> {
         RecvFromStream::new(self.input(), pool, self.local_addr()?)
+    }
+
+    /// Receives datagrams and available packet metadata, using each lease's
+    /// full capacity for payload. Reuseport members yield inbox datagrams
+    /// with no optional metadata.
+    pub fn recv_msg_stream(&self, pool: &BufPool) -> io::Result<RecvMsgStream<'_>> {
+        Ok(RecvMsgStream::new(self.input(), pool))
+    }
+
+    /// Sends one datagram to the given destination, with per-packet source
+    /// and ECN controls if supported. Segmentation is unsupported. On older
+    /// macOS releases that can ignore IPv4 ECN controls the send fails
+    /// rather than transmitting without the requested marking.
+    /// Like [`send_to`](Self::send_to), this uses a native addressed send;
+    /// use [`send`](Self::send) for a connected socket.
+    pub fn send_msg<B: IoBuf>(&self, buf: B, meta: UdpSendMeta) -> SendMsg<'_, B> {
+        SendMsg::new(self.socket(), buf, meta)
     }
 
     /// Sends the initialized bytes as one datagram, even when `buf` is empty.
