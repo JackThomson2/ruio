@@ -1,0 +1,32 @@
+name: Darling
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  kqueue:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the Darling CLI
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 3 -o darling.zip \
+            https://github.com/darlinghq/darling/releases/download/v0.1.20260608/debs_20260608.zip
+          echo '27469ef3932da2e91dd7fb34b70e3628a3e54b7af9fb5480051f44af35eca1fd  darling.zip' | sha256sum -c -
+          unzip -q darling.zip
+          cd debs_20260609
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ./darling-{core,system,cli,cli-gui-common,cli-python2-common}_*.deb
+      - name: Install the macOS target and cross-linker
+        run: |
+          rustup target add x86_64-apple-darwin
+          python3 -m venv "$RUNNER_TEMP/zig"
+          "$RUNNER_TEMP/zig/bin/python" -m pip install cargo-zigbuild==0.24.1 ziglang==0.14.1
+          echo "$RUNNER_TEMP/zig/bin" >> "$GITHUB_PATH"
+      - name: Run the kqueue suites under Darling
+        run: bash ci/darling.sh

@@ -285,9 +285,13 @@ the benchmarks found.
 
 ### Run the macOS tests on Linux
 
-On an **x86_64 Linux** machine with [Darling](https://github.com/darlinghq/darling),
-you can run the macOS binaries, not just type-check them. Use an Ubuntu 24.04
-VM for the [upstream amd64 packages](https://github.com/darlinghq/darling/releases/tag/v0.1.20260608).
+In GitHub Actions, select **Darling → Run workflow** to run the macOS binaries
+on Linux. The [workflow](.github/workflows/darling.yml) includes the package
+installation commands for a fresh Ubuntu runner.
+
+For local runs, [Darling](https://github.com/darlinghq/darling)'s
+[prebuilt CLI packages](https://github.com/darlinghq/darling/releases/tag/v0.1.20260608)
+target **x86_64 Ubuntu 24.04**. A disposable VM works.
 Install Darling's CLI and its dependencies; `darling shell uname -sm` should
 print `Darwin x86_64` when run as your normal user.
 
