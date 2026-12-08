@@ -129,10 +129,15 @@ filesystem can verify the extents. It does not fill existing holes.
 Serialize it with file growth or truncation; a dropped or timed-out call
 may still extend the file. Paths can be read, written, renamed, copied,
 linked and removed. Use `fs::read_dir` and `next_entry` to list a directory in batches,
-or consume it as a `Stream` with the `futures` feature. `fs::portable::File`
-supports owned-buffer I/O across threads, including `read_exact_at` and
-`write_all_at`, without a ruio runtime. Dropping a future does not cancel
-a submitted job. For poll-based reads, writes and seeks, use
+or consume it as a `Stream` with the `futures` feature. On macOS, use
+`fs::read_dir_with_file_type` when you also need types. Each result carries
+the ordinary `entry` and its non-following `file_type` snapshot (or its
+lookup error), collected in the same refill job. A type error does not
+stop iteration, and `entry.metadata().await` still makes a fresh lookup.
+
+`fs::portable::File` supports owned-buffer I/O across threads, including
+`read_exact_at` and `write_all_at`, without a ruio runtime. Dropping a
+future does not cancel a submitted job. For poll-based reads, writes and seeks, use
 `ruio_compat::PortableCompat::new(file)` with Tokio or futures-io. Flush
 waits for an accepted write; use `sync_all` after flushing for durability.
 `ruio_compat::Compat` provides Tokio, futures-io and Hyper I/O for local
@@ -383,6 +388,7 @@ On native macOS with the default kqueue backend, run:
 ```sh
 cargo run --release --locked -p ruio --example speed
 cargo run --release --locked -p ruio --example scan_speed
+cargo run --release --locked -p ruio --example dir_walk_speed
 ```
 
 The `speed` example includes 64-byte portable TCP request/reply exchanges.
@@ -414,6 +420,17 @@ and consumer buffer setup are excluded, but reads, worker handoffs and
 the same lightweight checksum are timed. The stream reuses its pool
 slot across passes; allocating the worker's initial staging buffer is
 part of each scan.
+
+[`dir_walk_speed`](crates/ruio/examples/dir_walk_speed.rs) scans the same
+generated warm tree in rotating order: names only, `file_type().await`
+once per entry, and type snapshots from directory refills. All three open
+the same predetermined directories, so names-only does no type lookup.
+After warmup in each starting order, it records six passes per method.
+It checks entry counts, name checksums and, for the typed rows, counts
+and checksums by type. It reports wall time through EOF, whole-process
+CPU time, and wall latency from the first open to the first entry (with
+its type for the typed rows). The names-only control does less work;
+compare the two typed rows to measure batching.
 
 These are warm-cache measurements, not disk throughput or kqueue
 completions for regular files. Use a local `TMPDIR`, avoid memory

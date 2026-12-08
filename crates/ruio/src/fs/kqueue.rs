@@ -31,7 +31,9 @@ use pool_call::Call;
 pub use pool_call::{FileCall, SetLen, SyncAll, SyncData};
 #[path = "pool_dir.rs"]
 mod pool_dir;
-pub use pool_dir::{ReadDir, read_dir};
+pub use pool_dir::{
+    DirEntryWithFileType, ReadDir, ReadDirWithFileType, read_dir, read_dir_with_file_type,
+};
 #[path = "pool_path.rs"]
 mod pool_path;
 pub use pool_path::*;

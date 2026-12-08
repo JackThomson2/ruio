@@ -419,6 +419,65 @@ fn open_mode_applies_only_when_creating_the_file() -> io::Result<()> {
     })
 }
 
+#[ruio::test]
+async fn typed_directory_batches_keep_each_entry_and_its_snapshot() -> io::Result<()> {
+    use std::collections::BTreeSet;
+    use std::os::unix::fs::{DirBuilderExt, symlink};
+    use std::path::PathBuf;
+
+    struct Scratch(PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let path = std::env::temp_dir().join(format!("ruio-typed-dir-{}", std::process::id()));
+    std::fs::DirBuilder::new().mode(0o700).create(&path)?;
+    let scratch = Scratch(path);
+    let mut expected = BTreeSet::new();
+    // Mixed types in a directory wider than two refills.
+    for index in 0..45 {
+        for prefix in ["file", "dir", "link"] {
+            let name = format!("{prefix}-{index:02}");
+            let path = scratch.0.join(&name);
+            match prefix {
+                "file" => std::fs::write(path, b"contents")?,
+                "dir" => std::fs::create_dir(path)?,
+                _ => symlink(if index % 2 == 0 { "dir-00" } else { "missing" }, path)?,
+            }
+            expected.insert(name);
+        }
+    }
+
+    let mut dir = within(fs::read_dir_with_file_type(&scratch.0)).await?;
+    let mut retained = None;
+    while let Some(item) = within(dir.next_entry()).await? {
+        let name = item.entry.file_name().into_string().expect("ASCII name");
+        assert!(expected.remove(&name), "duplicate or unexpected {name}");
+        assert_eq!(item.entry.path(), scratch.0.join(&name));
+        let file_type = item.file_type?;
+        assert_eq!(file_type.is_file(), name.starts_with("file-"));
+        assert_eq!(file_type.is_dir(), name.starts_with("dir-"));
+        assert_eq!(file_type.is_symlink(), name.starts_with("link-"));
+        if name == "file-00" {
+            retained = Some((item.entry, file_type));
+        }
+    }
+    assert!(expected.is_empty(), "missing {expected:?}");
+    assert!(within(dir.next_entry()).await?.is_none());
+    drop(dir);
+
+    // Metadata still looks up the entry by name, not through the snapshot.
+    let (entry, snapshot) = retained.expect("file-00");
+    std::fs::remove_file(entry.path())?;
+    std::fs::create_dir(entry.path())?;
+    assert!(snapshot.is_file());
+    assert!(within(entry.metadata()).await?.is_dir());
+    Ok(())
+}
+
 #[test]
 fn path_work_needs_no_runtime_and_resize_uses_the_open_handle() -> io::Result<()> {
     futures_executor::block_on(async {
