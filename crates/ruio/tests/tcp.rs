@@ -682,6 +682,28 @@ async fn connecting_to_a_closed_port_is_refused() {
     assert_eq!(err.kind(), ErrorKind::ConnectionRefused);
 }
 
+/// Keep the clients connected and deliberately do not post an accept
+/// until the burst is queued. Serving concurrently would mask a small
+/// listen backlog.
+#[cfg(any(ruio_uring, ruio_iocp))]
+#[ruio::test]
+async fn a_listener_queues_a_burst_before_the_first_accept() -> io::Result<()> {
+    const BURST: usize = 160;
+    within(async {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let mut clients = Vec::with_capacity(BURST);
+        for _ in 0..BURST {
+            clients.push(TcpStream::connect(addr).await?);
+        }
+        for _ in &clients {
+            listener.accept().await?;
+        }
+        Ok(())
+    })
+    .await
+}
+
 /// Sockets of the standard library's, taken with `from_std` and `From`,
 /// accept and carry data as the runtime's own do.
 #[cfg(any(ruio_uring, ruio_iocp))]

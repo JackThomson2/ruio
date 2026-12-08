@@ -180,7 +180,8 @@ const ERROR_TIMEOUT: i32 = 1460;
 
 impl TcpListener {
     /// A listener bound to `addr`, or to the first address it resolves to
-    /// that works.
+    /// that works. Requests a backlog of 1024 pending connections, subject
+    /// to the Winsock provider's limit.
     ///
     /// A host name is resolved on the thread, as the standard library
     /// resolves it: a program binds its listeners as it starts, where

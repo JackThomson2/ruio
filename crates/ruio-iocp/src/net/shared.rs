@@ -48,10 +48,9 @@ pub struct SharedListener {
 impl SharedListener {
     /// Binds a listener to `addr`, or to the first address it resolves to
     /// that it can be bound to, as [`TcpListener::bind`](super::TcpListener::bind)
-    /// does, with the backlog of the standard library's listeners: a host
-    /// name is resolved on the calling thread, and one on an IPv6 address
-    /// accepts connections from IPv4 addresses too. No engine need be
-    /// current.
+    /// does, with the same backlog request. A host name is resolved on the
+    /// calling thread, and a listener on an IPv6 address accepts connections
+    /// from IPv4 addresses too. No engine need be current.
     ///
     /// # Errors
     ///

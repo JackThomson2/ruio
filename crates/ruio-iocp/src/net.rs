@@ -83,9 +83,9 @@ pub use write_behind::{Flush, WriteBehind};
 /// there is, and the 16 bytes more that it asks for.
 const ADDR_ROOM: usize = 128 + 16;
 
-/// How many connections the system queues for a listener until they are
-/// accepted, as for the standard library's listeners.
-const BACKLOG: i32 = 128;
+/// Request the same burst capacity as io_uring. Use a positive count:
+/// Winsock's negative SOMAXCONN_HINT encoding is provider-specific.
+const BACKLOG: i32 = 1024;
 
 impl Raw for net::TcpListener {
     fn raw(&self) -> sys::Handle {
@@ -287,9 +287,8 @@ fn first_bound<T>(
     }))
 }
 
-/// A TCP socket bound to `addr`, or to the first address it resolves to
-/// that it can be bound to, as [`first_bound`] binds, and listening, with
-/// the backlog of the standard library's listeners.
+/// Binds and listens on the first usable address, requesting [`BACKLOG`]
+/// connections on the initial `listen` call.
 pub(crate) fn listening(addr: impl ToSocketAddrs) -> io::Result<OwnedSocket> {
     first_bound(addr, |addr| {
         let socket = new_socket(family(addr))?;
@@ -564,6 +563,8 @@ impl TcpListener {
     /// host name is resolved on the calling thread, which waits for it. A
     /// listener on an IPv6 address accepts connections from IPv4 addresses
     /// too, as on Linux, whose peers it reports in their IPv6 form.
+    /// Requests a backlog of 1024 pending connections; the Winsock
+    /// provider may cap the effective queue length.
     ///
     /// # Errors
     ///

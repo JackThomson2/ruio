@@ -537,11 +537,10 @@ impl Deref for ListenerIo {
 }
 
 impl TcpListener {
-    /// A listener bound to `addr`, as the thread's
-    /// [`TcpListener`](crate::net::TcpListener) binds one: with the backlog
-    /// of the standard library's listeners, and, on an IPv6 address,
-    /// accepting connections from IPv4 addresses too, whose peers it reports
-    /// in their IPv6 form.
+    /// A listener bound to `addr` with the same backlog request as the
+    /// [thread-bound listener](crate::net::TcpListener::bind). An IPv6
+    /// listener also accepts IPv4 connections, reporting those peers in
+    /// their IPv6 form.
     ///
     /// A host name is resolved on the thread, as the standard library
     /// resolves it: a program binds its listeners as it starts.
