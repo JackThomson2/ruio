@@ -1,5 +1,5 @@
-//! Thread-local TCP, UDP and Unix sockets on macOS. TCP takes numeric IP
-//! socket addresses; Unix sockets use pathnames or connected pairs.
+//! Thread-local TCP, UDP and Unix sockets on macOS. TCP takes IP addresses
+//! or host names; Unix sockets use pathnames or connected pairs.
 //! Operations use nonblocking system calls and wait on the socket's runtime.
 //! One read-side and one write-side wait may be pending per socket;
 //! competing waits in the same direction fail with `AlreadyExists`.
@@ -10,7 +10,7 @@ use std::ffi::{CStr, OsStr};
 use std::future::poll_fn;
 use std::io::{self, IoSlice};
 use std::mem::{MaybeUninit, offset_of};
-use std::net::SocketAddr;
+use std::net::{self, SocketAddr};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::{SocketAddr as UnixAddr, UnixStream as StdUnixStream};
 use std::path::Path;
@@ -41,6 +41,8 @@ pub mod portable;
 #[path = "kqueue/recv.rs"]
 mod recv;
 pub use recv::{Datagram, RecvFromStream, RecvStream};
+#[path = "kqueue/shared.rs"]
+mod shared;
 #[path = "kqueue/stream.rs"]
 mod stream;
 pub use stream::*;
@@ -163,6 +165,20 @@ fn listen(addr: SockAddr) -> io::Result<Registration> {
     current()?.register_owned(listening_socket(&addr)?.into())
 }
 
+fn bind_tcp<T>(
+    addr: impl net::ToSocketAddrs,
+    mut bind: impl FnMut(SocketAddr) -> io::Result<T>,
+) -> io::Result<T> {
+    let mut last = None;
+    for addr in addr.to_socket_addrs()? {
+        match bind(addr) {
+            Ok(listener) => return Ok(listener),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no local address")))
+}
+
 fn poll_accept(
     listener: &Registration,
     wait: &mut Option<Readiness>,
@@ -229,27 +245,61 @@ impl<S, A> Future for Accept<'_, S, A> {
 
 /// A nonblocking TCP listener bound to the local kqueue.
 #[derive(Debug)]
-pub struct TcpListener(Registration);
+pub struct TcpListener {
+    // Close the registered descriptor before releasing the share, which
+    // may close the last descriptor and remove the registry entry.
+    registration: Registration,
+    _share: Option<shared::Share>,
+}
 
 impl TcpListener {
-    /// Binds and listens on `addr` in the current runtime.
-    pub fn bind(addr: SocketAddr) -> io::Result<Self> {
-        listen(addr.into()).map(Self)
+    /// Binds the first address that works in the current runtime. As with
+    /// [`std::net::TcpListener::bind`], host names resolve on the calling
+    /// thread. To resolve without blocking it, use [`lookup_host`] first.
+    ///
+    /// Returns the last bind error, or `InvalidInput` for an empty list.
+    pub fn bind(addr: impl net::ToSocketAddrs) -> io::Result<Self> {
+        bind_tcp(addr, |addr| {
+            Ok(Self {
+                registration: listen(addr.into())?,
+                _share: None,
+            })
+        })
+    }
+
+    /// Binds as [`bind`](Self::bind) does, but lets local listeners on
+    /// several runtimes share one address and one accept queue. Each
+    /// listener waits on its own kqueue and can take the next connection;
+    /// an idle listener does not hold up the others. There is no guarantee
+    /// of fairness and no sharing across processes.
+    ///
+    /// Binding port zero always creates a fresh socket. Pass its
+    /// [`local_addr`](Self::local_addr) to the other listeners. The socket
+    /// closes when the last listener is dropped. An ordinary bind and
+    /// a shared bind to the same address conflict with `AddrInUse`.
+    pub fn bind_reuseport(addr: impl net::ToSocketAddrs) -> io::Result<Self> {
+        bind_tcp(addr, |addr| {
+            let (registration, share) = shared::bind(addr)?;
+            Ok(Self {
+                registration,
+                _share: Some(share),
+            })
+        })
     }
 
     /// Returns the bound IP address and port.
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        inet(SockRef::from(&self.0).local_addr()?)
+        inet(SockRef::from(&self.registration).local_addr()?)
     }
 
     /// Accepts one connection and returns its peer address.
     pub fn accept(&self) -> Accept<'_, TcpStream> {
-        Accept::new(&self.0, TcpStream, inet)
+        Accept::new(&self.registration, TcpStream, inet)
     }
 
     /// Accepts incoming connections without their peer addresses.
     pub fn incoming(&self) -> Incoming<'_, TcpStream> {
-        Incoming::new(&self.0, TcpStream)
+        Incoming::new(&self.registration, TcpStream)
     }
 }
 
@@ -354,14 +404,64 @@ async fn connect(addr: SockAddr, pending: impl Fn(&io::Error) -> bool) -> io::Re
     Ok(reg)
 }
 
+async fn connect_tcp<T, F: Future<Output = io::Result<T>>>(
+    addr: impl ToSocketAddrs,
+    mut connect: impl FnMut(SocketAddr) -> F,
+) -> io::Result<T> {
+    let mut last = None;
+    for addr in addr::resolve(&addr).await? {
+        match connect(addr).await {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no peer address")))
+}
+
 /// A nonblocking TCP stream bound to the local kqueue.
 #[derive(Debug)]
 pub struct TcpStream(Registration);
 
 impl TcpStream {
-    /// Connects without blocking the runtime thread.
-    pub async fn connect(addr: SocketAddr) -> io::Result<Self> {
-        connect(addr.into(), tcp_pending).await.map(Self)
+    /// Tries resolved addresses in order. Host names resolve on the blocking
+    /// pool; numeric addresses resolve immediately.
+    ///
+    /// Returns the resolution error, the last connect error, or
+    /// `InvalidInput` for an empty list.
+    pub async fn connect(addr: impl ToSocketAddrs) -> io::Result<Self> {
+        connect_tcp(addr, |addr| connect(addr.into(), tcp_pending))
+            .await
+            .map(Self)
+    }
+
+    /// Sets `TCP_NODELAY`.
+    pub async fn set_nodelay(&self, nodelay: bool) -> io::Result<()> {
+        SockRef::from(&self.0).set_tcp_nodelay(nodelay)
+    }
+
+    /// Returns `TCP_NODELAY`.
+    pub async fn nodelay(&self) -> io::Result<bool> {
+        SockRef::from(&self.0).tcp_nodelay()
+    }
+
+    /// Sets the IP time to live.
+    pub async fn set_ttl(&self, ttl: u32) -> io::Result<()> {
+        SockRef::from(&self.0).set_ttl_v4(ttl)
+    }
+
+    /// Returns the IP time to live.
+    pub async fn ttl(&self) -> io::Result<u32> {
+        SockRef::from(&self.0).ttl_v4()
+    }
+
+    /// Sets `SO_LINGER`.
+    pub async fn set_linger(&self, duration: Option<Duration>) -> io::Result<()> {
+        SockRef::from(&self.0).set_linger(duration)
+    }
+
+    /// Returns `SO_LINGER`.
+    pub async fn linger(&self) -> io::Result<Option<Duration>> {
+        SockRef::from(&self.0).linger()
     }
 }
 
@@ -389,3 +489,27 @@ impl UnixStream {
         ))
     }
 }
+
+macro_rules! stream_endpoint {
+    ($stream:ty, $addr:ty, $decode:ident) => {
+        impl $stream {
+            /// Returns the local address of the connection.
+            pub async fn local_addr(&self) -> io::Result<$addr> {
+                $decode(SockRef::from(&self.0).local_addr()?)
+            }
+
+            /// Returns the peer's address.
+            pub async fn peer_addr(&self) -> io::Result<$addr> {
+                $decode(SockRef::from(&self.0).peer_addr()?)
+            }
+
+            /// Returns and clears the pending socket error.
+            pub async fn take_error(&self) -> io::Result<Option<io::Error>> {
+                SockRef::from(&self.0).take_error()
+            }
+        }
+    };
+}
+
+stream_endpoint!(TcpStream, SocketAddr, inet);
+stream_endpoint!(UnixStream, UnixAddr, unix_addr);

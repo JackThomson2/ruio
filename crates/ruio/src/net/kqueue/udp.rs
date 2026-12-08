@@ -46,6 +46,16 @@ impl UdpSocket {
         Err(last.unwrap_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no peer address")))
     }
 
+    /// Sets `SO_BROADCAST`, which allows sending to broadcast addresses.
+    pub fn set_broadcast(&self, broadcast: bool) -> io::Result<()> {
+        SockRef::from(&self.0).set_broadcast(broadcast)
+    }
+
+    /// Returns whether `SO_BROADCAST` is enabled.
+    pub fn broadcast(&self) -> io::Result<bool> {
+        SockRef::from(&self.0).broadcast()
+    }
+
     /// Sends the initialized bytes as one datagram to the connected peer,
     /// even when `buf` is empty.
     pub fn send<B: IoBuf>(&self, buf: B) -> Write<'_, B> {

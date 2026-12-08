@@ -19,7 +19,7 @@ use support::within;
 
 #[ruio::test]
 async fn incoming_accepts_again_after_a_wait_conflict() -> io::Result<()> {
-    let listener = TcpListener::bind(([127, 0, 0, 1], 0).into())?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
     let mut incoming = listener.incoming();
     {
         let mut accept = pin!(listener.accept());

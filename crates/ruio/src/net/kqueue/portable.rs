@@ -20,7 +20,7 @@ use ruio_kqueue::{Interest, PortableReadiness};
 use socket2::{SockAddr, Socket};
 
 use super::{
-    ToSocketAddrs, addr::resolve, finish_connect, inet, initialized, listening_socket, pathname,
+    ToSocketAddrs, connect_tcp, finish_connect, inet, initialized, listening_socket, pathname,
     socket, tcp_pending, unix_addr, unix_pending, vectored::Cursor, writable,
 };
 use crate::buf::{BufResult, IoBuf, IoBufMut, IoBufs};
@@ -106,18 +106,7 @@ fn send_vectored(stream: &Socket, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
 impl TcpStream {
     /// Tries resolved addresses in order. Host names resolve on the blocking pool.
     pub async fn connect(addr: impl ToSocketAddrs) -> io::Result<Self> {
-        let mut last = None;
-        for addr in resolve(&addr).await? {
-            match Self::connect_to(addr).await {
-                Ok(stream) => return Ok(stream),
-                Err(e) => last = Some(e),
-            }
-        }
-        Err(last.unwrap_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no peer address")))
-    }
-
-    async fn connect_to(addr: SocketAddr) -> io::Result<Self> {
-        connect_socket(addr.into(), tcp_pending)
+        connect_tcp(addr, |addr| connect_socket(addr.into(), tcp_pending))
             .await
             .map(Self::new)
     }
