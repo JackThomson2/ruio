@@ -1,0 +1,341 @@
+use std::fmt;
+use std::future::poll_fn;
+use std::io;
+use std::mem::MaybeUninit;
+use std::net::SocketAddr;
+use std::ops::{Deref, DerefMut};
+use std::pin::Pin;
+use std::task::{Context, Poll, Waker, ready};
+
+use ruio_buf::pool::Claim;
+use ruio_kqueue::{Readiness, Registration};
+use socket2::{MaybeUninitSlice, SockRef};
+
+use super::{inet, writable};
+use crate::buf::{BufBundle, BufLease, BufPool, IoBufMut};
+
+/// Data arriving on a TCP or Unix stream, or datagrams arriving on a UDP
+/// or Unix datagram socket, received into a [`BufPool`].
+///
+/// Each receive fills at most one buffer. For datagrams, each item is one
+/// message (possibly empty), and a tail that does not fit is discarded.
+/// A byte stream ends at EOF; either kind ends after yielding an error.
+///
+/// An idle socket holds no lease. When all buffers are leased, a socket
+/// with data waits for a buffer to return without consuming the data.
+#[derive(Debug)]
+pub struct RecvStream<'a>(Receiver<'a, Payload>);
+
+impl<'a> RecvStream<'a> {
+    pub(super) fn bytes(socket: &'a Registration, pool: &BufPool) -> Self {
+        Self(Receiver::new(socket, pool, Payload { eof_on_zero: true }))
+    }
+
+    pub(super) fn packets(socket: &'a Registration, pool: &BufPool) -> Self {
+        Self(Receiver::new(socket, pool, Payload { eof_on_zero: false }))
+    }
+
+    /// The next data, or `None` after EOF or after an error has been yielded.
+    pub fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<io::Result<BufBundle>>> {
+        self.0.step(Some(cx))
+    }
+
+    /// The next data; see [`poll_next`](Self::poll_next).
+    /// Cancelling this future releases its readiness wait or pool claim.
+    pub async fn next(&mut self) -> Option<io::Result<BufBundle>> {
+        self.0.next().await
+    }
+
+    /// Takes the next item without waiting or registering interest in it.
+    pub fn next_ready(&mut self) -> Option<io::Result<BufBundle>> {
+        self.0.next_ready()
+    }
+
+    /// Whether the stream has reached EOF or yielded an error.
+    pub fn is_ended(&self) -> bool {
+        self.0.ended
+    }
+}
+
+/// The datagrams and their sender addresses arriving on a UDP socket,
+/// received into a [`BufPool`]. Made by
+/// [`UdpSocket::recv_from_stream`](super::UdpSocket::recv_from_stream).
+///
+/// Each datagram leaves out the bytes an io_uring receive uses for the
+/// header and address: 32 bytes on an IPv4 socket and 48 on an IPv6
+/// socket. The payload beyond the remaining capacity is discarded and
+/// [`Datagram::is_truncated`] reports it.
+///
+/// An idle socket holds no lease. When all buffers are leased, incoming
+/// datagrams stay queued in the socket. The stream ends after yielding an
+/// error.
+#[derive(Debug)]
+pub struct RecvFromStream<'a>(Receiver<'a, Addressed>);
+
+impl<'a> RecvFromStream<'a> {
+    pub(super) fn new(
+        socket: &'a Registration,
+        pool: &BufPool,
+        local: SocketAddr,
+    ) -> io::Result<Self> {
+        let headroom = match local {
+            SocketAddr::V4(_) => 32,
+            SocketAddr::V6(_) => 48,
+        };
+        if pool.buffer_size() <= headroom {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the pool's buffers have no room for a datagram after its header and address",
+            ));
+        }
+        Ok(Self(Receiver::new(socket, pool, Addressed { headroom })))
+    }
+
+    /// The next datagram, or `None` after an error has been yielded.
+    pub fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<io::Result<Datagram>>> {
+        self.0.step(Some(cx))
+    }
+
+    /// The next datagram; see [`poll_next`](Self::poll_next).
+    /// Cancelling this future releases its readiness wait or pool claim.
+    pub async fn next(&mut self) -> Option<io::Result<Datagram>> {
+        self.0.next().await
+    }
+
+    /// Takes the next datagram without waiting or registering interest in it.
+    pub fn next_ready(&mut self) -> Option<io::Result<Datagram>> {
+        self.0.next_ready()
+    }
+
+    /// Whether the stream has ended after yielding an error.
+    pub fn is_ended(&self) -> bool {
+        self.0.ended
+    }
+}
+
+/// A pooled UDP datagram with its sender address. It dereferences to the
+/// payload, and returns the buffer to the pool when dropped.
+pub struct Datagram {
+    data: BufLease,
+    from: SocketAddr,
+    truncated: bool,
+}
+
+impl Datagram {
+    /// The address the datagram came from.
+    pub fn from(&self) -> SocketAddr {
+        self.from
+    }
+
+    /// Whether the kernel discarded a tail that did not fit.
+    pub fn is_truncated(&self) -> bool {
+        self.truncated
+    }
+
+    /// The payload as a lease whose capacity excludes the header and address.
+    pub fn into_data(self) -> BufLease {
+        self.data
+    }
+
+    /// The leased payload and its sender address.
+    pub fn into_parts(self) -> (BufLease, SocketAddr) {
+        (self.data, self.from)
+    }
+}
+
+impl Deref for Datagram {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+impl DerefMut for Datagram {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.data
+    }
+}
+
+impl fmt::Debug for Datagram {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Datagram")
+            .field("from", &self.from)
+            .field("len", &self.len())
+            .field("truncated", &self.truncated)
+            .finish()
+    }
+}
+
+trait Receive {
+    type Item;
+
+    /// Receives into a lease without waiting. Only byte-stream EOF is `None`.
+    fn recv(&self, socket: &SockRef<'_>, lease: BufLease) -> io::Result<Option<Self::Item>>;
+}
+
+#[derive(Debug)]
+struct Payload {
+    eof_on_zero: bool,
+}
+
+impl Receive for Payload {
+    type Item = BufBundle;
+
+    fn recv(&self, socket: &SockRef<'_>, mut lease: BufLease) -> io::Result<Option<BufBundle>> {
+        let n = socket.recv(writable(&mut lease))?;
+        if n == 0 && self.eof_on_zero {
+            return Ok(None);
+        }
+        // SAFETY: recv initialized the first n bytes of the lease.
+        unsafe { lease.set_init(n) };
+        Ok(Some(BufBundle::of(lease)))
+    }
+}
+
+#[derive(Debug)]
+struct Addressed {
+    headroom: usize,
+}
+
+impl Receive for Addressed {
+    type Item = Datagram;
+
+    fn recv(&self, socket: &SockRef<'_>, mut lease: BufLease) -> io::Result<Option<Datagram>> {
+        lease.leave_out(self.headroom);
+        let mut bufs = [MaybeUninitSlice::new(writable(&mut lease))];
+        let (n, flags, from) = socket.recv_from_vectored(&mut bufs)?;
+        // SAFETY: recvmsg initialized the first n bytes of the lease.
+        unsafe { lease.set_init(n) };
+        Ok(Some(Datagram {
+            data: lease,
+            from: inet(from)?,
+            truncated: flags.is_truncated(),
+        }))
+    }
+}
+
+/// A reader either waits for socket readiness or queues a pool claim,
+/// never both. It only holds a checked-out lease during a synchronous read.
+#[derive(Debug)]
+struct Receiver<'a, R> {
+    socket: &'a Registration,
+    claim: Claim,
+    wait: Option<Readiness>,
+    receive: R,
+    ended: bool,
+}
+
+impl<'a, R: Receive> Receiver<'a, R> {
+    fn new(socket: &'a Registration, pool: &BufPool, receive: R) -> Self {
+        Self {
+            socket,
+            claim: Claim::new(pool),
+            wait: None,
+            receive,
+            ended: false,
+        }
+    }
+
+    fn poll_lease(&mut self, cx: Option<&mut Context<'_>>) -> Poll<io::Result<BufLease>> {
+        if let Some(lease) = self.claim.take() {
+            return Poll::Ready(Ok(lease));
+        }
+        let Some(cx) = cx else {
+            return Poll::Pending;
+        };
+
+        // Before joining or rejoining the pool queue, check that the socket
+        // has data. A previous receive (or readiness notification) need not
+        // imply there's still data when the pool runs out.
+        if let Err(err) = SockRef::from(self.socket).peek(&mut [MaybeUninit::uninit()]) {
+            if err.kind() == io::ErrorKind::WouldBlock {
+                self.claim.cancel();
+            }
+            return Poll::Ready(Err(err));
+        }
+        self.claim.poll_take(cx).map(Ok)
+    }
+
+    fn step(&mut self, mut cx: Option<&mut Context<'_>>) -> Poll<Option<io::Result<R::Item>>> {
+        if self.ended {
+            return Poll::Ready(None);
+        }
+        let mut noop = Context::from_waker(Waker::noop());
+        loop {
+            // A synchronous probe tries the socket directly. It leaves a
+            // pending readiness waker alone unless it consumes the item.
+            if let (Some(wait), Some(cx)) = (&mut self.wait, cx.as_deref_mut()) {
+                let result = ready!(Pin::new(wait).poll(cx));
+                self.wait = None;
+                if let Err(err) = result {
+                    return self.finish(Err(err));
+                }
+            }
+
+            let budget = ready!(crate::coop::poll_proceed(
+                cx.as_deref_mut().unwrap_or(&mut noop)
+            ));
+            let result = match ready!(self.poll_lease(cx.as_deref_mut())) {
+                Ok(lease) => self.receive.recv(&SockRef::from(self.socket), lease),
+                Err(err) => Err(err),
+            };
+            match result {
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    if cx.is_none() {
+                        return Poll::Pending;
+                    }
+                    self.wait = Some(self.socket.readable());
+                }
+                Ok(Some(item)) => {
+                    self.wait = None;
+                    budget.made_progress();
+                    return Poll::Ready(Some(Ok(item)));
+                }
+                result => {
+                    budget.made_progress();
+                    return self.finish(result);
+                }
+            }
+        }
+    }
+
+    fn finish(&mut self, result: io::Result<Option<R::Item>>) -> Poll<Option<io::Result<R::Item>>> {
+        self.ended = true;
+        self.wait = None;
+        self.claim.cancel();
+        Poll::Ready(result.transpose())
+    }
+
+    fn next_ready(&mut self) -> Option<io::Result<R::Item>> {
+        match self.step(None) {
+            Poll::Ready(item) => item,
+            Poll::Pending => None,
+        }
+    }
+
+    async fn next(&mut self) -> Option<io::Result<R::Item>> {
+        struct Cancel<'a, 's, R> {
+            receiver: &'a mut Receiver<'s, R>,
+            pending: bool,
+        }
+
+        impl<R> Drop for Cancel<'_, '_, R> {
+            fn drop(&mut self) {
+                if self.pending {
+                    self.receiver.wait = None;
+                    self.receiver.claim.cancel();
+                }
+            }
+        }
+
+        let mut cancel = Cancel {
+            receiver: self,
+            pending: true,
+        };
+        let item = poll_fn(|cx| cancel.receiver.step(Some(cx))).await;
+        cancel.pending = false;
+        item
+    }
+}

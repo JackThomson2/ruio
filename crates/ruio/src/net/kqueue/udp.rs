@@ -4,8 +4,8 @@ use std::net::{self, SocketAddr};
 use ruio_kqueue::Registration;
 use socket2::SockRef;
 
-use super::{Read, RecvFrom, SendTo, Write, current, inet};
-use crate::buf::{IoBuf, IoBufMut};
+use super::{Read, RecvFrom, RecvFromStream, RecvStream, SendTo, Write, current, inet};
+use crate::buf::{BufPool, IoBuf, IoBufMut};
 
 /// A nonblocking UDP socket bound to the local kqueue.
 #[derive(Debug)]
@@ -56,6 +56,21 @@ impl UdpSocket {
     /// Returns the number of bytes copied, discarding any tail that did not fit.
     pub fn recv<B: IoBufMut>(&self, buf: B) -> Read<'_, B> {
         Read::new(&self.0, buf)
+    }
+
+    /// Receives datagrams into buffers of `pool` without their sender
+    /// addresses; see [`RecvStream`].
+    pub fn recv_stream(&self, pool: &BufPool) -> RecvStream<'_> {
+        RecvStream::packets(&self.0, pool)
+    }
+
+    /// Receives datagrams and their sender addresses into buffers of `pool`;
+    /// see [`RecvFromStream`].
+    ///
+    /// Returns [`io::ErrorKind::InvalidInput`] if there is no room for a
+    /// payload after leaving out the header and address.
+    pub fn recv_from_stream(&self, pool: &BufPool) -> io::Result<RecvFromStream<'_>> {
+        RecvFromStream::new(&self.0, pool, self.local_addr()?)
     }
 
     /// Sends the initialized bytes as one datagram, even when `buf` is empty.

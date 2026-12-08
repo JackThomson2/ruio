@@ -3,9 +3,11 @@
 //! Operations use nonblocking system calls and wait on the socket's runtime.
 //! One read-side and one write-side wait may be pending per socket;
 //! competing waits in the same direction fail with `AlreadyExists`.
-//! No direct descriptors, multishot operations, or buffer pools are offered.
+//! Receive streams can share a buffer pool without reserving buffers for
+//! idle sockets.
 
 use std::ffi::{CStr, OsStr};
+use std::future::poll_fn;
 use std::io::{self, IoSlice};
 use std::mem::{MaybeUninit, offset_of};
 use std::net::{Shutdown, SocketAddr};
@@ -19,7 +21,7 @@ use std::task::{Context, Poll, ready};
 use ruio_kqueue::{Readiness, Registration};
 use socket2::{Domain, SockAddr, SockRef, Socket, Type};
 
-use crate::buf::{BufResult, IoBuf, IoBufMut};
+use crate::buf::{BufPool, BufResult, IoBuf, IoBufMut};
 use crate::io::current;
 
 #[path = "addr.rs"]
@@ -33,6 +35,9 @@ mod poll;
 pub use poll::{PollStream, StreamSocket};
 #[path = "kqueue/portable.rs"]
 pub mod portable;
+#[path = "kqueue/recv.rs"]
+mod recv;
+pub use recv::{Datagram, RecvFromStream, RecvStream};
 #[path = "kqueue/udp.rs"]
 mod udp;
 pub use udp::UdpSocket;
@@ -159,13 +164,22 @@ fn listen(addr: SockAddr) -> io::Result<Registration> {
     current()?.register_owned(listening_socket(&addr)?.into())
 }
 
-async fn accept(listener: &Registration) -> io::Result<(Registration, SockAddr)> {
-    let (socket, peer) = retry(listener, Registration::readable, || {
+fn poll_accept(
+    listener: &Registration,
+    wait: &mut Option<Readiness>,
+    cx: &mut Context<'_>,
+) -> Poll<io::Result<(Registration, SockAddr)>> {
+    let accepted = poll_retry(cx, wait, listener, Registration::readable, || {
         SockRef::from(listener).accept()
-    })
-    .await?;
+    });
+    let (socket, peer) = ready!(accepted)?;
     socket.set_nonblocking(true)?;
-    Ok((current()?.register_owned(socket.into())?, peer))
+    Poll::Ready(Ok((current()?.register_owned(socket.into())?, peer)))
+}
+
+async fn accept(listener: &Registration) -> io::Result<(Registration, SockAddr)> {
+    let mut wait = None;
+    poll_fn(|cx| poll_accept(listener, &mut wait, cx)).await
 }
 
 /// A nonblocking TCP listener bound to the local kqueue.
@@ -187,6 +201,11 @@ impl TcpListener {
     pub async fn accept(&self) -> io::Result<(TcpStream, SocketAddr)> {
         let (stream, peer) = accept(&self.0).await?;
         Ok((TcpStream(stream), inet(peer)?))
+    }
+
+    /// Accepts incoming connections without their peer addresses.
+    pub fn incoming(&self) -> Incoming<'_, TcpStream> {
+        Incoming::new(&self.0, TcpStream)
     }
 }
 
@@ -210,6 +229,48 @@ impl UnixListener {
     pub async fn accept(&self) -> io::Result<(UnixStream, UnixAddr)> {
         let (stream, peer) = accept(&self.0).await?;
         Ok((UnixStream(stream), unix_addr(peer)?))
+    }
+
+    /// Accepts incoming connections without their peer addresses.
+    pub fn incoming(&self) -> Incoming<'_, UnixStream> {
+        Incoming::new(&self.0, UnixStream)
+    }
+}
+
+/// The connections arriving on a [`TcpListener`] or [`UnixListener`],
+/// without their peer addresses. An accept error is yielded as an item
+/// and does not end the stream.
+#[derive(Debug)]
+pub struct Incoming<'a, S> {
+    listener: &'a Registration,
+    wait: Option<Readiness>,
+    make: fn(Registration) -> S,
+}
+
+impl<'a, S> Incoming<'a, S> {
+    fn new(listener: &'a Registration, make: fn(Registration) -> S) -> Self {
+        Self {
+            listener,
+            wait: None,
+            make,
+        }
+    }
+
+    /// The next connection, or an error the system reported instead.
+    pub fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<io::Result<S>>> {
+        let accepted = ready!(poll_accept(self.listener, &mut self.wait, cx));
+        Poll::Ready(Some(accepted.map(|(stream, _)| (self.make)(stream))))
+    }
+
+    /// The next connection; see [`poll_next`](Self::poll_next).
+    /// Cancelling this future releases its readiness wait.
+    pub async fn next(&mut self) -> Option<io::Result<S>> {
+        // The future owns the wait, so cancellation releases it.
+        let mut incoming = Self {
+            wait: self.wait.take(),
+            ..*self
+        };
+        poll_fn(|cx| incoming.poll_next(cx)).await
     }
 }
 
@@ -313,6 +374,11 @@ macro_rules! stream_io {
                     unsafe { buf.set_init(n) };
                 }
                 (result, buf)
+            }
+
+            /// Receives incoming data into buffers of `pool`; see [`RecvStream`].
+            pub fn recv_stream(&self, pool: &BufPool) -> RecvStream<'_> {
+                RecvStream::bytes(&self.0, pool)
             }
 
             /// Writes as much of the initialized data as the socket accepts.

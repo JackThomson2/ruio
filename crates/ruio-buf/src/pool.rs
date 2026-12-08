@@ -310,10 +310,10 @@ impl Claim {
         }
         Poll::Pending
     }
-}
 
-impl Drop for Claim {
-    fn drop(&mut self) {
+    /// Leaves the wait queue. A buffer already handed to this reader goes
+    /// to the next one. The claim can be used again for a later read.
+    pub fn cancel(&mut self) {
         let Some(place) = self.place.take() else {
             return;
         };
@@ -324,6 +324,12 @@ impl Drop for Claim {
             // The buffer the reader was handed is the next one's.
             self.pool.pool.put(buf);
         }
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        self.cancel();
     }
 }
 

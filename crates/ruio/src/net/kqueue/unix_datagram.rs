@@ -7,8 +7,8 @@ use ruio_kqueue::{Handle, Registration};
 use socket2::{Domain, SockRef, Socket, Type};
 
 use super::datagram::read_addr;
-use super::{Read, RecvFrom, SendTo, UnixAddr, Write, current, pathname, unix_addr};
-use crate::buf::{IoBuf, IoBufMut};
+use super::{Read, RecvFrom, RecvStream, SendTo, UnixAddr, Write, current, pathname, unix_addr};
+use crate::buf::{BufPool, IoBuf, IoBufMut};
 
 /// A nonblocking Unix datagram socket bound to the local kqueue.
 #[derive(Debug)]
@@ -78,6 +78,12 @@ impl UnixDatagram {
     /// any tail that did not fit, even if the buffer has zero capacity.
     pub fn recv<B: IoBufMut>(&self, buf: B) -> Read<'_, B> {
         Read::new(&self.0, buf)
+    }
+
+    /// Receives datagrams into buffers of `pool` without their sender
+    /// addresses; see [`RecvStream`].
+    pub fn recv_stream(&self, pool: &BufPool) -> RecvStream<'_> {
+        RecvStream::packets(&self.0, pool)
     }
 
     /// Sends the initialized bytes as one datagram to `path`, even when

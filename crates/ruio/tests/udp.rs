@@ -1,6 +1,6 @@
 //! UDP sockets inside the runtime.
 
-#![cfg(any(ruio_uring, ruio_iocp))]
+#![cfg(any(ruio_uring, ruio_iocp, ruio_kqueue))]
 
 mod support;
 
@@ -51,6 +51,7 @@ async fn datagrams_go_to_and_come_from_addresses() -> io::Result<()> {
 /// Sockets of the standard library's, taken with `from_std` and `From`,
 /// send and receive as the runtime's own do: a datagram that found nobody
 /// at its port fails no receive after it.
+#[cfg(any(ruio_uring, ruio_iocp))]
 #[ruio::test]
 async fn sockets_from_the_standard_library_send_and_receive() -> io::Result<()> {
     let a = UdpSocket::from_std(std::net::UdpSocket::bind("127.0.0.1:0")?);
@@ -223,6 +224,7 @@ async fn a_recv_from_stream_cuts_short_what_its_buffers_cannot_hold() -> io::Res
     within(sender.send_to(vec![8; 32], receiver.local_addr()?))
         .await
         .0?;
+    within(sender.send_to("", receiver.local_addr()?)).await.0?;
     let mut datagrams = receiver.recv_from_stream(&pool)?;
     let cut = within(datagrams.next()).await.unwrap()?;
     assert_eq!((&*cut, cut.is_truncated()), (&[7; 32][..], true));
@@ -230,6 +232,10 @@ async fn a_recv_from_stream_cuts_short_what_its_buffers_cannot_hold() -> io::Res
     assert_eq!((&*whole, whole.is_truncated()), (&[8; 32][..], false));
     assert_eq!(whole.from(), sender.local_addr()?);
     assert_eq!(whole.into_data().capacity(), 32);
+    let empty = within(datagrams.next()).await.unwrap()?;
+    assert!(empty.is_empty());
+    assert!(!empty.is_truncated());
+    assert_eq!(empty.from(), sender.local_addr()?);
     Ok(())
 }
 

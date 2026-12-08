@@ -93,7 +93,11 @@ async fn unix_listener_accepts_after_cancellation() -> io::Result<()> {
     let listener = UnixListener::bind(&path)?;
     assert_eq!(listener.local_addr()?.as_pathname(), Some(path.as_path()));
     assert!(UnixListener::bind(&path).is_err());
-    assert!(listener.accept().now_or_never().is_none());
+    let mut incoming = listener.incoming();
+    assert!(incoming.next().now_or_never().is_none());
+    // A cancelled stream item must release the listener's read wait.
+    let mut accept = std::pin::pin!(listener.accept());
+    assert!(accept.as_mut().now_or_never().is_none());
 
     // An embedded NUL must not silently connect to the existing pathname.
     let mut invalid = path.clone().into_os_string();
@@ -101,8 +105,18 @@ async fn unix_listener_accepts_after_cancellation() -> io::Result<()> {
     let err = within(UnixStream::connect(invalid)).await.unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     let client = within(UnixStream::connect(&path)).await?;
-    let (server, peer) = within(listener.accept()).await?;
+    let (server, peer) = within(accept).await?;
     assert!(peer.is_unnamed());
+
+    let second = within(UnixStream::connect(&path)).await?;
+    let accepted = within(incoming.next())
+        .await
+        .expect("incoming never ends")?;
+    assert_eq!(within(second.write("?")).await.0?, 1);
+    let (n, buf) = within(accepted.read(Vec::with_capacity(1))).await;
+    assert_eq!(n?, 1);
+    assert_eq!(buf, b"?");
+
     assert_eq!(within(client.write("!")).await.0?, 1);
     let (n, buf) = within(server.read(Vec::with_capacity(1))).await;
     assert_eq!(n?, 1);
