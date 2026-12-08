@@ -5,6 +5,7 @@ use std::io;
 use std::mem;
 use std::net;
 use std::ops::{Deref, DerefMut};
+use std::os::fd::AsRawFd;
 use std::pin::Pin;
 use std::ptr;
 use std::task::{Context, Poll, ready};
@@ -933,12 +934,19 @@ fn address_room(family: i32) -> usize {
 pub struct RecvFromMulti {
     fd: Fd,
     pool: BufPool,
-    /// What the kernel reads the room for the address from: of its fields,
-    /// only `msg_namelen` is set. Boxed, as the request moves while the
-    /// kernel may read it.
+    /// Read by the kernel for the two reservations, even after this moves.
     header: Box<libc::msghdr>,
-    /// Where the payload starts in each buffer: past the header and the room
-    /// for the address.
+    layout: Layout,
+    // Only IP sockets may receive controls here: a Unix socket can install
+    // SCM_RIGHTS descriptors. Pin that socket even through cancellation.
+    _socket: Option<net::UdpSocket>,
+}
+
+/// The two offsets are fixed at submission, not computed from the lengths
+/// the kernel reports for a particular packet.
+#[derive(Clone, Copy, Debug)]
+struct Layout {
+    control: usize,
     payload: usize,
 }
 
@@ -953,12 +961,17 @@ impl RecvFromMulti {
     /// `InvalidInput` if the pool's buffers have no room for a payload after
     /// the header and the address.
     pub fn new(fd: impl Into<Fd>, pool: &BufPool, family: i32) -> io::Result<Self> {
+        Self::with_room(fd.into(), pool, family, 0)
+    }
+
+    fn with_room(fd: Fd, pool: &BufPool, family: i32, control_room: usize) -> io::Result<Self> {
         let room = address_room(family);
-        let payload = RECVMSG_OUT + room;
+        let control = RECVMSG_OUT + room;
+        let payload = control + control_room;
         if pool.buffer_size() <= payload {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "the pool's buffers have no room for a datagram after its header and address",
+                "the pool's buffers have no room for a payload after the recvmsg reservations",
             ));
         }
         // SAFETY: all zeroes is a valid `msghdr`, with null pointers.
@@ -967,11 +980,13 @@ impl RecvFromMulti {
         // null `msg_name`, and with no `msg_iov` a datagram may fill the rest
         // of its buffer.
         header.msg_namelen = room as libc::socklen_t;
+        header.msg_controllen = control_room as _;
         Ok(Self {
-            fd: fd.into(),
+            fd,
             pool: pool.clone(),
             header,
-            payload,
+            layout: Layout { control, payload },
+            _socket: None,
         })
     }
 }
@@ -981,7 +996,7 @@ impl std::fmt::Debug for RecvFromMulti {
         f.debug_struct("RecvFromMulti")
             .field("fd", &self.fd)
             .field("pool", &self.pool)
-            .field("payload", &self.payload)
+            .field("layout", &self.layout)
             .finish_non_exhaustive()
     }
 }
@@ -1015,7 +1030,7 @@ unsafe impl Multishot for RecvFromMulti {
         let lease = self.pool.lease(completion.flags(), len);
         completion.result()?;
         let lease = lease.ok_or_else(|| io::Error::other("the kernel filled no pooled buffer"))?;
-        Datagram::new(lease, self.payload).map(Some)
+        Datagram::new(lease, self.layout).map(Some)
     }
 }
 
@@ -1026,40 +1041,32 @@ unsafe impl Multishot for RecvFromMulti {
 /// The buffer returns to the pool when the datagram is dropped, or the
 /// lease of its payload that [`into_data`](Datagram::into_data) makes.
 pub struct Datagram {
-    /// What the kernel wrote into the buffer: the header, the address in its
-    /// room, and the payload.
+    /// The header, the reserved address and controls, and the copied payload.
     lease: BufLease,
-    /// Where the payload starts in the lease.
-    payload: usize,
-    /// The address's length, as the kernel reported it.
-    name_len: u32,
-    /// The `recvmsg(2)` result flags.
-    flags: u32,
+    layout: Layout,
 }
 
 impl Datagram {
-    /// The datagram in `lease`, whose payload starts at `payload`.
     #[inline]
-    fn new(lease: BufLease, payload: usize) -> io::Result<Self> {
-        if lease.len() < payload {
+    fn new(lease: BufLease, layout: Layout) -> io::Result<Self> {
+        if lease.len() < layout.payload {
             return Err(io::Error::other(
-                "the kernel wrote less than a datagram's header and address",
+                "the kernel wrote less than a datagram's reserved prefix",
             ));
         }
+        Ok(Self { lease, layout })
+    }
+
+    #[inline]
+    fn header(&self) -> sys::io_uring_recvmsg_out {
         // SAFETY: the lease holds a whole header, read unaligned, as the
         // buffers need not be aligned, and any bytes are a valid one.
-        let header = unsafe {
-            lease
+        unsafe {
+            self.lease
                 .as_ptr()
                 .cast::<sys::io_uring_recvmsg_out>()
                 .read_unaligned()
-        };
-        Ok(Self {
-            lease,
-            payload,
-            name_len: header.namelen,
-            flags: header.flags,
-        })
+        }
     }
 
     /// The sender's address. A datagram from a Unix socket without an
@@ -1081,7 +1088,33 @@ impl Datagram {
     /// that the kernel cut it short, and the rest of it was lost.
     #[inline]
     pub fn is_truncated(&self) -> bool {
-        self.flags & libc::MSG_TRUNC.cast_unsigned() != 0
+        self.header().flags & libc::MSG_TRUNC.cast_unsigned() != 0
+    }
+
+    /// Decodes the controls of an IP datagram. Malformed metadata loses
+    /// just this packet; neither a partial nor an unknown GRO stride is
+    /// interpreted as a single datagram.
+    pub fn into_udp_message(self) -> io::Result<ruio_udp::UdpMessage<BufLease>> {
+        let header = self.header();
+        let peer = self
+            .inet_from()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "not an internet address"))?;
+        let controls = self.lease[self.layout.control..self.layout.payload]
+            .get(..header.controllen as usize)
+            .ok_or_else(super::udp::malformed)?;
+        let meta = super::udp::decode(peer, header.flags, controls)?;
+        if !meta.payload_truncated
+            && (header.payloadlen as usize != self.len()
+                || meta
+                    .gro_segment_size
+                    .is_some_and(|n| usize::from(n.get()) > self.len()))
+        {
+            return Err(super::udp::malformed());
+        }
+        Ok(ruio_udp::UdpMessage {
+            data: self.into_data(),
+            meta,
+        })
     }
 
     /// The payload, as a lease of the buffer whose data and room leave the
@@ -1089,15 +1122,15 @@ impl Datagram {
     #[inline]
     pub fn into_data(self) -> BufLease {
         let mut lease = self.lease;
-        lease.skip(self.payload);
+        lease.skip(self.layout.payload);
         lease
     }
 
     /// The address, as the kernel wrote it, up to its room.
     #[inline]
     fn name(&self) -> &[u8] {
-        let len = (self.name_len as usize).min(self.payload - RECVMSG_OUT);
-        &self.lease[RECVMSG_OUT..RECVMSG_OUT + len]
+        let name = &self.lease[RECVMSG_OUT..self.layout.control];
+        &name[..name.len().min(self.header().namelen as usize)]
     }
 }
 
@@ -1106,14 +1139,14 @@ impl Deref for Datagram {
 
     #[inline]
     fn deref(&self) -> &[u8] {
-        &self.lease[self.payload..]
+        &self.lease[self.layout.payload..]
     }
 }
 
 impl DerefMut for Datagram {
     #[inline]
     fn deref_mut(&mut self) -> &mut [u8] {
-        &mut self.lease[self.payload..]
+        &mut self.lease[self.layout.payload..]
     }
 }
 
@@ -1155,6 +1188,39 @@ impl RecvFromStream {
         family: i32,
     ) -> io::Result<Self> {
         let request = RecvFromMulti::new(fd, pool, family)?;
+        Self::start(driver, pool, request)
+    }
+
+    /// Like [`new`](Self::new), with control space for UDP packet metadata.
+    /// Retains this descriptor of the bound IP socket; use
+    /// [`Datagram::into_udp_message`] on the resulting leases.
+    pub fn udp_messages(
+        driver: &Driver,
+        socket: net::UdpSocket,
+        pool: &BufPool,
+    ) -> io::Result<Self> {
+        let family = if socket.local_addr()?.is_ipv4() {
+            libc::AF_INET
+        } else {
+            libc::AF_INET6
+        };
+        let mut request = RecvFromMulti::with_room(
+            socket.as_raw_fd().into(),
+            pool,
+            family,
+            super::udp::control_room(family),
+        )?;
+        request._socket = Some(socket);
+        Self::start(driver, pool, request)
+    }
+
+    fn start(driver: &Driver, pool: &BufPool, request: RecvFromMulti) -> io::Result<Self> {
+        if !pool.belongs_to(driver) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "receive pool belongs to another ring",
+            ));
+        }
         Ok(Self {
             inner: Rearming::new(driver, request, pool),
         })

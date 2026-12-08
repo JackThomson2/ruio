@@ -212,6 +212,13 @@ impl BufPool {
         self.pool.size as usize
     }
 
+    pub(crate) fn belongs_to(&self, driver: &Driver) -> bool {
+        self.pool
+            .driver
+            .upgrade()
+            .is_some_and(|owner| owner.id() == driver.id())
+    }
+
     /// The number of buffers the kernel may pick, which are not leased.
     #[inline]
     pub fn available(&self) -> usize {

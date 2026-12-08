@@ -121,5 +121,5 @@ pub use socket::{
 };
 pub(crate) use socket::{Desc, Sock, ThreadBound};
 pub use tcp::{Incoming, SentTcpStream, TcpListener, TcpStream};
-pub use udp::{Datagram, RecvFromStream, SendMsg, UdpSocket};
+pub use udp::{Datagram, RecvFromStream, RecvMsgStream, SendMsg, UdpSocket};
 pub use unix::{UnixDatagram, UnixListener, UnixStream};

@@ -3,11 +3,13 @@
 use std::fmt;
 use std::io;
 use std::mem;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::num::NonZeroU16;
 use std::ptr;
+use std::time::Duration;
 
 use ruio_sys as sys;
-use ruio_udp::UdpSendMeta;
+use ruio_udp::{EcnCodepoint, UdpRecvMeta, UdpSendMeta};
 
 use crate::buf::{BufResult, IoBuf};
 use crate::{Completion, Fd, Operation, SockAddr};
@@ -180,4 +182,89 @@ impl<B> fmt::Debug for SendMsg<B> {
             .field("destination", &self.msg.addr)
             .finish_non_exhaustive()
     }
+}
+
+pub(super) fn control_room(family: i32) -> usize {
+    // A dual-stack socket can receive both families' controls on one packet.
+    let v4 = space::<libc::in_pktinfo>() + space::<u8>();
+    let v6 = if family == libc::AF_INET6 {
+        space::<libc::in6_pktinfo>() + space::<libc::c_int>()
+    } else {
+        0
+    };
+    (space::<libc::timespec>() + space::<libc::c_int>() + v4 + v6).next_multiple_of(16)
+}
+
+pub(super) fn malformed() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "invalid UDP message metadata")
+}
+
+// All instantiations are native ABI records of integers. In particular, do
+// not cast a lease to &cmsghdr: the stride between pool slots may be odd.
+macro_rules! native {
+    ($bytes:expr, $ty:ty) => {{
+        let bytes: &[u8; size_of::<$ty>()] = $bytes.try_into().map_err(|_| malformed())?;
+        // SAFETY: the array holds a whole record and every bit pattern is valid.
+        unsafe { bytes.as_ptr().cast::<$ty>().read_unaligned() }
+    }};
+}
+
+pub(super) fn decode(peer: SocketAddr, flags: u32, mut bytes: &[u8]) -> io::Result<UdpRecvMeta> {
+    let mut meta = UdpRecvMeta::new(peer);
+    meta.payload_truncated = flags & libc::MSG_TRUNC.cast_unsigned() != 0;
+    meta.control_truncated = flags & libc::MSG_CTRUNC.cast_unsigned() != 0;
+    if meta.control_truncated {
+        // Even an apparently complete last record might have a shortened
+        // cmsg_len. Do not interpret partial values or guess a stride.
+        return Ok(meta);
+    }
+    while !bytes.is_empty() {
+        let head = bytes
+            .get(..size_of::<libc::cmsghdr>())
+            .ok_or_else(malformed)?;
+        let header = native!(head, libc::cmsghdr);
+        let len = header.cmsg_len as usize;
+        let value = bytes.get(HEADER..len).ok_or_else(malformed)?;
+        match (header.cmsg_level, header.cmsg_type) {
+            (libc::IPPROTO_IP, libc::IP_PKTINFO) => {
+                let info = native!(value, libc::in_pktinfo);
+                meta.dst_ip = Some(Ipv4Addr::from(info.ipi_addr.s_addr.to_ne_bytes()).into());
+                meta.interface_index = u32::try_from(info.ipi_ifindex).ok().filter(|i| *i != 0);
+            }
+            (libc::IPPROTO_IPV6, libc::IPV6_PKTINFO) => {
+                let info = native!(value, libc::in6_pktinfo);
+                meta.dst_ip =
+                    Some(IpAddr::V6(Ipv6Addr::from(info.ipi6_addr.s6_addr)).to_canonical());
+                meta.interface_index = Some(info.ipi6_ifindex).filter(|i| *i != 0);
+            }
+            (libc::IPPROTO_IP, libc::IP_TOS) => {
+                meta.ecn = Some(EcnCodepoint::from_traffic_class(native!(value, u8)));
+            }
+            (libc::IPPROTO_IPV6, libc::IPV6_TCLASS) => {
+                meta.ecn = Some(EcnCodepoint::from_traffic_class(
+                    native!(value, libc::c_int) as u8,
+                ));
+            }
+            (libc::IPPROTO_UDP, libc::UDP_GRO) => {
+                // Unlike the u16 UDP_SEGMENT send control, UDP_GRO is an int.
+                let n = u16::try_from(native!(value, libc::c_int))
+                    .ok()
+                    .and_then(NonZeroU16::new)
+                    .ok_or_else(malformed)?;
+                if meta.gro_segment_size.replace(n).is_some() {
+                    return Err(malformed());
+                }
+            }
+            (libc::SOL_SOCKET, libc::SCM_TIMESTAMPNS) => {
+                let ts = native!(value, libc::timespec);
+                if let (Ok(sec), 0..1_000_000_000) = (u64::try_from(ts.tv_sec), ts.tv_nsec) {
+                    meta.timestamp = Some(Duration::new(sec, ts.tv_nsec as u32));
+                }
+            }
+            _ => {}
+        }
+        // The very last record need not include its trailing alignment bytes.
+        bytes = bytes.get(len.next_multiple_of(ALIGN)..).unwrap_or_default();
+    }
+    Ok(meta)
 }

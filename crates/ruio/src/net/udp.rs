@@ -16,7 +16,9 @@ use ruio_driver::{Fd, SockAddr};
 use super::socket::{
     Desc, Read, RecvFrom, RecvStream, SendTo, SendZc, Sock, ThreadBound, Write, bind_reuseport,
 };
-use super::{SocketOp, UdpSendMeta};
+use super::{SocketOp, UdpCapabilities, UdpMessage, UdpRecvOptions, UdpSendMeta};
+
+mod options;
 
 /// A UDP socket.
 ///
@@ -66,6 +68,26 @@ impl UdpSocket {
             sock: Sock::from_std(socket),
             _thread: PhantomData,
         }
+    }
+
+    /// Adopts the bound socket in place, enables the requested receive
+    /// controls and returns this socket's batching and fragmentation limits.
+    pub fn from_std_with_messages(
+        socket: net::UdpSocket,
+        options: UdpRecvOptions,
+    ) -> io::Result<(Self, UdpCapabilities)> {
+        let mut socket = Self::from_std(socket);
+        let caps = socket.configure_messages(options)?;
+        Ok((socket, caps))
+    }
+
+    /// Enables receive options once at setup. An unsupported control is
+    /// absent from received metadata; an unavailable offload has limit one.
+    /// Does not change path MTU policy, or disable inherited options.
+    /// Only use [`recv_msg_stream`](Self::recv_msg_stream) to receive if
+    /// coalescing is enabled; ordinary receives cannot report a stride.
+    pub fn configure_messages(&mut self, options: UdpRecvOptions) -> io::Result<UdpCapabilities> {
+        options::configure(self.socket(), options)
     }
 
     fn socket(&self) -> &net::UdpSocket {
@@ -232,6 +254,22 @@ impl UdpSocket {
             _socket: PhantomData,
         })
     }
+
+    /// Pooled multishot receives with ancillary data. Unlike the peer-only
+    /// stream this reserves control space in each buffer; size the pool
+    /// for the largest **aggregate**, plus the header, address and controls.
+    /// Each lease starts at the payload. An empty payload is an item.
+    ///
+    /// Use [`UdpMessage::stride`] before delivering the data to a packet
+    /// consumer. `None` means the payload or its boundaries were lost.
+    /// This method does not change socket options.
+    pub fn recv_msg_stream(&self, pool: &BufPool) -> io::Result<RecvMsgStream<'_>> {
+        let (driver, _) = self.sock.target();
+        Ok(RecvMsgStream {
+            stream: ops::RecvFromStream::udp_messages(&driver, self.socket().try_clone()?, pool)?,
+            _socket: PhantomData,
+        })
+    }
 }
 
 /// The internet address a datagram came from.
@@ -273,6 +311,39 @@ impl<B: IoBuf> Future for SendMsg<'_, B> {
             Sending::OnRing(op) => Pin::new(op).poll(cx),
             Sending::Rejected(result) => Pin::new(result).poll(cx),
         }
+    }
+}
+
+/// A stream of completed payload leases with per-message metadata.
+#[derive(Debug)]
+pub struct RecvMsgStream<'a> {
+    stream: ops::RecvFromStream,
+    _socket: PhantomData<&'a UdpSocket>,
+}
+
+impl RecvMsgStream<'_> {
+    /// Polls for one message, waiting for a pool slot if all are leased.
+    pub fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<io::Result<UdpMessage>>> {
+        self.stream
+            .poll_next(cx)
+            .map(|item| item.map(|r| r.and_then(ops::Datagram::into_udp_message)))
+    }
+
+    /// Takes one already-completed message without waiting or submitting.
+    pub fn next_ready(&mut self) -> Option<io::Result<UdpMessage>> {
+        self.stream
+            .next_ready()
+            .map(|r| r.and_then(ops::Datagram::into_udp_message))
+    }
+
+    /// Waits for the next message.
+    pub async fn next(&mut self) -> Option<io::Result<UdpMessage>> {
+        poll_fn(|cx| self.poll_next(cx)).await
+    }
+
+    /// Whether the kernel receive stream has ended.
+    pub fn is_ended(&self) -> bool {
+        self.stream.is_ended()
     }
 }
 

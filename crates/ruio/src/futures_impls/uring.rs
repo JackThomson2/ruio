@@ -6,6 +6,21 @@ use futures_core::stream::{FusedStream, Stream};
 
 use crate::fs::{DirEntry, ReadDir};
 use crate::io::Readiness;
+use crate::net::{RecvMsgStream, UdpMessage};
+
+impl Stream for RecvMsgStream<'_> {
+    type Item = io::Result<UdpMessage>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        RecvMsgStream::poll_next(self.get_mut(), cx)
+    }
+}
+
+impl FusedStream for RecvMsgStream<'_> {
+    fn is_terminated(&self) -> bool {
+        self.is_ended()
+    }
+}
 
 /// Each item is an entry, or the error that stopped the reading; the stream
 /// ends at the end of the directory, and after an error.
