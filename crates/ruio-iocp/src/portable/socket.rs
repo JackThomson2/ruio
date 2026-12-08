@@ -218,6 +218,11 @@ impl Socket {
         }
     }
 
+    /// The address the socket is bound to, as reported by `getsockname`.
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.with_listener(net::TcpListener::local_addr)
+    }
+
     /// Runs `f` on the standard library's view of the socket as a listener.
     fn with_listener<R>(&self, f: impl FnOnce(&net::TcpListener) -> R) -> R {
         // SAFETY: the socket is open for as long as `self` is, which the

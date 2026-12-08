@@ -4,9 +4,7 @@
 use std::fmt;
 use std::future::Future;
 use std::io;
-use std::mem::ManuallyDrop;
 use std::net::{self, SocketAddr, ToSocketAddrs};
-use std::os::windows::io::{AsRawSocket, FromRawSocket};
 use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{Context, Poll, ready};
@@ -71,22 +69,13 @@ impl SharedListener {
     ///
     /// What the system reports.
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        // SAFETY: the socket is the listener's own, open for as long as the
-        // listener is, which the view does not outlive; the view is never
-        // dropped, so it closes nothing.
-        let view = ManuallyDrop::new(unsafe {
-            net::TcpListener::from_raw_socket(self.socket.as_raw_socket())
-        });
-        view.local_addr()
+        self.socket.local_addr()
     }
 
     /// Accepts a connection on the thread that polls the future, for the
     /// port of that thread's engine; see [`SharedAccept`].
     pub fn accept(&self) -> SharedAccept<'_> {
-        SharedAccept {
-            listener: self,
-            wait: ReadyWait::new(),
-        }
+        SharedAccept::new(&self.socket)
     }
 }
 
@@ -109,8 +98,19 @@ impl fmt::Debug for SharedListener {
 /// it cancels its wait, and takes no connection.
 #[must_use = "futures do nothing unless polled"]
 pub struct SharedAccept<'a> {
-    listener: &'a SharedListener,
+    listener: &'a portable::Socket,
     wait: ReadyWait,
+}
+
+impl<'a> SharedAccept<'a> {
+    /// Accepts from a nonblocking listening socket without attaching it to
+    /// any port. Only the accepted stream joins the polling thread's port.
+    pub fn new(listener: &'a portable::Socket) -> Self {
+        Self {
+            listener,
+            wait: ReadyWait::new(),
+        }
+    }
 }
 
 impl Future for SharedAccept<'_> {
@@ -123,7 +123,7 @@ impl Future for SharedAccept<'_> {
                 "the thread has no ruio runtime for the accept to run on",
             )));
         };
-        let socket = &this.listener.socket;
+        let socket = this.listener;
         loop {
             // A wait in flight goes on; one that has completed is done with,
             // whatever it found, as the accept after it tells.
