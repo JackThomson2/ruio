@@ -1138,12 +1138,20 @@ descriptor and file I/O described below. Park runs no I/O.
   nonblocking sockets independent of a runtime. TCP connect resolves
   hostnames on the blocking pool; Unix streams use pathnames or connected
   pairs, not Linux's abstract namespace. A transfer attempts the syscall
-  first; if it must wait, the polling
-  thread registers a one-shot kqueue filter. A pending wait owns its own
-  descriptor and ticket, so moving or cancelling it cannot remove a sibling
-  wait, and an old buffered event cannot wake a replacement. Repolling on a
-  new engine rearms there without requiring the old engine to turn. Immediate
-  I/O needs no runtime; a wait without one returns `Unsupported`.
+  first. Inside ruio, a wait owns a one-shot kqueue filter on a private
+  descriptor. Moving or cancelling it cannot remove a sibling wait, and
+  its ticket prevents an old event from waking a replacement.
+  Outside ruio, `io::set_foreign_reactor` lets a portable socket wait on
+  its polling executor. Each socket registers at most once, for both
+  directions. An unhandled thread leaves it unregistered; a refusal is
+  cached. Each direction fans readiness out to the live operations waiting
+  on it. Dropping a wait releases its task; repolling on ruio uses the
+  native kqueue even if the socket already has a foreign registration.
+  With nowhere to wait, the operation returns `Unsupported`.
+  `ruio_compat::TokioReactor` uses Tokio's Unix `AsyncFd`. The first Tokio
+  runtime to register the socket drives its foreign waits until close or
+  `into_std`, even if the process setting changes. Deregistration happens
+  while the descriptor is still open and nonblocking.
   `net::UnixListener` binds a pathname and accepts one connection at a time.
   A `net::UnixStream` connects by pathname or comes from a socket pair;
   both use the same owned-buffer I/O and shutdown as TCP. The listener
@@ -1161,6 +1169,9 @@ descriptor and file I/O described below. Park runs no I/O.
   sends directly from the caller's slices. A short write reports what the
   socket took. It does not leave its own writes behind; its writes,
   flushes and close still observe a `write_behind` on the underlying stream.
+  With `ruio-compat`'s `client` feature, hyper-util's pooled client uses
+  portable TCP streams and ruio's executor and timer. It runs under ruio
+  without installing a foreign reactor.
   `net::UdpSocket` binds standard socket addresses and reports its local
   address. `send_to` and `recv_from` take or return the peer address for
   each datagram. `connect` selects the peer for `send` and `recv` and
@@ -1203,8 +1214,8 @@ descriptor and file I/O described below. Park runs no I/O.
   writes; dropping the file lets the worker finish. `PortableCompat<File>`
   uses these methods on any polling thread, without a foreign reactor.
   CI's `macos` job runs kqueue conformance and readiness tests and the
-  `ruio` TCP, UDP, Unix socket, descriptor and file tests, plus loopback
-  HTTP and portable-file adapter tests natively.
+  `ruio` TCP, UDP, Unix socket, descriptor and file tests, plus Tokio
+  reactor, loopback Hyper client and portable-file adapter tests natively.
 - **Windows: an I/O completion port, a proof of concept.** The
   executor runs on `ruio_iocp::Iocp` on Windows. A park waits on the port
   with `GetQueuedCompletionStatusEx` until the earlier of its timeout and
@@ -1633,8 +1644,8 @@ to compile there rather than doing something else; the third depends on
 the system, not the engine.
 
 The first column is a roadmap for kqueue, not its current API. The macOS
-subset described above includes buffer pools and streams, but not portable
-datagrams, a foreign reactor, `process` or `signal`.
+subset described above includes buffer pools, streams and foreign socket
+waits, but not portable datagrams, `io::portable::AsyncFd`, `process` or `signal`.
 
 | Module | Every engine with I/O | io_uring's own | By the system |
 |---|---|---|---|
@@ -1660,7 +1671,7 @@ neither pool wraps the other or pays for dynamic dispatch.
 What is left, in order:
 
 1. Extending macOS beyond its current socket, descriptor readiness and file
-   subset, for example to foreign reactor support.
+   subset, for example to portable waits on arbitrary descriptors.
 2. Pinning `Cores`' threads on macOS, which offers only affinity hints.
 
 

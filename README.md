@@ -91,9 +91,22 @@ TCP and Unix streams. To move a stream or listener between cores, use the
 `TcpStream`/`TcpListener` or `UnixStream`/`UnixListener` in `ruio::net::portable`.
 Portable Unix streams can connect by pathname or be created as a pair.
 Use `ruio_compat::PortableCompat::new(stream)` for poll-based traits.
-Reads, writes and accepts can move even while pending: they wait on the
-polling runtime's kqueue. Without a ruio runtime, I/O that would have to
-wait returns `Unsupported`. Datagram sockets remain thread-local.
+Inside ruio, portable reads, writes and accepts use the polling runtime's
+kqueue. To use those sockets on Tokio threads, enable `ruio-compat`'s
+`tokio-reactor` feature and install the reactor once:
+
+```rust
+ruio::io::set_foreign_reactor(&ruio_compat::TokioReactor);
+```
+
+The socket registers on its first wait on an I/O-enabled Tokio runtime,
+not on construction. Without a ruio runtime or an applicable reactor,
+immediate I/O still works; an operation that must wait returns
+`Unsupported`. Local sockets and datagrams remain thread-local.
+
+For a Hyper client **on ruio**, enable the independent `client` feature.
+`ruio_compat::client` provides the TCP `Connector` and a `builder()`
+with ruio's executor and timer. Neither needs Tokio's reactor.
 
 Local TCP and Unix listeners offer `incoming()`. On streams and datagram
 sockets, `recv_stream(&pool)` yields bundles of leased buffers; UDP's
@@ -152,7 +165,8 @@ hyper's own traits too, so hyper serves it as it is, `Executor` runs hyper's
 HTTP/2 on ruio's tasks, and tokio-rustls runs TLS over it.
 `PortableCompat` does the same for the portable streams, which are `Send`,
 with no buffers of its own, and with the `client` feature
-`ruio_compat::client` runs hyper-util's client on them. On Windows
+`ruio_compat::client` runs hyper-util's client on them on Linux, Windows
+and macOS. On Windows
 `Compat` adapts a `TcpStream` or a `File` with a buffer of its own.
 Use `Compat::with_pool(&pool, stream)` to receive TCP data into a shared
 buffer pool instead. Hyper and tokio-rustls run over either adapter;
