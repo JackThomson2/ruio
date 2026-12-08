@@ -45,13 +45,19 @@ pub(crate) struct Timers {
     /// Wakers of the timers that fired together, kept to reuse the
     /// allocation.
     fired: RefCell<Vec<HeldWaker>>,
-    /// When the wheel next has work, as its last change left it, or `None`
-    /// if it has none: firing the timers before then has nothing to do.
-    next: Cell<Option<Instant>>,
+    next: Cell<Next>,
     /// `start`, as near as can be, on the engine's clock, which its timer
     /// takes deadlines on: read after `start`, so that a deadline it gives
     /// the engine is not early.
     start_monotonic: Duration,
+}
+
+/// The engine only needs one deadline after a batch of wheel edits. Keep
+/// the resolved value on its clock, including the common empty-wheel case.
+#[derive(Clone, Copy)]
+enum Next {
+    Dirty,
+    Known(Option<Duration>),
 }
 
 impl Timers {
@@ -61,7 +67,7 @@ impl Timers {
             start,
             wheel: RefCell::new(Wheel::new()),
             fired: RefCell::new(Vec::new()),
-            next: Cell::new(None),
+            next: Cell::new(Next::Known(None)),
             start_monotonic: <Native as Engine>::monotonic_now(),
         }
     }
@@ -70,23 +76,15 @@ impl Timers {
     /// wake the engine at.
     #[inline]
     pub(crate) fn next_deadline(&self) -> Option<Duration> {
-        let next = self.next.get()?;
-        Some(self.start_monotonic + next.saturating_duration_since(self.start))
-    }
-
-    /// Records when the wheel next has work, after a change to it.
-    #[inline]
-    fn refresh(&self, wheel: &Wheel) {
-        let next = wheel
-            .next_expiration()
-            .and_then(|tick| self.start.checked_add(Duration::from_millis(tick)));
-        self.next.set(next);
-    }
-
-    /// The last tick that has begun by `instant`.
-    fn tick_at(&self, instant: Instant) -> u64 {
-        let millis = instant.saturating_duration_since(self.start).as_millis();
-        u64::try_from(millis).unwrap_or(u64::MAX)
+        if let Next::Known(next) = self.next.get() {
+            return next;
+        }
+        let next = self.wheel.borrow().next_expiration().map(|tick| {
+            self.start_monotonic
+                .saturating_add(Duration::from_millis(tick))
+        });
+        self.next.set(Next::Known(next));
+        next
     }
 
     /// The first tick that begins at or after `deadline`, so a timer never
@@ -99,21 +97,20 @@ impl Timers {
 
     #[inline]
     fn insert(&self, deadline: Instant, waker: &Waker) -> Key {
+        // A foreign waker's clone can run user code.
+        let waker = HeldWaker::of(waker);
         let mut wheel = self.wheel.borrow_mut();
         let tick = self.tick_after(deadline).max(wheel.elapsed() + 1);
-        let key = wheel.insert(tick, HeldWaker::of(waker));
-        self.refresh(&wheel);
-        key
+        self.next.set(Next::Dirty);
+        wheel.insert(tick, waker)
     }
 
     /// Removes a timer, fired or not. Returns its waker, if it still had one,
     /// for the caller to drop after releasing the wheel.
     #[inline]
     pub(crate) fn remove(&self, key: Key) -> Option<HeldWaker> {
-        let mut wheel = self.wheel.borrow_mut();
-        let waker = wheel.remove(key);
-        self.refresh(&wheel);
-        waker
+        self.next.set(Next::Dirty);
+        self.wheel.borrow_mut().remove(key)
     }
 
     /// Fires the timers due by `now`.
@@ -122,14 +119,19 @@ impl Timers {
     /// wheel's time on: a timer queued meanwhile goes on a higher level, and
     /// moves down as time comes to it.
     pub(crate) fn fire(&self, now: Instant) {
-        if self.next.get().is_none_or(|next| now < next) {
+        let elapsed = now.saturating_duration_since(self.start);
+        if self
+            .next_deadline()
+            .is_none_or(|next| elapsed < next.saturating_sub(self.start_monotonic))
+        {
             return;
         }
         let mut fired = self.fired.take();
         {
             let mut wheel = self.wheel.borrow_mut();
-            wheel.advance(self.tick_at(now), &mut fired);
-            self.refresh(&wheel);
+            let tick = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+            wheel.advance(tick, &mut fired);
+            self.next.set(Next::Dirty);
         }
         // Woken after the wheel is released: waking can run code that uses it.
         for waker in fired.drain(..) {
@@ -364,4 +366,30 @@ fn deadline_after(duration: Duration) -> Instant {
     now.checked_add(duration)
         .or_else(|| now.checked_add(Duration::from_secs(100 * 365 * 24 * 60 * 60)))
         .unwrap_or(now)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_earlier_arm_and_its_removal_change_the_next_engine_deadline() {
+        let timers = Timers::new();
+        let later = Duration::from_millis(20);
+        let keep = timers.insert(timers.start + later, Waker::noop());
+        assert_eq!(timers.next_deadline(), Some(timers.start_monotonic + later));
+        let early = timers.insert(timers.start + Duration::from_micros(2001), Waker::noop());
+        assert_eq!(
+            timers.next_deadline(),
+            Some(timers.start_monotonic + Duration::from_millis(3))
+        );
+        drop(timers.remove(early));
+        // The engine may still notify at the cancelled deadline.
+        timers.fire(timers.start + Duration::from_millis(3));
+        assert!(!timers.wheel.borrow().fired(keep));
+        assert_eq!(timers.next_deadline(), Some(timers.start_monotonic + later));
+        timers.fire(timers.start + later);
+        assert!(timers.wheel.borrow().fired(keep));
+        assert_eq!(timers.next_deadline(), None);
+    }
 }
