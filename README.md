@@ -307,28 +307,32 @@ x86_64 Ubuntu 24.04. Native Windows and macOS CI remain the reference.
 **From a Linux host:** install [Lima](https://lima-vm.io/docs/installation/)
 (`limactl`, tested with 2.3.1), QEMU, and an OpenSSH client. On Ubuntu the
 QEMU and SSH packages are `qemu-system-x86`, `qemu-utils`, `ovmf`, and
-`openssh-client`. Run as your normal user, with access to `/dev/kvm` for
-acceleration on x86_64:
+`openssh-client`. With access to `/dev/kvm` for acceleration on x86_64,
+run either suite as your normal user:
 
 ```sh
-bash ci/darling-lima.sh
+bash ci/wine-lima.sh     # Windows IOCP tests
+bash ci/darling-lima.sh  # macOS kqueue tests
 ```
 
-The launcher creates and provisions an **x86_64 Ubuntu 24.04** VM named
-`ruio-darling` on first use. Later runs start it if stopped and reuse its
-installed tools. You can invoke the script by path from any directory.
+On first use, each launcher creates its own **x86_64 Ubuntu 24.04** VM
+(`ruio-wine` or `ruio-darling`) and installs its runtime and build tools.
+Later runs reuse that VM, starting it if stopped. You can invoke either
+script by path from any directory.
 It copies the current checkout, including uncommitted edits but not `.git`
 or `target/`, into a temporary guest directory. Neither the checkout nor your
 home is mounted in the VM. Cargo arguments and the test exit status pass
 through:
 
 ```sh
+bash ci/wine-lima.sh -p ruio-iocp --test pipe
 bash ci/darling-lima.sh -p ruio --test kqueue tcp_roundtrip -- --nocapture
 ```
 
 Pass `--setup` first to retry an interrupted installation or refresh the
-tools. Use `limactl stop ruio-darling` to free its memory, or stop it and run
-`limactl delete ruio-darling` to reclaim its disk. No VM image is kept in Git.
+tools. Use `limactl stop ruio-wine` to free the Wine VM's memory, or stop it
+and run `limactl delete ruio-wine` to reclaim its disk. Use `ruio-darling`
+for the macOS VM. No VM image is kept in Git.
 
 **With an existing x86_64 Ubuntu 24.04 VM:** from a checkout in the VM's
 normal Linux shell, run:
