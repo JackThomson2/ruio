@@ -12,5 +12,5 @@ mod readiness;
 mod sys;
 
 pub use engine::{Builder, Entered, Handle, Kqueue, Unparker};
-pub use portable::{Interest, PortableReadiness};
+pub use portable::{Interest, PortableReadiness, ReadinessEvent};
 pub use readiness::{Readiness, Registration};

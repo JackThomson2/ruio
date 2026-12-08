@@ -88,7 +88,7 @@ impl Inner {
         match sys::wait(self.queue(), &mut events, timeout) {
             Ok(n) => {
                 for &event in &events[..n] {
-                    if event.flags & libc::EV_ERROR != 0 {
+                    if event.udata & PORTABLE == 0 && event.flags & libc::EV_ERROR != 0 {
                         ready.push_back(Err(io::Error::from_raw_os_error(event.data as i32)));
                     } else if event.filter != libc::EVFILT_USER {
                         ready.push_back(Ok(event));

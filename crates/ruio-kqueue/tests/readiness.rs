@@ -239,6 +239,27 @@ fn a_waker_can_cancel_and_rearm_during_delivery() {
 }
 
 #[test]
+fn a_read_filter_keeps_eof_without_consuming_the_last_bytes() {
+    let (engine, mut socket, mut peer) = setup();
+    let _entered = engine.enter();
+    let mut wait = PortableReadiness::new();
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut poll = || wait.poll_event(&mut cx, socket.as_fd(), Interest::Readable);
+    assert!(poll().is_pending());
+    peer.write_all(b"x").unwrap();
+    peer.shutdown(std::net::Shutdown::Write).unwrap();
+    engine.park(Some(LIMIT)).unwrap();
+    let Poll::Ready(Ok(event)) = poll() else {
+        panic!("missing read event")
+    };
+    assert!(event.is_eof());
+    let mut last = Vec::new();
+    socket.read_to_end(&mut last).unwrap();
+    assert_eq!(last, b"x");
+    socket.write_all(b"y").unwrap();
+}
+
+#[test]
 fn a_portable_wait_moves_without_turning_its_first_queue() {
     let (origin, socket, mut peer) = setup();
     let _entered = origin.enter();
