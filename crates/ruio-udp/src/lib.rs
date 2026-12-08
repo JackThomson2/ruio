@@ -110,6 +110,15 @@ pub struct UdpMessage<B> {
 }
 
 impl<B: Deref<Target = [u8]>> UdpMessage<B> {
+    /// Copies just the valid payload out of its lease, releasing the lease
+    /// on the current thread. The complete message can now cross threads.
+    pub fn into_owned(self) -> UdpMessage<Vec<u8>> {
+        UdpMessage {
+            data: self.data.to_vec(),
+            meta: self.meta,
+        }
+    }
+
     /// The stride for a packet consumer, or `None` if the payload or its
     /// boundaries are unreliable and the message should be discarded.
     /// `Some(0)` means **one empty datagram**, not end of stream.

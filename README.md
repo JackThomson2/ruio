@@ -69,6 +69,31 @@ the original socket and its options. `poll_recv_ready` and `writable().await`
 report readiness; `try_io` runs the caller's nonblocking call and clears
 only its direction on `WouldBlock`. The socket implements `AsSocket` on
 Windows and `AsFd` on Unix. No packet or metadata is copied by the adapter.
+
+For native packet I/O, adopt the same bound socket with
+`net::UdpSocket::from_std_with_messages(socket, options)`. Use the returned
+socket capabilities, not the OS name, to choose a batch size. `send_msg`
+accepts an owned buffer and per-send source IP, ECN and segment size. It
+never retries a failed segmented send as one datagram. `recv_msg_stream`
+yields one pool lease plus `UdpRecvMeta`; size each slot for the whole
+aggregate plus headroom (256 extra bytes covers the current backends).
+`message.stride()` is
+`Some(0)` for one empty datagram and `None` when payload or control data
+was cut short. Do not use a peer-only receive on a GRO-enabled socket.
+
+[`udp_message_owner`](crates/ruio/examples/udp_message_owner.rs) shows the
+ownership boundary for a QUIC adapter. Keep the socket and leases on their
+I/O runtime; clone a `UdpSender` per foreign sender. `poll_send` copies
+only after reserving capacity. `Ready(Ok(()))` is acceptance, **not** a
+kernel completion: the owner processes that queue item even if its sender
+is never polled again. On receive, wait for one lease and drain ready leases
+into the supplied slots; count slots, not bytes or GRO segments. If the
+protocol's receive poll runs on another thread, `message.into_owned()`
+releases the local lease and gives you a `Send + Sync` `OwnedUdpMessage`
+for a bounded channel, not a pointer into a protocol buffer. The readiness
+adapter remains available for callers that prefer to do borrowed I/O
+synchronously.
+
 On `fs::portable::File`, `read`, `write`, `read_at` and `write_at` accept
 `.timeout(duration)`. If Windows cancels the transfer at its deadline,
 it returns `TimedOut` with the original buffer. A timed-out write is not
