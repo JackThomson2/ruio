@@ -212,6 +212,10 @@ fn recv_extension(socket: sys::Socket) -> io::Result<Option<sys::WsaRecvMsg>> {
     optional_extension(status, recv)
 }
 
+/// The value of one of `socket`'s options, as a `u32`. The system may give
+/// a boolean in fewer bytes, as Windows build 26300 gives `IPV6_V6ONLY` in
+/// one: those are the value's first on a little-endian machine, as every
+/// Windows one is, and the rest stay zero.
 fn get_option(socket: sys::Socket, level: i32, name: i32) -> io::Result<u32> {
     let mut value = 0_u32;
     let mut len = size_of_val(&value) as i32;
@@ -220,7 +224,7 @@ fn get_option(socket: sys::Socket, level: i32, name: i32) -> io::Result<u32> {
     if status != 0 {
         return Err(last_error());
     }
-    if len as usize != size_of_val(&value) {
+    if !(1..=size_of_val(&value)).contains(&(len as usize)) {
         return Err(io::ErrorKind::InvalidData.into());
     }
     Ok(value)
