@@ -178,13 +178,12 @@ fn current() -> io::Result<Iocp> {
 /// provider of its own made.
 fn opened_to_wait(handle: sys::Handle) -> bool {
     query_file(handle, sys::FILE_MODE_INFORMATION)
-        .is_some_and(|mode| mode & sys::FILE_SYNCHRONOUS_IO != 0)
+        .is_ok_and(|mode| mode & sys::FILE_SYNCHRONOUS_IO != 0)
 }
 
-/// What the query `class` of `NtQueryInformationFile`, one whose answer is
-/// a `u32`, finds of the file of `handle`, or `None` if the system cannot
-/// say.
-pub(crate) fn query_file(handle: sys::Handle, class: u32) -> Option<u32> {
+/// The mode or granted access mask of the open handle. Both queries are
+/// answered from the file object itself, not by an asynchronous I/O request.
+pub(crate) fn query_file(handle: sys::Handle, class: u32) -> io::Result<u32> {
     let mut block = sys::IoStatusBlock {
         status: 0,
         information: 0,
@@ -202,7 +201,12 @@ pub(crate) fn query_file(handle: sys::Handle, class: u32) -> Option<u32> {
             class,
         )
     };
-    (status >= 0).then_some(info)
+    if status != sys::STATUS_SUCCESS {
+        return Err(io::Error::from_raw_os_error(
+            sys::RtlNtStatusToDosError(status) as i32,
+        ));
+    }
+    Ok(info)
 }
 
 /// Asks the system to queue no completion to the port for `handle`'s

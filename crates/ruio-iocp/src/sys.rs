@@ -123,6 +123,22 @@ pub(crate) const FILE_SKIP_SET_EVENT_ON_HANDLE: u8 = 0x2;
 /// `FILE_TYPE_DISK`: a file on a disk.
 pub(crate) const FILE_TYPE_DISK: u32 = 0x0001;
 
+/// Win32 `FILE_INFO_BY_HANDLE_CLASS` values, not NT file information classes.
+pub(crate) const FILE_STANDARD_INFO: u32 = 1;
+pub(crate) const FILE_ALLOCATION_INFO: u32 = 5;
+
+/// `FS_INFORMATION_CLASS` for `FILE_FS_DEVICE_INFORMATION`.
+pub(crate) const FILE_FS_DEVICE_INFORMATION: u32 = 4;
+pub(crate) const FILE_DEVICE_DISK: u32 = 0x07;
+pub(crate) const FILE_DEVICE_DISK_FILE_SYSTEM: u32 = 0x08;
+pub(crate) const FILE_REMOTE_DEVICE: u32 = 0x10;
+
+pub(crate) const FILE_ATTRIBUTE_SPARSE_FILE: u32 = 0x0200;
+pub(crate) const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+pub(crate) const FILE_ATTRIBUTE_COMPRESSED: u32 = 0x0800;
+pub(crate) const FILE_ATTRIBUTE_OFFLINE: u32 = 0x1000;
+pub(crate) const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+
 /// `FileModeInformation`: the class of `NtQueryInformationFile` that asks
 /// how a file was opened, which `FILE_MODE_INFORMATION` holds.
 pub(crate) const FILE_MODE_INFORMATION: u32 = 16;
@@ -486,6 +502,25 @@ const _: () = assert!(
 );
 const _: () = assert!(size_of::<Guid>() == 16);
 
+/// `FILE_STANDARD_INFO`: allocation size and logical EOF of an open stream.
+#[repr(C)]
+#[derive(Default)]
+pub(crate) struct FileStandardInfo {
+    pub(crate) allocation_size: i64,
+    pub(crate) end_of_file: i64,
+    links: u32,
+    delete_pending: u8,
+    pub(crate) directory: u8,
+}
+
+/// `FILE_FS_DEVICE_INFORMATION`: volume device type and characteristics.
+#[repr(C)]
+#[derive(Default)]
+pub(crate) struct FsDeviceInfo {
+    pub(crate) device_type: u32,
+    pub(crate) characteristics: u32,
+}
+
 /// `IO_STATUS_BLOCK`: where the system writes the outcome of an operation
 /// started with the native calls: its status, an `NTSTATUS` in the low half
 /// of the first word, and what it transferred.
@@ -671,6 +706,31 @@ unsafe extern "system" {
 
     /// What kind of file `handle` is: `FILE_TYPE_DISK`, or another.
     pub(crate) fn GetFileType(handle: Handle) -> u32;
+
+    pub(crate) fn GetFileInformationByHandleEx(
+        file: Handle,
+        class: u32,
+        info: *mut c_void,
+        len: u32,
+    ) -> Bool;
+    pub(crate) fn SetFileInformationByHandle(
+        file: Handle,
+        class: u32,
+        info: *const c_void,
+        len: u32,
+    ) -> Bool;
+
+    #[cfg(test)]
+    pub(crate) fn DeviceIoControl(
+        file: Handle,
+        code: u32,
+        input: *const c_void,
+        input_len: u32,
+        output: *mut c_void,
+        output_len: u32,
+        returned: *mut u32,
+        overlapped: *mut Overlapped,
+    ) -> Bool;
 
     /// Creates a waitable timer with no name, as `flags` say and with the
     /// rights of `access`, or returns null.
@@ -867,6 +927,14 @@ unsafe extern "system" {
     /// room for `len` bytes, and the outcome to `status`. An `NTSTATUS`:
     /// negative on failure.
     pub(crate) fn NtQueryInformationFile(
+        file: Handle,
+        status: *mut IoStatusBlock,
+        info: *mut c_void,
+        len: u32,
+        class: u32,
+    ) -> i32;
+
+    pub(crate) fn NtQueryVolumeInformationFile(
         file: Handle,
         status: *mut IoStatusBlock,
         info: *mut c_void,

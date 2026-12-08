@@ -18,6 +18,9 @@ use crate::handle::{IoHandle, Raw, query_file};
 use crate::op::{Read, ReadExact, Write, WriteAll};
 use crate::sys;
 
+mod allocation;
+pub use allocation::allocate;
+
 impl Raw for Arc<fs::File> {
     fn raw(&self) -> sys::Handle {
         self.as_raw_handle()
@@ -124,7 +127,7 @@ impl File {
     /// Whether the file was opened to append, so that its writes go to its
     /// end whatever offset they name. Not if the system cannot say.
     pub fn appends(&self) -> bool {
-        query_file(self.handle.raw(), sys::FILE_ACCESS_INFORMATION).is_some_and(|access| {
+        query_file(self.handle.raw(), sys::FILE_ACCESS_INFORMATION).is_ok_and(|access| {
             access & sys::FILE_APPEND_DATA != 0 && access & sys::FILE_WRITE_DATA == 0
         })
     }
