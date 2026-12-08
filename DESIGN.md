@@ -1487,9 +1487,14 @@ descriptor and file I/O described below. Park runs no I/O.
   them out by a hash, at the cost of waking every core that waits for
   each connection: on four cores, the one running the clients took none
   of 800 connections, and the others 221, 266 and 313. The first
-  listener to bind an address makes the socket, the others find it in a
-  registry of the process's by address, and it closes with the last of
-  them; a shared accept's timeout runs on the runtime's timer.
+  listener to bind an address makes the socket; local and portable listeners
+  find the same queue in a weak process-wide registry. Local accepts put the
+  accepted stream on their own port, and portable accepts leave it portable.
+  Portable peers use the same AFD socket identity and lazy foreign reactor
+  registration. Each owns a duplicate handle for `into_std`: Winsock shares
+  socket mode across duplicates, so this export must not restore blocking
+  mode. The address is released when all handles, including exports, close.
+  A local shared accept's timeout runs on the runtime's timer.
   `UdpSocket::bind_reuseport` instead sets Winsock's
   [`SIO_CPU_AFFINITY`](https://learn.microsoft.com/en-us/windows/win32/winsock/winsock-ioctls#sio_cpu_affinity-opcode-setting-i-t3)
   before binding. Each core binds a separate socket for its processor,

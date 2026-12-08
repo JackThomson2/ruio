@@ -139,6 +139,7 @@ use ruio_executor::time::{self, Sleep};
 use ruio_iocp::net as iocp;
 
 use crate::buf::{BufBundle, BufPool, IoBuf, IoBufMut, IoBufs};
+use crate::io::Nonblocking;
 
 #[path = "../net/addr.rs"]
 mod addr;
@@ -169,18 +170,13 @@ enum Listener {
     Port(iocp::TcpListener),
     /// A socket that the listeners of the process bound to its address with
     /// [`TcpListener::bind_reuseport`] share, which no port has.
-    Shared(Arc<iocp::SharedListener>),
+    Shared(Arc<Nonblocking>),
 }
 
 /// The error a shared accept fails with once its time is up, which the
 /// port's accepts fail with too: `ERROR_TIMEOUT`, of
 /// [`io::ErrorKind::TimedOut`].
 const ERROR_TIMEOUT: i32 = 1460;
-
-/// The sockets that the listeners bound with
-/// [`TcpListener::bind_reuseport`] share, by the addresses they are bound
-/// to, held by those listeners alone.
-static SHARED: Mutex<Vec<(SocketAddr, Weak<iocp::SharedListener>)>> = Mutex::new(Vec::new());
 
 impl TcpListener {
     /// A listener bound to `addr`, or to the first address it resolves to
@@ -212,8 +208,9 @@ impl TcpListener {
     /// connections out among the sockets bound to one address by a hash of
     /// each one's addresses and ports. Here the listeners share one socket,
     /// which no port has: the first to bind the address makes it, the
-    /// others take it, and it closes once the last of them is dropped. An
-    /// accept takes a connection with an `accept` made at once, and
+    /// others take it, including listeners bound with
+    /// [`portable::TcpListener::bind_reuseport`]. An accept takes a
+    /// connection with an `accept` made at once, and
     /// otherwise waits for the socket to be ready on its own thread's port;
     /// when a connection arrives, the accepts that wait all wake, and the
     /// first to take it has it. So each core takes as many connections as
@@ -231,23 +228,9 @@ impl TcpListener {
     /// so, or another process's, has the address; and `InvalidInput` if
     /// `addr` resolves to no address.
     pub fn bind_reuseport(addr: impl net::ToSocketAddrs) -> io::Result<Self> {
-        let mut last = None;
-        for addr in addr.to_socket_addrs()? {
-            match shared(addr) {
-                Ok(shared) => {
-                    return Ok(Self {
-                        listener: Listener::Shared(shared),
-                    });
-                }
-                Err(err) => last = Some(err),
-            }
-        }
-        Err(last.unwrap_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "could not resolve to any addresses",
-            )
-        }))
+        Ok(Self {
+            listener: Listener::Shared(bind_shared(addr)?),
+        })
     }
 
     /// Wraps a listening socket from the standard library, for the port of
@@ -273,7 +256,7 @@ impl TcpListener {
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         match &self.listener {
             Listener::Port(listener) => listener.local_addr(),
-            Listener::Shared(listener) => listener.local_addr(),
+            Listener::Shared(io) => io.socket().local_addr(),
         }
     }
 
@@ -303,26 +286,39 @@ impl fmt::Debug for TcpListener {
     }
 }
 
-/// The socket bound to `addr` that the listeners bound to it with
-/// [`TcpListener::bind_reuseport`] share: theirs, if they have one, or one
-/// bound for them now.
-fn shared(addr: SocketAddr) -> io::Result<Arc<iocp::SharedListener>> {
+/// Local and portable binds join the same accept queue. Keep one socket
+/// identity for AFD and one lazy foreign registration for portable waits.
+fn bind_shared(addr: impl net::ToSocketAddrs) -> io::Result<Arc<Nonblocking>> {
+    let mut last = None;
+    for addr in addr.to_socket_addrs()? {
+        match shared_at(addr) {
+            Ok(io) => return Ok(io),
+            Err(err) => last = Some(err),
+        }
+    }
+    Err(last.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "could not resolve to any addresses",
+        )
+    }))
+}
+
+fn shared_at(addr: SocketAddr) -> io::Result<Arc<Nonblocking>> {
+    static SHARED: Mutex<Vec<(SocketAddr, Weak<Nonblocking>)>> = Mutex::new(Vec::new());
     let mut shared = SHARED.lock().unwrap_or_else(PoisonError::into_inner);
     shared.retain(|(_, listener)| listener.strong_count() > 0);
     // A port for the system to choose is never one that is bound already.
-    let bound = (addr.port() != 0)
-        .then(|| {
-            shared
-                .iter()
-                .find(|(bound, _)| *bound == addr)
-                .and_then(|(_, listener)| listener.upgrade())
-        })
-        .flatten();
-    if let Some(listener) = bound {
+    if addr.port() != 0
+        && let Some((_, entry)) = shared.iter().find(|(bound, _)| *bound == addr)
+        && let Some(listener) = entry.upgrade()
+    {
         return Ok(listener);
     }
-    let listener = Arc::new(iocp::SharedListener::bind(addr)?);
-    shared.push((listener.local_addr()?, Arc::downgrade(&listener)));
+    let socket = ruio_iocp::portable::Socket::listen(addr)?;
+    let bound = socket.local_addr()?;
+    let listener = Arc::new(Nonblocking::new(socket));
+    shared.push((bound, Arc::downgrade(&listener)));
     Ok(listener)
 }
 
@@ -331,8 +327,8 @@ impl Listener {
     fn accept(&self) -> Accepting<'_> {
         match self {
             Listener::Port(listener) => Accepting::Port(listener.accept()),
-            Listener::Shared(listener) => Accepting::Shared(SharedAccepting {
-                accept: listener.accept(),
+            Listener::Shared(io) => Accepting::Shared(SharedAccepting {
+                accept: iocp::SharedAccept::new(io.socket()),
                 polled: false,
                 timeout: None,
                 limit: None,
@@ -345,7 +341,10 @@ impl fmt::Debug for Listener {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Listener::Port(listener) => fmt::Debug::fmt(listener, f),
-            Listener::Shared(listener) => fmt::Debug::fmt(listener, f),
+            Listener::Shared(io) => f
+                .debug_struct("SharedListener")
+                .field("socket", io.socket())
+                .finish(),
         }
     }
 }

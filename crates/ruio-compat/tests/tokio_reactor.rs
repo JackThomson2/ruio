@@ -147,6 +147,46 @@ fn many_tasks_wait_on_one_listener_across_workers() {
     });
 }
 
+/// Two separately bound shares can wait concurrently on Tokio. Only
+/// connection readiness, not a timer on either accept, wakes its task.
+#[cfg(ruio_iocp)]
+#[test]
+fn portable_reuseport_accepts_wake_on_tokios_reactor() {
+    on_workers(async {
+        let first = TcpListener::bind_reuseport("127.0.0.1:0")?;
+        let addr = first.local_addr()?;
+        let second = TcpListener::bind_reuseport(addr)?;
+        let mut servers = Vec::new();
+        for listener in [first, second] {
+            let (armed, waiting) = ruio::sync::oneshot::channel();
+            servers.push(tokio::spawn(async move {
+                let mut accept = pin!(listener.accept());
+                std::future::poll_fn(|cx| {
+                    assert!(accept.as_mut().poll(cx).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+                armed.send(()).unwrap();
+                Ok::<_, io::Error>(accept.await?.1)
+            }));
+            waiting.await.unwrap();
+        }
+        let clients = [
+            std::net::TcpStream::connect(addr)?,
+            std::net::TcpStream::connect(addr)?,
+        ];
+        let mut expected = [clients[0].local_addr()?, clients[1].local_addr()?];
+        expected.sort();
+        let mut peers = Vec::new();
+        for server in servers {
+            peers.push(server.await.unwrap()?);
+        }
+        peers.sort();
+        assert_eq!(peers, expected);
+        Ok(())
+    });
+}
+
 /// A child's pipes wait on tokio's reactor: what is written to `cat` comes
 /// back, through tokio's traits.
 #[cfg(unix)]

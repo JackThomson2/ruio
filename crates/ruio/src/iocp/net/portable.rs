@@ -36,8 +36,9 @@
 //! The sockets of [`net`](super), whose operations complete to their
 //! thread's port, receive into pools of buffers and leave writes behind,
 //! are what a server on one core is fastest with: they belong to their
-//! thread. These are for code that has to be `Send`. What io_uring has here
-//! besides, `bind_reuseport` and Unix sockets, Windows has not.
+//! thread. These are for code that has to be `Send`.
+//! [`TcpListener::bind_reuseport`] shares a listening socket with portable
+//! or local listeners in the same process. Unix sockets are Unix-specific.
 //!
 //! ```no_run
 //! use ruio::net::portable::{TcpListener, TcpStream};
@@ -73,7 +74,9 @@ use std::future::poll_fn;
 use std::io::{self, IoSlice};
 use std::mem::{ManuallyDrop, MaybeUninit};
 use std::net::{self, Shutdown, SocketAddr};
+use std::ops::Deref;
 use std::os::windows::io::{AsRawSocket, AsSocket, BorrowedSocket, FromRawSocket, RawSocket};
+use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
@@ -206,7 +209,7 @@ impl TcpStream {
     ///
     /// What `getsockname` reports.
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.with_std(net::TcpStream::local_addr)
+        self.stream.io.socket().local_addr()
     }
 
     /// The peer's address: the one connected to, or accepted from, or else
@@ -507,9 +510,30 @@ impl fmt::Debug for TcpStream {
 /// the port of the thread polling it only while there is no connection to
 /// take.
 pub struct TcpListener {
-    /// The wait of `poll_accept`.
+    /// Withdraw this handle's wait before dropping the socket it names.
     wait: Wait,
-    io: Nonblocking,
+    io: ListenerIo,
+}
+
+enum ListenerIo {
+    Owned(Nonblocking),
+    Shared {
+        /// Acquired during the fallible bind. Hand it to std without
+        /// changing the nonblocking mode used by other acceptors.
+        export: net::TcpListener,
+        io: Arc<Nonblocking>,
+    },
+}
+
+impl Deref for ListenerIo {
+    type Target = Nonblocking;
+
+    fn deref(&self) -> &Nonblocking {
+        match self {
+            Self::Owned(io) => io,
+            Self::Shared { io, .. } => io,
+        }
+    }
 }
 
 impl TcpListener {
@@ -530,15 +554,42 @@ impl TcpListener {
         Ok(Self::with(Socket::listen(addr)?))
     }
 
+    /// Shares one listening socket with the other portable or
+    /// [thread-bound](super::TcpListener::bind_reuseport) listeners bound
+    /// this way in this process. Bind port zero once and give the resulting
+    /// [`local_addr`](Self::local_addr) to peers. Binding zero again chooses
+    /// a new port. An ordinary [`bind`](Self::bind) does not join the group.
+    ///
+    /// There is one accept queue: the first ready acceptor gets the next
+    /// connection, not a guaranteed share per thread. Accepts use the
+    /// usual portable readiness path. On a foreign reactor the group shares
+    /// its first registration, so keep that reactor running while using it.
+    /// No runtime is required to bind.
+    ///
+    /// # Errors
+    ///
+    /// As for [`bind`](Self::bind), or an error duplicating the handle
+    /// reserved for [`into_std`](Self::into_std).
+    pub fn bind_reuseport(addr: impl net::ToSocketAddrs) -> io::Result<Self> {
+        let io = super::bind_shared(addr)?;
+        let export = io.socket().as_socket().try_clone_to_owned()?.into();
+        Ok(Self {
+            wait: Wait::new(),
+            io: ListenerIo::Shared { export, io },
+        })
+    }
+
     fn with(socket: Socket) -> Self {
         Self {
             wait: Wait::new(),
-            io: Nonblocking::new(socket),
+            io: ListenerIo::Owned(Nonblocking::new(socket)),
         }
     }
 
     /// Takes over a listening socket from the standard library, made
-    /// nonblocking.
+    /// nonblocking. This wraps it as an ordinary listener, not a share
+    /// from the bind registry. Duplicates share the socket's mode; do not
+    /// convert it back to blocking while another acceptor needs it nonblocking.
     ///
     /// # Errors
     ///
@@ -547,9 +598,21 @@ impl TcpListener {
         Ok(Self::with(Socket::new(listener.into())?))
     }
 
-    /// The standard library's listener, blocking again.
+    /// The standard library's listener, blocking again for an ordinary
+    /// listener. A [`bind_reuseport`](Self::bind_reuseport) listener is
+    /// returned **nonblocking**, even if it was the last ruio owner.
+    /// Winsock shares mode and options across all handles for this socket:
+    /// do not switch it to blocking (including via another wrapper) while
+    /// other acceptors use it.
+    ///
+    /// The returned handle keeps the address bound. Once all ruio shares
+    /// are gone, new binds cannot join through a standard-library handle.
     pub fn into_std(self) -> net::TcpListener {
-        net::TcpListener::from(self.io.into_owned_socket())
+        drop(self.wait);
+        match self.io {
+            ListenerIo::Owned(io) => io.into_owned_socket().into(),
+            ListenerIo::Shared { export, .. } => export,
+        }
     }
 
     /// The address the listener is bound to, with one `getsockname`.
@@ -558,12 +621,7 @@ impl TcpListener {
     ///
     /// What `getsockname` reports.
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        // SAFETY: the socket is the listener's own, open for as long as the
-        // listener is, which the view does not outlive; the view is never
-        // dropped, so it closes nothing.
-        let view =
-            ManuallyDrop::new(unsafe { net::TcpListener::from_raw_socket(self.as_raw_socket()) });
-        view.local_addr()
+        self.io.socket().local_addr()
     }
 
     /// Takes the next connection, and the peer's address, waiting for one if
@@ -615,14 +673,17 @@ fn accepted((socket, peer): (Socket, SocketAddr)) -> (TcpStream, SocketAddr) {
 impl AsRawSocket for TcpListener {
     #[inline]
     fn as_raw_socket(&self) -> RawSocket {
-        self.io.socket().as_raw_socket()
+        self.as_socket().as_raw_socket()
     }
 }
 
 impl AsSocket for TcpListener {
     #[inline]
     fn as_socket(&self) -> BorrowedSocket<'_> {
-        self.io.socket().as_socket()
+        match &self.io {
+            ListenerIo::Owned(io) => io.socket().as_socket(),
+            ListenerIo::Shared { export, .. } => export.as_socket(),
+        }
     }
 }
 

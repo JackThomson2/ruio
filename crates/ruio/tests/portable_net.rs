@@ -287,6 +287,84 @@ async fn standard_sockets_come_in_and_go_out() -> io::Result<()> {
     Ok(())
 }
 
+/// Bind zero once and join the assigned address. Keep this test free of
+/// connections so that teardown is independent of TCP's TIME_WAIT.
+#[cfg(any(ruio_iocp, ruio_uring))]
+#[test]
+fn portable_reuseport_shares_the_address_until_the_last_listener_closes() -> io::Result<()> {
+    let none: &[SocketAddr] = &[];
+    assert_eq!(
+        TcpListener::bind_reuseport(none).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+    let first = TcpListener::bind_reuseport("127.0.0.1:0")?;
+    let addr = first.local_addr()?;
+    let other = TcpListener::bind_reuseport("127.0.0.1:0")?;
+    assert_ne!(other.local_addr()?, addr);
+    let second = TcpListener::bind_reuseport(addr)?;
+    let busy = TcpListener::bind("127.0.0.1:0")?;
+    let candidates = [busy.local_addr()?, addr];
+    let third = TcpListener::bind_reuseport(&candidates[..])?;
+    assert_eq!(third.local_addr()?, addr);
+    drop((first, second));
+    assert_eq!(
+        TcpListener::bind(addr).unwrap_err().kind(),
+        ErrorKind::AddrInUse
+    );
+    drop(third);
+    let plain = TcpListener::bind(addr)?;
+    assert_eq!(
+        TcpListener::bind_reuseport(addr).unwrap_err().kind(),
+        ErrorKind::AddrInUse
+    );
+    drop(plain);
+    Ok(())
+}
+
+/// A std export outlives the originating wrapper without switching the
+/// socket out from under a local acceptor or a surviving portable share.
+#[cfg(ruio_iocp)]
+#[ruio::test]
+async fn portable_reuseport_std_export_preserves_the_shared_queue() -> io::Result<()> {
+    use ruio::net::TcpListener as Local;
+
+    let mut first = TcpListener::bind_reuseport("127.0.0.1:0")?;
+    let addr = first.local_addr()?;
+    let local = Local::bind_reuseport(addr)?;
+    let survivor = TcpListener::bind_reuseport(addr)?;
+    assert!(poll_fn(|cx| Poll::Ready(first.poll_accept(cx).is_pending())).await);
+    let raw = first.as_raw_socket();
+    let exported = first.into_std();
+    assert_eq!(exported.as_raw_socket(), raw);
+
+    // Release even a mistakenly blocking accept so a regression fails
+    // the assertion instead of hanging the test process.
+    let (done, wait) = std::sync::mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            if wait.recv_timeout(Duration::from_secs(3)).is_err() {
+                let _ = std::net::TcpStream::connect(addr);
+            }
+        });
+        let empty = exported.accept();
+        let _ = done.send(());
+        assert_eq!(empty.unwrap_err().kind(), ErrorKind::WouldBlock);
+    });
+    let client = std::net::TcpStream::connect(addr)?;
+    let (on_port, peer) = within(local.accept()).await?;
+    assert_eq!(peer, client.local_addr()?);
+    assert_eq!(on_port.local_addr().await?, addr);
+    drop(local);
+    let client = std::net::TcpStream::connect(addr)?;
+    let (portable, peer) = within(survivor.accept()).await?;
+    assert_eq!(peer, client.local_addr()?);
+    assert_eq!(portable.local_addr()?, addr);
+    drop(survivor);
+    let client = std::net::TcpStream::connect(addr)?;
+    assert_eq!(exported.accept()?.1, client.local_addr()?);
+    Ok(())
+}
+
 #[ruio::test]
 async fn listeners_poll_for_connections() -> io::Result<()> {
     let mut listener = TcpListener::bind("127.0.0.1:0")?;

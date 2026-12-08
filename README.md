@@ -53,6 +53,10 @@ under the names and with the signatures they have on Linux; `Cores`
 pins its threads there as on Linux, a stream moves from one core to
 another, and sockets on different cores share a local address with
 `TcpListener::bind_reuseport` or `UdpSocket::bind_reuseport`.
+`net::portable::TcpListener::bind_reuseport` joins the same Windows TCP
+accept queue as thread-local listeners in the process. Bind `:0` once,
+then give each peer the assigned address. A shared listener exported
+with `into_std()` stays nonblocking so other acceptors can keep polling.
 `ruio-compat` adapts the streams and files, its portable adapter, client
 and tokio's reactor included, so that hyper and rustls run there.
 To wait for portable files, child pipes or child exit from another
