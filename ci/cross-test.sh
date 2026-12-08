@@ -26,6 +26,7 @@ case $runtime in
                -p ruio-executor --test macos_affinity --test remote_time
                -p ruio --test fs_kqueue --test network_streams_kqueue
                --test tcp_handoff --test udp --test portable_udp --test udp_shared_kqueue
+               --test udp_messages_kqueue --test udp_admission
                --test async_fd_kqueue --test async_fd_portable --test fifo_kqueue --test foreign_kqueue
                --test process --test signal
                -p ruio-compat --test pipes --test tokio_reactor)
@@ -40,6 +41,7 @@ case $runtime in
         suite=(-p ruio-iocp --test ready --test pipe --test wait --test foreign_handle_port
                -p ruio-executor --test remote_time
                -p ruio --test iocp --test fs_portable --test process_iocp --test portable_udp
+               --test udp --test udp_messages_iocp --test udp_admission
                -p ruio-compat --test pipes --test portable_file --test tokio_reactor)
         ;;
     *)

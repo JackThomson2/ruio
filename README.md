@@ -500,6 +500,13 @@ In GitHub Actions, select **Linux cross-tests → Run workflow** and choose
 [manual workflow](.github/workflows/darling.yml) runs the target binaries on
 x86_64 Ubuntu 24.04. Native Windows and macOS CI remain the reference.
 
+Both guest suites exercise UDP message I/O and bounded sender admission.
+Darling and Wine do not reliably translate packet controls. ruio therefore
+receives payload and peer address, and rejects an explicit source IP, ECN
+mark or segment size rather than sending a different packet. The runners
+set `RUIO_TEST_EMULATOR` for the tests' expectations only; the library
+selects its I/O path independently. Native CI tests packet metadata.
+
 **From a Linux host:** install [Lima](https://lima-vm.io/docs/installation/)
 (`limactl`, tested with 2.3.1), QEMU, and an OpenSSH client. On Ubuntu the
 QEMU and SSH packages are `qemu-system-x86`, `qemu-utils`, `ovmf`, and
@@ -561,6 +568,10 @@ Pass Cargo selectors and harness arguments to try another test:
 ```sh
 bash ci/wine.sh -p ruio-iocp --test net streams_of_one_runtime_echo_a_megabyte -- --exact
 ```
+
+Wine 9 also lacks per-processor UDP port sharing. `bind_reuseport` reports
+`Unsupported`; a plain address-reuse bind would not preserve flow affinity.
+Native Windows CI requires the sharing tests to exercise a real group.
 
 Wine 9 lacks Windows' native wait completion packets. For event, process
 and thread handles, ruio uses a one-shot Windows thread-pool wait that
