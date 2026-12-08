@@ -272,6 +272,9 @@ impl PortableReadiness {
                 Slot::Delivered(result) => *result,
             };
             entry.remove();
+            // The one-shot fired and its ticket is gone. Drop only the
+            // private fd, without locking the table again to cancel it.
+            armed.owner = Weak::new();
             return Poll::Ready(result.map_err(io::Error::from_raw_os_error));
         }
         self.0 = None;
