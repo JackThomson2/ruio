@@ -67,6 +67,10 @@ use ruio_driver::ops::PollAdd;
 
 use crate::coop;
 
+#[path = "interest.rs"]
+mod interest;
+pub use interest::Interest;
+
 /// A `POLL*` event as the bit of a poll mask.
 const fn event(event: libc::c_short) -> u32 {
     event.cast_unsigned() as u32
@@ -85,65 +89,7 @@ const POLLRDHUP: u32 = event(libc::POLLRDHUP);
 /// its poll again, which would complete at once, again and again.
 const ALWAYS: u32 = POLLERR | POLLHUP | POLLNVAL;
 
-/// The kinds of readiness a wait asks for: readable, writable, priority or
-/// error, or several of them joined with [`add`](Interest::add) or `|`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Interest(u8);
-
 impl Interest {
-    /// Readable: data to read, or the read side closed (`POLLIN`,
-    /// `POLLRDHUP`, `POLLHUP`).
-    pub const READABLE: Interest = Interest(1);
-    /// Writable: room to write, or the write side closed (`POLLOUT`,
-    /// `POLLHUP`).
-    pub const WRITABLE: Interest = Interest(1 << 1);
-    /// Priority: urgent data, such as a socket's out-of-band data or a
-    /// change of a PTY master's state (`POLLPRI`).
-    pub const PRIORITY: Interest = Interest(1 << 2);
-    /// Error: an error pending on the descriptor (`POLLERR`). A poll reports
-    /// it whatever it asks for, so every wait comes back with it.
-    pub const ERROR: Interest = Interest(1 << 3);
-
-    /// Whether it asks for readable.
-    pub const fn is_readable(self) -> bool {
-        self.0 & Self::READABLE.0 != 0
-    }
-
-    /// Whether it asks for writable.
-    pub const fn is_writable(self) -> bool {
-        self.0 & Self::WRITABLE.0 != 0
-    }
-
-    /// Whether it asks for priority.
-    pub const fn is_priority(self) -> bool {
-        self.0 & Self::PRIORITY.0 != 0
-    }
-
-    /// Whether it asks for error.
-    pub const fn is_error(self) -> bool {
-        self.0 & Self::ERROR.0 != 0
-    }
-
-    /// What it asks for and what `other` does.
-    ///
-    /// ```
-    /// use ruio::io::portable::Interest;
-    ///
-    /// const BOTH: Interest = Interest::READABLE.add(Interest::WRITABLE);
-    /// assert!(BOTH.is_readable() && BOTH.is_writable());
-    /// ```
-    #[must_use = "this returns the joined interest, without changing either"]
-    pub const fn add(self, other: Interest) -> Interest {
-        Interest(self.0 | other.0)
-    }
-
-    /// What it asks for and `other` does not, or `None` if that is nothing.
-    #[must_use = "this returns the remaining interest, without changing either"]
-    pub fn remove(self, other: Interest) -> Option<Interest> {
-        let rest = self.0 & !other.0;
-        (rest != 0).then_some(Interest(rest))
-    }
-
     /// The events a poll for it asks for.
     #[inline]
     const fn asked(self) -> u32 {
@@ -168,47 +114,6 @@ impl Interest {
     #[inline]
     const fn matching(self) -> u32 {
         self.asked() | ALWAYS
-    }
-}
-
-impl ops::BitOr for Interest {
-    type Output = Interest;
-
-    #[inline]
-    fn bitor(self, other: Interest) -> Interest {
-        self.add(other)
-    }
-}
-
-impl ops::BitOrAssign for Interest {
-    #[inline]
-    fn bitor_assign(&mut self, other: Interest) {
-        *self = self.add(other);
-    }
-}
-
-impl fmt::Debug for Interest {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let names = [
-            (Self::READABLE, "READABLE"),
-            (Self::WRITABLE, "WRITABLE"),
-            (Self::PRIORITY, "PRIORITY"),
-            (Self::ERROR, "ERROR"),
-        ];
-        let mut first = true;
-        for (interest, name) in names {
-            if self.0 & interest.0 != 0 {
-                if !first {
-                    f.write_str(" | ")?;
-                }
-                f.write_str(name)?;
-                first = false;
-            }
-        }
-        if first {
-            f.write_str("(empty)")?;
-        }
-        Ok(())
     }
 }
 

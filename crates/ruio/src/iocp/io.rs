@@ -66,7 +66,7 @@ use crate::net::{self, TcpStream};
 mod foreign;
 #[path = "io/nonblocking.rs"]
 mod nonblocking;
-#[path = "io/portable.rs"]
+#[path = "../io/interest.rs"]
 pub mod portable;
 #[path = "../io/traits.rs"]
 mod traits;

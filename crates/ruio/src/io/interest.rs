@@ -1,9 +1,4 @@
-//! The readiness that a foreign reactor's [`Registration`](super::Registration)
-//! waits for: [`Interest`], as it has on io_uring.
-//!
-//! Not here yet, of what this module has on io_uring: `AsyncFd`, which
-//! wraps a descriptor of any kind so that a task that must be `Send` can
-//! wait for it to be ready, its guards, and the `Ready` they speak in.
+//! Readiness interests for portable I/O and foreign reactors.
 
 use std::fmt;
 use std::ops;
