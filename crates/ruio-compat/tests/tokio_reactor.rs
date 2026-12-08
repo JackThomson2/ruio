@@ -2,19 +2,21 @@
 //! polled by tokio's runtimes with `TokioReactor` as the foreign reactor:
 //! their waits go to tokio's reactor. No foreign ring is set in this test
 //! binary, so a wait that went to one would fail with `Unsupported` instead;
-//! on Windows a wait with no reactor to go to fails so too.
+//! kqueue and IOCP also return `Unsupported` with nowhere to wait.
 
-#![cfg(all(feature = "tokio-reactor", any(ruio_uring, ruio_iocp)))]
+#![cfg(all(feature = "tokio-reactor", any(ruio_uring, ruio_iocp, ruio_kqueue)))]
 
 use std::future::Future;
 use std::io;
 use std::pin::pin;
+#[cfg(any(ruio_uring, ruio_iocp))]
 use std::process::Stdio;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use ruio::net::portable::{TcpListener, TcpStream};
+#[cfg(any(ruio_uring, ruio_iocp))]
 use ruio::process::Command;
 use ruio_compat::{PortableCompat, TokioReactor};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -196,28 +198,75 @@ fn a_childs_pipe_does_not_wait_on_tokios_reactor() {
 
 /// A stream handed out after waiting on tokio's reactor has left it: tokio
 /// registers it again as its own, which it could not were it still there.
-#[cfg(ruio_uring)]
+#[cfg(unix)]
 #[test]
 fn a_stream_handed_out_has_left_the_reactor() {
+    use futures_util::FutureExt;
+
     on_current_thread(async {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let addr = listener.local_addr()?;
         let server = tokio::spawn(async move { listener.accept().await });
         let stream = TcpStream::connect(addr).await?;
         let (peer, _) = server.await.unwrap()?;
-        let read = tokio::spawn(async move {
-            let (read, _) = stream.read(Vec::with_capacity(1)).await;
-            read.map(|_| stream)
-        });
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        peer.try_write(b"x")?;
-        let stream = read.await.unwrap()?;
-        // Blocking again once handed out, as tokio refuses to register.
+        {
+            let mut read = pin!(stream.read(Vec::with_capacity(1)));
+            assert!(read.as_mut().now_or_never().is_none());
+            peer.try_write(b"x")?;
+            assert_eq!(read.await.0?, 1);
+        }
+        // Register the same descriptor with Tokio, then actually wait on
+        // the new registration: no old filter may revoke the new one.
         let stream = stream.into_std();
         stream.set_nonblocking(true)?;
-        drop(tokio::net::TcpStream::from_std(stream)?);
+        let mut stream = tokio::net::TcpStream::from_std(stream)?;
+        let mut byte = [0];
+        let mut read = pin!(stream.read_exact(&mut byte));
+        assert!(read.as_mut().now_or_never().is_none());
+        peer.try_write(b"y")?;
+        read.await?;
+        assert_eq!(byte, *b"y");
         Ok(())
     });
+}
+
+/// Leave the native runtime idle after a borrowed-buffer read has armed
+/// its filter. Only the Tokio reactor can wake the new polling task.
+#[cfg(ruio_kqueue)]
+#[test]
+fn a_tokio_worker_resumes_a_read_from_an_idle_kqueue() -> io::Result<()> {
+    use std::future::poll_fn;
+    use std::io::Write as _;
+    use std::os::unix::net::UnixStream as StdUnixStream;
+
+    use futures_util::FutureExt;
+    use ruio::net::portable::UnixStream;
+
+    let native = ruio::Runtime::new()?;
+    let (mut peer, fd) = StdUnixStream::pair()?;
+    let mut socket = PortableCompat::new(UnixStream::from_std(fd)?);
+    native.block_on(async {
+        assert!(socket.read(&mut [0]).now_or_never().is_none());
+    });
+
+    on_workers(async move {
+        let mut byte = [0];
+        let mut read = pin!(socket.read_exact(&mut byte));
+        let mut armed = false;
+        poll_fn(|cx| {
+            let result = read.as_mut().poll(cx);
+            if !armed {
+                assert!(result.is_pending());
+                armed = true;
+                peer.write_all(b"x")?;
+            }
+            result
+        })
+        .await?;
+        assert_eq!(byte, *b"x");
+        Ok(())
+    });
+    Ok(())
 }
 
 /// A stream that waited on tokio's reactor, which polled a duplicate of its
@@ -259,20 +308,37 @@ fn a_stream_handed_out_keeps_its_connection() {
     });
 }
 
-/// A thread of no runtime waits on the foreign ring, which is not set: the
-/// reactor takes no wait from it.
-#[cfg(ruio_uring)]
+/// With no current runtime or fallback, even an installed TokioReactor
+/// takes no wait from this thread.
+#[cfg(unix)]
 #[test]
 fn a_thread_of_no_runtime_does_not_wait_on_tokio() {
     set();
     let (peer, ours) = std::os::unix::net::UnixStream::pair().unwrap();
     let stream = ruio::net::portable::UnixStream::from_std(ours).unwrap();
-    let mut read = pin!(stream.read(Vec::with_capacity(1)));
-    let mut cx = Context::from_waker(Waker::noop());
-    let Poll::Ready((read, _)) = read.as_mut().poll(&mut cx) else {
-        panic!("a wait with nowhere to go fails at once");
+    let poll = || {
+        pin!(stream.read(Vec::with_capacity(1)))
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
     };
-    assert_eq!(read.unwrap_err().kind(), io::ErrorKind::Unsupported);
+    let unsupported = || {
+        let Poll::Ready((read, _)) = poll() else {
+            panic!("a wait with nowhere to go fails at once");
+        };
+        assert_eq!(read.unwrap_err().kind(), io::ErrorKind::Unsupported);
+    };
+    unsupported();
+
+    // The socket now has a live registration. Leaving the Tokio runtime
+    // must not leave this thread waiting for its reactor to turn.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        assert!(poll().is_pending());
+    });
+    unsupported();
     drop(peer);
 }
 

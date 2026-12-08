@@ -1,7 +1,7 @@
 //! tokio's reactor as ruio's foreign reactor: [`TokioReactor`].
 
 use std::io;
-#[cfg(ruio_uring)]
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
 #[cfg(ruio_iocp)]
 use std::os::windows::io::BorrowedSocket;
@@ -9,7 +9,7 @@ use std::task::{Context, Poll, ready};
 
 use ruio::io::portable::Interest;
 use ruio::io::{Reactor, Registration};
-#[cfg(ruio_uring)]
+#[cfg(unix)]
 use tokio::io::unix::AsyncFd;
 
 #[cfg_attr(
@@ -19,7 +19,7 @@ child's pipes wait on from the threads of a tokio runtime once it is the
 foreign reactor:"#
 )]
 #[cfg_attr(
-    ruio_iocp,
+    any(ruio_iocp, ruio_kqueue),
     doc = r#"tokio's reactor, which ruio's portable sockets and listeners wait on
 from the threads of a tokio runtime once it is the foreign reactor:"#
 )]
@@ -27,6 +27,24 @@ from the threads of a tokio runtime once it is the foreign reactor:"#
 /// ```no_run
 /// ruio::io::set_foreign_reactor(&ruio_compat::TokioReactor);
 /// ```
+#[cfg_attr(
+    ruio_kqueue,
+    doc = r#"
+On macOS this registers a portable TCP or Unix socket with Tokio's
+`AsyncFd` without transferring descriptor ownership. The registration
+lasts until the socket closes or is converted with `into_std`. It belongs
+to the first Tokio runtime that registered it; that runtime must keep
+driving I/O for waits on Tokio threads, even if a task subsequently moves
+to another Tokio runtime.
+
+Inside ruio, portable waits prefer the native kqueue. A thread belonging
+to neither runtime can still perform immediate I/O, but an operation
+that needs to wait returns `Unsupported`.
+
+# Panics
+
+As with Tokio sockets, the registering Tokio runtime must have I/O enabled."#
+)]
 #[cfg_attr(
     ruio_uring,
     doc = r#"
@@ -104,7 +122,7 @@ A socket first waiting on a thread of a runtime without I/O enabled
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TokioReactor;
 
-#[cfg(ruio_uring)]
+#[cfg(unix)]
 impl Reactor for TokioReactor {
     fn register(&self, fd: BorrowedFd<'_>) -> Option<io::Result<Box<dyn Registration>>> {
         tokio::runtime::Handle::try_current().ok()?;
@@ -128,10 +146,10 @@ impl Reactor for TokioReactor {
 
 /// A descriptor of ruio's, by its number, which tokio's reactor polls and
 /// ruio keeps open for as long as the registration lives.
-#[cfg(ruio_uring)]
+#[cfg(unix)]
 struct Number(RawFd);
 
-#[cfg(ruio_uring)]
+#[cfg(unix)]
 impl AsRawFd for Number {
     fn as_raw_fd(&self) -> RawFd {
         self.0
@@ -140,7 +158,7 @@ impl AsRawFd for Number {
 
 /// A descriptor registered with a tokio runtime's reactor, which leaves it
 /// as this is dropped.
-#[cfg(ruio_uring)]
+#[cfg(unix)]
 struct Registered(AsyncFd<Number>);
 
 /// A socket of ruio's registered with a tokio runtime's reactor, through a
@@ -151,7 +169,7 @@ struct Registered(AsyncFd<Number>);
 #[cfg(ruio_iocp)]
 struct Registered(tokio::net::TcpStream);
 
-#[cfg(ruio_uring)]
+#[cfg(unix)]
 impl Registration for Registered {
     #[inline]
     fn is_current(&self) -> bool {

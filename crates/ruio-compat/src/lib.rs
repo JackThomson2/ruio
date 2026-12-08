@@ -99,8 +99,9 @@ adapter does not move the stream to a Tokio reactor.
 
 [`PortableCompat`] adapts [`ruio::net::portable::TcpStream`] and
 [`ruio::net::portable::UnixStream`] for reading and writing across ruio
-runtimes. Socket waits need the polling runtime's
-kqueue. It also adapts [`ruio::fs::portable::File`] for reading, writing
+runtimes. Socket waits use the polling ruio runtime's kqueue, or a
+configured foreign reactor on its executor. It also adapts
+[`ruio::fs::portable::File`] for reading, writing
 and seeking; file operations use the blocking pool without a reactor."#
 )]
 #![cfg_attr(
@@ -123,7 +124,7 @@ portable streams: a connector of portable TCP streams, and the client's
 builder with ruio's executor and timer."#
 )]
 #![cfg_attr(
-    ruio_uring,
+    all(feature = "tokio-reactor", ruio_uring),
     doc = r#"
 With the `tokio-reactor` feature, [`TokioReactor`] is tokio's reactor as
 ruio's foreign one ([`ruio::io::set_foreign_reactor`]): set so, the
@@ -133,7 +134,7 @@ rather than on the foreign ring, where each wait cost two wakes across
 threads."#
 )]
 #![cfg_attr(
-    ruio_iocp,
+    all(feature = "tokio-reactor", ruio_iocp),
     doc = r#"
 With the `tokio-reactor` feature, [`TokioReactor`] is tokio's reactor as
 ruio's foreign one ([`ruio::io::set_foreign_reactor`]): set so, the
@@ -141,6 +142,13 @@ portable streams and listeners polled on the threads of a tokio runtime
 wait on that runtime's reactor, as its own sockets do, where they would
 have no port to wait on. A child's pipes wait on a port alone, and so
 only where a runtime of ruio's runs: the foreign reactor takes sockets."#
+)]
+#![cfg_attr(
+    all(feature = "tokio-reactor", ruio_kqueue),
+    doc = r#"
+Set [`TokioReactor`] with [`ruio::io::set_foreign_reactor`] to let portable
+TCP and Unix streams and listeners wait on Tokio threads. This is not
+needed by the Hyper client on ruio's own runtime."#
 )]
 #![cfg_attr(
     not(any(ruio_uring, ruio_iocp, ruio_kqueue)),
@@ -210,7 +218,7 @@ mod single_buffer;
 mod timer;
 #[cfg(all(feature = "tokio", any(ruio_uring, ruio_iocp, ruio_kqueue)))]
 mod tokio_impls;
-#[cfg(all(feature = "tokio-reactor", any(ruio_uring, ruio_iocp)))]
+#[cfg(all(feature = "tokio-reactor", any(ruio_uring, ruio_iocp, ruio_kqueue)))]
 mod tokio_reactor;
 #[cfg(any(ruio_compat_ring, ruio_compat_generic))]
 mod write_buf;
@@ -227,5 +235,5 @@ pub use portable::{PortableCompat, PortableReader, PortableStream, PortableWrite
 pub use ring::{Adaptable, Compat, StreamSocket};
 #[cfg(feature = "hyper")]
 pub use timer::Timer;
-#[cfg(all(feature = "tokio-reactor", any(ruio_uring, ruio_iocp)))]
+#[cfg(all(feature = "tokio-reactor", any(ruio_uring, ruio_iocp, ruio_kqueue)))]
 pub use tokio_reactor::TokioReactor;
