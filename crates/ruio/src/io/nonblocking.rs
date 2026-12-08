@@ -414,7 +414,13 @@ impl Nonblocking {
         moved: &impl Fn(&T) -> usize,
     ) -> Option<Poll<io::Result<T>>> {
         let registered = self.foreign.here(self.fd.as_fd())?;
-        let polled = registered.poll_call(cx, interest(events), len, || call(self), moved)?;
+        let polled = registered.poll_call(
+            || cx.waker().clone(),
+            interest(events),
+            len,
+            || call(self),
+            moved,
+        )?;
         Some(match polled {
             Poll::Ready(Ok(output)) => {
                 if let Some(hint) = hint {

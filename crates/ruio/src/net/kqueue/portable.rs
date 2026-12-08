@@ -1,81 +1,208 @@
 //! TCP and Unix stream sockets that can move between threads. A transfer tries
-//! its syscall on the polling thread; on `WouldBlock` it waits on that thread's kqueue.
-//! Repolling a pending operation on another runtime transfers its wait. No
-//! buffer is left with the kernel and no foreign reactor is installed: on a
-//! thread without a ruio runtime immediate I/O works, but waiting returns
+//! its syscall on the polling thread; on `WouldBlock` it waits on that thread's
+//! kqueue or, outside ruio, on the configured [foreign reactor](crate::io::Reactor).
+//! Native waits follow the polling ruio runtime. A foreign registration stays
+//! with the reactor that accepted the socket. No buffer is left with the kernel.
+//! With neither reactor, immediate I/O works, but waiting returns
 //! [`io::ErrorKind::Unsupported`].
 
 use std::future::poll_fn;
 use std::io::{self, IoSlice, Read as _};
 use std::mem::MaybeUninit;
 use std::net::{self, Shutdown, SocketAddr};
+use std::ops::Deref;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::os::unix::net as unix;
 use std::path::Path;
 use std::pin::Pin;
-use std::task::{Context, Poll, ready};
+use std::sync::{Arc, Weak};
+use std::task::{Context, Poll, Waker, ready};
 use std::time::Duration;
 
-use ruio_kqueue::{Interest, PortableReadiness};
+use ruio_kqueue::{Handle, Interest, PortableReadiness};
 use socket2::{SockAddr, Socket};
 
 use super::{
-    ToSocketAddrs, connect_tcp, finish_connect, inet, initialized, listening_socket, pathname,
-    socket, tcp_pending, unix_addr, unix_pending, vectored::Cursor, writable,
+    ToSocketAddrs, connect_tcp, finish_connect, inet, initialized, interrupted, listening_socket,
+    pathname, socket, tcp_pending, unix_addr, unix_pending, vectored::Cursor, writable,
 };
 use crate::buf::{BufResult, IoBuf, IoBufMut, IoBufs};
+use crate::io::foreign::{Foreign, level};
+use crate::io::portable::Interest as ForeignInterest;
 use crate::io::{AsyncRead, AsyncWrite};
 
-fn interrupted<T>(mut syscall: impl FnMut() -> io::Result<T>) -> io::Result<T> {
-    loop {
-        match syscall() {
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            other => return other,
-        }
+fn foreign_interest(interest: Interest) -> (ForeignInterest, u32) {
+    match interest {
+        Interest::Readable => (ForeignInterest::READABLE, libc::POLLIN as u32),
+        Interest::Writable => (ForeignInterest::WRITABLE, libc::POLLOUT as u32),
     }
 }
 
-fn poll_io<T>(
-    cx: &mut Context<'_>,
-    wait: &mut PortableReadiness,
-    fd: BorrowedFd<'_>,
-    interest: Interest,
-    mut syscall: impl FnMut() -> io::Result<T>,
-) -> Poll<io::Result<T>> {
-    if wait.is_waiting() {
-        ready!(wait.poll_ready(cx, fd, interest))?;
+#[derive(Debug, Default)]
+struct Wait {
+    native: PortableReadiness,
+    foreign: Option<Arc<Waker>>,
+}
+
+impl Wait {
+    fn resume_native(
+        &mut self,
+        cx: &mut Context<'_>,
+        fd: BorrowedFd<'_>,
+        interest: Interest,
+    ) -> Poll<io::Result<()>> {
+        if self.native.is_waiting() {
+            if Handle::current().is_some() {
+                return self.native.poll_ready(cx, fd, interest);
+            }
+            // Disarm the old kqueue even if its runtime is not turning.
+            self.native = PortableReadiness::new();
+        }
+        Poll::Ready(Ok(()))
     }
-    loop {
+
+    // One independent subscription per pending operation, even when two
+    // are polled by the same task. Only the operation keeps the task alive.
+    fn subscribe(&mut self, waker: &Waker) -> Weak<Waker> {
+        let owner = match &mut self.foreign {
+            Some(old) if old.will_wake(waker) => old,
+            slot => slot.insert(Arc::new(waker.clone())),
+        };
+        Arc::downgrade(owner)
+    }
+}
+
+#[derive(Debug)]
+struct PortableSocket {
+    // Deregister while the descriptor is still open and nonblocking.
+    foreign: Foreign,
+    socket: Socket,
+}
+
+impl PortableSocket {
+    fn new(socket: Socket) -> Self {
+        Self {
+            foreign: Foreign::new(),
+            socket,
+        }
+    }
+
+    fn into_socket(self) -> Socket {
+        let Self { foreign, socket } = self;
+        drop(foreign);
+        socket
+    }
+
+    fn poll_call<T>(
+        &self,
+        cx: &mut Context<'_>,
+        wait: &mut Wait,
+        interest: Interest,
+        len: impl Fn() -> usize,
+        mut syscall: impl FnMut() -> io::Result<T>,
+        moved: impl Fn(&T) -> usize,
+    ) -> Poll<io::Result<T>> {
+        let fd = self.as_fd();
+        ready!(wait.resume_native(cx, fd, interest))?;
+        if wait.foreign.is_some() && Handle::current().is_some() {
+            wait.foreign = None;
+        }
         let budget = ready!(crate::coop::poll_proceed(cx));
-        match interrupted(&mut syscall) {
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                ready!(wait.poll_ready(cx, fd, interest))?;
+        let mut retry = wait.foreign.is_some();
+        loop {
+            if !retry {
+                match interrupted(&mut syscall) {
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    result => {
+                        budget.made_progress();
+                        return Poll::Ready(result);
+                    }
+                }
             }
-            result => {
-                budget.made_progress();
-                return Poll::Ready(result);
+            if let Some(registered) = self.foreign.here(fd)
+                && let Some(result) = registered.poll_call(
+                    || wait.subscribe(cx.waker()),
+                    foreign_interest(interest).0,
+                    len(),
+                    || interrupted(&mut syscall),
+                    &moved,
+                )
+            {
+                if result.is_ready() {
+                    wait.foreign = None;
+                    budget.made_progress();
+                }
+                return result;
             }
+            if retry {
+                // The foreign wait cannot follow this poll. Try the syscall
+                // before arming a native wait or returning Unsupported.
+                wait.foreign = None;
+                retry = false;
+                continue;
+            }
+            ready!(wait.native.poll_ready(cx, fd, interest))?;
         }
+    }
+
+    fn poll_transfer(
+        &self,
+        cx: &mut Context<'_>,
+        wait: &mut Wait,
+        interest: Interest,
+        len: impl Fn() -> usize,
+        syscall: impl FnMut() -> io::Result<usize>,
+    ) -> Poll<io::Result<usize>> {
+        self.poll_call(cx, wait, interest, len, syscall, |n| *n)
+    }
+
+    async fn readiness(&self, interest: Interest) -> io::Result<()> {
+        let mut wait = Wait::default();
+        poll_fn(|cx| {
+            let fd = self.as_fd();
+            if Handle::current().is_some() {
+                wait.foreign = None;
+                return wait.native.poll_ready(cx, fd, interest);
+            }
+            wait.native = PortableReadiness::new();
+            let (interest, events) = foreign_interest(interest);
+            if let Some(registered) = self.foreign.here(fd)
+                && let Some(result) = registered.poll_call(
+                    || wait.subscribe(cx.waker()),
+                    interest,
+                    0,
+                    || level(&fd, events),
+                    |_| 0,
+                )
+            {
+                return result.map_ok(|_| ());
+            }
+            Poll::Ready(Err(io::ErrorKind::Unsupported.into()))
+        })
+        .await
     }
 }
 
-async fn readiness(fd: BorrowedFd<'_>, interest: Interest) -> io::Result<()> {
-    let mut wait = PortableReadiness::new();
-    poll_fn(|cx| wait.poll_ready(cx, fd, interest)).await
+impl Deref for PortableSocket {
+    type Target = Socket;
+
+    fn deref(&self) -> &Socket {
+        &self.socket
+    }
 }
 
 fn poll_recv(
-    stream: &Socket,
+    stream: &PortableSocket,
     cx: &mut Context<'_>,
-    wait: &mut PortableReadiness,
+    wait: &mut Wait,
     buf: &mut [MaybeUninit<u8>],
 ) -> Poll<io::Result<usize>> {
     if buf.is_empty() {
+        *wait = Wait::default();
         return Poll::Ready(Ok(0));
     }
-    poll_io(cx, wait, stream.as_fd(), Interest::Readable, || {
-        stream.recv(buf)
-    })
+    let len = buf.len();
+    stream.poll_transfer(cx, wait, Interest::Readable, || len, || stream.recv(buf))
 }
 
 fn send(stream: &Socket, buf: &[u8]) -> io::Result<usize> {
@@ -83,17 +210,22 @@ fn send(stream: &Socket, buf: &[u8]) -> io::Result<usize> {
 }
 
 fn poll_send(
-    stream: &Socket,
+    stream: &PortableSocket,
     cx: &mut Context<'_>,
-    wait: &mut PortableReadiness,
+    wait: &mut Wait,
     buf: &[u8],
 ) -> Poll<io::Result<usize>> {
     if buf.is_empty() {
+        *wait = Wait::default();
         return Poll::Ready(Ok(0));
     }
-    poll_io(cx, wait, stream.as_fd(), Interest::Writable, || {
-        send(stream, buf)
-    })
+    stream.poll_transfer(
+        cx,
+        wait,
+        Interest::Writable,
+        || buf.len(),
+        || send(stream, buf),
+    )
 }
 
 fn send_vectored(stream: &Socket, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
@@ -140,13 +272,13 @@ impl TcpStream {
 async fn connect_socket(
     addr: SockAddr,
     pending: impl Fn(&io::Error) -> bool,
-) -> io::Result<Socket> {
-    let stream = socket(addr.domain())?;
+) -> io::Result<PortableSocket> {
+    let stream = PortableSocket::new(socket(addr.domain())?);
     finish_connect(
         &stream,
         &addr,
         pending,
-        readiness(stream.as_fd(), Interest::Writable),
+        stream.readiness(Interest::Writable),
     )
     .await?;
     Ok(stream)
@@ -183,18 +315,18 @@ macro_rules! stream {
         #[doc = $doc]
         #[derive(Debug)]
         pub struct $ty {
-            read: PortableReadiness,
-            write: PortableReadiness,
+            read: Wait,
+            write: Wait,
             // Drop retained waits before closing the socket.
-            socket: Socket,
+            socket: PortableSocket,
         }
 
         impl $ty {
-            fn new(socket: Socket) -> Self {
+            fn new(socket: PortableSocket) -> Self {
                 Self {
                     socket,
-                    read: PortableReadiness::new(),
-                    write: PortableReadiness::new(),
+                    read: Wait::default(),
+                    write: Wait::default(),
                 }
             }
 
@@ -214,7 +346,7 @@ macro_rules! stream {
 
             /// Reads once without waiting.
             pub fn try_read(&self, dst: &mut [u8]) -> io::Result<usize> {
-                interrupted(|| (&self.socket).read(dst))
+                interrupted(|| (&*self.socket).read(dst))
             }
             /// Writes once without waiting.
             pub fn try_write(&self, buf: &[u8]) -> io::Result<usize> {
@@ -227,11 +359,11 @@ macro_rules! stream {
             }
             /// Waits until a read is worth retrying, including at EOF.
             pub async fn readable(&self) -> io::Result<()> {
-                readiness(self.as_fd(), Interest::Readable).await
+                self.socket.readiness(Interest::Readable).await
             }
             /// Waits until a write is worth retrying.
             pub async fn writable(&self) -> io::Result<()> {
-                readiness(self.as_fd(), Interest::Writable).await
+                self.socket.readiness(Interest::Writable).await
             }
 
             /// Reads directly into `dst`, initializing the returned prefix.
@@ -258,13 +390,17 @@ macro_rules! stream {
             ) -> Poll<io::Result<usize>> {
                 let bufs = super::iov_batch(bufs);
                 if bufs.is_empty() {
+                    self.write = Wait::default();
                     return Poll::Ready(Ok(0));
                 }
-                poll_io(
+                self.socket.poll_transfer(
                     cx,
                     &mut self.write,
-                    self.socket.as_fd(),
                     Interest::Writable,
+                    || {
+                        bufs.iter()
+                            .fold(0usize, |len, buf| len.saturating_add(buf.len()))
+                    },
                     || send_vectored(&self.socket, bufs),
                 )
             }
@@ -317,7 +453,7 @@ macro_rules! stream {
                 self.write(buf)
             }
         }
-        socket_impls!($ty, $std, $addr, $decode);
+        socket_impls!($ty, $std, $addr, $decode, read, write);
     };
 }
 
@@ -332,7 +468,8 @@ impl UnixListener {
     /// Binds a new socket at `path`. Does not replace an existing entry or
     /// unlink the pathname when dropped.
     pub fn bind(path: impl AsRef<Path>) -> io::Result<Self> {
-        listening_socket(&pathname(path.as_ref())?).map(Self::new)
+        let socket = listening_socket(&pathname(path.as_ref())?)?;
+        Ok(Self::new(PortableSocket::new(socket)))
     }
 
     /// Binds a pathname address. Unnamed addresses cannot be bound.
@@ -346,20 +483,20 @@ macro_rules! listener {
         #[doc = $doc]
         #[derive(Debug)]
         pub struct $ty {
-            wait: PortableReadiness,
-            socket: Socket,
+            wait: Wait,
+            socket: PortableSocket,
         }
         impl $ty {
-            fn new(socket: Socket) -> Self {
+            fn new(socket: PortableSocket) -> Self {
                 Self {
                     socket,
-                    wait: PortableReadiness::new(),
+                    wait: Wait::default(),
                 }
             }
 
             /// Accepts one connection and the peer address.
             pub async fn accept(&self) -> io::Result<($stream, $addr)> {
-                let mut wait = PortableReadiness::new();
+                let mut wait = Wait::default();
                 poll_fn(|cx| Self::poll_one(&self.socket, cx, &mut wait)).await
             }
             /// Accepts one connection, keeping the pending wait in the listener.
@@ -371,51 +508,57 @@ macro_rules! listener {
             }
 
             fn poll_one(
-                socket: &Socket,
+                socket: &PortableSocket,
                 cx: &mut Context<'_>,
-                wait: &mut PortableReadiness,
+                wait: &mut Wait,
             ) -> Poll<io::Result<($stream, $addr)>> {
                 let (socket, peer) = ready!(poll_accept(socket, cx, wait))?;
-                Poll::Ready(Ok(($stream::new(socket), $decode(peer)?)))
+                Poll::Ready(Ok((
+                    $stream::new(PortableSocket::new(socket)),
+                    $decode(peer)?,
+                )))
             }
         }
-        socket_impls!($ty, $std, $addr, $decode);
+        socket_impls!($ty, $std, $addr, $decode, wait);
     };
 }
 
 fn poll_accept(
-    listener: &Socket,
+    listener: &PortableSocket,
     cx: &mut Context<'_>,
-    wait: &mut PortableReadiness,
+    wait: &mut Wait,
 ) -> Poll<io::Result<(Socket, SockAddr)>> {
-    let (stream, peer) = ready!(poll_io(
+    let (stream, peer) = ready!(listener.poll_call(
         cx,
         wait,
-        listener.as_fd(),
         Interest::Readable,
+        || 0,
         || loop {
             match listener.accept() {
                 Err(e) if e.kind() == io::ErrorKind::ConnectionAborted => continue,
                 result => return result,
             }
-        }
+        },
+        |_| 0,
     ))?;
     stream.set_nonblocking(true)?;
     Poll::Ready(Ok((stream, peer)))
 }
 
 macro_rules! socket_impls {
-    ($ty:ident, $std:ty, $addr:ty, $decode:ident) => {
+    ($ty:ident, $std:ty, $addr:ty, $decode:ident, $($wait:ident),+) => {
         impl $ty {
             /// Imports the standard socket without duplicating it, setting it nonblocking.
             pub fn from_std(socket: $std) -> io::Result<Self> {
                 socket.set_nonblocking(true)?;
-                Ok(Self::new(OwnedFd::from(socket).into()))
+                Ok(Self::new(PortableSocket::new(OwnedFd::from(socket).into())))
             }
 
             /// Returns the standard socket, restoring blocking mode.
             pub fn into_std(self) -> $std {
-                let Self { socket, .. } = self;
+                let Self { socket, $($wait),+ } = self;
+                drop(($($wait,)+));
+                let socket = socket.into_socket();
                 let _ = socket.set_nonblocking(false);
                 OwnedFd::from(socket).into()
             }
@@ -477,16 +620,16 @@ listener!(
 
 #[derive(Debug)]
 struct Operation<'a, B> {
-    socket: &'a Socket,
-    wait: PortableReadiness,
+    socket: &'a PortableSocket,
+    wait: Wait,
     buf: Option<B>,
 }
 
 impl<'a, B> Operation<'a, B> {
-    fn new(socket: &'a Socket, buf: B) -> Self {
+    fn new(socket: &'a PortableSocket, buf: B) -> Self {
         Self {
             socket,
-            wait: PortableReadiness::new(),
+            wait: Wait::default(),
             buf: Some(buf),
         }
     }
@@ -623,14 +766,24 @@ impl<V: IoBufs> Future for PortableWriteAllVectored<'_, V> {
         let this = self.get_mut();
         let bufs = this.op.buf.as_ref().expect("polled after completion");
         let socket = this.op.socket;
+        // A spurious poll of an armed kqueue wait needs no iovecs.
+        if let Err(e) = ready!(
+            this.op
+                .wait
+                .resume_native(cx, socket.as_fd(), Interest::Writable)
+        ) {
+            return this.op.finish(Err(e));
+        }
         loop {
-            match ready!(poll_io(
+            let batch = this.cursor.batch(bufs);
+            let sent = ready!(socket.poll_transfer(
                 cx,
                 &mut this.op.wait,
-                socket.as_fd(),
                 Interest::Writable,
-                || this.cursor.send(socket, bufs)
-            )) {
+                || batch.offered,
+                || batch.send(socket),
+            ));
+            match sent.and_then(|n| this.cursor.advance(bufs, &batch, n)) {
                 Ok(true) => return this.op.finish(Ok(())),
                 Ok(false) => continue,
                 Err(e) => return this.op.finish(Err(e)),

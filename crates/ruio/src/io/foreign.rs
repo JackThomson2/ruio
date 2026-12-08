@@ -220,6 +220,7 @@ impl Registered {
     /// `cx` then, and every other task that waits on the descriptor so; or
     /// `None` if the call would have the task wait, and the reactor says
     /// the thread is none of its, for the task to wait elsewhere.
+    #[cfg(not(ruio_kqueue))]
     pub(crate) fn poll_io(
         &self,
         cx: &mut Context<'_>,
@@ -227,7 +228,7 @@ impl Registered {
         len: usize,
         call: &mut dyn FnMut() -> io::Result<usize>,
     ) -> Option<Poll<io::Result<usize>>> {
-        self.poll_call(cx, interest, len, call, |n| *n)
+        self.poll_call(|| cx.waker().clone(), interest, len, call, |n| *n)
     }
 
     /// Return the syscall's actual output (which need not be a count).
@@ -235,7 +236,7 @@ impl Registered {
     /// count supplied by an external implementation of the safe trait.
     pub(crate) fn poll_call<T>(
         &self,
-        cx: &mut Context<'_>,
+        subscribe: impl FnOnce() -> Task,
         interest: Interest,
         len: usize,
         mut call: impl FnMut() -> io::Result<T>,
@@ -268,7 +269,7 @@ impl Registered {
             )))),
             Poll::Ready(Err(err)) => Some(Poll::Ready(Err(err))),
             Poll::Pending if self.registration.is_current() => {
-                waiters.tasks.wait(cx.waker(), wakes);
+                waiters.tasks.wait(subscribe(), wakes);
                 Some(Poll::Pending)
             }
             // Woken, the reactor would find no task waiting: the reactor's
@@ -304,12 +305,52 @@ struct Tasks {
     wakes: AtomicU64,
 }
 
-/// The wakers of the tasks waiting: the first apart, so that one task
-/// waiting, as is usual, allocates nothing.
+// A movable kqueue operation owns its task waker. A dropped or migrated
+// operation can release that task without disturbing sibling waits. Ring
+// and IOCP waits use the waker directly, as before.
+#[cfg(ruio_kqueue)]
+type Task = std::sync::Weak<Waker>;
+#[cfg(not(ruio_kqueue))]
+type Task = Waker;
+
+trait Subscriber {
+    fn same(&self, other: &Self) -> bool;
+    fn expired(&self) -> bool {
+        false
+    }
+    fn notify(self);
+}
+
+#[cfg(not(ruio_kqueue))]
+impl Subscriber for Waker {
+    fn same(&self, other: &Self) -> bool {
+        self.will_wake(other)
+    }
+    fn notify(self) {
+        self.wake();
+    }
+}
+
+#[cfg(ruio_kqueue)]
+impl Subscriber for std::sync::Weak<Waker> {
+    fn same(&self, other: &Self) -> bool {
+        self.ptr_eq(other)
+    }
+    fn expired(&self) -> bool {
+        self.strong_count() == 0
+    }
+    fn notify(self) {
+        if let Some(waker) = self.upgrade() {
+            waker.wake_by_ref();
+        }
+    }
+}
+
+/// Keep the first subscriber inline; most descriptors have only one.
 #[derive(Default)]
 struct Waiting {
-    first: Option<Waker>,
-    rest: Vec<Waker>,
+    first: Option<Task>,
+    rest: Vec<Task>,
 }
 
 impl Tasks {
@@ -325,31 +366,30 @@ impl Tasks {
         self.wakes.load(Ordering::SeqCst)
     }
 
-    /// Has `waker`'s task woken as the reactor next wakes the tasks, its
-    /// poll having left the reactor's waker with the reactor after `wakes`
-    /// wakes. A wake since then found the task not yet waiting, and so
-    /// wakes it now.
-    fn wait(&self, waker: &Waker, wakes: u64) {
-        let candidate = waker.clone();
-        {
-            let mut waiting = self.lock();
-            let waiting = &mut *waiting;
-            let known = waiting
-                .first
-                .iter()
-                .chain(&waiting.rest)
-                .any(|known| known.will_wake(waker));
-            if !known {
-                match &waiting.first {
-                    None => waiting.first = Some(candidate),
-                    Some(_) => waiting.rest.push(candidate),
-                }
-            }
-        }
-        // SeqCst: a wake's increment comes before it takes the tasks, so
-        // either it took this one, or this load sees it.
+    /// Subscribe after a poll, or wake the task now if a notification
+    /// arrived between that poll and the subscription.
+    fn wait(&self, task: Task, wakes: u64) {
+        let mut waiting = self.lock();
+        // A wake increments before taking this lock. Either we see it
+        // here, or it will find the subscriber we are about to install.
         if self.wakes.load(Ordering::SeqCst) != wakes {
-            waker.wake_by_ref();
+            drop(waiting);
+            task.notify();
+            return;
+        }
+        if waiting
+            .first
+            .iter()
+            .chain(&waiting.rest)
+            .any(|w| w.same(&task))
+        {
+            return;
+        }
+        waiting.rest.retain(|w| !w.expired());
+        if waiting.first.as_ref().is_none_or(Subscriber::expired) {
+            waiting.first = Some(task);
+        } else {
+            waiting.rest.push(task);
         }
     }
 }
@@ -365,7 +405,7 @@ impl Wake for Tasks {
         let Waiting { first, rest } = mem::take(&mut *self.lock());
         // Woken once the lock is released: waking runs code of its own.
         for task in first.into_iter().chain(rest) {
-            task.wake();
+            task.notify();
         }
     }
 }
@@ -423,12 +463,17 @@ mod tests {
     #[test]
     fn only_the_syscall_can_supply_a_read_count() {
         let registration = Registered::new(Box::new(Miscount));
-        let mut cx = Context::from_waker(Waker::noop());
         let mut calls = 0;
-        let result = registration.poll_io(&mut cx, Interest::READABLE, 128, &mut || {
-            calls += 1;
-            Ok(7)
-        });
+        let result = registration.poll_call(
+            || panic!("a completed call must not wait"),
+            Interest::READABLE,
+            128,
+            || {
+                calls += 1;
+                Ok(7)
+            },
+            |n| *n,
+        );
         assert!(matches!(result, Some(Poll::Ready(Ok(7)))));
         assert_eq!(calls, 1);
     }

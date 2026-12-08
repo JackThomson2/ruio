@@ -373,23 +373,31 @@ impl<'a, S> Incoming<'a, S> {
     }
 }
 
+fn interrupted<T>(mut syscall: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    loop {
+        match syscall() {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
+    }
+}
+
 async fn finish_connect(
     socket: &Socket,
     addr: &SockAddr,
     pending: impl Fn(&io::Error) -> bool,
     writable: impl Future<Output = io::Result<()>>,
 ) -> io::Result<()> {
-    match socket.connect(addr) {
-        Ok(()) => {}
-        Err(e) if pending(&e) => {
-            writable.await?;
-            if let Some(error) = socket.take_error()? {
-                return Err(error);
-            }
+    loop {
+        match socket.connect(addr) {
+            Ok(()) => return Ok(()),
+            Err(e) if pending(&e) => break,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
         }
-        Err(e) => return Err(e),
     }
-    Ok(())
+    writable.await?;
+    interrupted(|| socket.take_error())?.map_or(Ok(()), Err)
 }
 
 fn tcp_pending(e: &io::Error) -> bool {

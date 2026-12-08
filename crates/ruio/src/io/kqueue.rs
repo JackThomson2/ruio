@@ -3,12 +3,19 @@
 use std::io;
 use std::os::fd::{AsFd, AsRawFd};
 
-use ruio_kqueue::{Handle, Registration};
+use ruio_kqueue::{Handle, Registration as NativeRegistration};
 
+pub(crate) mod foreign;
+#[path = "interest.rs"]
+pub mod portable;
 #[path = "traits.rs"]
 mod traits;
+
 pub use crate::net::portable::{
     PortableRead, PortableReadExact, PortableWrite, PortableWriteAll, PortableWriteAllVectored,
+};
+pub use foreign::{
+    Reactor, Registration, clear_foreign_reactor, foreign_reactor, set_foreign_reactor,
 };
 pub use traits::{AsyncRead, AsyncWrite, Copy, ReadExact, ReadToEnd, WriteAll, copy};
 
@@ -32,7 +39,7 @@ pub(crate) fn current() -> io::Result<Handle> {
 #[derive(Debug)]
 pub struct AsyncFd<T> {
     inner: T,
-    registration: Registration,
+    registration: NativeRegistration,
 }
 
 impl<T: AsFd> AsyncFd<T> {

@@ -13,10 +13,34 @@ pub(super) struct Cursor {
     offset: usize,
 }
 
+/// One bounded sendmsg, built on the polling stack. Its size is the
+/// length offered to a reactor, not the size of the whole transfer.
+pub(super) struct Batch<'a> {
+    slices: [IoSlice<'a>; 64],
+    count: usize,
+    pub(super) offered: usize,
+    end: Cursor,
+}
+
+impl Batch<'_> {
+    pub(super) fn send(&self, socket: &Socket) -> io::Result<usize> {
+        if self.count == 0 {
+            Ok(0)
+        } else {
+            socket.send_vectored_with_flags(&self.slices[..self.count], libc::MSG_NOSIGNAL)
+        }
+    }
+}
+
 impl Cursor {
     /// Sends one batch without blocking, returning true once all bytes are
     /// sent. An error (including WouldBlock) leaves the cursor unchanged.
     pub(super) fn send(&mut self, socket: &Socket, bufs: &impl IoBufs) -> io::Result<bool> {
+        let batch = self.batch(bufs);
+        self.advance(bufs, &batch, batch.send(socket)?)
+    }
+
+    pub(super) fn batch<'a>(&self, bufs: &'a impl IoBufs) -> Batch<'a> {
         // Both the iovec count and their combined size must fit sendmsg.
         let mut slices = [IoSlice::new(&[]); 64];
         let mut count = 0;
@@ -40,16 +64,24 @@ impl Cursor {
                 end.offset = 0;
             }
         }
-        if count == 0 {
-            *self = end;
-            return Ok(true);
+        Batch {
+            slices,
+            count,
+            offered,
+            end,
         }
-        let mut sent = socket.send_vectored_with_flags(&slices[..count], libc::MSG_NOSIGNAL)?;
-        if sent == 0 {
+    }
+
+    pub(super) fn advance(
+        &mut self,
+        bufs: &impl IoBufs,
+        batch: &Batch<'_>,
+        mut sent: usize,
+    ) -> io::Result<bool> {
+        if sent == batch.offered {
+            *self = batch.end;
+        } else if sent == 0 {
             return Err(io::ErrorKind::WriteZero.into());
-        }
-        if sent == offered {
-            *self = end;
         } else {
             while sent != 0 {
                 let left = bufs.buf(self.index).1 - self.offset;
@@ -62,6 +94,6 @@ impl Cursor {
                 self.offset = 0;
             }
         }
-        Ok(self.index == buffers)
+        Ok(self.index == bufs.buf_count())
     }
 }

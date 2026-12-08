@@ -463,7 +463,13 @@ impl Nonblocking {
             return None;
         };
         let registered = self.foreign.here(socket.as_socket())?;
-        let polled = registered.poll_call(cx, interest(events), len, || call(self), moved)?;
+        let polled = registered.poll_call(
+            || cx.waker().clone(),
+            interest(events),
+            len,
+            || call(self),
+            moved,
+        )?;
         Some(match polled {
             Poll::Ready(Ok(output)) => {
                 if let Some(hint) = hint {
