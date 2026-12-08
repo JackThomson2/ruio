@@ -6,7 +6,7 @@
 //! declares io_uring's; and the wait completion packets of `ntdll`, which
 //! the headers do not declare.
 
-use std::ffi::{c_char, c_void};
+use std::ffi::{CStr, c_char, c_void};
 use std::ptr;
 use std::sync::OnceLock;
 
@@ -927,6 +927,25 @@ unsafe extern "system" {
 }
 
 type Proc = unsafe extern "system" fn() -> isize;
+
+fn ntdll_export(name: &CStr) -> Option<Proc> {
+    // SAFETY: the library name is NUL-terminated.
+    let module = unsafe { GetModuleHandleA(c"ntdll.dll".as_ptr()) };
+    if module.is_null() {
+        return None;
+    }
+    // SAFETY: ntdll remains loaded and the name is valid for the lookup.
+    unsafe { GetProcAddress(module, name.as_ptr()) }
+}
+
+/// Detects Wine without using its reported Windows version. Some Wine
+/// Winsock extensions are advertised before they faithfully implement
+/// Winsock semantics, so their presence alone does not establish support.
+pub(crate) fn is_wine() -> bool {
+    static WINE: OnceLock<bool> = OnceLock::new();
+    *WINE.get_or_init(|| ntdll_export(c"wine_get_version").is_some())
+}
+
 type CreatePacket =
     unsafe extern "system" fn(packet: *mut Handle, access: u32, attributes: *const c_void) -> i32;
 type AssociatePacket = unsafe extern "system" fn(
@@ -960,17 +979,9 @@ impl WaitPacketApi {
     }
 
     fn load() -> Option<Self> {
-        // SAFETY: the library name is NUL-terminated.
-        let module = unsafe { GetModuleHandleA(c"ntdll.dll".as_ptr()) };
-        if module.is_null() {
-            return None;
-        }
-        // SAFETY: ntdll stays loaded for the life of the process; the name
-        // is NUL-terminated and only borrowed for the lookup.
-        let export = |name: &std::ffi::CStr| unsafe { GetProcAddress(module, name.as_ptr()) };
-        let create = export(c"NtCreateWaitCompletionPacket")?;
-        let associate = export(c"NtAssociateWaitCompletionPacket")?;
-        let cancel = export(c"NtCancelWaitCompletionPacket")?;
+        let create = ntdll_export(c"NtCreateWaitCompletionPacket")?;
+        let associate = ntdll_export(c"NtAssociateWaitCompletionPacket")?;
+        let cancel = ntdll_export(c"NtCancelWaitCompletionPacket")?;
         Some(Self {
             // SAFETY: CreatePacket is the ABI of NtCreateWaitCompletionPacket.
             create: unsafe { std::mem::transmute::<Proc, CreatePacket>(create) },

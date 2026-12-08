@@ -5,25 +5,35 @@
 mod support;
 
 use std::io;
-use std::net::{Ipv4Addr, UdpSocket as StdUdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, UdpSocket as StdUdpSocket};
 use std::num::NonZeroU16;
 use std::task::{Context, Waker};
 
 use ruio::buf::BufPool;
-use ruio::net::{EcnCodepoint, UdpRecvOptions, UdpSendMeta, UdpSocket};
+use ruio::net::{EcnCodepoint, UdpRecvMeta, UdpRecvOptions, UdpSendMeta, UdpSocket};
 
-use support::within;
+use support::{on_emulator, within};
 
 #[ruio::test]
 async fn adopted_socket_delivers_complete_short_and_empty_messages() -> io::Result<()> {
-    let socket = StdUdpSocket::bind("127.0.0.1:0")?;
-    let destination = socket.local_addr()?;
-    let sender = UdpSocket::bind("127.0.0.1:0")?;
-    let meta = UdpSendMeta::new(destination);
+    let loopback = Ipv4Addr::LOCALHOST.into();
+    check_adopted_messages(loopback, loopback).await
+}
+
+#[ruio::test]
+async fn adopted_wildcard_ipv6_socket_delivers_messages() -> io::Result<()> {
+    check_adopted_messages(Ipv6Addr::UNSPECIFIED.into(), Ipv6Addr::LOCALHOST.into()).await
+}
+
+async fn check_adopted_messages(bind: IpAddr, loopback: IpAddr) -> io::Result<()> {
+    let socket = StdUdpSocket::bind((bind, 0))?;
+    let local = socket.local_addr()?;
+    let sender = UdpSocket::bind((loopback, 0))?;
+    let meta = UdpSendMeta::new((loopback, local.port()).into());
     // A datagram queued before adoption stays with the same socket.
     assert_eq!(within(sender.send_msg(vec![1; 32], meta)).await.0?, 32);
     let (socket, caps) = UdpSocket::from_std_with_messages(socket, UdpRecvOptions::default())?;
-    assert_eq!(destination, socket.local_addr()?);
+    assert_eq!(local, socket.local_addr()?);
     assert_eq!(
         (caps.max_transmit_segments, caps.max_receive_segments),
         (1, 1)
@@ -40,6 +50,7 @@ async fn adopted_socket_delivers_complete_short_and_empty_messages() -> io::Resu
     assert_eq!(within(sender.send_msg(vec![2; 33], meta)).await.0?, 33);
     let short = within(messages.next()).await.expect("short message")?;
     assert_eq!(&*short.data, &[2; 32]);
+    assert_eq!(short.meta.peer, sender.local_addr()?);
     assert!(short.meta.payload_truncated);
     assert!(!short.meta.control_truncated);
     assert_eq!(short.stride(), None);
@@ -57,9 +68,19 @@ async fn adopted_socket_delivers_complete_short_and_empty_messages() -> io::Resu
     let mut messages = socket.recv_msg_stream(&pool)?;
     let empty = within(messages.next()).await.expect("empty message")?;
     assert!(empty.data.is_empty());
+    assert_eq!(empty.meta.peer, sender.local_addr()?);
     assert_eq!(empty.stride(), Some(0));
     assert!(!messages.is_ended());
     Ok(())
+}
+
+async fn assert_unsupported_send(sender: &UdpSocket, meta: UdpSendMeta) {
+    let buf = vec![4; 5];
+    let ptr = buf.as_ptr();
+    let (result, buf) = within(sender.send_msg(buf, meta)).await;
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Unsupported);
+    assert_eq!(buf.as_ptr(), ptr);
+    assert_eq!(buf, [4; 5]);
 }
 
 #[ruio::test]
@@ -74,40 +95,54 @@ async fn packet_controls_do_not_change_the_next_send() -> io::Result<()> {
     let sender = UdpSocket::bind("0.0.0.0:0")?;
     let destination = (Ipv4Addr::LOCALHOST, receiver.local_addr()?.port()).into();
     let plain = UdpSendMeta::new(destination);
-    let mut marked = plain;
-    marked.src_ip = Some(Ipv4Addr::LOCALHOST.into());
-    marked.ecn = Some(EcnCodepoint::Ect0);
+    let mut source = plain;
+    source.src_ip = Some(Ipv4Addr::LOCALHOST.into());
+    let mut ecn = plain;
+    ecn.ecn = Some(EcnCodepoint::Ect0);
 
     let pool = BufPool::new(1, 32)?;
     let mut messages = receiver.recv_msg_stream(&pool)?;
-    for meta in [marked, plain] {
-        assert_eq!(within(sender.send_msg(vec![3; 3], meta)).await.0?, 3);
-        let msg = within(messages.next())
-            .await
-            .expect("message with controls")?;
-        assert_eq!(msg.meta.dst_ip, Some(Ipv4Addr::LOCALHOST.into()));
-        assert!(msg.meta.interface_index.is_some_and(|index| index != 0));
-        if meta.ecn.is_some() {
-            assert_eq!(msg.meta.ecn, meta.ecn);
-        } else {
-            assert!(matches!(msg.meta.ecn, None | Some(EcnCodepoint::NotEct)));
+    let wine = on_emulator("wine");
+    if wine {
+        // Source alone must be rejected too: Wine can accept the packet
+        // info socket option but silently discard the send's control.
+        assert_unsupported_send(&sender, source).await;
+        assert_unsupported_send(&sender, ecn).await;
+    } else {
+        let mut marked = source;
+        marked.ecn = ecn.ecn;
+        for meta in [marked, plain] {
+            assert_eq!(within(sender.send_msg(vec![3; 3], meta)).await.0?, 3);
+            let msg = within(messages.next())
+                .await
+                .expect("message with controls")?;
+            assert_eq!(&*msg.data, &[3; 3]);
+            assert_eq!(msg.meta.dst_ip, Some(Ipv4Addr::LOCALHOST.into()));
+            assert!(msg.meta.interface_index.is_some_and(|index| index != 0));
+            if meta.ecn.is_some() {
+                assert_eq!(msg.meta.ecn, meta.ecn);
+            } else {
+                assert!(matches!(msg.meta.ecn, None | Some(EcnCodepoint::NotEct)));
+            }
+            assert_eq!(msg.stride(), Some(3));
         }
-        assert_eq!(msg.stride(), Some(3));
     }
 
     let mut segmented = plain;
     segmented.segment_size = NonZeroU16::new(2);
-    let (result, buf) = within(sender.send_msg(vec![4; 5], segmented)).await;
-    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Unsupported);
-    assert_eq!(buf, vec![4; 5]);
+    assert_unsupported_send(&sender, segmented).await;
+
+    // The failed sends must not have left a datagram ahead of this one.
     assert_eq!(within(sender.send_msg(vec![5], plain)).await.0?, 1);
-    assert_eq!(
-        &*within(messages.next())
-            .await
-            .expect("ordinary message")?
-            .data,
-        &[5]
-    );
+    let msg = within(messages.next()).await.expect("ordinary message")?;
+    assert_eq!(&*msg.data, &[5]);
+    if wine {
+        let peer = (Ipv4Addr::LOCALHOST, sender.local_addr()?.port()).into();
+        assert_eq!(msg.meta, UdpRecvMeta::new(peer));
+        assert_eq!(msg.stride(), Some(1));
+    }
+    drop(msg);
+    assert!(messages.next_ready().is_none());
     Ok(())
 }
 

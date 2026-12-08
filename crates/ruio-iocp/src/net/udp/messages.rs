@@ -40,8 +40,15 @@ impl UdpSocket {
     /// rejected rather than treating its aggregates as single datagrams.
     pub fn configure_messages(&mut self, options: UdpRecvOptions) -> io::Result<UdpCapabilities> {
         let socket = socket_of(self.socket.raw());
+        let local = self.local_addr()?;
         require_no_offload(socket, sys::UDP_RECV_MAX_COALESCED_SIZE)?;
-        let levels = ip_levels(socket, self.local_addr()?)?;
+        // The ordinary path needs no IP controls. In particular, Wine 9
+        // reports IPV6_V6ONLY as one byte rather than a Winsock DWORD.
+        // Leave the IP options alone and report conservative limits.
+        if sys::is_wine() {
+            return Ok(UdpCapabilities::default());
+        }
+        let levels = ip_levels(socket, local)?;
         if (options.dst_ip || options.ecn) && recv_extension(socket)?.is_some() {
             for level in levels.into_iter().flatten() {
                 if options.dst_ip {
@@ -85,6 +92,13 @@ impl UdpSocket {
         }
         if meta.src_ip.is_none() && meta.ecn.is_none() {
             return Ok(None);
+        }
+        // Wine 9 advertises WSASendMsg but ignores its entire control
+        // buffer, even when IP_PKTINFO is supported as a socket option.
+        if sys::is_wine() {
+            return Err(unsupported(
+                "the UDP provider cannot send per-packet controls",
+            ));
         }
         if meta.ecn == Some(EcnCodepoint::Ce) {
             return Err(unsupported("Winsock does not allow setting CE on send"));
@@ -150,9 +164,9 @@ impl UdpSocket {
     }
 
     /// Receives into the pool's full buffers, with any controls the socket
-    /// reports. If the provider has no `WSARecvMsg`, returns ordinary
-    /// datagrams without ancillary observations. A coalescing socket
-    /// cannot use this fallback, and is not supported by this backend.
+    /// reports. If the provider has no reliable `WSARecvMsg`, returns
+    /// ordinary datagrams without ancillary observations. A coalescing
+    /// socket is not supported by either path.
     pub fn recv_msg_stream(&self, pool: &BufPool) -> io::Result<RecvMsgStream<'_>> {
         let socket = socket_of(self.socket.raw());
         require_no_offload(socket, sys::UDP_RECV_MAX_COALESCED_SIZE)?;
@@ -186,6 +200,12 @@ fn optional_extension<T>(status: io::Result<()>, function: Option<T>) -> io::Res
 }
 
 fn recv_extension(socket: sys::Socket) -> io::Result<Option<sys::WsaRecvMsg>> {
+    // Wine 9 advertises WSARecvMsg but can report WSAEMSGSIZE without
+    // MSG_TRUNC or a valid byte count. Select WSARecvFrom before a receive
+    // can consume the datagram, not after a message call fails.
+    if sys::is_wine() {
+        return Ok(None);
+    }
     let mut recv: Option<sys::WsaRecvMsg> = None;
     // SAFETY: the option is a nullable pointer of the exact type the ID names.
     let status = unsafe { extension(socket, &sys::WSAID_WSARECVMSG, (&raw mut recv).cast()) };
@@ -249,6 +269,10 @@ fn require_no_offload(socket: sys::Socket, name: i32) -> io::Result<()> {
             "the UDP socket has a socket-wide offload enabled",
         )),
         Err(err) if unsupported_option(&err) => Ok(()),
+        // Only these IPPROTO_UDP queries have this exception: Wine 9
+        // rejects the whole level with WSAEINVAL. Keep probing, since
+        // providers that implement the option may report a nonzero value.
+        Err(err) if err.raw_os_error() == Some(sys::WSAEINVAL) && sys::is_wine() => Ok(()),
         Err(err) => Err(err),
     }
 }

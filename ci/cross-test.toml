@@ -8,4 +8,4 @@ runner = [
 ]
 
 [target.x86_64-pc-windows-gnu]
-runner = ["timeout", "-k", "5s", "2m", "wine"]
+runner = ["timeout", "-k", "5s", "2m", "env", "RUIO_TEST_EMULATOR=wine", "wine"]

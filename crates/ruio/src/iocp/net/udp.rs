@@ -99,6 +99,8 @@ impl UdpSocket {
     /// Enables requested packet information and ECN if supported. Options
     /// not requested are left alone. IOCP does not enable coalescing or
     /// timestamps, and rejects sockets already set to coalesce datagrams.
+    /// Under Wine the message path receives only payload and peer, without
+    /// enabling packet controls or promising that the IP stack won't fragment.
     pub fn configure_messages(&mut self, options: UdpRecvOptions) -> io::Result<UdpCapabilities> {
         self.socket.configure_messages(options)
     }
