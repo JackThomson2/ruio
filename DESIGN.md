@@ -907,9 +907,9 @@ baseline are used only when probed.
   condition variable, and a job wakes one, counting it out of the idle
   threads as tokio's pool does, or makes a thread if none is idle or
   spinning and the limit allows, so that no job waits for a thread that is
-  not coming and none is made for a job a thread is coming for. Workers
-  may spin for a budget before they wait, looking at a flag set by a push
-  that counts on a spinner or by a close. A job that comes within the
+  not coming and none is made for a job a thread is coming for. One idle
+  worker may spin for a budget while the others sleep. Its flag is set
+  by a push that counts on it or by a close. A job that comes within the
   budget is taken without a system call. Spinning is off unless set: it
   occupies the worker's core. In `ruio-bench micro` a job that does
   nothing goes to a thread and its output comes back 409k times a second,

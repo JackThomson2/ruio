@@ -120,8 +120,8 @@ impl Builder {
         self
     }
 
-    /// Has a thread that has finished a job spin for up to `budget`, looking
-    /// for the next, before it waits for one: a job that comes within the
+    /// Lets one idle thread spin for up to `budget`, looking for the next
+    /// job, while the other idle threads sleep. A job that comes within the
     /// budget is taken without the system calls that wake a waiting thread,
     /// and without the wait for the kernel to run it. A spinning thread
     /// occupies its core, so this is for pools whose jobs come close
@@ -149,7 +149,7 @@ impl Builder {
                     threads: 0,
                     idle: 0,
                     notified: 0,
-                    spinning: 0,
+                    spinning: false,
                     closed: false,
                 }),
                 condvar: Condvar::new(),
@@ -221,19 +221,23 @@ struct Shared {
     idle: usize,
     /// How many wakes are on their way to waiting threads, each for a job.
     notified: usize,
-    /// How many threads spin for a job, which take the next ones without
-    /// being woken.
-    spinning: usize,
+    /// Whether one worker is spinning for the next job.
+    spinning: bool,
     /// Whether the pool is dropped: the threads go once the queue is empty.
     closed: bool,
 }
 
 impl Shared {
-    /// Counts a spinner out under the queue lock and returns whether it
+    /// Claims the one spin slot on an open, empty queue.
+    fn try_spin(&mut self) -> bool {
+        !std::mem::replace(&mut self.spinning, true)
+    }
+
+    /// Releases the spin slot under the queue lock and returns whether it
     /// must retry rather than park. A push or close may have come after
     /// its last probe.
     fn finish_spin(&mut self) -> bool {
-        self.spinning -= 1;
+        self.spinning = false;
         !self.queue.is_empty() || self.closed
     }
 }
@@ -257,8 +261,8 @@ impl Inner {
         let (notify, make) = {
             let mut shared = lock(&self.shared);
             shared.queue.push_back(job);
-            if shared.queue.len() <= shared.spinning {
-                // The first job queued while any thread spins gets here.
+            if shared.spinning && shared.queue.len() == 1 {
+                // The spinner takes the first job; later jobs need workers too.
                 self.spin_ready.store(true, Ordering::Relaxed);
                 (false, false)
             } else if shared.idle > 0 {
@@ -323,8 +327,7 @@ impl Inner {
                 shared.threads -= 1;
                 return None;
             }
-            if !self.spin.is_zero() {
-                shared.spinning += 1;
+            if !self.spin.is_zero() && shared.try_spin() {
                 self.spin_ready.store(false, Ordering::Relaxed);
                 drop(shared);
                 self.spin_for_job();
@@ -662,28 +665,38 @@ mod tests {
         assert!(done.waker.get_mut().is_some(), "the worker can still wake");
     }
 
-    #[test]
-    fn spinners_do_not_park_over_a_push_or_close() {
+    /// A worker has made its last empty probe but not reacquired the lock.
+    fn pool_with_spinner() -> Pool {
         let pool = Pool::builder()
             .threads(2)
             .spin(Duration::from_micros(100))
             .build();
-        let inner = Arc::clone(&pool.inner);
-        // Both workers have made their last empty probe, but neither has
-        // reacquired the lock. A push counts on one of them to take the job.
         {
-            let mut shared = lock(&inner.shared);
-            shared.threads = 2;
-            shared.spinning = 2;
+            let mut shared = lock(&pool.inner.shared);
+            shared.threads = 1;
+            assert!(shared.try_spin());
+            assert!(!shared.try_spin(), "another worker would spin too");
         }
+        pool
+    }
+
+    #[test]
+    fn the_spinner_does_not_park_over_a_push() {
+        let pool = pool_with_spinner();
+        let inner = Arc::clone(&pool.inner);
         let job = pool.spawn(|| ());
         let saw_job = lock(&inner.shared).finish_spin();
         drop(pool);
-        inner.work(); // The first worker drains the job and retires.
-        let saw_close = lock(&inner.shared).finish_spin();
-
-        assert!(saw_job, "the first spinner would park with a job queued");
+        inner.work();
+        assert!(saw_job, "the spinner would park with a job queued");
         assert!(job.is_finished());
-        assert!(saw_close, "the second spinner would park on a closed pool");
+    }
+
+    #[test]
+    fn the_spinner_does_not_park_over_a_close() {
+        let pool = pool_with_spinner();
+        let inner = Arc::clone(&pool.inner);
+        drop(pool);
+        assert!(lock(&inner.shared).finish_spin());
     }
 }
