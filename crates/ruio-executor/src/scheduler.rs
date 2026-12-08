@@ -560,7 +560,7 @@ impl Scheduler {
                 if !self.has_ready_tasks() && !main.is_woken() {
                     self.wait(main)
                 } else {
-                    Engine::submit(&self.engine)
+                    Engine::turn_while_busy(&self.engine)
                 }
             });
         if let Err(err) = turned {

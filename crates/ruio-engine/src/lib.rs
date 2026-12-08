@@ -36,8 +36,8 @@ use std::time::Duration;
 ///
 /// An engine belongs to the thread that made it. Its operations, which the
 /// engine's own API starts, complete as the engine is turned, by
-/// [`submit`](Engine::submit) or [`park`](Engine::park), which wake the
-/// tasks that polled them.
+/// [`submit`](Engine::submit), [`turn_while_busy`](Engine::turn_while_busy)
+/// or [`park`](Engine::park), which wake the tasks that polled them.
 ///
 /// An error from a turn means that the engine has lost events, so that the
 /// tasks waiting for them may never be woken; the executor gives up on the
@@ -69,6 +69,20 @@ pub trait Engine: Sized + 'static {
     ///
     /// If the engine cannot start what is queued or has lost events.
     fn submit(&self) -> io::Result<()>;
+
+    /// A nonblocking turn between batches of runnable tasks. This starts
+    /// queued operations and services deadlines as [`submit`](Self::submit)
+    /// does. An engine may space out probes for new completions over a
+    /// bounded number of these turns; I/O must progress even if the
+    /// executor never parks. Use `submit` for an immediate probe.
+    ///
+    /// # Errors
+    ///
+    /// As for [`submit`](Self::submit).
+    #[inline]
+    fn turn_while_busy(&self) -> io::Result<()> {
+        self.submit()
+    }
 
     /// Whether a [`park`](Engine::park) would return at once: events are
     /// ready, or an [`Unpark`] has been used since the last park. A thread
