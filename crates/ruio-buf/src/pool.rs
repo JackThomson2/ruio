@@ -385,6 +385,22 @@ impl BufLease {
         self.len = len;
         Ok(len)
     }
+
+    /// Exchanges storage with a buffer filled on another thread, without
+    /// sending the lease or copying the payload. Both allocations must be
+    /// the full pool buffer size. The first `len` bytes after any reserved
+    /// prefix become the lease's data; the caller gets the old storage back.
+    ///
+    /// Returns `InvalidInput` without changing either buffer if the sizes
+    /// differ or the payload does not fit.
+    pub fn swap_filled(&mut self, storage: &mut Box<[u8]>, len: usize) -> io::Result<()> {
+        if storage.len() != self.buf.len() || len > self.capacity() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        mem::swap(&mut self.buf, storage);
+        self.len = len;
+        Ok(())
+    }
 }
 
 impl Deref for BufLease {
@@ -687,6 +703,23 @@ mod tests {
         // One that says it read more than the buffer holds is not believed.
         assert_eq!(lease.fill(|_| Ok(64)).expect("a read"), 8);
         assert_eq!(lease.len(), 8);
+    }
+
+    #[test]
+    fn exchanging_storage_keeps_the_pool_size_and_payload_offset() {
+        let pool = BufPool::new(1, 4).unwrap();
+        let mut lease = pool.take().unwrap();
+        let original = lease.stable_ptr();
+        lease.leave_out(2);
+        let mut short = vec![0; 3].into_boxed_slice();
+        assert!(lease.swap_filled(&mut short, 1).is_err());
+        let mut filled = b"..ok".to_vec().into_boxed_slice();
+        assert!(lease.swap_filled(&mut filled, 3).is_err());
+        lease.swap_filled(&mut filled, 2).unwrap();
+        assert_eq!(&*lease, b"ok");
+        assert_eq!(filled.as_ptr(), original);
+        drop(lease);
+        assert_eq!(pool.take().unwrap().capacity(), 4);
     }
 
     #[test]

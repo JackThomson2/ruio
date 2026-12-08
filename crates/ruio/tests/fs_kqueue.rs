@@ -1,12 +1,15 @@
 //! Owned-buffer file operations on macOS.
 #![cfg(ruio_kqueue)]
 
+mod support;
+
 use std::io;
 use std::marker::PhantomData;
 use std::rc::Rc;
 
-use ruio::buf::{IoBuf, IoBufMut};
+use ruio::buf::{BufPool, IoBuf, IoBufMut};
 use ruio::fs::{self, File};
+use support::within;
 
 struct Local(Vec<u8>, PhantomData<Rc<()>>);
 
@@ -116,6 +119,110 @@ async fn exact_io_preserves_local_buffers_and_partial_reads() -> io::Result<()> 
     let (err, input) = readonly.write_all_at("data", 0).await;
     assert!(err.is_err());
     assert_eq!(input, "data");
+    Ok(())
+}
+
+#[ruio::test]
+async fn pooled_stream_waits_for_a_lease_at_the_shared_position() -> io::Result<()> {
+    use std::io::Seek;
+    use std::pin::pin;
+    use std::task::{Context, Waker};
+
+    let path = std::env::temp_dir().join(format!("ruio-fs-stream-{}", std::process::id()));
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .await?;
+    std::fs::remove_file(path)?;
+    file.write_all_at("skipabcdefg", 0).await.0?;
+    file.as_std()?.seek(io::SeekFrom::Start(4))?;
+
+    let pool = BufPool::new(1, 4)?;
+    let mut stream = file.read_stream(&pool);
+    assert!(stream.next_ready().is_none());
+    assert_eq!(pool.available(), 1);
+    let first = within(stream.next()).await.expect("first chunk")?;
+    assert_eq!(&*first, b"abcd");
+    assert_eq!(file.as_std()?.stream_position()?, 8);
+    {
+        let mut wait = pin!(stream.next());
+        assert!(
+            wait.as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+    }
+    assert!(stream.next_ready().is_none());
+    assert_eq!(file.as_std()?.stream_position()?, 8);
+    drop(first);
+    let last = within(stream.next()).await.expect("last chunk")?;
+    assert_eq!(&*last, b"efg");
+    drop(last);
+    assert!(within(stream.next()).await.is_none());
+    assert!(stream.is_ended());
+    assert!(stream.next_ready().is_none());
+    assert!(within(stream.next()).await.is_none());
+    assert_eq!(pool.available(), 1);
+    Ok(())
+}
+
+#[ruio::test]
+async fn pooled_stream_keeps_the_in_flight_read_and_its_waker() -> io::Result<()> {
+    use std::io::Write;
+    use std::os::fd::OwnedFd;
+    use std::pin::pin;
+    use std::sync::Arc;
+    use std::task::{Context, Wake, Waker};
+
+    use ruio::sync::Notify;
+
+    struct ReadDone(Notify);
+
+    impl Wake for ReadDone {
+        fn wake(self: Arc<Self>) {
+            self.0.notify_one();
+        }
+    }
+
+    let (reader, mut writer) = io::pipe()?;
+    let file = File::from_std(OwnedFd::from(reader).into());
+    let pool = BufPool::new(1, 4)?;
+    let mut stream = file.read_stream(&pool);
+    let done = Arc::new(ReadDone(Notify::new()));
+    let waker = Waker::from(Arc::clone(&done));
+    {
+        let mut wait = pin!(stream.next());
+        assert!(
+            wait.as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+    }
+
+    // The pipe cannot complete until the writer sends data. Peeking must
+    // leave the registered waker alone, even after the wait was dropped.
+    assert!(stream.next_ready().is_none());
+    writer.write_all(b"x")?;
+    drop(writer);
+    within(done.0.notified()).await;
+    assert_eq!(&*stream.next_ready().expect("completed read")?, b"x");
+    assert!(!stream.is_ended());
+    assert!(within(stream.next()).await.is_none());
+    Ok(())
+}
+
+#[ruio::test]
+async fn pooled_stream_yields_a_read_error_once() -> io::Result<()> {
+    let file = File::options().write(true).open("/dev/null").await?;
+    let pool = BufPool::new(1, 4)?;
+    let mut stream = file.read_stream(&pool);
+    assert!(within(stream.next()).await.expect("read error").is_err());
+    assert_eq!(pool.available(), 1);
+    assert!(stream.is_ended());
+    assert!(stream.next_ready().is_none());
+    assert!(within(stream.next()).await.is_none());
     Ok(())
 }
 

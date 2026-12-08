@@ -16,6 +16,9 @@ use std::sync::Arc;
 
 use crate::buf::{BufResult, IoBuf, IoBufMut};
 
+#[path = "kqueue_read_stream.rs"]
+mod kqueue_read_stream;
+pub use kqueue_read_stream::ReadStream;
 #[path = "pool_call.rs"]
 mod pool_call;
 use pool_call::Call;
