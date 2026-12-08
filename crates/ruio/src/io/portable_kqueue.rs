@@ -8,7 +8,7 @@ use std::task::{Context, Poll};
 use ruio_kqueue::{Interest as Filter, PortableReadiness};
 
 use super::{Interest, POLLIN, POLLOUT};
-use crate::io::descriptor::{kind, nonblocking};
+use crate::io::descriptor::{DescriptorKind, nonblocking};
 
 // Private cache bits, never passed to poll(2). Darwin's POLLHUP does not
 // distinguish the direction that reported EOF; the two kqueue filters do.
@@ -31,9 +31,11 @@ pub(super) fn check_interest(interest: Interest) -> io::Result<()> {
 }
 
 pub(super) fn check_fd(fd: Fd<'_>) -> io::Result<()> {
-    match kind(fd)? {
-        libc::S_IFSOCK | libc::S_IFCHR | libc::S_IFIFO => nonblocking(fd),
-        _ => Err(io::Error::new(
+    match DescriptorKind::of(fd)? {
+        DescriptorKind::Socket | DescriptorKind::CharacterDevice | DescriptorKind::Pipe => {
+            nonblocking(fd)
+        }
+        DescriptorKind::Kqueue | DescriptorKind::Other => Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "descriptor is not a socket, anonymous pipe, or character device",
         )),

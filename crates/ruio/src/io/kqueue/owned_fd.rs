@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use ruio_kqueue::{Readiness, Registration};
 
-use super::descriptor::kind;
+use super::descriptor::DescriptorKind;
 use super::kqueue_op::{MAX_BYTES, Operation, poll_retry};
 use super::kqueue_pipe::PipeWrites;
 use super::{AsyncFd, AsyncRead, AsyncWrite};
@@ -22,11 +22,11 @@ enum Kind {
 
 impl Kind {
     fn classify(fd: BorrowedFd<'_>) -> io::Result<Option<Self>> {
-        Ok(match kind(fd)? {
-            libc::S_IFSOCK => Some(Self::Socket),
-            libc::S_IFCHR => Some(Self::Device),
-            libc::S_IFIFO => Some(Self::Pipe(PipeWrites::new(fd)?)),
-            _ => None,
+        Ok(match DescriptorKind::of(fd)? {
+            DescriptorKind::Socket => Some(Self::Socket),
+            DescriptorKind::CharacterDevice => Some(Self::Device),
+            DescriptorKind::Pipe => Some(Self::Pipe(PipeWrites::new(fd)?)),
+            DescriptorKind::Kqueue | DescriptorKind::Other => None,
         })
     }
 
