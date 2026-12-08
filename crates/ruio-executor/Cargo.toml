@@ -31,9 +31,9 @@ ruio-iocp.workspace = true
 [target.'cfg(all(target_os = "macos", not(ruio_engine = "park")))'.dependencies]
 ruio-kqueue.workspace = true
 
-# For pinning threads to CPUs on Linux. On Windows the executor declares
-# the two calls it pins with itself.
-[target.'cfg(target_os = "linux")'.dependencies]
+# CPU pinning on Linux and advisory Mach affinity on macOS, regardless of
+# the I/O engine. On Windows the executor declares its affinity calls.
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 libc.workspace = true
 
 [dev-dependencies]

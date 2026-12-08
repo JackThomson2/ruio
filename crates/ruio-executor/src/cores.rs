@@ -13,10 +13,9 @@ use crate::handle::Handle;
 use crate::runtime::Builder;
 use crate::task::RemoteJoinHandle;
 
-use affinity::{allowed_cpus, pin};
+use affinity::allowed_cpus;
 
-/// A core of a [`Cores`] run: its index among the run's cores, and the CPU
-/// its thread is pinned to.
+/// A core of a [`Cores`] run: its runtime index and selected CPU number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Core {
     index: usize,
@@ -29,7 +28,9 @@ impl Core {
         self.index
     }
 
-    /// The CPU the core's thread runs on.
+    /// The selected CPU number. On Linux and Windows the thread is pinned
+    /// to that CPU. Elsewhere this is a logical label, not a measurement
+    /// of the CPU currently executing the thread.
     pub fn cpu(self) -> usize {
         self.cpu
     }
@@ -101,11 +102,10 @@ pub fn handle_of(index: usize) -> Handle {
 /// On Linux and on Windows each core's thread is pinned to its CPU. On
 /// Windows a CPU's number is 64 times the number of its processor group
 /// plus its number within the group, which on a machine of 64 processors
-/// or fewer is the number Windows gives it. Elsewhere ruio cannot pin
-/// threads yet: a core's CPU is a number, from 0 up to the parallelism the
-/// standard library finds, and a run refuses one beyond it, as Linux's
-/// refuses a CPU the process may not run on; the thread runs where the
-/// system puts it.
+/// or fewer is the number Windows gives it. Elsewhere the selectable numbers
+/// are `0..available_parallelism`, and the OS chooses where each thread
+/// runs. On macOS a run can opt in to cache-locality hints; these do not
+/// pin a thread to a particular processor.
 ///
 /// ```
 /// # fn main() -> std::io::Result<()> {
@@ -127,19 +127,21 @@ pub fn handle_of(index: usize) -> Handle {
 pub struct Cores {
     cpus: Vec<usize>,
     builder: Builder,
+    #[cfg(target_os = "macos")]
+    affinity_hints: bool,
 }
 
 impl Cores {
-    /// Every CPU the process may run on, in order, whichever thread asks:
+    /// All selectable CPU numbers, in order, whichever thread asks:
     /// on Linux those its main thread may run on, which `taskset(1)` or a
     /// cgroup's cpuset limits; on Windows those of the process's affinity
     /// mask, or, on a machine with several processor groups, where a
     /// thread may be given to any of them, every processor of every group.
+    /// On macOS the numbers are logical slots, starting at zero.
     ///
     /// # Errors
     ///
-    /// What the system reports: `sched_getaffinity(2)` on Linux, and
-    /// `GetProcessAffinityMask` on Windows.
+    /// What the system reports when querying affinity or available parallelism.
     pub fn all() -> io::Result<Self> {
         Ok(Self::cpus(allowed_cpus()?))
     }
@@ -164,8 +166,8 @@ impl Cores {
         Ok(Self::cpus(cpus.into_iter().take(count)))
     }
 
-    /// These CPUs, in this order: core `i` runs on the `i`th. A CPU given
-    /// twice runs two cores.
+    /// These CPU numbers, in this order: core `i` is assigned the `i`th.
+    /// A repeated number creates another runtime thread with the same selection.
     ///
     /// # Panics
     ///
@@ -176,7 +178,24 @@ impl Cores {
         Self {
             cpus,
             builder: Builder::new(),
+            #[cfg(target_os = "macos")]
+            affinity_hints: false,
         }
+    }
+
+    /// Requests a Mach cache-affinity hint on each macOS worker, before
+    /// building its runtime. Off by default: changing Mach thread policy
+    /// can clear the worker's requested quality-of-service (QoS) class.
+    ///
+    /// Equal CPU selections request the same affinity tag, including across
+    /// runs in the process. Different tags do not guarantee separate caches,
+    /// CPUs, or performance and efficiency cores. If affinity sets are
+    /// disabled or unsupported (as on current Apple Silicon), the run
+    /// proceeds under ordinary OS scheduling.
+    #[cfg(target_os = "macos")]
+    pub fn affinity_hints(mut self, enabled: bool) -> Self {
+        self.affinity_hints = enabled;
+        self
     }
 
     /// Builds each core's runtime as `builder` says.
@@ -195,11 +214,24 @@ impl Cores {
         &self.cpus
     }
 
+    /// Set placement before allocating the worker's runtime and its engine.
+    fn build_on(&self, cpu: usize) -> io::Result<crate::Runtime> {
+        #[cfg(any(target_os = "linux", windows))]
+        affinity::pin(cpu)?;
+        #[cfg(not(any(target_os = "linux", windows)))]
+        affinity::validate(cpu)?;
+        #[cfg(target_os = "macos")]
+        if self.affinity_hints {
+            mach_affinity::hint(cpu)?;
+        }
+        self.builder.build()
+    }
+
     /// Runs `main` on each core, and returns their outputs in core order
     /// once every one has finished.
     ///
-    /// Each core is a thread of its own, pinned to its CPU, with a runtime
-    /// of its own, which runs `main(core)` as [`Runtime::block_on`] does:
+    /// Each core is a thread of its own, placed as described by [`Cores`].
+    /// Its runtime runs `main(core)` as [`Runtime::block_on`] does:
     /// its tasks run on it. Every core's runtime is built, and every core can
     /// reach every other with [`spawn_on`], before any `main` starts, and
     /// each keeps running what others spawn onto it until every `main` has
@@ -207,8 +239,8 @@ impl Cores {
     ///
     /// # Errors
     ///
-    /// If a thread cannot be spawned or pinned, or a runtime built; no
-    /// `main` runs then.
+    /// If a selection is invalid, a thread cannot be spawned, its placement
+    /// setup fails, or a runtime cannot be built, no `main` runs.
     ///
     /// # Panics
     ///
@@ -229,10 +261,10 @@ impl Cores {
             let mut threads = Vec::with_capacity(self.cpus.len());
             for (index, &cpu) in self.cpus.iter().enumerate() {
                 let core = Core { index, cpu };
-                let (builder, start, finish, main) = (&self.builder, &start, &finish, &main);
+                let (start, finish, main) = (&start, &finish, &main);
                 let spawned = thread::Builder::new()
                     .name(format!("ruio-core-{index}"))
-                    .spawn_scoped(scope, move || run_core(core, builder, start, finish, main));
+                    .spawn_scoped(scope, move || run_core(core, self, start, finish, main));
                 match spawned {
                     Ok(thread) => threads.push(thread),
                     Err(err) => {
@@ -419,12 +451,12 @@ impl Drop for Arrival<'_> {
     }
 }
 
-/// What a core's thread does: pins itself, builds its runtime, meets the
+/// What a core's thread does: sets its placement, builds its runtime, meets the
 /// others, runs `main`, and serves the others until they are done. `None`
 /// if the run cannot start.
 fn run_core<F, Fut>(
     core: Core,
-    builder: &Builder,
+    run: &Cores,
     start: &Start,
     finish: &Finish,
     main: &F,
@@ -436,9 +468,7 @@ where
     // Dropped last, however the thread ends: the thread is still its core
     // while its runtime drops the tasks, whose destructors may reach others.
     let _clear = Clear;
-    // Pinned first, so that what the kernel allocates for the ring is local
-    // to the CPU.
-    let runtime = match pin(core.cpu).and_then(|()| builder.build()) {
+    let runtime = match run.build_on(core.cpu) {
         Ok(runtime) => runtime,
         Err(err) => {
             start.fail(err);
@@ -633,9 +663,7 @@ mod affinity {
     }
 }
 
-/// The CPUs the process may run on, and pinning a thread to one, where ruio
-/// cannot pin threads yet: as many CPUs as the standard library finds the
-/// process can use, and no pinning, though a CPU beyond them is refused.
+/// Select logical slots where the OS does not expose hard CPU pinning.
 #[cfg(not(any(target_os = "linux", windows)))]
 mod affinity {
     use std::io;
@@ -646,9 +674,7 @@ mod affinity {
         Ok((0..thread::available_parallelism()?.get()).collect())
     }
 
-    /// Leaves the thread where the system puts it, once `cpu` is one of
-    /// those [`allowed_cpus`] numbers.
-    pub(super) fn pin(cpu: usize) -> io::Result<()> {
+    pub(super) fn validate(cpu: usize) -> io::Result<()> {
         let count = thread::available_parallelism()?.get();
         if cpu >= count {
             return Err(io::Error::new(
@@ -657,5 +683,49 @@ mod affinity {
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod mach_affinity {
+    use std::io;
+
+    pub(super) fn hint(cpu: usize) -> io::Result<()> {
+        // Tag zero clears affinity. Use the selection, not the runtime
+        // index, so repeated selections join the same set.
+        let tag = libc::integer_t::try_from(cpu)
+            .ok()
+            .and_then(|n| n.checked_add(1))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("no affinity tag for CPU {cpu}"),
+                )
+            })?;
+        let mut policy = libc::thread_affinity_policy { affinity_tag: tag };
+        // SAFETY: pthread_self has no preconditions.
+        let pthread = unsafe { libc::pthread_self() };
+        // SAFETY: this worker is live. Unlike mach_thread_self, the
+        // pthread accessor acquires no send right that we must release.
+        let thread = unsafe { libc::pthread_mach_thread_np(pthread) };
+        // SAFETY: the thread port is borrowed for this call. The policy
+        // has the flavor's layout; the count is in integers, not bytes.
+        let status = unsafe {
+            libc::thread_policy_set(
+                thread,
+                libc::THREAD_AFFINITY_POLICY as libc::thread_policy_flavor_t,
+                (&raw mut policy).cast(),
+                libc::THREAD_AFFINITY_POLICY_COUNT,
+            )
+        };
+        match status {
+            // XNU distinguishes disabled affinity sets from a scheduler
+            // with no affinity sets. Neither invalidates the logical slot.
+            libc::KERN_SUCCESS | libc::KERN_INVALID_POLICY | libc::KERN_NOT_SUPPORTED => Ok(()),
+            // Mach return codes are not errno values.
+            code => Err(io::Error::other(format!(
+                "setting affinity tag {tag} for CPU {cpu}: Mach error {code}"
+            ))),
+        }
     }
 }
