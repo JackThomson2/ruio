@@ -1195,8 +1195,26 @@ descriptor and file I/O described below. Park runs no I/O.
   `peer_addr` reports it. Each send or receive transfers one datagram,
   including an empty one, and returns the owned buffer on success, error
   or timeout. A receive counts the bytes copied and discards any tail.
-  `net::UnixDatagram` shares that behavior, for connected pairs and
-  pathname sockets. `recv_from` can return an unnamed source; use a bound
+  `UdpSocket::bind_reuseport` keeps one real socket per member, unlike
+  the shared TCP listener. Darwin's `SO_REUSEPORT` permits the binds;
+  its [unicast PCB lookup](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/bsd/netinet/in_pcb.c#L2575-L2667)
+  does not distribute senders as Linux's does. A thread per bound address
+  reads all group sockets on a private kqueue. It hashes the sender's
+  address and port to one matching connected member or, if none match,
+  to one unconnected member. The hash needs no per-sender storage.
+  Adding, dropping or reconnecting a member can change the assignment.
+  Each member keeps at most 256 packets and 1 MiB of payload. A full
+  queue drops new arrivals rather than stalling other members or splitting
+  a flow. One notification byte makes a nonempty queue readable to its
+  runtime. Ordinary and pooled receives take from the same queue; sends
+  and socket options use the native socket directly. The group's last
+  drop releases the bind without requiring its creating runtime to run.
+  This contract covers unicast delivered to this process and bound
+  address. Recognized multicast and limited broadcast copies stay with
+  their native recipient; if destination metadata is unavailable, wildcard
+  binds assume unicast. Subnet-directed broadcast is not reliably identifiable.
+  `net::UnixDatagram` also transfers one message per send or receive, for
+  connected pairs and pathname sockets. `recv_from` can return an unnamed source; use a bound
   pathname when the receiver needs to reply with `send_to_addr`.
   `recv_stream` on all four socket types yields one `BufBundle` per
   receive. A zero-byte receive ends a byte stream but yields an empty
@@ -1709,8 +1727,8 @@ the system, not the engine.
 
 The first column is a roadmap for kqueue, not its current API. The macOS
 subset described above includes buffer pools, streams, portable descriptor
-readiness, foreign socket and pipe waits, child processes and Unix signals,
-but not portable datagrams or sender-affine UDP port sharing.
+readiness, foreign socket and pipe waits, child processes, Unix signals
+and sender-affine UDP port sharing. Local datagrams are not portable sockets.
 
 | Module | Every engine with I/O | io_uring's own | By the system |
 |---|---|---|---|
@@ -1733,10 +1751,9 @@ userspace free list with a FIFO of waiting readers, enabled by
 `ruio-buf`'s `local-pool` feature. The choice is made at build time;
 neither pool wraps the other or pays for dynamic dispatch.
 
-What is left, in order:
-
-1. Extending macOS networking to sender-affine per-core UDP port sharing.
-2. Pinning `Cores`' threads on macOS, which offers only affinity hints.
+`Cores` still does not pin its threads on macOS, which offers only affinity
+hints. UDP port sharing assigns senders to runtime-local sockets, not to
+physical CPUs.
 
 
 ## Networking
@@ -1863,15 +1880,16 @@ What is left, in order:
   sent to a path that makes no address goes to the kernel as the unnamed
   address, which fails with `EINVAL`, so the buffer comes back with the
   error.
-- `TcpListener::bind_reuseport` and `UdpSocket::bind_reuseport` set
+- On Linux, `TcpListener::bind_reuseport` and `UdpSocket::bind_reuseport` set
   `SO_REUSEPORT` before binding, so that a socket on each core can bind one
   address, and the kernel spreads the connections, or the datagrams, among
   them by a hash of their addresses and ports. The standard library sets no
   option before it binds, so these make the socket themselves. On the
   completion port, `TcpListener::bind_reuseport`'s listeners share one
   socket of the process's instead, whose connections each core takes as
-  it is free to; UDP uses Winsock's per-processor sockets
-  (see [Engines](#engines)).
+  it is free to; UDP uses Winsock's per-processor sockets. On kqueue, TCP
+  shares an accept queue and UDP routes unicast within the process (see
+  [Engines](#engines)).
 - `TcpStream::send_to(core)` moves a stream to another core, once a write
   behind in flight has finished, so that what that core writes comes after
   it: a plain descriptor as it is, and a direct one with `MSG_RING`. The

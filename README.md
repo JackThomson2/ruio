@@ -89,6 +89,14 @@ Later writes, `flush` and `shutdown` wait for it and report a send failure.
 Use `send_to` and `recv_from` for individual addresses, or `connect` to
 select a peer for `send` and `recv`. Each operation transfers one datagram
 and returns the supplied buffer, including on error or timeout.
+For a multi-runtime server, call `UdpSocket::bind_reuseport` on each
+runtime with the same local address. If the first bind uses port zero,
+pass its `local_addr()` to the others. While membership and peers are
+unchanged, unicast packets from one sender go to the same member. Each
+member has its own sending socket, connected peer and bounded receive
+queue. This is routing within one process, not CPU pinning or a guarantee
+of equal load. Ordinary `bind` uses no routing thread or queue.
+
 `UnixListener` and `UnixStream` support pathname connections and connected
 pairs, with owned-buffer reads, writes and half-close. `UnixDatagram`
 supports connected pairs and pathname-addressed messages. An empty packet
@@ -412,10 +420,12 @@ To check the runtime itself, `darling shell uname -sm` should print
 `Darwin x86_64` as your normal user. The tests don't need Xcode or a macOS SDK.
 
 The default covers kqueue engine conformance, descriptor readiness, file
-I/O, network streams, child processes and signals, including Tokio I/O on
-child pipes. It runs test cases serially: when independent tests spawn
-children concurrently, Darling can miss pipe EOF and time out. The tests
-still exercise concurrent I/O and multiple runtimes within each case.
+I/O, network streams, UDP port sharing, child processes and signals,
+including Tokio I/O on child pipes. It omits DWARF debug info by default:
+Darling can fail to launch a test executable before the harness starts.
+Debug assertions remain enabled. Test cases run serially: when independent
+tests spawn children concurrently, Darling can miss pipe EOF and time out.
+The tests still exercise concurrent I/O and multiple runtimes within each case.
 To select other tests or set parallelism, pass Cargo selectors and harness
 arguments:
 
