@@ -5,18 +5,25 @@
 //! flight and while a read waits. The shared figures are the best of a few
 //! runs on one runtime thread. On kqueue, additional portable TCP rows
 //! measure a warmed batch with the reply either already queued or sent
-//! after the read has to wait.
+//! after the read has to wait, and local rows measure readiness in bursts.
 //!
 //! Run it with `cargo run --release -p ruio --example speed`.
 //! On macOS, pass `tcp-ready`, `tcp-wait`, or `tcp-busy` and optionally
-//! the exchange count to profile just that case.
+//! the exchange count to profile just that case. Pass `arms 1`, `arms 16`,
+//! or `arms 128` to isolate a local kqueue row for syscall counts.
 
+#[cfg(ruio_kqueue)]
+#[path = "speed/arms.rs"]
+mod arms;
 #[cfg(ruio_kqueue)]
 #[path = "speed/cpu.rs"]
 mod cpu;
 #[cfg(ruio_kqueue)]
 #[path = "speed/portable.rs"]
 mod portable;
+#[cfg(ruio_kqueue)]
+#[path = "speed/watchdog.rs"]
+mod watchdog;
 
 #[cfg(any(ruio_uring, ruio_iocp, ruio_kqueue))]
 mod timed {
@@ -290,12 +297,19 @@ mod timed {
 #[ruio::main]
 async fn main() -> std::io::Result<()> {
     #[cfg(ruio_kqueue)]
-    if std::env::args_os().len() > 1 {
-        return portable::run_selected().await;
+    if let Some(mode) = std::env::args_os().nth(1) {
+        return if mode == "arms" {
+            arms::run_selected().await
+        } else {
+            portable::run_selected().await
+        };
     }
     timed::run().await?;
     #[cfg(ruio_kqueue)]
-    portable::run().await?;
+    {
+        portable::run().await?;
+        arms::run().await?;
+    }
     Ok(())
 }
 

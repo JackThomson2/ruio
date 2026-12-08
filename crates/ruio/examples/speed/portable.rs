@@ -177,34 +177,10 @@ async fn sample(
     Ok((cpu_ns, p99))
 }
 
-async fn measure(mode: Reply, exchanges: usize) -> io::Result<(f64, Duration)> {
-    let progress = Rc::new(Cell::new(0));
-    let mut task = ruio::spawn(sample(mode, exchanges, progress.clone()));
-    // Time out the join, not the read: a timer must not repoll the read
-    // and make up for a missing I/O wake. A slow but progressing sample is
-    // still a valid measurement.
-    loop {
-        let before = progress.get();
-        match ruio::time::timeout(Duration::from_secs(15), &mut task).await {
-            Ok(result) => return result.map_err(io::Error::other)?,
-            Err(_) if progress.get() != before => continue,
-            Err(_) => {
-                task.abort();
-                let _ = task.await;
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!(
-                        "no TCP progress after {before} of {} exchanges (including warmup)",
-                        WARMUP + exchanges
-                    ),
-                ));
-            }
-        }
-    }
-}
-
 async fn row(mode: Reply, exchanges: usize) -> io::Result<()> {
-    let work = measure(mode, exchanges);
+    let work = super::watchdog::run("TCP exchanges", WARMUP + exchanges, |progress| {
+        sample(mode, exchanges, progress)
+    });
     let (name, (cpu, p99)) = match mode {
         Reply::Prequeued => ("with a prequeued reply", work.await?),
         Reply::Waiting => ("with a pending reply read", work.await?),
