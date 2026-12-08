@@ -15,15 +15,14 @@
 //! as the halves of a [`oneshot`](crate::sync::oneshot) channel hand over
 //! their value. The worker publishes the output and finds the waker with
 //! one read-modify-write. Once the job is complete, the handle can take
-//! the output and be dropped without writing the state. The queue is
-//! behind a mutex, which a job takes once to go in and a
-//! worker once to come out; a worker with nothing to do waits on a condition
+//! the output and be dropped without writing the state. The queue mutex
+//! is taken once to submit a job or a group from [`Pool::spawn_batch`].
+//! A worker takes one job at a time. Idle workers wait on a condition
 //! variable, and a job wakes one worker, if one waits, or makes a thread if
 //! none does and the limit allows, so that no job waits for a thread that
-//! is not coming. A pool may have its workers spin for a while before they
-//! wait, so that a job that comes soon after the last is taken without a
-//! system call; off unless set, as a thread that spins takes its core from
-//! a runtime pinned there.
+//! is not coming. A pool may let one worker spin before sleeping, so that
+//! a job that comes soon after the last is taken without a system call.
+//! Spinning is off unless set, as it takes a core from a runtime pinned there.
 
 use std::cell::UnsafeCell;
 use std::collections::VecDeque;
@@ -48,6 +47,10 @@ const CANCELLED: usize = 1;
 const COMPLETE: usize = 2;
 /// The handle's waker is registered, to be woken as the job completes.
 const RX_TASK: usize = 4;
+
+/// Bound the work under one queue lock and let workers start a long batch
+/// before its producer has finished building it.
+const SUBMIT_CHUNK: usize = 128;
 
 /// Runs `f` on a thread of the process's pool of threads for blocking work,
 /// and gives a handle that awaits its output; see [`Pool::spawn`].
@@ -212,7 +215,7 @@ struct Inner {
 
 struct Shared {
     /// The jobs waiting for a thread, oldest first.
-    queue: VecDeque<RawJob>,
+    queue: VecDeque<Runnable>,
     /// How many threads the pool has, those being made included.
     threads: usize,
     /// How many threads wait on the condition variable without a wake
@@ -242,64 +245,82 @@ impl Shared {
     }
 }
 
-/// A job as the queue holds it, whatever its closure and output: a pointer
-/// to the job, counting one of its references, and the function that runs
-/// it, which knows the job's type and takes the reference over.
-struct RawJob {
-    job: *const (),
-    run: unsafe fn(*const ()),
+/// The unique right to run a job. The `Arc` keeps the allocation alive
+/// during submission; the queue entry itself is not cloneable.
+struct Runnable(Arc<dyn Run>);
+
+trait Run: Send + Sync {
+    fn run(self: Arc<Self>);
 }
 
-// SAFETY: the pointer is one of a job's atomic references, and a job's
-// closure and output are `Send`, as `Pool::spawn` requires.
-unsafe impl Send for RawJob {}
-
 impl Inner {
-    /// Queues `job`, and sees that a thread comes for it: wakes a waiting
-    /// one, or makes one if none waits or spins and the limit allows.
-    fn push(self: &Arc<Self>, job: RawJob) {
+    fn push(self: &Arc<Self>, job: Runnable) {
+        self.enqueue(1, |queue| queue.push_back(job));
+    }
+
+    fn push_batch(self: &Arc<Self>, jobs: &mut Vec<Runnable>) {
+        self.enqueue(jobs.len(), |queue| queue.extend(jobs.drain(..)));
+    }
+
+    /// Queues already prepared jobs, never running a caller's iterator
+    /// under the mutex. Reserve workers here; wake or start them outside.
+    fn enqueue(self: &Arc<Self>, count: usize, append: impl FnOnce(&mut VecDeque<Runnable>)) {
+        if count == 0 {
+            return;
+        }
         let (notify, make) = {
             let mut shared = lock(&self.shared);
-            shared.queue.push_back(job);
-            if shared.spinning && shared.queue.len() == 1 {
-                // The spinner takes the first job; later jobs need workers too.
+            // A spinner covers one new job only if none was queued before.
+            let spin = shared.spinning && shared.queue.is_empty();
+            append(&mut shared.queue);
+            if spin {
                 self.spin_ready.store(true, Ordering::Relaxed);
-                (false, false)
-            } else if shared.idle > 0 {
-                shared.idle -= 1;
-                shared.notified += 1;
-                (true, false)
-            } else if shared.threads < self.limit {
-                shared.threads += 1;
-                (false, true)
-            } else {
-                // Every thread is busy: one takes the job as it finishes.
-                (false, false)
             }
+            let need = count - usize::from(spin);
+            if need == 0 || (shared.idle == 0 && shared.threads == self.limit) {
+                return;
+            }
+            let notify = need.min(shared.idle);
+            shared.idle -= notify;
+            shared.notified += notify;
+            let make = (need - notify).min(self.limit - shared.threads);
+            shared.threads += make;
+            (notify, make)
         };
-        if notify {
+        for _ in 0..notify {
             self.condvar.notify_one();
         }
-        if make {
-            self.make_thread();
+        if make != 0 {
+            self.make_threads(make);
         }
     }
 
-    /// Makes a thread, counted in `threads` already.
+    /// Starts workers whose slots have already been reserved in `threads`.
     ///
     /// # Panics
     ///
     /// If the system cannot make the thread.
     #[cold]
-    fn make_thread(self: &Arc<Self>) {
-        let inner = Arc::clone(self);
-        let mut builder = thread::Builder::new().name("ruio-blocking".to_owned());
-        if let Some(bytes) = self.stack_size {
-            builder = builder.stack_size(bytes);
-        }
-        if let Err(err) = builder.spawn(move || inner.work()) {
-            lock(&self.shared).threads -= 1;
-            panic!("cannot make a thread of the blocking pool: {err}");
+    fn make_threads(self: &Arc<Self>, mut remaining: usize) {
+        while remaining != 0 {
+            let inner = Arc::clone(self);
+            let mut builder = thread::Builder::new().name("ruio-blocking".to_owned());
+            if let Some(bytes) = self.stack_size {
+                builder = builder.stack_size(bytes);
+            }
+            if let Err(err) = builder.spawn(move || inner.work()) {
+                lock(&self.shared).threads -= remaining;
+                panic!("cannot make a thread of the blocking pool: {err}");
+            }
+            remaining -= 1;
+            if remaining != 0 {
+                // Workers may have drained short jobs while the OS was
+                // starting this thread. Give back slots no job needs.
+                let mut shared = lock(&self.shared);
+                let needed = remaining.min(shared.queue.len());
+                shared.threads -= remaining - needed;
+                remaining = needed;
+            }
         }
     }
 
@@ -307,17 +328,14 @@ impl Inner {
     /// in vain for the keep-alive, or the pool is dropped and the queue
     /// empty.
     fn work(&self) {
-        while let Some(job) = self.next_job() {
-            // SAFETY: the function was made for the job the pointer names,
-            // and the pointer counts a reference to it, which the function
-            // takes over.
-            unsafe { (job.run)(job.job) };
+        while let Some(Runnable(job)) = self.next_job() {
+            job.run();
         }
     }
 
     /// The next job for a worker, waiting for one; or `None` once the worker
     /// is to go, counted out of the pool's threads.
-    fn next_job(&self) -> Option<RawJob> {
+    fn next_job(&self) -> Option<Runnable> {
         let mut shared = lock(&self.shared);
         loop {
             if let Some(job) = shared.queue.pop_front() {
@@ -396,20 +414,58 @@ impl Pool {
         F: FnOnce() -> R + Send + 'static,
         R: Send + 'static,
     {
-        let job = Arc::new(Job {
-            closure: UnsafeCell::new(Some(f)),
-            completion: Completion {
-                state: AtomicUsize::new(0),
-                output: UnsafeCell::new(None),
-                waker: UnsafeCell::new(None),
-            },
-        });
-        let raw = RawJob {
-            job: Arc::into_raw(Arc::clone(&job)).cast(),
-            run: Job::<F, R>::run_raw,
-        };
-        self.inner.push(raw);
-        BlockingHandle { job }
+        let (job, handle) = prepare(f);
+        self.inner.push(job);
+        handle
+    }
+
+    /// Submits independent closures, returning one handle per input in
+    /// iterator order. As with [`spawn`](Self::spawn), jobs can run before
+    /// their handles are polled. Workers take jobs from the ordinary queue
+    /// one at a time, so any free worker can take the next one.
+    ///
+    /// A long iterator is submitted in bounded groups. Other submissions
+    /// may interleave between groups. Producing a closure must not depend
+    /// on another in the same group having started. As jobs are dequeued
+    /// oldest first, smaller bursts leave less work ahead of other callers.
+    ///
+    /// # Panics
+    ///
+    /// If a needed worker cannot be started. If producing closures panics,
+    /// groups already submitted are not cancelled; the unsubmitted tail is
+    /// dropped.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # ruio_executor::Runtime::new()?.block_on(async {
+    /// let pool = ruio_executor::blocking::Pool::new();
+    /// let jobs = pool.spawn_batch((0..4).map(|n| move || n * n));
+    /// for (n, job) in jobs.into_iter().enumerate() {
+    ///     assert_eq!(job.await.unwrap(), n * n);
+    /// }
+    /// # });
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    pub fn spawn_batch<F, R>(&self, closures: impl IntoIterator<Item = F>) -> Vec<BlockingHandle<R>>
+    where
+        F: FnOnce() -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        let closures = closures.into_iter();
+        let capacity = closures.size_hint().0.min(SUBMIT_CHUNK);
+        let mut handles = Vec::with_capacity(capacity);
+        let mut jobs = Vec::with_capacity(capacity);
+        for f in closures {
+            let (job, handle) = prepare(f);
+            jobs.push(job);
+            handles.push(handle);
+            if jobs.len() == SUBMIT_CHUNK {
+                self.inner.push_batch(&mut jobs);
+            }
+        }
+        self.inner.push_batch(&mut jobs);
+        handles
     }
 
     /// How many threads the pool has at the moment, busy or idle.
@@ -486,28 +542,29 @@ impl<R> Completion<R> {
 // when both sides are reading it. Neither F nor R is shared by reference.
 unsafe impl<F: Send, R: Send> Sync for Job<F, R> {}
 
-impl<F, R> Job<F, R>
+/// The runnable reference and the handle own the allocation even if the
+/// producer unwinds before submitting it.
+fn prepare<F, R>(f: F) -> (Runnable, BlockingHandle<R>)
 where
     F: FnOnce() -> R + Send + 'static,
     R: Send + 'static,
 {
-    /// Runs the job at `job` on this thread, letting go of the reference the
-    /// queue held.
-    ///
-    /// # Safety
-    ///
-    /// `job` must be a pointer `Arc::into_raw` made of an `Arc<Job<F, R>>`,
-    /// counting a reference that nothing else lets go of.
-    unsafe fn run_raw(job: *const ()) {
-        // SAFETY: the caller's.
-        let job = unsafe { Arc::from_raw(job.cast::<Self>()) };
-        job.run();
-    }
+    let job = Arc::new(Job {
+        closure: UnsafeCell::new(Some(f)),
+        completion: Completion {
+            state: AtomicUsize::new(0),
+            output: UnsafeCell::new(None),
+            waker: UnsafeCell::new(None),
+        },
+    });
+    (Runnable(job.clone()), BlockingHandle { job })
+}
 
+impl<F: FnOnce() -> R + Send, R: Send> Run for Job<F, R> {
     /// Runs the closure, unless the job was cancelled first, and completes
     /// the job with what it returned, or the error, waking the handle's task
     /// if it waits.
-    fn run(&self) {
+    fn run(self: Arc<Self>) {
         // This load decides cancellation; an abort after it is too late.
         // Relaxed: abort publishes only a bit, not the closure.
         let state = self.completion.state.load(Ordering::Relaxed);
@@ -665,6 +722,33 @@ mod tests {
         assert!(done.waker.get_mut().is_some(), "the worker can still wake");
     }
 
+    #[test]
+    fn a_panicking_batch_drops_its_tail_but_runs_the_submitted_prefix() {
+        use std::sync::mpsc;
+
+        let pool = Pool::builder().threads(1).build();
+        let (sent, received) = mpsc::channel();
+        let result = panic::catch_unwind(AssertUnwindSafe(|| {
+            pool.spawn_batch((0..).map(|n| {
+                assert!(n <= SUBMIT_CHUNK, "end of input");
+                let sent = sent.clone();
+                move || sent.send(n).unwrap()
+            }))
+        }));
+        assert!(result.is_err());
+        drop(sent);
+        // A single worker takes the published chunk in order. The sender
+        // in the unsubmitted tail must be dropped too, not leaked.
+        let patience = Duration::from_secs(20);
+        for n in 0..SUBMIT_CHUNK {
+            assert_eq!(received.recv_timeout(patience), Ok(n));
+        }
+        assert_eq!(
+            received.recv_timeout(patience),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+    }
+
     /// A worker has made its last empty probe but not reacquired the lock.
     fn pool_with_spinner() -> Pool {
         let pool = Pool::builder()
@@ -681,15 +765,27 @@ mod tests {
     }
 
     #[test]
-    fn the_spinner_does_not_park_over_a_push() {
+    fn a_batch_counts_on_the_spinner_for_only_one_job() {
         let pool = pool_with_spinner();
         let inner = Arc::clone(&pool.inner);
-        let job = pool.spawn(|| ());
-        let saw_job = lock(&inner.shared).finish_spin();
+        {
+            let mut shared = lock(&inner.shared);
+            shared.threads += 1;
+            shared.idle += 1;
+        }
+        let jobs = pool.spawn_batch(std::iter::repeat_n(|| (), 2));
+        {
+            let mut shared = lock(&inner.shared);
+            assert!(inner.spin_ready.load(Ordering::Relaxed));
+            assert_eq!((shared.idle, shared.notified), (0, 1));
+            assert!(
+                shared.finish_spin(),
+                "the spinner would park with jobs queued"
+            );
+        }
         drop(pool);
         inner.work();
-        assert!(saw_job, "the spinner would park with a job queued");
-        assert!(job.is_finished());
+        assert!(jobs.iter().all(BlockingHandle::is_finished));
     }
 
     #[test]

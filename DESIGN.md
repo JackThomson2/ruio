@@ -901,9 +901,10 @@ baseline are used only when probed.
   closure, its output and the awaiting task's waker behind one word of
   state, handed over as a `oneshot`'s value is: the worker that takes the
   job checks for cancellation with one load, and publishes its output and
-  finds the waker with one read-modify-write. A queue entry is a thin
-  pointer to the job and the function that runs it. The queue mutex is
-  taken once to push and once to pop. An idle worker waits on a
+  finds the waker with one read-modify-write. A queue entry is an erased
+  `Arc` that the worker consumes. `Pool::spawn_batch` prepares bounded
+  groups outside the mutex and enqueues each with one lock; workers
+  still take just one job at a time. An idle worker waits on a
   condition variable, and a job wakes one, counting it out of the idle
   threads as tokio's pool does, or makes a thread if none is idle or
   spinning and the limit allows, so that no job waits for a thread that is

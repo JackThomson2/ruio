@@ -250,6 +250,37 @@ fn a_pool_keeps_within_its_thread_limit() {
 }
 
 #[test]
+fn batches_provision_workers_and_return_handles_in_input_order() {
+    let pool = Pool::builder().threads(3).keep_alive(2 * PATIENCE).build();
+    assert!(pool.spawn_batch(std::iter::empty::<fn()>()).is_empty());
+    assert_eq!(pool.threads(), 0);
+
+    // The first batch needs new workers; the next must reuse those slots.
+    for _ in 0..2 {
+        let (started, starts) = mpsc::channel();
+        let (release, gates): (Vec<_>, Vec<_>) = (0..4).map(|_| mpsc::channel::<()>()).unzip();
+        let jobs = pool.spawn_batch(gates.into_iter().enumerate().map(|(i, gate)| {
+            let started = started.clone();
+            move || {
+                started.send(i).unwrap();
+                let _ = gate.recv();
+                i
+            }
+        }));
+        let mut running = (0..3)
+            .map(|_| starts.recv_timeout(PATIENCE).expect("a worker started"))
+            .collect::<Vec<_>>();
+        running.sort_unstable();
+        assert_eq!(running, [0, 1, 2]);
+        assert_eq!(pool.threads(), 3);
+        drop(release);
+        for (i, job) in jobs.into_iter().enumerate() {
+            assert_eq!(block_on_this_thread(job).unwrap(), i);
+        }
+    }
+}
+
+#[test]
 fn idle_threads_go_after_the_keep_alive() {
     run(async {
         let pool = Pool::builder()
