@@ -176,7 +176,7 @@ impl Inbox {
         match slot.intent {
             Intent::Waiting(deadline, _) if now < deadline => {
                 // Includes early notifications at the wheel's horizon.
-                slot.key = Some(timers.insert_alarm(deadline, Alarm::Remote(id)));
+                slot.key = Some(timers.insert_alarm(deadline, now, Alarm::Remote(id)));
             }
             Intent::Waiting(..) => {
                 return mem::replace(&mut slot.intent, Intent::Delivered).into_waker();

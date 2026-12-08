@@ -856,7 +856,19 @@ baseline are used only when probed.
   tokio's, and a task spawned onto a second core through a set and taken
   out makes 176k round trips a second against 155k through tokio's
   `JoinSet::spawn_on` (see [The runtime itself](#the-runtime-itself)).
-- Timers live in a hierarchical wheel in user space, with millisecond ticks.
+- Timers live in a hierarchical wheel in user space, with ticks of a
+  sixteenth of a millisecond. A timer fires at the first tick at or after
+  its deadline on a grain of an eighth of the time to it, rounded down to
+  a power of two, from one tick to a millisecond, which a timer 8 ms or
+  more away fires on: so it is late by less than an eighth of its wait and
+  less than a millisecond, never later than on millisecond ticks, and
+  timers due close together share a wake. On millisecond ticks a sleep of
+  a millisecond took 2.0 ms, as one armed just after a tick ended at the
+  next but one; it takes 1.2 ms on an M2 Pro. The cost is in wakes: a
+  thousand tasks sleeping from 1 to 50 ms at a time park the runtime 2.6
+  times as often, for a third more instructions a sleep, and ten sleeping
+  a millisecond at a time 3 times as often. The wheel reaches 49 days ahead;
+  a timer further away fires at that edge and is armed again.
   The kernel sees a single timeout, the ring's timer at the wheel's next
   deadline, which moves only for an earlier one: a thousand concurrent
   sleeps cost one. A pass reads the clock and fires timers only once that

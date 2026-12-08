@@ -1,8 +1,11 @@
 //! Timers: waiting for a deadline, and bounding how long a future may take.
 //!
-//! Timers live in each runtime's timing wheel, in user space, with a
-//! resolution of a millisecond. The engine sees a single timer: how long the
-//! runtime may park before the wheel's next deadline.
+//! Timers live in each runtime's timing wheel, in user space. A timer
+//! fires on a tick of a sixteenth of a millisecond, or on a coarser grain
+//! the further away it was armed for, up to the millisecond of a timer 8 ms
+//! or more away, so that timers due close together share the runtime's
+//! wake. The engine sees a single timer: how long the runtime may park
+//! before the wheel's next deadline.
 //!
 //! A [`Sleep`] is `Send` and `Sync`, although its timer is in the wheel of
 //! one runtime, so that it can be part of a future that must be: one given
@@ -39,7 +42,15 @@ pub use interval::{Interval, MissedTickBehavior, interval, interval_at};
 pub(crate) use remote::RemoteClock;
 pub use remote::RemoteSleep;
 
-/// A runtime's timers: its wheel, whose ticks are milliseconds since `start`.
+/// The wheel's tick, in nanoseconds: a sixteenth of a millisecond. The
+/// wheel's six levels reach 2^36 ticks, 49 days, past which a timer fires
+/// at that edge and is armed again.
+const TICK_NANOS: u64 = 62_500;
+
+/// The coarsest grain a timer fires on, in ticks: a millisecond.
+const GRAIN_MAX: u64 = 16;
+
+/// A runtime's timers: its wheel, whose ticks count from `start`.
 pub(crate) struct Timers {
     start: Instant,
     wheel: RefCell<Wheel>,
@@ -100,7 +111,7 @@ impl Timers {
     fn resolve_deadline(&self) -> Option<Duration> {
         let next = self.wheel.borrow().next_expiration().map(|tick| {
             self.start_monotonic
-                .saturating_add(Duration::from_millis(tick))
+                .saturating_add(Duration::from_nanos(tick.saturating_mul(TICK_NANOS)))
         });
         self.next.set(next.map(Next::At));
         next
@@ -111,19 +122,40 @@ impl Timers {
     #[inline]
     fn tick_after(&self, deadline: Instant) -> u64 {
         let nanos = deadline.saturating_duration_since(self.start).as_nanos();
-        u64::try_from(nanos.div_ceil(1_000_000)).unwrap_or(u64::MAX)
+        u64::try_from(nanos.div_ceil(TICK_NANOS.into())).unwrap_or(u64::MAX)
+    }
+
+    /// The tick `at` falls in.
+    #[inline]
+    fn tick_at(&self, at: Instant) -> u64 {
+        let nanos = at.saturating_duration_since(self.start).as_nanos();
+        u64::try_from(nanos / u128::from(TICK_NANOS)).unwrap_or(u64::MAX)
+    }
+
+    /// The tick a timer armed at `now` for `deadline` fires at: the first at
+    /// or after the deadline on a grain of an eighth of the distance to it,
+    /// rounded down to a power of two, from one tick to [`GRAIN_MAX`]. The
+    /// timer is late by less than a tick and an eighth of its distance, and
+    /// by less than a millisecond, and timers due within a grain of each
+    /// other share a tick, and so one wake of the engine.
+    #[inline]
+    fn tick_for(&self, deadline: Instant, now: Instant) -> u64 {
+        let tick = self.tick_after(deadline);
+        let distance = tick.saturating_sub(self.tick_at(now));
+        let grain = 1 << (distance / 8).clamp(1, GRAIN_MAX).ilog2();
+        tick.checked_next_multiple_of(grain).unwrap_or(tick)
     }
 
     #[inline]
-    fn insert(&self, deadline: Instant, waker: &Waker) -> Key {
+    fn insert(&self, deadline: Instant, now: Instant, waker: &Waker) -> Key {
         // A foreign waker's clone can run user code.
-        self.insert_alarm(deadline, Alarm::Task(HeldWaker::of(waker)))
+        self.insert_alarm(deadline, now, Alarm::Task(HeldWaker::of(waker)))
     }
 
     #[inline]
-    fn insert_alarm(&self, deadline: Instant, alarm: Alarm) -> Key {
+    fn insert_alarm(&self, deadline: Instant, now: Instant, alarm: Alarm) -> Key {
         let mut wheel = self.wheel.borrow_mut();
-        let tick = self.tick_after(deadline).max(wheel.elapsed() + 1);
+        let tick = self.tick_for(deadline, now).max(wheel.elapsed() + 1);
         self.next.set(Some(Next::Dirty));
         wheel.insert(tick, alarm)
     }
@@ -157,7 +189,7 @@ impl Timers {
         let mut fired = self.fired.take();
         {
             let mut wheel = self.wheel.borrow_mut();
-            let tick = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+            let tick = self.tick_at(now);
             wheel.advance(tick, &mut fired);
             self.next.set(Some(Next::Dirty));
         }
@@ -291,7 +323,7 @@ impl Sleep {
         // Not armed yet, armed by another runtime, or fired at the edge of
         // the wheel's reach, before the deadline: arm here.
         self.disarm();
-        let key = timers.insert(self.deadline, waker);
+        let key = timers.insert(self.deadline, scheduler.now(), waker);
         self.timer = Some(Armed {
             owner: Arc::as_ptr(shared),
             id: shared.id(),
@@ -417,12 +449,14 @@ mod tests {
     fn an_earlier_arm_and_its_removal_change_the_next_engine_deadline() {
         let timers = Timers::new();
         let later = Duration::from_millis(20);
-        let keep = timers.insert(timers.start + later, Waker::noop());
+        let start = timers.start;
+        let keep = timers.insert(start + later, start, Waker::noop());
         assert_eq!(timers.next_deadline(), Some(timers.start_monotonic + later));
-        let early = timers.insert(timers.start + Duration::from_micros(2001), Waker::noop());
+        let early = timers.insert(start + Duration::from_micros(2001), start, Waker::noop());
+        // The 33rd tick, on a grain of four: the 36th.
         assert_eq!(
             timers.next_deadline(),
-            Some(timers.start_monotonic + Duration::from_millis(3))
+            Some(timers.start_monotonic + Duration::from_nanos(2_250_000))
         );
         drop(timers.remove(early));
         // The engine may still notify at the cancelled deadline.
@@ -432,5 +466,23 @@ mod tests {
         timers.fire(timers.start + later, |_| unreachable!());
         assert!(timers.wheel.borrow().fired(keep));
         assert_eq!(timers.next_deadline(), None);
+    }
+
+    #[test]
+    fn a_timer_fires_on_a_grain_that_grows_with_its_distance() {
+        let timers = Timers::new();
+        let start = timers.start;
+        let tick = |now: Instant, micros| timers.tick_for(now + Duration::from_micros(micros), now);
+        // Under a millisecond away, the next tick.
+        assert_eq!(tick(start, 510), 9);
+        // The 17th tick, on a grain of two, and the 49th, on one of four.
+        assert_eq!(tick(start, 1_010), 18);
+        assert_eq!(tick(start, 3_010), 52);
+        // From 8 ms away, the next millisecond, shared.
+        assert_eq!(tick(start, 9_010), 160);
+        assert_eq!(tick(start, 9_990), 160);
+        // The distance counts from when the timer is armed.
+        let hour = start + Duration::from_secs(3600);
+        assert_eq!(tick(hour, 1_010), 57_600_018);
     }
 }

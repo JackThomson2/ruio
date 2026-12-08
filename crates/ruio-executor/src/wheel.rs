@@ -1,10 +1,10 @@
 //! A hierarchical timing wheel.
 //!
-//! Time is counted in ticks since the wheel was created; the runtime uses
-//! milliseconds. There are six levels of 64 slots, and a slot on level `n`
-//! spans `64^n` ticks: level 0 holds the timers due in the current 64-tick
-//! window, level 1 those due in the current 4096-tick window, and so on, to
-//! 2^36 ticks (about 795 days at a millisecond each). A timer sits on the
+//! Time is counted in ticks since the wheel was created; the runtime's are
+//! sixteenths of a millisecond. There are six levels of 64 slots, and a slot
+//! on level `n` spans `64^n` ticks: level 0 holds the timers due in the
+//! current 64-tick window, level 1 those due in the current 4096-tick window,
+//! and so on, to 2^36 ticks (49 days at the runtime's). A timer sits on the
 //! level of the highest six-bit digit in which its deadline differs from the
 //! current time. When the wheel reaches a slot above level 0, the timers in
 //! it move down to the levels their deadlines now call for, until they reach
