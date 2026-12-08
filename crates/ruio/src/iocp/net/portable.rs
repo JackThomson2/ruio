@@ -510,8 +510,8 @@ pub struct TcpListener {
 enum ListenerIo {
     Owned(Nonblocking),
     Shared {
-        /// Acquired during the fallible bind. Hand it to std without
-        /// changing the nonblocking mode used by other acceptors.
+        /// Acquired during the fallible bind, and made nonblocking, as
+        /// the other acceptors need the socket. Hand it to std as it is.
         export: net::TcpListener,
         io: Arc<Nonblocking>,
     },
@@ -560,10 +560,13 @@ impl TcpListener {
     /// # Errors
     ///
     /// As for [`bind`](Self::bind), or an error duplicating the handle
-    /// reserved for [`into_std`](Self::into_std).
+    /// reserved for [`into_std`](Self::into_std) or making it nonblocking.
     pub fn bind_reuseport(addr: impl net::ToSocketAddrs) -> io::Result<Self> {
         let io = super::bind_shared(addr)?;
-        let export = io.socket().as_socket().try_clone_to_owned()?.into();
+        // A duplicate shares the socket's nonblocking mode on some builds
+        // of Windows, and starts blocking on others, such as build 26300.
+        let export: net::TcpListener = io.socket().as_socket().try_clone_to_owned()?.into();
+        export.set_nonblocking(true)?;
         Ok(Self {
             wait: Wait::new(),
             io: ListenerIo::Shared { export, io },
