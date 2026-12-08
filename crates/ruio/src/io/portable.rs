@@ -18,7 +18,9 @@
 //! On macOS a cache miss arms one-shot filters on the current ruio kqueue,
 //! not the socket foreign reactor. `READABLE | WRITABLE` waits for either;
 //! each filter reports its own EOF, which can accompany queued data.
-//! Priority and error interests return `Unsupported`.
+//! A caller-owned kqueue supports only `READABLE`: the guard signals that
+//! there may be events to take, without consuming any of them. Priority and
+//! error interests return `Unsupported`.
 //!
 //! [`ruio::io::AsyncFd`](super::AsyncFd) belongs to one runtime thread
 //! and offers owned-buffer I/O. This wrapper leaves I/O to the owner's
@@ -286,6 +288,15 @@ impl fmt::Debug for Ready {
 #[derive(Debug)]
 pub struct TryIoError(());
 
+/// Hints and supported directions describe the same descriptor. Discard
+/// both before lending the owner mutably on macOS.
+#[derive(Default)]
+struct Cache {
+    events: AtomicU32,
+    #[cfg(ruio_kqueue)]
+    supported: std::sync::OnceLock<Interest>,
+}
+
 /// Polls for `fd` to have any of the events that answer a wait for
 /// `interest`, with `cache` holding those seen and not cleared, and `wait`
 /// the poll kept from one call to the next: the output is the cached events
@@ -300,7 +311,7 @@ pub struct TryIoError(());
 /// ready again and again does.
 #[inline]
 fn poll_events<W: DerefMut<Target = Option<Wait>>>(
-    cache: &AtomicU32,
+    cache: &Cache,
     fd: Fd<'_>,
     cx: &mut Context<'_>,
     interest: Interest,
@@ -308,11 +319,11 @@ fn poll_events<W: DerefMut<Target = Option<Wait>>>(
 ) -> Poll<io::Result<u32>> {
     let proceed = ready!(coop::poll_proceed(cx));
     #[cfg(ruio_kqueue)]
-    backend::check_interest(interest)?;
+    backend::check_interest(&cache.supported, fd, interest)?;
     let matching = interest.matching();
     // Relaxed: the cache only says which calls are worth making; what they
     // take is the kernel's, which orders it itself.
-    let seen = cache.load(Ordering::Relaxed) & matching;
+    let seen = cache.events.load(Ordering::Relaxed) & matching;
     if seen != 0 {
         proceed.made_progress();
         return Poll::Ready(Ok(seen));
@@ -324,7 +335,7 @@ fn poll_events<W: DerefMut<Target = Option<Wait>>>(
     let events = polled?;
     proceed.made_progress();
     // Relaxed: as above.
-    let seen = cache.fetch_or(events, Ordering::Relaxed) | events;
+    let seen = cache.events.fetch_or(events, Ordering::Relaxed) | events;
     Poll::Ready(Ok(seen & matching))
 }
 
@@ -358,8 +369,7 @@ fn lock(slot: &Mutex<Option<Wait>>) -> MutexGuard<'_, Option<Wait>> {
 /// the futures of its waits borrow it, and are `Send` when `inner` is
 /// `Sync`.
 pub struct AsyncFd<T: Descriptor> {
-    /// The poll events seen and not cleared.
-    cache: AtomicU32,
+    cache: Cache,
     /// The read wait of [`poll_read_ready`](AsyncFd::poll_read_ready).
     read: Mutex<Option<Wait>>,
     /// The write wait of [`poll_write_ready`](AsyncFd::poll_write_ready).
@@ -388,21 +398,24 @@ impl<T: Descriptor> AsyncFd<T> {
     /// writable or both are supported. Priority and error interests are
     /// rejected, even in combinations, rather than waiting indefinitely.
     ///
+    /// For a caller-owned macOS kqueue, use [`Interest::READABLE`] alone.
+    /// The queue need not have `O_NONBLOCK` set. The runtime observes it
+    /// from its own kqueue; the caller takes events with its usual `kevent`
+    /// interface and a zero timeout, clearing readiness when none remain.
+    ///
     /// # Errors
     ///
     /// As for [`new`](AsyncFd::new); `Unsupported` on macOS for an
     /// unsupported interest.
     #[inline]
     pub fn with_interest(inner: T, interest: Interest) -> io::Result<Self> {
+        let cache = Cache::default();
         #[cfg(ruio_uring)]
         let _ = interest;
         #[cfg(ruio_kqueue)]
-        {
-            backend::check_interest(interest)?;
-            backend::check_fd(inner.as_fd())?;
-        }
+        backend::check_interest(&cache.supported, inner.as_fd(), interest)?;
         Ok(Self {
-            cache: AtomicU32::new(0),
+            cache,
             read: Mutex::new(None),
             write: Mutex::new(None),
             inner,
@@ -416,15 +429,16 @@ impl<T: Descriptor> AsyncFd<T> {
     }
 
     /// The descriptor's owner, to change. On macOS this disarms retained
-    /// waits and invalidates hints. A replacement must satisfy the same
-    /// nonblocking and descriptor-kind requirements as [`new`](Self::new).
+    /// waits and invalidates hints. The next wait checks the replacement
+    /// against the descriptor and interest requirements of
+    /// [`with_interest`](Self::with_interest).
     #[inline]
     pub fn get_mut(&mut self) -> &mut T {
         #[cfg(ruio_kqueue)]
         {
             *self.read.get_mut().unwrap_or_else(PoisonError::into_inner) = None;
             *self.write.get_mut().unwrap_or_else(PoisonError::into_inner) = None;
-            *self.cache.get_mut() = 0;
+            self.cache = Cache::default();
         }
         &mut self.inner
     }
@@ -536,8 +550,9 @@ impl<T: Descriptor> AsyncFd<T> {
     /// # Errors
     ///
     /// What the kernel reports for the poll. On macOS `Unsupported` is
-    /// returned for priority or error interests, or when a new filter
-    /// would have to be armed outside a ruio runtime.
+    /// returned for priority or error interests, for writable interest on
+    /// a kqueue, or when a new filter would have to be armed outside a ruio
+    /// runtime.
     pub async fn ready(&self, interest: Interest) -> io::Result<AsyncFdReadyGuard<'_, T>> {
         let events = self.wait(interest).await?;
         Ok(AsyncFdReadyGuard {
@@ -676,7 +691,7 @@ impl<T: Descriptor + fmt::Debug> fmt::Debug for AsyncFd<T> {
             .field("inner", &self.inner)
             .field(
                 "events",
-                &format_args!("{:#x}", self.cache.load(Ordering::Relaxed)),
+                &format_args!("{:#x}", self.cache.events.load(Ordering::Relaxed)),
             )
             .finish_non_exhaustive()
     }
@@ -711,6 +726,7 @@ impl<'a, T: Descriptor> AsyncFdReadyGuard<'a, T> {
         // Relaxed: as in `poll_events`.
         self.async_fd
             .cache
+            .events
             .fetch_and(!self.events, Ordering::Relaxed);
         self.events = 0;
     }
@@ -721,7 +737,10 @@ impl<'a, T: Descriptor> AsyncFdReadyGuard<'a, T> {
     pub fn clear_ready_matching(&mut self, ready: Ready) {
         let cleared = self.events & ready.events();
         // Relaxed: as in `poll_events`.
-        self.async_fd.cache.fetch_and(!cleared, Ordering::Relaxed);
+        self.async_fd
+            .cache
+            .events
+            .fetch_and(!cleared, Ordering::Relaxed);
         self.events &= !cleared;
     }
 
@@ -789,7 +808,7 @@ impl<T: Descriptor> AsyncFdReadyMutGuard<'_, T> {
     /// Clears the guard's readiness; see
     /// [`AsyncFdReadyGuard::clear_ready`].
     pub fn clear_ready(&mut self) {
-        *self.async_fd.cache.get_mut() &= !self.events;
+        *self.async_fd.cache.events.get_mut() &= !self.events;
         self.events = 0;
     }
 
@@ -797,7 +816,7 @@ impl<T: Descriptor> AsyncFdReadyMutGuard<'_, T> {
     /// [`AsyncFdReadyGuard::clear_ready_matching`].
     pub fn clear_ready_matching(&mut self, ready: Ready) {
         let cleared = self.events & ready.events();
-        *self.async_fd.cache.get_mut() &= !cleared;
+        *self.async_fd.cache.events.get_mut() &= !cleared;
         self.events &= !cleared;
     }
 
@@ -829,7 +848,7 @@ impl<T: Descriptor> AsyncFdReadyMutGuard<'_, T> {
         // get_mut invalidates the cache before the owner can be replaced.
         #[cfg(ruio_kqueue)]
         {
-            self.events = *self.async_fd.cache.get_mut() & self.interest.matching();
+            self.events = *self.async_fd.cache.events.get_mut() & self.interest.matching();
         }
         match result {
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {

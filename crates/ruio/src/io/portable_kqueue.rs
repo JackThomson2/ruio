@@ -3,6 +3,7 @@
 use std::io;
 pub(super) use std::os::fd::AsFd as Descriptor;
 use std::os::fd::BorrowedFd;
+use std::sync::OnceLock;
 use std::task::{Context, Poll};
 
 use ruio_kqueue::{Interest as Filter, PortableReadiness};
@@ -20,24 +21,43 @@ pub(super) fn descriptor(owner: &impl Descriptor) -> Fd<'_> {
     owner.as_fd()
 }
 
-pub(super) fn check_interest(interest: Interest) -> io::Result<()> {
+pub(super) fn check_interest(
+    supported: &OnceLock<Interest>,
+    fd: Fd<'_>,
+    interest: Interest,
+) -> io::Result<()> {
     if interest.is_priority() || interest.is_error() {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "kqueue descriptor waits support read and write interests",
         ));
     }
+    let supported = match supported.get() {
+        Some(mask) => *mask,
+        None => {
+            let mask = supported_interests(fd)?;
+            *supported.get_or_init(|| mask)
+        }
+    };
+    if interest.remove(supported).is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "an event queue supports only readable readiness",
+        ));
+    }
     Ok(())
 }
 
-pub(super) fn check_fd(fd: Fd<'_>) -> io::Result<()> {
+fn supported_interests(fd: Fd<'_>) -> io::Result<Interest> {
     match DescriptorKind::of(fd)? {
         DescriptorKind::Socket | DescriptorKind::CharacterDevice | DescriptorKind::Pipe => {
-            nonblocking(fd)
+            nonblocking(fd)?;
+            Ok(Interest::READABLE | Interest::WRITABLE)
         }
-        DescriptorKind::Kqueue | DescriptorKind::Other => Err(io::Error::new(
+        DescriptorKind::Kqueue => Ok(Interest::READABLE),
+        DescriptorKind::Other => Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "descriptor is not a socket, anonymous pipe, or character device",
+            "descriptor is not a socket, anonymous pipe, character device, or kqueue",
         )),
     }
 }
