@@ -2,7 +2,7 @@
 //! readiness and signals through the `Stream` and `FusedStream` traits of
 //! futures-core, and futures-util's combinators over them.
 
-#![cfg(any(ruio_uring, ruio_iocp))]
+#![cfg(any(ruio_uring, ruio_iocp, ruio_kqueue))]
 #![cfg(feature = "futures")]
 
 mod support;
@@ -14,7 +14,7 @@ use std::net::Shutdown;
 use std::net::SocketAddr;
 #[cfg(unix)]
 use std::os::fd::OwnedFd;
-#[cfg(unix)]
+#[cfg(ruio_uring)]
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -26,7 +26,7 @@ use ruio::fs::File;
 use ruio::io::AsyncFd;
 use ruio::net::UdpSocket;
 use ruio::net::{TcpListener, TcpStream};
-#[cfg(unix)]
+#[cfg(ruio_uring)]
 use ruio::signal::{SignalKind, signal};
 
 use support::within;
@@ -58,7 +58,7 @@ fn pattern(len: usize) -> Vec<u8> {
 /// on after: it never ends.
 #[ruio::test]
 async fn incoming_yields_connections_through_combinators() -> io::Result<()> {
-    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))?;
     let addr = listener.local_addr()?;
     let mut incoming = listener.incoming();
     assert!(!incoming.is_terminated());
@@ -76,7 +76,7 @@ async fn incoming_yields_connections_through_combinators() -> io::Result<()> {
     .await;
     assert_eq!(accepted.len(), 3);
     let fourth = within(StreamExt::next(&mut incoming)).await.unwrap()?;
-    assert!(fourth.peer_addr().await.is_ok());
+    assert_eq!(within(fourth.write("!")).await.0?, 1);
     assert!(!incoming.is_terminated());
     drop(clients.await.unwrap());
     Ok(())
@@ -86,7 +86,7 @@ async fn incoming_yields_connections_through_combinators() -> io::Result<()> {
 /// the stream is terminated once the peer shuts down.
 #[ruio::test]
 async fn recv_stream_folds_a_connections_data() -> io::Result<()> {
-    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))?;
     let addr = listener.local_addr()?;
     let sent = pattern(300_000);
     let sender = ruio::spawn({
@@ -239,7 +239,7 @@ async fn readiness_streams_each_wakeup() -> io::Result<()> {
 
 /// A server's connections merge with its shutdown signal through `select`:
 /// the connections are served until the signal comes, which ends the loop.
-#[cfg(unix)]
+#[cfg(ruio_uring)]
 #[ruio::test]
 async fn incoming_merges_with_a_signal_through_select() -> io::Result<()> {
     enum Event {
