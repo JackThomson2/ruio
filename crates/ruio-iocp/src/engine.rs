@@ -276,9 +276,7 @@ impl FineTimer {
             Some(_) => true,
             None => false,
         };
-        // In units of 100 ns, of which a timer from now takes one at least.
-        let left = deadline.saturating_sub(now()).as_nanos().div_ceil(100);
-        let due = -i64::try_from(left).unwrap_or(i64::MAX).max(1);
+        let due = sys::relative_due(deadline.saturating_sub(now()));
         // SAFETY: the timer is open, and the time is read during the call;
         // it has no period, no completion routine, and wakes no system.
         let set =

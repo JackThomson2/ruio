@@ -26,6 +26,14 @@ pub(crate) const INFINITE: u32 = u32::MAX;
 /// `WAIT_TIMEOUT`: the error of a wait that timed out.
 pub(crate) const WAIT_TIMEOUT: u32 = 258;
 
+/// A relative Win32 timer due time: negative units of 100 ns, rounded up
+/// so that the timer does not fire early.
+pub(crate) fn relative_due(delay: std::time::Duration) -> i64 {
+    -i64::try_from(delay.as_nanos().div_ceil(100))
+        .unwrap_or(i64::MAX)
+        .max(1)
+}
+
 /// `ERROR_HANDLE_EOF`: a read at or past the end of a file.
 pub(crate) const ERROR_HANDLE_EOF: u32 = 38;
 
@@ -696,6 +704,12 @@ unsafe extern "system" {
         name: *const u16,
     ) -> Handle;
 
+    /// Waits for an object to be signaled. Zero means it was signaled.
+    pub(crate) fn WaitForSingleObject(object: Handle, milliseconds: u32) -> u32;
+
+    #[cfg(test)]
+    pub(crate) fn ResetEvent(event: Handle) -> Bool;
+
     /// The outcome of the operation on `file` that `overlapped` names: true
     /// and how many bytes it transferred, or false, with its error as the
     /// thread's last error, `ERROR_IO_INCOMPLETE` if it has not completed
@@ -724,6 +738,18 @@ unsafe extern "system" {
     /// Frees the pool's `wait`, at once, or once its callback has returned
     /// if it is running, as in a call from the callback itself.
     pub(crate) fn CloseThreadpoolWait(wait: *mut c_void);
+
+    /// Creates a thread-pool timer; null on failure.
+    pub(crate) fn CreateThreadpoolTimer(
+        callback: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void),
+        context: *mut c_void,
+        environment: *const c_void,
+    ) -> *mut c_void;
+
+    /// Arms the timer, or disarms it if the due time is null.
+    pub(crate) fn SetThreadpoolTimer(timer: *mut c_void, due: *const i64, period: u32, window: u32);
+    pub(crate) fn WaitForThreadpoolTimerCallbacks(timer: *mut c_void, cancel_pending: Bool);
+    pub(crate) fn CloseThreadpoolTimer(timer: *mut c_void);
 
     pub(crate) safe fn GetLastError() -> u32;
 }

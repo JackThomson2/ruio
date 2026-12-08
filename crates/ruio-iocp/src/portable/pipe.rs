@@ -515,11 +515,8 @@ impl fmt::Debug for Pipe {
 
 #[cfg(test)]
 mod tests {
-    use std::fs::OpenOptions;
     use std::io;
     use std::mem::MaybeUninit;
-    use std::os::windows::fs::OpenOptionsExt;
-    use std::os::windows::io::{FromRawHandle, OwnedHandle};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::{Context, Poll, Wake, Waker};
@@ -549,33 +546,8 @@ mod tests {
     /// The two ends of a new named pipe, both opened for overlapped I/O and
     /// associated with no port, whose buffers hold `buffer` bytes each way.
     fn pair(test: &str, buffer: u32) -> (Pipe, Pipe) {
-        let name = format!(r"\\.\pipe\ruio-iocp-portable-{}-{test}", std::process::id());
-        let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
-        // SAFETY: the name is read during the call, which makes the pipe's
-        // first instance and returns its server's end.
-        let server = unsafe {
-            sys::CreateNamedPipeW(
-                wide.as_ptr(),
-                sys::PIPE_ACCESS_DUPLEX
-                    | sys::FILE_FLAG_FIRST_PIPE_INSTANCE
-                    | sys::FILE_FLAG_OVERLAPPED,
-                sys::PIPE_REJECT_REMOTE_CLIENTS,
-                1,
-                buffer,
-                buffer,
-                0,
-                std::ptr::null(),
-            )
-        };
-        assert_ne!(server, sys::INVALID_HANDLE_VALUE);
-        // SAFETY: the handle is new, and nothing else owns it.
-        let server = unsafe { OwnedHandle::from_raw_handle(server) };
-        let client = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(sys::FILE_FLAG_OVERLAPPED)
-            .open(&name)
-            .unwrap();
+        let (server, client) =
+            crate::portable::test_pipe::pair(test, buffer, sys::FILE_FLAG_OVERLAPPED);
         (Pipe::new(server), Pipe::new(client.into()))
     }
 

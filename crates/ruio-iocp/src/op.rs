@@ -755,7 +755,7 @@ fn result(status: usize, bytes: u32) -> io::Result<u32> {
 /// fails with `ERROR_TIMEOUT`, of [`io::ErrorKind::TimedOut`], rather than
 /// as cancelled. One that completed before the cancellation could stop it
 /// keeps its outcome.
-fn timed(result: io::Result<u32>, timed_out: bool) -> io::Result<u32> {
+pub(crate) fn timed(result: io::Result<u32>, timed_out: bool) -> io::Result<u32> {
     match result {
         Err(err)
             if timed_out && err.raw_os_error() == Some(sys::ERROR_OPERATION_ABORTED as i32) =>

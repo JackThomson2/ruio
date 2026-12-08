@@ -33,10 +33,13 @@
 //! [`io::ErrorKind::Unsupported`](std::io::ErrorKind::Unsupported).
 //! This setting does not route [`ReadyWait`]s.
 
+mod deadline;
 mod overlapped;
 mod pipe;
 pub(crate) mod ready;
 mod socket;
+#[cfg(test)]
+mod test_pipe;
 pub(crate) mod wait;
 
 pub use overlapped::{ReadAt, WriteAt, read_at, write_at};
