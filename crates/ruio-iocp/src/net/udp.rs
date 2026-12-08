@@ -73,9 +73,10 @@ impl UdpSocket {
     ///
     /// # Errors
     ///
-    /// As for [`bind`](Self::bind), or the system's error if the provider
-    /// does not support `SIO_CPU_AFFINITY`. There is no `SO_REUSEADDR`
-    /// fallback: that option does not distribute unicast datagrams by flow.
+    /// As for [`bind`](Self::bind), or [`io::ErrorKind::Unsupported`] if
+    /// the provider does not support `SIO_CPU_AFFINITY`. There is no
+    /// `SO_REUSEADDR` fallback: that option does not distribute unicast
+    /// datagrams by flow.
     pub fn bind_reuseport(addr: impl ToSocketAddrs) -> io::Result<Self> {
         Self::bind_on(addr, Some(current_processor()?))
     }
@@ -84,7 +85,13 @@ impl UdpSocket {
         let socket = first_bound(addr, |addr| {
             let socket = open_socket(family(addr), sys::SOCK_DGRAM, sys::IPPROTO_UDP)?;
             if let Some(processor) = processor {
-                set_udp_control(&socket, sys::SIO_CPU_AFFINITY, &processor)?;
+                set_udp_control(&socket, sys::SIO_CPU_AFFINITY, &processor).map_err(|err| {
+                    if err.raw_os_error() == Some(sys::WSAEOPNOTSUPP) {
+                        io::Error::new(io::ErrorKind::Unsupported, err)
+                    } else {
+                        err
+                    }
+                })?;
             }
             bind_to(&socket, addr)?;
             Ok(net::UdpSocket::from(socket))

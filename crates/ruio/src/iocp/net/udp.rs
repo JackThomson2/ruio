@@ -62,8 +62,8 @@ impl UdpSocket {
     ///
     /// # Errors
     ///
-    /// As for [`bind`](Self::bind), or the Winsock error if the provider
-    /// does not support per-processor UDP port sharing.
+    /// As for [`bind`](Self::bind), or [`io::ErrorKind::Unsupported`] if
+    /// the provider does not support per-processor UDP port sharing.
     pub fn bind_reuseport(addr: impl net::ToSocketAddrs) -> io::Result<Self> {
         Ok(Self {
             socket: iocp::UdpSocket::bind_reuseport(addr)?,

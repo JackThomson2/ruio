@@ -68,14 +68,35 @@ async fn sockets_from_the_standard_library_send_and_receive() -> io::Result<()> 
     Ok(())
 }
 
-/// Neither kind of bind can join a socket bound with the other.
+/// Bind the first member before testing group behavior. Some Winsock
+/// providers refuse CPU affinity; native CI requires it to be exercised.
+fn first_shared_socket() -> io::Result<Option<UdpSocket>> {
+    match UdpSocket::bind_reuseport("127.0.0.1:0") {
+        Err(err)
+            if cfg!(ruio_iocp)
+                && err.kind() == ErrorKind::Unsupported
+                && std::env::var_os("RUIO_REQUIRE_UDP_PORT_SHARING").is_none() =>
+        {
+            eprintln!("per-processor UDP port sharing unavailable: {err}");
+            Ok(None)
+        }
+        result => result.map(Some),
+    }
+}
+
+/// Neither kind of bind can join a socket bound with the other. A provider
+/// without port sharing refuses the shared bind even on an occupied port.
 #[ruio::test]
 async fn reuseport_does_not_share_with_an_ordinary_bind() -> io::Result<()> {
-    let shared = UdpSocket::bind_reuseport("127.0.0.1:0")?;
+    let plain = UdpSocket::bind("127.0.0.1:0")?;
+    let Some(shared) = first_shared_socket()? else {
+        let err = UdpSocket::bind_reuseport(plain.local_addr()?).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Unsupported, "{err}");
+        return Ok(());
+    };
     let err = UdpSocket::bind(shared.local_addr()?).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::AddrInUse, "{err}");
 
-    let plain = UdpSocket::bind("127.0.0.1:0")?;
     let err = UdpSocket::bind_reuseport(plain.local_addr()?).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::AddrInUse, "{err}");
     Ok(())
@@ -92,6 +113,12 @@ fn reuseport_keeps_a_senders_datagrams_on_one_core() -> io::Result<()> {
     let all = ruio::Cores::all()?;
     if all.count() < 2 {
         eprintln!("per-core UDP port sharing needs two distinct CPUs");
+        return Ok(());
+    }
+    // Decide before starting workers: once one has bound, every peer must
+    // reach the barrier. Never turn a failure to join a group into a skip.
+    #[cfg(ruio_iocp)]
+    if ruio::Runtime::new()?.block_on(async { first_shared_socket().map(|s| s.is_none()) })? {
         return Ok(());
     }
     let cores = ruio::Cores::cpus(all.cpu_list().iter().take(2).copied());

@@ -141,6 +141,8 @@ jobs:
       # operations that skip the port, both of which a runner's Windows
       # gives it.
       RUIO_REQUIRE_PORT_SHORTCUTS: "1"
+      # The native runner must exercise the positive RSS/port-sharing path.
+      RUIO_REQUIRE_UDP_PORT_SHARING: "1"
     steps:
       - uses: actions/checkout@v4
       - name: Install the toolchain from rust-toolchain.toml
