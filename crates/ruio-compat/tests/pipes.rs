@@ -119,12 +119,17 @@ fn foreign_tasks_are_woken_for_a_child_and_its_pipe() -> io::Result<()> {
     support::with_foreign_io(|| {
         let mut builder = tokio::runtime::Builder::new_current_thread();
         #[cfg(ruio_kqueue)]
+        let idle = ruio::Runtime::new()?;
+        #[cfg(ruio_kqueue)]
         {
+            // Only Tokio is turning. Its socket/pipe reactor must take the
+            // wait even though a native fallback has also been configured.
+            idle.block_on(async { ruio::io::set_foreign_kqueue() })?;
             ruio::io::set_foreign_reactor(&ruio_compat::TokioReactor);
             builder.enable_io();
         }
         let runtime = builder.enable_time().build()?;
-        runtime.block_on(async {
+        let result = runtime.block_on(async {
             let mut child = cat()?;
             let (mut stdin, mut stdout) = adapt(&mut child);
             let (read_armed, reading) = oneshot::channel();
@@ -150,7 +155,10 @@ fn foreign_tasks_are_woken_for_a_child_and_its_pipe() -> io::Result<()> {
             })
             .await
             .expect("foreign child waits finished")
-        })
+        });
+        #[cfg(ruio_kqueue)]
+        ruio::io::clear_foreign_kqueue();
+        result
     })
 }
 

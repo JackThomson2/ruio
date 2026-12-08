@@ -118,8 +118,9 @@ is one message, not EOF; dropping a pending receive leaves the packet queued.
 and writes on nonblocking sockets, anonymous pipes and character devices
 that honor nonblocking I/O. `io::portable::AsyncFd` instead gives a movable
 task a readiness guard for its own syscall. Read and write interests can
-be combined; priority and error interests return `Unsupported`. Its waits
-use the current ruio kqueue, not the foreign socket reactor.
+be combined; priority and error interests return `Unsupported`. It can also
+observe a caller-owned kqueue for `READABLE` alone. Its guards use native
+kqueue filters, not the foreign socket reactor.
 
 `ruio::fs::File` implements the same `AsyncRead` and `AsyncWrite` traits
 on blocking workers, so it can be used with `ruio::io::copy`.
@@ -155,9 +156,14 @@ ruio::io::set_foreign_reactor(&ruio_compat::TokioReactor);
 ```
 
 The socket registers on its first wait on an I/O-enabled Tokio runtime,
-not on construction. Without a ruio runtime or an applicable reactor,
-immediate I/O still works; an operation that must wait returns
-`Unsupported`. Local sockets and datagrams remain thread-local.
+not on construction. For threads with no reactor, call
+`ruio::io::set_foreign_kqueue()?` **inside a macOS ruio runtime that you keep
+driving**. This designates its kqueue process-wide; it does not start a
+thread. Portable sockets and child pipes use it when no reactor takes a new
+wait. Portable `AsyncFd` uses it directly off-runtime, including on Tokio.
+`clear_foreign_kqueue()` removes the setting for new waits; it does not
+cancel existing ones. Without a live target, immediate I/O still works but
+a wait returns `Unsupported`. Local sockets and datagrams remain thread-local.
 
 For a Hyper client **on ruio**, enable the independent `client` feature.
 `ruio_compat::client` provides the TCP `Connector` and a `builder()`

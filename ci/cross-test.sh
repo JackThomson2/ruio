@@ -26,7 +26,7 @@ case $runtime in
                -p ruio-executor --test macos_affinity --test remote_time
                -p ruio --test fs_kqueue --test network_streams_kqueue
                --test tcp_handoff --test udp --test portable_udp --test udp_shared_kqueue
-               --test async_fd_kqueue --test async_fd_portable --test fifo_kqueue
+               --test async_fd_kqueue --test async_fd_portable --test fifo_kqueue --test foreign_kqueue
                --test process --test signal
                -p ruio-compat --test pipes --test tokio_reactor)
         ;;

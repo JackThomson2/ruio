@@ -2,7 +2,7 @@
 
 use std::future::poll_fn;
 use std::io::{self, ErrorKind, Read as _, Write as _};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::pin::pin;
 use std::process::{Child, Command, Stdio};
 use std::ptr;
@@ -12,52 +12,14 @@ use ruio::io::portable::{AsyncFd, Interest, Ready};
 use ruio::io::{AsyncRead, AsyncWrite};
 use ruio::process::{ChildStderr, ChildStdin, ChildStdout};
 
+use super::support::kqueue::{kevent, queue};
 use super::{pair, pending_once, within};
-
-fn queue() -> io::Result<OwnedFd> {
-    // SAFETY: kqueue takes no arguments.
-    let raw = unsafe { libc::kqueue() };
-    if raw < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: kqueue returned a new descriptor owned by this caller.
-    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-    // SAFETY: F_SETFD takes descriptor flags as an int.
-    if unsafe { libc::fcntl(raw, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(fd)
-}
 
 fn flags(fd: &OwnedFd) -> libc::c_int {
     // SAFETY: F_GETFL reads the flags of the live descriptor.
     let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
     assert_ne!(flags, -1, "F_GETFL: {}", io::Error::last_os_error());
     flags
-}
-
-fn kevent(
-    fd: &OwnedFd,
-    changes: &[libc::kevent],
-    events: &mut [libc::kevent],
-) -> io::Result<usize> {
-    let now = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: both arrays are live for their indicated counts; the zero
-    // timeout makes taking an event nonblocking even on an ordinary kqueue.
-    let n = unsafe {
-        libc::kevent(
-            fd.as_raw_fd(),
-            changes.as_ptr(),
-            changes.len().try_into().unwrap(),
-            events.as_mut_ptr(),
-            events.len().try_into().unwrap(),
-            &now,
-        )
-    };
-    usize::try_from(n).map_err(|_| io::Error::last_os_error())
 }
 
 struct Reap(Child);

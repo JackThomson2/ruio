@@ -2,6 +2,9 @@
 
 #![allow(dead_code)]
 
+#[cfg(ruio_kqueue)]
+pub(crate) mod kqueue;
+
 use std::future::Future;
 use std::time::Duration;
 

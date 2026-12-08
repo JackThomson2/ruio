@@ -1190,7 +1190,16 @@ descriptor and file I/O described below. Park runs no I/O.
   cached. Each direction fans readiness out to the live operations waiting
   on it. Dropping a wait releases its task; repolling on ruio uses the
   native kqueue even if the socket already has a foreign registration.
-  With nowhere to wait, the operation returns `Unsupported`.
+  Where the reactor does not take a wait, `io::set_foreign_kqueue()` can
+  designate the current engine as a process-wide fallback. The embedder
+  keeps turning that engine; the setting and its wait tickets are weak
+  references. Replacing or clearing the setting redirects new waits only.
+  An armed fallback filter keeps its ticket off-runtime and migrates when
+  polled on an entered ruio engine. Driver shutdown closes ticket admission
+  and wakes its waiters even if another thread still pins the queue fd.
+  Generic portable `AsyncFd` uses these native filters directly, preserving
+  directional EOF and read-only event queues. With nowhere to wait, a new
+  wait returns `Unsupported`.
   `ruio_compat::TokioReactor` uses Tokio's Unix `AsyncFd`. The first Tokio
   runtime to register the socket drives its foreign waits until close or
   `into_std`, even if the process setting changes. Deregistration happens
