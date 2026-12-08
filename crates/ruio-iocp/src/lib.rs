@@ -51,12 +51,16 @@
 //! has (`Pipe`), which keeps a read and a write of its own in flight.
 //!
 //! Off Windows the crate is empty, but for the tests of what needs nothing
-//! of Windows': the pool, and the bookkeeping of a stream's writes.
+//! of Windows', such as the bookkeeping of a stream's writes.
 
 #[cfg(any(windows, test))]
 mod behind;
-#[cfg(any(windows, test))]
-pub mod buf;
+#[cfg(windows)]
+/// Thread-local pools for the completion port's readers.
+pub mod buf {
+    pub(crate) use ruio_buf::pool::Claim;
+    pub use ruio_buf::pool::{BufBundle, BufLease, BufPool};
+}
 #[cfg(windows)]
 mod engine;
 #[cfg(windows)]

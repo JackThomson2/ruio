@@ -21,15 +21,15 @@ for reads and writes that skip mapping the memory on every operation, as
 [`FixedBuf`]s, or any [`FixedIoBuf`]."#
 )]
 #![cfg_attr(
-    ruio_iocp,
+    any(ruio_iocp, ruio_kqueue),
     doc = r#"
-On the I/O completion port, the engine's pool is here too. A [`BufPool`]
-holds buffers that a stream takes from once it has data to receive, so
-that waiting receives hold no memory, and hands the data back as a
-[`BufLease`], or a [`BufBundle`] of them, which a write takes as
-[`IoBufs`]."#
+On kqueue and the I/O completion port, a [`BufPool`] holds thread-local
+buffers. Data comes back as a [`BufLease`] or a [`BufBundle`] of leases.
+Dropping the leases makes the buffers available to other readers."#
 )]
 
+#[cfg(ruio_kqueue)]
+pub use ruio_buf::pool::{BufBundle, BufLease, BufPool};
 pub use ruio_buf::{AlignedBuf, BufResult, IoBuf, IoBufMut, IoBufs, Slice};
 
 // The ring's own buffers.

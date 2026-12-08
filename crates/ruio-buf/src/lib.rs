@@ -28,6 +28,8 @@ use std::ops::{Bound, RangeBounds};
 use std::rc::Rc;
 
 mod aligned;
+#[cfg(feature = "local-pool")]
+pub mod pool;
 
 pub use aligned::AlignedBuf;
 

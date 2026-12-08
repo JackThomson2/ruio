@@ -34,6 +34,7 @@ ruio-sys.workspace = true
 ruio-iocp.workspace = true
 
 [target.'cfg(all(target_os = "macos", not(ruio_engine = "park")))'.dependencies]
+ruio-buf = { workspace = true, features = ["local-pool"] }
 ruio-kqueue.workspace = true
 socket2 = "0.6.5"
 

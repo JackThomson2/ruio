@@ -1,10 +1,7 @@
-//! Pools of buffers that operations take from as data arrives.
+//! Thread-local buffer pools for engines without kernel buffer selection.
 //!
-//! A completion port has no buffers for the system to pick from, as
-//! io_uring's provided-buffer rings are, so a pool here is the thread's: a
-//! reader waits for its handle to have data, takes a buffer of the pool, and
-//! reads into it. Until then it holds none, so that many idle readers share
-//! a few buffers, as they do on io_uring.
+//! A socket reader takes a lease when it can receive and holds none while
+//! waiting for readiness, so many idle sockets can share a few buffers.
 //!
 //! When every buffer is leased, readers wait in a line, and a buffer that
 //! returns is handed to the first of them, rather than left for all of them
@@ -23,7 +20,7 @@ use std::slice;
 use std::task::{Context, Poll, Waker};
 use std::vec;
 
-use ruio_buf::{IoBuf, IoBufMut, IoBufs};
+use crate::{IoBuf, IoBufMut, IoBufs};
 
 /// A pool of equal-sized buffers that the operations reading into it take
 /// from once there is data to read.
@@ -150,7 +147,7 @@ impl BufPool {
 
     /// A buffer, as a lease that holds no data yet, unless every buffer is
     /// leased or handed to a reader.
-    pub(crate) fn take(&self) -> Option<BufLease> {
+    fn take(&self) -> Option<BufLease> {
         let pool = &self.pool;
         let free = pool.free.borrow_mut().pop();
         let buf = match free {
@@ -255,15 +252,23 @@ impl fmt::Debug for BufPool {
 
 /// A reader's claim to a buffer of a pool, and its place in the pool's
 /// line while it waits for one.
-pub(crate) struct Claim {
+pub struct Claim {
     pool: BufPool,
     /// The reader's place, made the first time it has to wait.
     place: Option<Rc<Place>>,
 }
 
+impl fmt::Debug for Claim {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Claim")
+            .field("pool", &self.pool)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Claim {
     /// The claim of a reader into `pool`.
-    pub(crate) fn new(pool: &BufPool) -> Self {
+    pub fn new(pool: &BufPool) -> Self {
         Self {
             pool: pool.clone(),
             place: None,
@@ -272,7 +277,7 @@ impl Claim {
 
     /// A buffer, as a lease that holds no data yet: the one the reader was
     /// handed as it waited, or one of the pool's, if it has one.
-    pub(crate) fn take(&mut self) -> Option<BufLease> {
+    pub fn take(&mut self) -> Option<BufLease> {
         let handed = self.place.as_ref().and_then(|place| place.handed.take());
         match handed {
             Some(buf) => Some(self.pool.lease(buf)),
@@ -283,7 +288,7 @@ impl Claim {
     /// A buffer, as a lease that holds no data yet, once there is one for
     /// the reader. Until then the reader waits in the pool's line, and its
     /// task is woken when it is handed a buffer.
-    pub(crate) fn poll_take(&mut self, cx: &mut Context<'_>) -> Poll<BufLease> {
+    pub fn poll_take(&mut self, cx: &mut Context<'_>) -> Poll<BufLease> {
         if let Some(lease) = self.take() {
             return Poll::Ready(lease);
         }
@@ -360,7 +365,7 @@ impl BufLease {
     /// Leaves the first `room` bytes of the buffer out of the lease, or all
     /// of them if it has fewer: its data and its room start after them. The
     /// lease holds no data then.
-    pub(crate) fn leave_out(&mut self, room: usize) {
+    pub fn leave_out(&mut self, room: usize) {
         self.start = room.min(self.buf.len());
         self.len = 0;
     }
@@ -368,10 +373,7 @@ impl BufLease {
     /// Reads into the lease's room with `read`, which is given all of it
     /// and says how many bytes it put at its start: the data the lease then
     /// holds.
-    pub(crate) fn fill(
-        &mut self,
-        read: impl FnOnce(&mut [u8]) -> io::Result<usize>,
-    ) -> io::Result<usize> {
+    pub fn fill(&mut self, read: impl FnOnce(&mut [u8]) -> io::Result<usize>) -> io::Result<usize> {
         let room = &mut self.buf[self.start..];
         let len = read(room)?.min(room.len());
         self.len = len;
@@ -458,7 +460,7 @@ pub struct BufBundle {
 
 impl BufBundle {
     /// The bundle of a receive that filled one buffer.
-    pub(crate) fn of(first: BufLease) -> Self {
+    pub fn of(first: BufLease) -> Self {
         Self {
             first,
             rest: Vec::new(),
