@@ -1355,11 +1355,20 @@ UDP, descriptor and file I/O described below. Park runs no I/O.
   verifies the new tail. A filesystem that cannot report backing may
   return `Unsupported`, even after growth. Callers must exclude concurrent
   size and extent changes, and copy-on-write can require more space later.
-  `File::read_stream` claims one lease before submitting a sequential
-  read. The worker owns a staging allocation, never the thread-local
-  lease. On delivery the two exchange allocations, with no payload copy.
-  Dropping a wait for the next item preserves the read; dropping the
-  whole stream releases its lease but cannot stop a running syscall.
+  `File::read_stream` reads ahead: one job fills up to four staging
+  allocations of the pool's buffer size, at most 1 MiB, with one `readv`,
+  and the stream yields them one per item, each once it can claim a lease,
+  starting the next job as it yields the last it holds. A job runs only
+  while nothing is read ahead, so items come in the file's order. The
+  worker owns the staging allocations, never the thread-local leases; on
+  delivery an allocation and a lease's exchange, with no payload copy.
+  Each 64 KiB buffer took two thread hand-offs when each read was a job of
+  its own: reading 64 MiB from the page cache in 64 KiB buffers went from
+  7.6 to 11.5 GiB a second on an M2 Pro, and from 730 to 340 instructions
+  a KiB; 256 KiB buffers from 12.3 to 14.5 GiB a second; 1 MiB buffers,
+  one a read, are as they were. Dropping a wait for the next item
+  preserves the read; dropping the whole stream drops what it read ahead
+  but cannot stop a running syscall.
   `read_dir` reads at most 64 entries per job. The reader keeps a pending
   batch if `next_entry` is dropped. Entry metadata is looked up through
   the open directory on the pool, without following a symbolic link.

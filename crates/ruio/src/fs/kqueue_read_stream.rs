@@ -1,9 +1,10 @@
 //! Pooled reads at the descriptor's shared position.
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::fs;
 use std::future::poll_fn;
-use std::io::{self, Read};
+use std::io::{self, IoSliceMut, Read};
 use std::mem;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -15,54 +16,82 @@ use ruio_executor::blocking::BlockingHandle;
 use super::File;
 use crate::buf::{BufLease, BufPool};
 
+/// The most buffers one read fills ahead of the items taken.
+const AHEAD_BUFFERS: usize = 4;
+
+/// The most bytes one read takes ahead of the items taken, which bounds
+/// what a stream of large buffers holds beside its pool.
+const AHEAD_BYTES: usize = 1 << 20;
+
 impl File {
-    /// Reads from the file's shared position into buffers of `pool`,
-    /// one buffer per read; see [`ReadStream`].
+    /// Reads from the file's shared position into buffers of `pool`; see
+    /// [`ReadStream`].
     ///
-    /// Each read advances the descriptor's cursor on the worker, before
-    /// the item is yielded. Do not overlap the stream with other operations
-    /// at the cursor. Before switching from buffered poll reads, finish
-    /// pending operations and seek to the reader's logical position.
+    /// Each read advances the descriptor's cursor on the worker, by up to
+    /// four buffers ahead of the items yielded. Do not overlap the stream
+    /// with other operations at the cursor. Before switching from buffered
+    /// poll reads, finish pending operations and seek to the reader's
+    /// logical position.
     pub fn read_stream(&self, pool: &BufPool) -> ReadStream<'_> {
         ReadStream {
             file: self,
             claim: Claim::new(pool),
-            state: State::Idle(None),
+            size: pool.buffer_size(),
+            ahead: VecDeque::new(),
+            spare: Vec::new(),
+            state: State::Idle,
         }
     }
 }
 
 /// The file's data in buffers of a [`BufPool`], made by [`File::read_stream`].
 ///
-/// Polling starts one read on the blocking pool after a buffer is available.
-/// The stream ends at EOF or after yielding an error. Dropping a pending
-/// [`next`](Self::next) wait preserves the read and its data for the next wait.
+/// The stream reads ahead: one read on the blocking pool fills up to four
+/// buffers, at most 1 MiB, with one system call, and the stream yields
+/// what it read one buffer per item, each once the pool has a buffer for
+/// it, starting the next read as it yields the last it holds. The stream
+/// ends at EOF or after yielding an error. Dropping a pending
+/// [`next`](Self::next) wait preserves the read and its data for the next
+/// wait.
 ///
-/// The worker fills a staging buffer. On completion its allocation swaps
-/// with the lease's: the next read reuses the old storage without copying
-/// the payload. Dropping the stream returns its lease. A submitted read
-/// keeps the file open and may still advance the cursor, but touches only
-/// the worker's buffer.
+/// The worker fills staging allocations of the stream's own, which it holds
+/// beside the pool. As an item is yielded, its allocation swaps with the
+/// lease's, without copying the payload, and the lease's old storage is
+/// read into next. Dropping the stream drops what it read ahead. A
+/// submitted read keeps the file open and may still advance the cursor,
+/// but touches only the stream's staging allocations.
 pub struct ReadStream<'a> {
     file: &'a File,
     claim: Claim,
+    /// The pool's buffer size, which every staging allocation has.
+    size: usize,
+    /// What the last read took and the stream has not yielded, oldest first.
+    ahead: VecDeque<Chunk>,
+    /// Staging allocations for the next read.
+    spare: Vec<Box<[u8]>>,
     state: State,
 }
 
+/// Where the stream's reading is. A read runs only while nothing is read
+/// ahead, so that the stream yields its data in the order it was read.
 enum State {
-    /// Reuse the allocation exchanged with the last completed read.
-    Idle(Option<Box<[u8]>>),
-    /// One lease reserves capacity until the staged read is delivered.
-    Reading {
-        job: BlockingHandle<io::Result<Chunk>>,
-        lease: BufLease,
-    },
+    Idle,
+    Reading(BlockingHandle<io::Result<Batch>>),
+    /// At EOF, or past an error the stream has yielded.
     Ended,
 }
 
+/// A staging allocation and the length of the data at its start.
 struct Chunk {
     data: Box<[u8]>,
     len: usize,
+}
+
+/// The staging allocations of one read, in order, and the bytes read into
+/// them.
+struct Batch {
+    bufs: Vec<Box<[u8]>>,
+    read: usize,
 }
 
 impl fmt::Debug for ReadStream<'_> {
@@ -76,18 +105,23 @@ impl fmt::Debug for ReadStream<'_> {
 impl ReadStream<'_> {
     /// The next data, or `None` at EOF or once an error has been yielded.
     pub fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<io::Result<BufLease>>> {
-        if let State::Idle(spare) = &mut self.state {
-            let lease = ready!(self.claim.poll_take(cx));
-            let len = lease.capacity();
-            let file = Arc::clone(&self.file.inner);
-            let spare = spare.take();
-            let job = crate::spawn_blocking(move || {
-                let buf = spare.unwrap_or_else(|| vec![0; len].into_boxed_slice());
-                read_chunk(&file, buf)
-            });
-            self.state = State::Reading { job, lease };
+        if self.ahead.is_empty() {
+            if let State::Idle = self.state {
+                self.start_read();
+            }
+            if let Err(err) = ready!(self.poll_read(cx)) {
+                return Poll::Ready(Some(Err(err)));
+            }
+            if self.ahead.is_empty() {
+                return Poll::Ready(None);
+            }
         }
-        self.poll_read(cx)
+        let lease = ready!(self.claim.poll_take(cx));
+        let item = self.yield_chunk(lease);
+        if self.ahead.is_empty() && matches!(self.state, State::Idle) {
+            self.start_read();
+        }
+        Poll::Ready(item)
     }
 
     /// The next data; see [`poll_next`](Self::poll_next).
@@ -98,13 +132,21 @@ impl ReadStream<'_> {
     /// The next data if it can be taken immediately, or `None`, without
     /// starting a read or changing the waker of a pending wait.
     pub fn next_ready(&mut self) -> Option<io::Result<BufLease>> {
-        // Once complete, polling the handle does not register a waker.
-        if matches!(&self.state, State::Reading { job, .. } if job.is_finished())
-            && let Poll::Ready(item) = self.poll_read(&mut Context::from_waker(Waker::noop()))
-        {
-            return item;
+        if self.ahead.is_empty() {
+            if !matches!(&self.state, State::Reading(job) if job.is_finished()) {
+                return None;
+            }
+            // Once complete, polling the handle does not register a waker.
+            let read = self.poll_read(&mut Context::from_waker(Waker::noop()));
+            if let Poll::Ready(Err(err)) = read {
+                return Some(Err(err));
+            }
+            if self.ahead.is_empty() {
+                return None;
+            }
         }
-        None
+        let lease = self.claim.take()?;
+        self.yield_chunk(lease)
     }
 
     /// Whether the stream has observed EOF or yielded an error.
@@ -112,30 +154,65 @@ impl ReadStream<'_> {
         matches!(self.state, State::Ended)
     }
 
-    fn poll_read(&mut self, cx: &mut Context<'_>) -> Poll<Option<io::Result<BufLease>>> {
-        let State::Reading { mut job, mut lease } = mem::replace(&mut self.state, State::Ended)
-        else {
-            return Poll::Ready(None);
+    /// Starts reading into the staging allocations, as many as one read
+    /// fills, made the first time.
+    fn start_read(&mut self) {
+        let size = self.size;
+        let mut bufs = mem::take(&mut self.spare);
+        bufs.resize_with((AHEAD_BYTES / size).clamp(1, AHEAD_BUFFERS), || {
+            vec![0; size].into_boxed_slice()
+        });
+        let file = Arc::clone(&self.file.inner);
+        self.state = State::Reading(crate::spawn_blocking(move || read_chunks(&file, bufs)));
+    }
+
+    /// Waits for the read in flight, if there is one, and keeps what it
+    /// read to yield.
+    fn poll_read(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let State::Reading(job) = &mut self.state else {
+            return Poll::Ready(Ok(()));
         };
-        let Poll::Ready(result) = Pin::new(&mut job).poll(cx) else {
-            self.state = State::Reading { job, lease };
-            return Poll::Pending;
-        };
-        let mut chunk = result.map_err(io::Error::other)??;
-        if chunk.len == 0 {
-            return Poll::Ready(None);
+        let result = ready!(Pin::new(job).poll(cx));
+        self.state = State::Ended;
+        let Batch { bufs, read } = result.map_err(io::Error::other)??;
+        if read > 0 {
+            self.state = State::Idle;
         }
-        lease.swap_filled(&mut chunk.data, chunk.len)?;
-        self.state = State::Idle(Some(chunk.data));
-        Poll::Ready(Some(Ok(lease)))
+        let mut left = read;
+        for data in bufs {
+            let len = left.min(data.len());
+            left -= len;
+            if len == 0 {
+                self.spare.push(data);
+            } else {
+                self.ahead.push_back(Chunk { data, len });
+            }
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    /// Yields the oldest chunk read ahead, if there is one, in `lease`.
+    fn yield_chunk(&mut self, mut lease: BufLease) -> Option<io::Result<BufLease>> {
+        let mut chunk = self.ahead.pop_front()?;
+        if let Err(err) = lease.swap_filled(&mut chunk.data, chunk.len) {
+            self.ahead.clear();
+            self.state = State::Ended;
+            return Some(Err(err));
+        }
+        self.spare.push(chunk.data);
+        Some(Ok(lease))
     }
 }
 
-fn read_chunk(mut file: &fs::File, mut data: Box<[u8]>) -> io::Result<Chunk> {
-    loop {
-        match file.read(&mut data) {
+/// Fills `bufs`, in order, with one call.
+fn read_chunks(mut file: &fs::File, mut bufs: Vec<Box<[u8]>>) -> io::Result<Batch> {
+    let mut slices: Vec<_> = bufs.iter_mut().map(|buf| IoSliceMut::new(buf)).collect();
+    let read = loop {
+        match file.read_vectored(&mut slices) {
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            result => return Ok(Chunk { len: result?, data }),
+            result => break result?,
         }
-    }
+    };
+    drop(slices);
+    Ok(Batch { bufs, read })
 }

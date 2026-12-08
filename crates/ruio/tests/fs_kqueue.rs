@@ -269,7 +269,8 @@ async fn pooled_stream_waits_for_a_lease_at_the_shared_position() -> io::Result<
     assert_eq!(pool.available(), 1);
     let first = within(stream.next()).await.expect("first chunk")?;
     assert_eq!(&*first, b"abcd");
-    assert_eq!(file.as_std()?.stream_position()?, 8);
+    // One read took the rest of the file, ahead of the items taken.
+    assert_eq!(file.as_std()?.stream_position()?, 11);
     {
         let mut wait = pin!(stream.next());
         assert!(
@@ -279,7 +280,7 @@ async fn pooled_stream_waits_for_a_lease_at_the_shared_position() -> io::Result<
         );
     }
     assert!(stream.next_ready().is_none());
-    assert_eq!(file.as_std()?.stream_position()?, 8);
+    assert_eq!(file.as_std()?.stream_position()?, 11);
     drop(first);
     let last = within(stream.next()).await.expect("last chunk")?;
     assert_eq!(&*last, b"efg");
