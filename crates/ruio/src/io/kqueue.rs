@@ -45,10 +45,10 @@ pub(crate) fn current() -> io::Result<Handle> {
 /// block; the buffer is never lent to the kernel across a wait. Other
 /// descriptor types return `Unsupported` for nonempty transfers; use
 /// [`crate::fs::File`] for regular files.
-/// A nonempty pipe write enables `F_SETNOSIGPIPE` on its open file
-/// description. This also applies to duplicates, including the descriptor
-/// returned by [`into_inner`](Self::into_inner); do not clear it while
-/// registered.
+/// Pipe I/O enables `F_SETNOSIGPIPE` when supported. This flag also
+/// applies to duplicates, including the descriptor returned by
+/// [`into_inner`](Self::into_inner); do not clear it while registered.
+/// Without that flag, writes require the process to keep `SIGPIPE` ignored.
 #[derive(Debug)]
 pub struct AsyncFd<T> {
     inner: T,
@@ -93,6 +93,8 @@ impl<T: AsFd> AsyncFd<T> {
 
 #[path = "kqueue/op.rs"]
 pub(crate) mod kqueue_op;
+#[path = "kqueue/pipe.rs"]
+pub(crate) mod kqueue_pipe;
 #[path = "kqueue/owned_fd.rs"]
 mod owned_fd;
 pub use owned_fd::{FdRead, FdWrite};

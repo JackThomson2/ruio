@@ -1,4 +1,4 @@
-use std::cell::{Cell, OnceCell};
+use std::cell::OnceCell;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::pin::Pin;
@@ -7,19 +7,17 @@ use std::time::Duration;
 
 use ruio_kqueue::{Readiness, Registration};
 
-use super::descriptor::{is_pipe, kind};
+use super::descriptor::kind;
 use super::kqueue_op::{MAX_BYTES, Operation, poll_retry};
+use super::kqueue_pipe::PipeWrites;
 use super::{AsyncFd, AsyncRead, AsyncWrite};
 use crate::buf::{BufResult, IoBuf, IoBufMut};
-
-// Darwin <sys/fcntl.h>; not in the locked libc.
-const F_SETNOSIGPIPE: libc::c_int = 73;
 
 #[derive(Debug)]
 enum Kind {
     Socket,
     Device,
-    Pipe { no_sigpipe: Cell<bool> },
+    Pipe(PipeWrites),
 }
 
 impl Kind {
@@ -27,9 +25,7 @@ impl Kind {
         Ok(match kind(fd)? {
             libc::S_IFSOCK => Some(Self::Socket),
             libc::S_IFCHR => Some(Self::Device),
-            libc::S_IFIFO if is_pipe(fd)? => Some(Self::Pipe {
-                no_sigpipe: Cell::new(false),
-            }),
+            libc::S_IFIFO => Some(Self::Pipe(PipeWrites::new(fd)?)),
             _ => None,
         })
     }
@@ -44,18 +40,12 @@ impl Kind {
             // SAFETY: the character device is open in nonblocking mode,
             // and the buffer holds len initialized bytes.
             Self::Device => unsafe { libc::write(fd, src, len) },
-            Self::Pipe { no_sigpipe } => {
-                if !no_sigpipe.get() {
-                    // SAFETY: Sets a flag on the live pipe description.
-                    let result = unsafe { libc::fcntl(fd, F_SETNOSIGPIPE, 1) };
-                    if result == -1 {
-                        return Err(io::Error::last_os_error());
-                    }
-                    no_sigpipe.set(true);
-                }
-                // SAFETY: `fd` is a live nonblocking pipe and `src` points
-                // to at least `len` initialized bytes for this call.
-                unsafe { libc::write(fd, src, len) }
+            Self::Pipe(writes) => {
+                return writes.run(|| {
+                    // SAFETY: `fd` is a live nonblocking pipe and `src` points
+                    // to at least `len` initialized bytes for this call.
+                    count(unsafe { libc::write(fd, src, len) })
+                });
             }
         };
         count(n)

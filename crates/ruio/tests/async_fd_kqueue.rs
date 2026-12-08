@@ -110,22 +110,43 @@ async fn pipe_short_write_and_backpressure_preserve_unsent_bytes() -> io::Result
 
 #[ruio::test]
 async fn broken_pipe_keeps_its_buffer_and_suppresses_sigpipe() -> io::Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static DELIVERED: AtomicBool = AtomicBool::new(false);
+    extern "C" fn handler(_: libc::c_int) {
+        DELIVERED.store(true, Ordering::Relaxed);
+    }
+    // SAFETY: the handler has the C signal-handler ABI and only sets a
+    // lock-free atomic flag. No other test installs SIGPIPE handlers here.
+    let old = unsafe { libc::signal(libc::SIGPIPE, handler as extern "C" fn(_) as usize) };
+    assert_ne!(old, libc::SIG_ERR);
+    struct Restore(libc::sighandler_t);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            // SAFETY: restore the previous disposition returned by signal.
+            unsafe { libc::signal(libc::SIGPIPE, self.0) };
+        }
+    }
+    let _restore = Restore(old);
     let (reader, writer) = pipe()?;
     drop(reader);
     let buf = vec![42];
     let ptr = buf.as_ptr();
     let (result, buf) = within(writer.write(buf)).await;
-    assert_eq!(result.unwrap_err().kind(), ErrorKind::BrokenPipe);
+    let err = result.unwrap_err();
+    const F_GETNOSIGPIPE: libc::c_int = 74; // Darwin <sys/fcntl.h>.
+    // SAFETY: query the flag on the parent's open descriptor.
+    let protected = unsafe { libc::fcntl(writer.get_ref().as_raw_fd(), F_GETNOSIGPIPE) };
+    if protected == -1 {
+        assert_eq!(err.kind(), ErrorKind::Unsupported);
+    } else {
+        assert_eq!(protected, 1);
+        assert_eq!(err.kind(), ErrorKind::BrokenPipe);
+    }
     assert_eq!(buf.as_ptr(), ptr);
     assert_eq!(buf, [42]);
 
-    // Rust can ignore SIGPIPE process-wide; assert suppression on the pipe
-    // itself, which is shared with registration's duplicate.
-    const F_GETNOSIGPIPE: libc::c_int = 74; // Darwin <sys/fcntl.h>
-    let writer = writer.into_inner();
-    // SAFETY: Queries the flag on the live fd.
-    let no_sigpipe = unsafe { libc::fcntl(writer.as_raw_fd(), F_GETNOSIGPIPE) };
-    assert_eq!(no_sigpipe, 1);
+    assert!(!DELIVERED.load(Ordering::Relaxed), "write raised SIGPIPE");
     Ok(())
 }
 
@@ -197,10 +218,14 @@ async fn nonblocking_character_device_transfers_owned_bytes() -> io::Result<()> 
 
 #[ruio::test]
 async fn regular_file_is_unsupported_only_for_owned_transfers() -> io::Result<()> {
+    let path = std::env::temp_dir().join(format!("ruio-async-fd-{}", std::process::id()));
     let file = OpenOptions::new()
         .read(true)
+        .write(true)
+        .create_new(true)
         .custom_flags(libc::O_NONBLOCK)
-        .open(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))?;
+        .open(&path)?;
+    std::fs::remove_file(path)?;
     let fd = AsyncFd::new(file)?;
 
     let (result, buf) = within(fd.read(vec![7; 16])).await;
