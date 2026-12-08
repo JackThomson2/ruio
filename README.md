@@ -286,6 +286,31 @@ the sleep. Dropping it cancels the pending timer. If the owner shuts down
 before delivering an armed timer, the waiter wakes with `BrokenPipe`.
 This works on io_uring, IOCP, kqueue and the no-I/O park engine.
 
+## Energy on iOS
+
+A phone pays for each time its CPU wakes and for each core kept busy.
+ruio keeps its own share small, and leaves the choices that trade speed
+for battery to the app:
+
+- An idle runtime does not wake: it sleeps in `kevent` until I/O, a timer
+  or another thread needs it. A timer costs one wake-up, at its deadline,
+  and timers due close together share one.
+- Give each runtime the class of its work with `Builder::qos`: what the
+  user is waiting for at `Qos::UserInitiated`, and syncing, prefetching
+  and uploads at `Qos::Utility` or `Qos::Background`. At those two the
+  system prefers its efficiency cores for the thread and lets its timers
+  fire late, so that it wakes far less often (see Status above), which suits
+  work no one is watching. The file I/O, name lookups and
+  `spawn_blocking` jobs a runtime hands to the blocking pool run in the
+  runtime's class too.
+- Use few runtimes. `Cores::all()` starts one on every CPU, which suits a
+  server; in an app, work spread over many runtimes keeps more cores awake
+  than the same work on one or two. A plain `#[ruio::main]` runs one, and
+  `Cores::cpus([0, 1])` two.
+- Do not spin. `Builder::spin` does nothing on kqueue, and a
+  `blocking::Pool` built with `spin` keeps one of its threads polling for
+  the next job; the shared pool does not.
+
 ## Crates
 
 | Crate | What it has |
