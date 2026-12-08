@@ -11,6 +11,7 @@ use std::future::poll_fn;
 use std::io;
 use std::mem::offset_of;
 use std::net::{self, SocketAddr};
+use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::{SocketAddr as UnixAddr, UnixStream as StdUnixStream};
 use std::path::Path;
@@ -417,6 +418,73 @@ impl TcpStream {
     /// Returns `SO_LINGER`.
     pub async fn linger(&self) -> io::Result<Option<Duration>> {
         SockRef::from(&self.registration).linger()
+    }
+
+    /// Takes the stream off its kqueue for a task on `core` to
+    /// [`receive`](SentTcpStream::receive). An admitted `write_behind` must
+    /// finish first, so writes after the handoff cannot overtake it. The
+    /// returned token owns the original socket; it does not schedule a task.
+    ///
+    /// Cancelling a pending handoff drops the stream, not its admitted write.
+    ///
+    /// # Errors
+    ///
+    /// Returns the original stream with the write-behind error, or an error
+    /// if a pending write would need a different source runtime to drive it.
+    /// A readiness wait that still owns the registration (for example, one
+    /// that was forgotten) prevents the move with `ResourceBusy`.
+    ///
+    /// # Panics
+    ///
+    /// Outside [`Cores::run`](crate::Cores::run), or if the run has no core `core`.
+    pub async fn send_to(self, core: usize) -> Result<SentTcpStream, (io::Error, Self)> {
+        // A plain fd has no destination slot, but the requested core must exist.
+        let _ = crate::handle_of(core);
+        let flushed = match self.try_flush() {
+            Some(result) => result,
+            None if self.registration.is_current() => self.flush().await,
+            None => Err(io::Error::other(
+                "handoff must flush on the stream's runtime",
+            )),
+        };
+        if let Err(err) = flushed {
+            return Err((err, self));
+        }
+
+        match self.registration.try_into_owned_fd() {
+            Ok(fd) => Ok(SentTcpStream(fd)),
+            Err(registration) => Err((
+                io::ErrorKind::ResourceBusy.into(),
+                Self {
+                    registration,
+                    ..self
+                },
+            )),
+        }
+    }
+}
+
+/// A local TCP stream in transit between runtimes. This token is `Send`:
+/// it owns the socket, not a kqueue handle or a pending operation. Dropping
+/// it instead of receiving it closes the connection.
+#[derive(Debug)]
+#[must_use = "dropping the token closes the connection"]
+pub struct SentTcpStream(OwnedFd);
+
+impl SentTcpStream {
+    /// Makes the socket a local stream of the current kqueue runtime. The
+    /// socket is a plain descriptor, so this need not be the named core.
+    /// Its addresses, options and unread data are unchanged.
+    ///
+    /// # Panics
+    ///
+    /// If there is no current kqueue runtime.
+    #[track_caller]
+    pub fn receive(self) -> TcpStream {
+        let registration = current()
+            .and_then(|handle| handle.register_owned(self.0))
+            .expect("receiving a TCP stream requires a current kqueue runtime");
+        TcpStream::new(registration)
     }
 }
 
