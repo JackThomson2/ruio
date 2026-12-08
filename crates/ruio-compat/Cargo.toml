@@ -11,8 +11,8 @@ default = ["futures-io", "hyper", "tokio"]
 # `client::Connector`, which makes the connections of hyper-util's client
 # with ruio's portable TCP streams, and `client::builder`, which gives the
 # client ruio's executor and timer. The client speaks HTTP/1.1; hyper-util's
-# `http2` feature adds HTTP/2. The portable streams are io_uring's and the
-# completion port's, so on another engine the feature adds nothing.
+# `http2` feature adds HTTP/2. The connector is available on io_uring,
+# the completion port and kqueue.
 client = [
     "hyper",
     "dep:hyper-util",

@@ -113,7 +113,11 @@ system calls made at once on whichever thread polls them, so a read goes
 into the caller's buffer and a write comes from the caller's, and the
 adapter, as the stream, is `Send` and `Sync`, for what needs a connection
 that is, as hyper-util's client does. A child's standard output and
-error are read through it, and its standard input written.
+error are read through it, and its standard input written."#
+)]
+#![cfg_attr(
+    all(feature = "client", any(ruio_uring, ruio_iocp, ruio_kqueue)),
+    doc = r#"
 With the `client` feature, [`client`] runs hyper-util's client on the
 portable streams: a connector of portable TCP streams, and the client's
 builder with ruio's executor and timer."#
@@ -179,9 +183,7 @@ family's, or call through the trait, as in
 `futures_util::AsyncWriteExt::write_all(&mut stream, data)`."#
 )]
 
-// The portable streams' own: the client connects through them, which the
-// portable adapter adapts and tokio's reactor serves.
-#[cfg(all(feature = "client", any(ruio_uring, ruio_iocp)))]
+#[cfg(all(feature = "client", any(ruio_uring, ruio_iocp, ruio_kqueue)))]
 pub mod client;
 #[cfg(feature = "hyper")]
 mod executor;

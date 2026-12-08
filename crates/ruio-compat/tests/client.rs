@@ -1,7 +1,11 @@
 //! hyper-util's client on ruio: its connections are portable TCP streams,
 //! its tasks and timers ruio's, and one client serves tasks on every core.
 
-#![cfg(all(feature = "client", feature = "tokio", any(ruio_uring, ruio_iocp)))]
+#![cfg(all(
+    feature = "client",
+    feature = "tokio",
+    any(ruio_uring, ruio_iocp, ruio_kqueue)
+))]
 
 mod support;
 

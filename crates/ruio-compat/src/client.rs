@@ -1,6 +1,7 @@
 //! hyper-util's client on ruio: [`Connector`] makes its connections, ruio's
 //! portable TCP streams adapted with [`PortableCompat`], and [`builder`]
-//! gives it ruio's executor and timer.
+//! gives it ruio's executor and timer. On a ruio runtime, the portable
+//! sockets wait on that runtime's I/O engine without a foreign reactor.
 //!
 //! hyper-util's [`Client`](hyper_util::client::legacy::Client) asks for
 //! connections that are `Send`, as its pool hands a connection to whichever
@@ -44,7 +45,7 @@ use hyper::Uri;
 use hyper_util::client::legacy::Builder;
 use hyper_util::client::legacy::connect::{Connected, Connection};
 use ruio::net::portable::TcpStream;
-#[cfg(ruio_uring)]
+#[cfg(any(ruio_uring, ruio_kqueue))]
 use ruio::net::portable::UnixStream;
 
 use crate::{Executor, PortableCompat, Timer};
@@ -197,7 +198,7 @@ impl Connection for PortableCompat<TcpStream> {
 
 /// A plain Unix connection, for a connector of one's own, which tells
 /// hyper-util nothing more.
-#[cfg(ruio_uring)]
+#[cfg(any(ruio_uring, ruio_kqueue))]
 impl Connection for PortableCompat<UnixStream> {
     fn connected(&self) -> Connected {
         Connected::new()
