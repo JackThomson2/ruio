@@ -269,7 +269,8 @@ keeps, as Windows keeps none for it, once nothing is in flight; see
 It is `Send` and `Sync`, as the stream is, so a connection that must be,
 as hyper-util's client and hyper's upgrades want theirs, can be one of
 ruio's, and it moves between threads and cores with the task that holds
-it: whichever thread polls it next waits on its own port.
+it. Off-worker socket waits can use a foreign reactor, or the same
+designated port as file and pipe waits.
 "#
 )]
 #[cfg_attr(

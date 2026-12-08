@@ -661,6 +661,9 @@ impl Drop for Inner {
         if self.shared.waits.count() != 0 {
             self.shared.waits.retire_remaining();
         }
+        if self.shared.afd.in_flight() != 0 {
+            self.shared.afd.retire_remaining();
+        }
     }
 }
 

@@ -20,9 +20,9 @@
 //! writes a portable socket the same way. Its waits go to the foreign
 //! reactor ([`set_foreign_reactor`](crate::io::set_foreign_reactor)) where
 //! the thread is one of its, which then says when the socket may be ready,
-//! as for that executor's own sockets. With none, a wait, which has no port
-//! to run on, fails with an error of kind [`io::ErrorKind::Unsupported`],
-//! so the caller can do its I/O another way.
+//! as for that executor's own sockets. Otherwise the wait uses the port
+//! selected by [`set_foreign_handle_port`](crate::io::set_foreign_handle_port).
+//! With no live backend a new wait returns [`io::ErrorKind::Unsupported`].
 //!
 //! The streams read into and write from owned buffers, as the thread's
 //! sockets do, and also, through their poll methods, into and from the
@@ -137,10 +137,9 @@ impl TcpStream {
     /// # Errors
     ///
     /// What resolving `addr` reports, the error of the last address tried,
-    /// or `InvalidInput` if `addr` resolves to no address; and, for a
-    /// connection that is not made at once where no runtime runs and the
-    /// foreign reactor does not take the wait, an error of kind
-    /// [`io::ErrorKind::Unsupported`].
+    /// or `InvalidInput` if `addr` resolves to no address;
+    /// [`io::ErrorKind::Unsupported`] if the connection must wait and
+    /// neither a port nor a reactor can drive the wait.
     pub async fn connect(addr: impl ToSocketAddrs) -> io::Result<Self> {
         let mut last = None;
         for addr in resolve(&addr).await? {
@@ -334,14 +333,12 @@ impl TcpStream {
     ///
     /// The waits of the poll methods are the stream's own, which they
     /// borrow it mutably to keep; the owned-buffer methods have their own. A
-    /// wait runs on the port of the thread polling it; see the
-    /// [module's documentation](self).
+    /// wait uses the backend described in the [module's documentation](self).
     ///
     /// # Errors
     ///
-    /// What Winsock reports, and, for a wait where no runtime runs and the
-    /// foreign reactor does not take it, an error of kind
-    /// [`io::ErrorKind::Unsupported`].
+    /// What Winsock reports, or [`io::ErrorKind::Unsupported`] if the
+    /// read must wait and neither a port nor a reactor can drive the wait.
     pub fn poll_read(
         &mut self,
         cx: &mut Context<'_>,
@@ -413,15 +410,13 @@ impl TcpStream {
     }
 
     /// Waits for the stream to be readable: for data, the end, or an error
-    /// to have arrived, which a read then takes, with a poll on the port of
-    /// the thread polling it. Another reader may take it first, so a
-    /// [`try_read`](Self::try_read) after it can still find nothing.
+    /// to have arrived, which a read then takes. Another reader may take it
+    /// first, so a [`try_read`](Self::try_read) after it can still find nothing.
     ///
     /// # Errors
     ///
-    /// What the system reports for the poll, and, where no runtime runs and
-    /// the foreign reactor does not take the wait, an error of kind
-    /// [`io::ErrorKind::Unsupported`].
+    /// What the system reports for the poll, or [`io::ErrorKind::Unsupported`]
+    /// if neither a port nor a reactor can drive the wait.
     pub async fn readable(&self) -> io::Result<()> {
         self.stream.io.ready(READABLE).await.map(drop)
     }
@@ -631,9 +626,8 @@ impl TcpListener {
     /// # Errors
     ///
     /// What `accept` reports, bar a connection reset before it was taken,
-    /// which the next replaces; and, for a wait where no runtime runs and the
-    /// foreign reactor does not take it, an error of kind
-    /// [`io::ErrorKind::Unsupported`].
+    /// which the next replaces; [`io::ErrorKind::Unsupported`] if the
+    /// accept must wait and neither a port nor a reactor can drive the wait.
     pub async fn accept(&self) -> io::Result<(TcpStream, SocketAddr)> {
         let mut wait = Wait::new();
         let taken = poll_fn(|cx| self.io.poll_take(cx, READABLE, &mut wait, try_accept)).await;

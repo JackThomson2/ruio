@@ -38,11 +38,12 @@
 //! Polled on a thread of another executor's, where no runtime of ruio's
 //! runs and so no port, the sockets wait on that executor's reactor once
 //! it is set as the foreign one ([`set_foreign_reactor`]), as the
-//! executor's own sockets do. For portable file I/O, child pipes and
-//! child exit, call [`set_foreign_handle_port`] inside a ruio runtime
-//! that will keep running. Its port delivers the handle signals; the
-//! buffers and futures stay on the polling executor. Neither setting
-//! installs the other. A wait without a suitable backend fails with
+//! executor's own sockets do. When no reactor takes a socket wait, it
+//! can use the same port as portable file I/O, child pipes and child
+//! exit: call [`set_foreign_handle_port`] inside a ruio runtime that
+//! will keep driving its port. Only the notification goes through that
+//! port; buffers and futures stay on the polling executor. Neither
+//! setting installs the other. A wait without a suitable backend fails with
 //! [`std::io::ErrorKind::Unsupported`].
 //!
 //! ```no_run

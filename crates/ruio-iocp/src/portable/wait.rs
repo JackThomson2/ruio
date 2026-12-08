@@ -1,7 +1,7 @@
 //! Waits for handles to be signaled, which any thread may hold and poll.
 //!
 //! A [`HandleWait`] runs on the current engine's port or, off-runtime,
-//! on the port selected by [`set_foreign_handle_port`]. An NT wait packet
+//! on the port selected by [`super::set_foreign_handle_port`]. An NT wait packet
 //! posts to that port when the handle is signaled. Where those packets
 //! are unavailable, a one-shot Windows thread-pool wait posts instead.
 //! The engine's turn wakes the task that polled last.
@@ -19,62 +19,17 @@ use std::fmt;
 use std::io;
 use std::os::windows::io::BorrowedHandle;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
 
-use crate::engine::{Iocp, Shared};
+use super::{lock, notify, port};
+use crate::engine::Shared;
 use crate::sys;
 
 mod native;
 mod pool;
 use native::Native;
 use pool::Pool;
-
-/// A routing choice, not an owner of a runtime or port.
-static FOREIGN: Mutex<Weak<Shared>> = Mutex::new(Weak::new());
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn notify(waker: Waker) {
-    // The waker may belong to an unrelated executor. Do not unwind past
-    // packets already removed from the port, or interrupt its shutdown.
-    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker.wake())) {
-        // Even dropping a user-supplied panic payload can unwind. On a
-        // failed relay this boundary can be inside a Win32 callback.
-        std::mem::forget(payload);
-    }
-}
-
-/// Makes the current engine's completion port the process-wide fallback
-/// for handle waits started on threads without a ruio engine. Call this
-/// inside the runtime that will keep driving the port. The setting neither
-/// keeps it alive nor starts a thread. A local engine always takes priority.
-///
-/// This covers process handles and the completion events of portable file
-/// and pipe I/O, not socket readiness. Replacing or clearing the setting
-/// does not move or cancel waits already armed. If their engine shuts
-/// down, pending waits are woken to rearm on the next poll.
-///
-/// # Errors
-///
-/// `Unsupported` if no engine is current; the setting is unchanged.
-pub fn set_foreign_handle_port() -> io::Result<()> {
-    let engine = Iocp::current().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::Unsupported,
-            "select the foreign handle port inside its ruio runtime",
-        )
-    })?;
-    *lock(&FOREIGN) = Arc::downgrade(engine.shared());
-    Ok(())
-}
-
-/// Stops routing new off-runtime handle waits to the selected port.
-pub fn clear_foreign_handle_port() {
-    *lock(&FOREIGN) = Weak::new();
-}
 
 /// A wait for a handle to be signaled, which any thread may hold and poll:
 /// it runs on the current port, or the process's foreign handle port.
@@ -209,31 +164,12 @@ impl HandleWait {
                 }
             }
         }
-        let current = Iocp::current();
-        let foreign;
-        let (port, registry) = if let Some(engine) = &current {
-            let port = engine.shared();
-            (port, port.waits.lock())
-        } else {
-            let selected = lock(&FOREIGN);
-            foreign = selected.upgrade().ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "no ruio port is set for the handle wait",
-                )
-            })?;
-            // Acquire admission before releasing the selection. A switch
-            // to a new port cannot race shutdown of the selected port
-            // between lookup and registration.
-            let gate = foreign.waits.lock();
-            drop(selected);
-            (&foreign, gate)
-        };
+        let port = port::current_or_foreign()?;
         let slot = match &self.slot {
             Some(slot) => slot,
             None => self.slot.insert(Arc::new(Slot::new()?)),
         };
-        if slot.start(port, handle, next, registry)? {
+        if slot.start(&port, handle, next)? {
             return Poll::Ready(Ok(()));
         }
         Poll::Pending
@@ -296,15 +232,11 @@ impl Slot {
         engine: &Arc<Shared>,
         handle: BorrowedHandle<'_>,
         waker: Waker,
-        mut registry: MutexGuard<'_, Registry>,
     ) -> io::Result<bool> {
         let key = self.key();
+        let mut registry = engine.waits.lock();
         if registry.closed {
-            drop(registry);
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "the wait's completion port has shut down",
-            ));
+            return Err(port::closed());
         }
         // Count the possible packet before the system can post it: the
         // engine checks this count without taking the registry lock.
@@ -729,12 +661,7 @@ mod tests {
         let (thread, end) = thread_to_end();
         let slot = Arc::new(Slot::new().unwrap());
         let error = slot
-            .start(
-                &port,
-                thread.as_handle(),
-                Waker::noop().clone(),
-                port.waits.lock(),
-            )
+            .start(&port, thread.as_handle(), Waker::noop().clone())
             .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
         assert_eq!(port.waits.count(), 0);

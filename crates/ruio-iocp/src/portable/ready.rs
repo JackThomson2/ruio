@@ -5,15 +5,13 @@
 //! readiness with an `IOCTL_AFD_POLL` made on any handle of the driver's:
 //! the poll completes, as any operation does, to the port that handle is
 //! associated with, once the socket has one of the events asked for, and
-//! at once if it has one already. Each engine opens such a handle as a
-//! socket first waits on its thread, `\Device\Afd\Ruio`, and associates it
-//! with its port under the key of the polls; a [`ReadyWait`] polls through
-//! the handle of the engine current on the thread that polls it as it
-//! starts. So a socket associated with no port, which any thread may read
-//! and write with calls that do not wait, waits for readiness on whichever
-//! thread polls it. Overlapping AFD polls on the same socket can deliver
-//! a read event to a write poll and leave the reader asleep. Each port
-//! submits one poll per base socket, for the union of its waiters' events.
+//! at once if it has one already. The first socket wait on a port opens
+//! `\Device\Afd\Ruio` and associates it with that port under the key of
+//! the polls. A [`ReadyWait`] uses the current port, or the designated
+//! foreign port if no engine is current. The socket itself is not attached
+//! to either port. Overlapping AFD polls on the same socket can deliver a
+//! read event to a write poll and leave the reader asleep. Each port submits
+//! one poll per base socket, for the union of its waiters' events.
 //!
 //! A poll's slot is shared between the wait and the system: the wait hands
 //! the system a reference as it starts the poll, which the engine takes
@@ -33,10 +31,11 @@ use std::os::windows::io::{
 };
 use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll, Waker};
 
-use crate::engine::{AFD, Iocp, Shared};
+use super::{lock, notify, port};
+use crate::engine::{AFD, Shared};
 use crate::interests::{Interests, Progress, Update};
 use crate::sys;
 
@@ -66,10 +65,6 @@ pub mod events {
     /// What a socket that is writable has any of: room, or an error, which
     /// a send then reports; a connection made, too.
     pub const WRITABLE: u32 = SEND | ABORT | CONNECT_FAIL;
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The error a native call's `status` stands for.
@@ -224,13 +219,23 @@ impl Afd {
         registry.closed = true;
         registry.cancel(ptr::null_mut());
     }
+
+    /// A failed or timed-out shutdown drain cannot deliver another wake.
+    /// Leave the kernel's reference and buffers alone; the closed gate
+    /// prevents their reuse. Only retire the logical waits.
+    pub(crate) fn retire_remaining(&self) {
+        let sockets = std::mem::take(&mut lock(&self.registry).sockets);
+        for slot in sockets.into_values().filter_map(|weak| weak.upgrade()) {
+            let wakers = lock(&slot.state).complete(None, true);
+            wakers.for_each(notify);
+        }
+    }
 }
 
-/// A wait for a socket to be ready, which any thread may hold and poll: it
-/// runs on the port of the engine current on the thread that polls it as it
-/// starts, as a poll of the AFD driver's made through that engine's handle
-/// of the driver, which completes to the port once the socket has one of
-/// the events asked for. The socket itself is not touched, so several
+/// A wait for a socket to be ready, which any thread may hold and poll.
+/// It starts an AFD poll on the current port, or the selected foreign
+/// port. The poll completes once the socket has one of the events
+/// asked for. The socket itself is not attached to the port, so several
 /// waits may share one poll. Dropped or cancelled on any thread, it
 /// withdraws only its own interest. An engine dropped first cancels the
 /// polls made through its handle; waits restart where they are next polled.
@@ -287,7 +292,7 @@ impl ReadyWait {
 
     /// Waits for `socket`, a base socket as [`base_socket`] gives it, to have
     /// any of `events`, the bits of [`events`]: starts a poll through the
-    /// engine current on the thread, if none is in flight, keeps `cx`'s
+    /// current or foreign port, if none is in flight, keeps `cx`'s
     /// waker to wake once it completes, and is ready then with the events
     /// the socket has, which may be none. A socket that has some already
     /// makes the poll complete at the engine's next turn. The wait is idle
@@ -301,8 +306,8 @@ impl ReadyWait {
     ///
     /// # Errors
     ///
-    /// `Unsupported` if the wait has to start and the thread has no engine
-    /// current, and what the system reports for a poll that fails.
+    /// `Unsupported` if the wait has to start and there is no live port,
+    /// and what the system reports for a poll that fails.
     pub fn poll_ready(
         &mut self,
         cx: &mut Context<'_>,
@@ -335,16 +340,10 @@ impl ReadyWait {
                 return Poll::Ready(result);
             }
         }
-        let engine = Iocp::current().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::Unsupported,
-                "the thread has no ruio runtime for the wait to run on",
-            )
-        })?;
-        let port = engine.shared();
+        let port = port::current_or_foreign()?;
         let raw = socket.as_raw_socket();
         let slot = match &self.slot {
-            Some(slot) if slot.socket == raw && slot.port.as_ptr() == Arc::as_ptr(port) => slot,
+            Some(slot) if slot.socket == raw && slot.port.as_ptr() == Arc::as_ptr(&port) => slot,
             _ => self.slot.insert(port.socket_slot(raw)),
         };
         let waker = cx.waker().clone();
@@ -352,7 +351,7 @@ impl ReadyWait {
         let key = state.add(events, waker);
         if let Err(err) = slot
             .update(&mut state, socket)
-            .unwrap_or_else(|| Err(io::Error::other("the socket's completion port is closed")))
+            .unwrap_or_else(|| Err(port::closed()))
         {
             let saved = state.remove(key);
             drop(state);
@@ -566,9 +565,7 @@ pub(crate) unsafe fn complete(entry: &sys::OverlappedEntry, closing: bool) {
     // SAFETY: by the caller's promise, the completion carries the reference
     // that the poll's start made for the system, which it hands back once.
     let slot = unsafe { Arc::from_raw(entry.overlapped.cast_const().cast::<PollSlot>()) };
-    for waker in slot.complete(closing) {
-        waker.wake();
-    }
+    slot.complete(closing).for_each(notify);
 }
 
 #[cfg(test)]

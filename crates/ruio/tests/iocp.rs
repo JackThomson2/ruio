@@ -46,6 +46,42 @@ fn pattern(len: usize) -> Vec<u8> {
     (0..len).map(|index| (index % 251) as u8).collect()
 }
 
+#[ruio::test]
+async fn a_portable_tcp_read_wakes_a_thread_without_a_runtime() -> io::Result<()> {
+    use std::future::poll_fn;
+    use std::io::Write;
+    use std::pin::pin;
+
+    let listener = ruio::net::portable::TcpListener::bind("127.0.0.1:0")?;
+    let mut peer = std::net::TcpStream::connect(listener.local_addr()?)?;
+    let (stream, _) = within(listener.accept()).await?;
+    ruio::io::set_foreign_handle_port()?;
+
+    let (armed, pending) = ruio::sync::oneshot::channel();
+    let reader = ruio::spawn_blocking(move || {
+        assert!(ruio::try_handle().is_none());
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        let mut read = pin!(stream.read(Vec::with_capacity(1)));
+        let mut armed = Some(armed);
+        futures_executor::block_on(poll_fn(|cx| {
+            let polled = read.as_mut().poll(cx);
+            if let Some(armed) = armed.take() {
+                assert!(polled.is_pending(), "the peer has not written yet");
+                armed.send(()).unwrap();
+            }
+            polled
+        }))
+    });
+    within(pending).await.unwrap();
+    ruio::io::clear_foreign_handle_port();
+    peer.write_all(b"x")?;
+    // Bound the join, not the read: only its own waker can repoll it.
+    let (read, bytes) = within(reader).await.unwrap();
+    assert_eq!(read?, 1);
+    assert_eq!(bytes, b"x");
+    Ok(())
+}
+
 /// An interior range is not a way to bypass the handle's granted access.
 /// Append-only and read-only handles both lack FILE_WRITE_DATA.
 #[ruio::test]

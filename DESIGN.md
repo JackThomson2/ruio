@@ -1628,13 +1628,16 @@ descriptor and file I/O described below. Park runs no I/O.
   system, which ends the process, and the handler of one after which the
   system ends the process does not return while a listener winds down.
   Off-runtime, `io::set_foreign_handle_port()` lets a running ruio
-  runtime serve waits for process handles and overlapped file and pipe
-  events. The setting is process-wide and weak: it does not keep the
-  runtime alive or drive its port. A local runtime takes priority.
+  runtime serve waits for process handles, overlapped file and pipe
+  events, and socket readiness. The setting is process-wide and weak:
+  it does not keep the runtime alive or drive its port. A local runtime
+  takes priority, as does a foreign reactor that takes the socket wait.
   Replacing or clearing the selection affects new waits only. Registration
   and shutdown share a gate so that a retained OS port cannot accept a
-  wait after its dispatcher has shut down. Without a live port a pending
-  handle wait still fails with `Unsupported`.
+  wait after its dispatcher has shut down. The first socket poll opens
+  the port's AFD helper under that gate; configuring the port for file
+  I/O alone opens no AFD handle. Without a live backend a new wait
+  fails with `Unsupported`.
 - **An adapter for each kind of engine.** `ruio-compat`'s `Compat` is
   two types, one to a build, as the engine is. io_uring keeps the one it
   had, in `src/ring.rs`, which is written against the ring: its reads

@@ -38,8 +38,9 @@
 //! that finds what it came for costs the reactor nothing: the next one this
 //! way goes through the reactor first only if this one had to wait, or was
 //! made as its task woke from a wait, or moved less than it was to, as a
-//! request whose answer has yet to come does. Elsewhere a wait, which has
-//! no port to run on, fails with [`io::ErrorKind::Unsupported`].
+//! request whose answer has yet to come does. Elsewhere a wait goes to
+//! the [designated port](super::set_foreign_handle_port), or fails with
+//! [`io::ErrorKind::Unsupported`] if there is no live port.
 //!
 //! A pipe gives no sign that it has data, or room, short of an operation
 //! that completes, so a [`Pipe`] keeps a read and a write of its own in
@@ -641,8 +642,9 @@ fn progressed<T>(polled: Poll<io::Result<T>>, proceed: coop::Proceed) -> Poll<io
 /// It spends a step of the task's budget ([`coop`]) when it reads, so a
 /// socket that always has something to read cannot hold up the thread.
 /// Dropped while it waits, it lets go of its wait; nothing is read but what
-/// it returns, so nothing is lost. Off-runtime a socket needs a foreign
-/// reactor that takes its wait; a pipe needs a live foreign handle port.
+/// it returns, so nothing is lost. Off-runtime a socket prefers a foreign
+/// reactor that takes its wait. Otherwise, like a pipe, it can wait on
+/// the designated completion port.
 /// With neither a local nor a suitable foreign backend the wait fails
 /// with [`io::ErrorKind::Unsupported`].
 ///

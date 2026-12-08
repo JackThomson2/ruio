@@ -4,14 +4,13 @@
 //! The rest of the crate's I/O belongs to the engine whose port its handle
 //! is associated with, as a handle can be associated with one port alone,
 //! and to that engine's thread. What a future that moves between threads
-//! waits for runs instead on the port of the engine current on the thread
-//! that polls it as it starts, which then wakes its task wherever it runs:
+//! waits for runs instead on the port selected as the wait starts, which
+//! then wakes its task wherever it runs:
 //!
 //! - [`HandleWait`] waits for a handle to be signaled, as a process is once
 //!   it has exited, or an event once an operation that names it has
 //!   completed. The port receives a native wait packet or, where that API
 //!   is absent, a notification posted by a Windows thread-pool wait.
-//!   Off-runtime it can use an explicitly selected port instead.
 //! - [`ReadyWait`] waits for a socket to be ready, with a poll of the AFD
 //!   driver's that completes to the port, through a handle of the driver's
 //!   that each engine opens: so a socket that no port has, read and written
@@ -29,14 +28,17 @@
 //!   nonblocking, with Winsock's calls made at once, and connects and
 //!   accepts the same way; a [`ReadyWait`] waits for it to be ready.
 //!
-//! Without a current engine, a handle wait can start on the port installed
+//! Without a current engine, either wait can start on the port installed
 //! by [`set_foreign_handle_port`]. With no such live port it fails with
 //! [`io::ErrorKind::Unsupported`](std::io::ErrorKind::Unsupported).
-//! This setting does not route [`ReadyWait`]s.
+
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::task::Waker;
 
 mod deadline;
 mod overlapped;
 mod pipe;
+mod port;
 pub(crate) mod ready;
 mod socket;
 #[cfg(test)]
@@ -45,6 +47,21 @@ pub(crate) mod wait;
 
 pub use overlapped::{ReadAt, WriteAt, read_at, write_at};
 pub use pipe::Pipe;
+pub use port::{clear_foreign_handle_port, set_foreign_handle_port};
 pub use ready::{ReadyWait, base_socket, events};
 pub use socket::{Socket, ready_now};
-pub use wait::{HandleWait, clear_foreign_handle_port, set_foreign_handle_port};
+pub use wait::HandleWait;
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn notify(waker: Waker) {
+    // The waker may belong to an unrelated executor. Do not unwind past
+    // packets already removed from the port, or interrupt its shutdown.
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker.wake())) {
+        // Even dropping a user-supplied panic payload can unwind. On a
+        // failed relay this boundary can be inside a Win32 callback.
+        std::mem::forget(payload);
+    }
+}

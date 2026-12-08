@@ -77,9 +77,8 @@ a tokio runtime is then registered with that runtime's reactor, as a
 tokio socket is as it is made, and waits there from then on: the reactor
 wakes the task once the AFD driver says the socket is ready, and the call
 is made again under that readiness, which a call that would block, or
-that moves less than it could, clears, as tokio's own sockets do. So a
-wait costs what it costs a tokio socket, where it would otherwise have no
-port to wait on.
+that moves less than it could, clears, as tokio's own sockets do. A wait
+served by tokio does not need a wake from a separate ruio port.
 
 tokio registers no socket but its own on Windows, having no `AsyncFd`
 there, so the registration is a tokio TCP or UDP socket on a duplicate of the
@@ -99,9 +98,9 @@ says it would block, made through tokio with no system call of its own.
 The registration is with the runtime the socket first waited on, and
 lasts until the socket closes: polled on the threads of another runtime,
 it waits on the first one's reactor, which works for as long as that
-runtime runs, as for a tokio socket moved between runtimes. Threads of no
-runtime of tokio's have no wait, which fails as unsupported, and threads
-where a runtime of ruio's runs wait on their own port.
+runtime runs, as for a tokio socket moved between runtimes. Threads of a
+ruio runtime use their own port. A thread of neither runtime can wait
+on the port selected by [`ruio::io::set_foreign_handle_port`].
 
 A child's pipes give no sign that they have data, or room, short of an
 operation that completes. `TokioReactor` takes sockets, not these
@@ -110,8 +109,9 @@ a running ruio port for handle waits from Tokio workers.
 
 # Errors
 
-A socket whose duplicate cannot be made, or that tokio's reactor does
-not take, is refused, and its waits fail as unsupported.
+A socket whose duplicate cannot be made, or that tokio's reactor refuses
+to register, can still use the designated port. Without a live backend
+a new wait returns `Unsupported`.
 
 # Panics
 

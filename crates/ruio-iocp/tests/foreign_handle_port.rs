@@ -1,19 +1,22 @@
-//! Routing of off-runtime handle waits. The process-wide setting is
+//! Routing of off-runtime handle and socket waits. The process-wide setting is
 //! exercised in its own test binary.
 #![cfg(windows)]
 
 use std::io;
 use std::os::windows::io::AsHandle;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use ruio_engine::{Build, Engine};
-use ruio_iocp::portable::{HandleWait, clear_foreign_handle_port, set_foreign_handle_port};
+use ruio_iocp::portable::{
+    HandleWait, ReadyWait, Socket, clear_foreign_handle_port, events, set_foreign_handle_port,
+};
 use ruio_iocp::{Builder, Iocp};
+
+static SETTING: Mutex<()> = Mutex::new(());
 
 #[derive(Default)]
 struct Count(AtomicUsize);
@@ -35,6 +38,7 @@ fn drive(port: &Iocp, woke: &Count) -> io::Result<()> {
 
 #[test]
 fn the_setting_routes_only_new_waits_without_a_local_engine() -> io::Result<()> {
+    let _exclusive = SETTING.lock().unwrap();
     let (end, gate) = mpsc::channel();
     let target = thread::spawn(move || {
         let _ = gate.recv();
@@ -95,5 +99,44 @@ fn the_setting_routes_only_new_waits_without_a_local_engine() -> io::Result<()> 
     drop(held);
     clear_foreign_handle_port();
     target.join().unwrap();
+    Ok(())
+}
+
+#[test]
+fn socket_waits_cannot_arm_behind_a_stopped_dispatcher() -> io::Result<()> {
+    let _exclusive = SETTING.lock().unwrap();
+    let listener = Socket::listen("127.0.0.1:0")?;
+    let mut wait = ReadyWait::new();
+    let woke = Arc::<Count>::default();
+    let waker = Waker::from(Arc::clone(&woke));
+    let mut poll =
+        || listener.poll_ready(&mut Context::from_waker(&waker), events::ACCEPT, &mut wait);
+
+    let first = Builder::new().shutdown_timeout(Duration::ZERO).build()?;
+    {
+        let _entered = first.enter();
+        set_foreign_handle_port()?;
+    }
+    let _held = first.unparker();
+    assert!(poll().is_pending());
+    drop(first);
+    assert_ne!(
+        woke.0.swap(0, Ordering::SeqCst),
+        0,
+        "shutdown must wake the waiter"
+    );
+    assert!(matches!(poll(), Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Unsupported));
+
+    let second = Builder::new().build()?;
+    {
+        let _entered = second.enter();
+        set_foreign_handle_port()?;
+    }
+    assert!(poll().is_pending());
+    let _peer = std::net::TcpStream::connect(listener.local_addr()?)?;
+    drive(&second, &woke)?;
+    assert!(matches!(poll(), Poll::Ready(Ok(bits)) if bits & events::ACCEPT != 0));
+    clear_foreign_handle_port();
+    assert!(matches!(poll(), Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Unsupported));
     Ok(())
 }

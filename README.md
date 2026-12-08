@@ -59,10 +59,13 @@ then give each peer the assigned address. A shared listener exported
 with `into_std()` stays nonblocking so other acceptors can keep polling.
 `ruio-compat` adapts the streams and files, its portable adapter, client
 and tokio's reactor included, so that hyper and rustls run there.
-To wait for portable files, child pipes or child exit from another
-executor, call `ruio::io::set_foreign_handle_port()` inside a ruio
-runtime that will keep driving its port. This is opt-in and separate
-from socket readiness; ruio starts no dedicated waiter thread.
+To wait for portable socket readiness, file I/O, child pipes or child exit
+from another thread, call `ruio::io::set_foreign_handle_port()` inside a
+ruio runtime that will keep driving its port. Sockets still prefer an
+applicable foreign reactor (such as Tokio's on its workers). A plain
+thread can use the selected port without entering either runtime; ruio
+starts no dedicated waiter thread. With no live backend, a new wait
+returns `Unsupported`.
 For protocols that make their own UDP message calls, use
 `net::portable::UdpSocket::from_std` on Windows, Linux or macOS. It keeps
 the original socket and its options. `poll_recv_ready` and `writable().await`

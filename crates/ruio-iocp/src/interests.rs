@@ -45,7 +45,7 @@ pub(crate) enum Progress {
     /// The native poll completed without this wait's events. Its port
     /// still owns the registration.
     Rearm,
-    /// The port shut down. A new registration needs a current engine.
+    /// The port shut down. A new registration needs a live dispatcher.
     Restart,
 }
 
