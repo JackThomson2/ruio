@@ -7,7 +7,9 @@
 //! A [`Sleep`] is `Send` and `Sync`, although its timer is in the wheel of
 //! one runtime, so that it can be part of a future that must be: one given
 //! to [`spawn_on`](crate::spawn_on), say, or one that a library such as
-//! hyper asks of a timer.
+//! hyper asks of a timer. To wait *outside* a ruio runtime, use
+//! [`Handle::sleep_until`](crate::Handle::sleep_until). Its [`RemoteSleep`]
+//! stays on the designated runtime's wheel wherever it is polled.
 //!
 //! An [`Interval`] ticks at a period, for work that recurs.
 
@@ -31,8 +33,10 @@ use crate::task::HeldWaker;
 use crate::wheel::{Key, Wheel};
 
 mod interval;
+mod remote;
 
 pub use interval::{Interval, MissedTickBehavior, interval, interval_at};
+pub use remote::RemoteSleep;
 
 /// A runtime's timers: its wheel, whose ticks are milliseconds since `start`.
 pub(crate) struct Timers {

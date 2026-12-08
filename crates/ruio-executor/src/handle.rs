@@ -7,9 +7,10 @@ use std::sync::Arc;
 use crate::scheduler::Shared;
 use crate::task::{RemoteJoinHandle, RemoteTask};
 
-/// A handle to a runtime, which any thread can spawn tasks onto: `Send`,
-/// `Sync` and cheap to clone. Made by
-/// [`Runtime::handle`](crate::Runtime::handle) or [`handle`](crate::handle).
+/// A handle to a runtime, which any thread can spawn tasks onto or use to
+/// [wait for a deadline](Self::sleep_until): `Send`, `Sync` and cheap to
+/// clone. Made by [`Runtime::handle`](crate::Runtime::handle) or
+/// [`handle`](crate::handle).
 #[derive(Clone)]
 pub struct Handle {
     pub(crate) shared: Arc<Shared>,
