@@ -39,5 +39,9 @@ libc.workspace = true
 [dev-dependencies]
 futures-util = { version = "0.3.34", default-features = false }
 
+[[bench]]
+name = "timers"
+harness = false
+
 [lints]
 workspace = true
