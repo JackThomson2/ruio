@@ -55,29 +55,63 @@ pub(crate) fn open() -> io::Result<OwnedFd> {
     Ok(fd)
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static CHANGE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn apply(queue: &OwnedFd, changes: &[Event], out: &mut [Event]) -> io::Result<usize> {
+    // SAFETY: the queue is open, the input and output slices live for this
+    // call, and changes are bounded to a small batch. With output slots
+    // we request registration results only, never readiness or a wait.
+    let n = unsafe {
+        libc::kevent64(
+            queue.as_raw_fd(),
+            changes.as_ptr(),
+            changes.len() as i32,
+            out.as_mut_ptr(),
+            out.len() as i32,
+            if out.is_empty() {
+                0
+            } else {
+                libc::KEVENT_FLAG_ERROR_EVENTS
+            },
+            ptr::null(),
+        )
+    };
+    if n < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    #[cfg(test)]
+    CHANGE_CALLS.set(CHANGE_CALLS.get() + 1);
+    Ok(n as usize)
+}
+
 pub(crate) fn change(queue: &OwnedFd, event: Event) -> io::Result<()> {
     loop {
-        // SAFETY: the queue is open and the single input event is valid
-        // throughout the call. Zero output slots means apply without waiting.
-        let n = unsafe {
-            libc::kevent64(
-                queue.as_raw_fd(),
-                &event,
-                1,
-                ptr::null_mut(),
-                0,
-                0,
-                ptr::null(),
-            )
-        };
-        if n >= 0 {
-            return Ok(());
-        }
-        let err = io::Error::last_os_error();
-        if err.kind() != io::ErrorKind::Interrupted {
-            return Err(err);
+        match apply(queue, std::slice::from_ref(&event), &mut []) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result.map(drop),
         }
     }
+}
+
+/// Install a list of EV_RECEIPT changes without taking any readiness events.
+/// There must be room for every receipt, including successful ones. An error
+/// of the syscall itself does not prove that no changes were installed.
+pub(crate) fn receipts(queue: &OwnedFd, changes: &[Event], out: &mut [Event]) -> io::Result<()> {
+    debug_assert_eq!(changes.len(), out.len());
+    if apply(queue, changes, out)? != changes.len()
+        || changes.iter().zip(out).any(|(add, receipt)| {
+            receipt.flags & libc::EV_ERROR == 0
+                || (receipt.ident, receipt.filter, receipt.udata)
+                    != (add.ident, add.filter, add.udata)
+                || !(0..=i64::from(i32::MAX)).contains(&receipt.data)
+        })
+    {
+        return Err(io::Error::from_raw_os_error(libc::EIO));
+    }
+    Ok(())
 }
 
 pub(crate) fn wait(

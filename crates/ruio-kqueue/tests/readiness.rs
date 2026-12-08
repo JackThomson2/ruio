@@ -211,6 +211,7 @@ impl Wake for Reenter {
 fn a_nested_park_can_deliver_the_rest_of_a_ready_batch() {
     let (engine, socket, mut peer) = setup();
     let engine = Rc::new(engine);
+    let _entered = engine.enter();
     let reg = engine.handle().register_owned(socket.into()).unwrap();
     let (mut read, mut write) = (reg.readable(), reg.writable());
     peer.write_all(b"x").unwrap(); // both filters are ready at EV_ADD
@@ -240,6 +241,7 @@ fn a_nested_park_can_deliver_the_rest_of_a_ready_batch() {
 #[test]
 fn a_waker_can_cancel_and_rearm_during_delivery() {
     let (engine, socket, mut peer) = setup();
+    let _entered = engine.enter();
     let reg = engine.handle().register_owned(socket.into()).unwrap();
     let (mut write, mut old) = (reg.writable(), reg.readable());
     let cancelled = Arc::<Count>::default();

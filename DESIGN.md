@@ -1148,6 +1148,12 @@ descriptor and file I/O described below. Park runs no I/O.
   can coexist; a second pending wait in the same direction fails with
   `AlreadyExists`. Dropping the wait disarms it. Readiness is a hint to
   retry a syscall, including at EOF, not a byte count.
+  The first local filter install between engine turns is eager. In a burst,
+  the entered engine reserves each later ticket immediately and submits up
+  to 32 installs together before probing, parking or leaving its scope.
+  Registration receipts do not dequeue readiness. A failed install wakes
+  its own waiter; cancelling an unsubmitted ticket needs no kernel delete.
+  Portable waits still arm directly on their selected queue.
   Local `AsyncFd` also reads and writes owned buffers on sockets, anonymous
   pipes and nonblocking character devices. A syscall is retried on
   `WouldBlock`; dropping or timing out the operation cancels its filter.

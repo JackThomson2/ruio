@@ -71,6 +71,18 @@ impl Inner {
         &self.shared.queue
     }
 
+    pub(crate) fn flush_local(&self) {
+        self.waits.flush(self.queue(), |error| {
+            self.ready.borrow_mut().push_back(Ok(error));
+        });
+    }
+
+    fn finish_arms(&self) {
+        if self.waits.end_burst() {
+            self.flush_local();
+        }
+    }
+
     fn timer_due(&self) -> bool {
         self.armed.get().is_some_and(|deadline| deadline <= now())
     }
@@ -101,6 +113,7 @@ impl Inner {
     }
 
     fn turn(&self, parking: bool, until: Option<Duration>) -> io::Result<()> {
+        self.finish_arms();
         if self.ready.borrow().is_empty() {
             loop {
                 let left = if self.has_ready_work() {
@@ -181,6 +194,7 @@ impl Engine for Kqueue {
 
     fn has_work(&self) -> bool {
         let inner = &self.inner;
+        inner.finish_arms();
         if inner.has_ready_work() {
             return true;
         }
@@ -214,6 +228,13 @@ impl Engine for Kqueue {
 
     fn enter(&self) -> Entered {
         let entry = Rc::new(self.handle());
+        if let Some(previous) = Handle::current()
+            && !Weak::ptr_eq(&previous.0, &entry.0)
+        {
+            // The suspended engine may not turn while the nested one runs.
+            previous.finish_arms();
+        }
+        self.inner.finish_arms();
         CURRENT.with_borrow_mut(|stack| stack.push(entry.clone()));
         Entered(entry)
     }
@@ -285,6 +306,12 @@ impl Handle {
         Self::current().is_some_and(|current| Weak::ptr_eq(&self.0, &current.0))
     }
 
+    fn finish_arms(&self) {
+        if let Some(engine) = self.0.upgrade() {
+            engine.finish_arms();
+        }
+    }
+
     pub(crate) fn engine(&self) -> io::Result<Rc<Inner>> {
         self.0
             .upgrade()
@@ -299,6 +326,8 @@ pub struct Entered(Rc<Handle>);
 
 impl Drop for Entered {
     fn drop(&mut self) {
+        // The outer future can finish its poll without another engine turn.
+        self.0.finish_arms();
         let _ = CURRENT.try_with(|c| c.borrow_mut().retain(|h| !Rc::ptr_eq(h, &self.0)));
     }
 }
