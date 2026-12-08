@@ -260,6 +260,17 @@ impl<V: IoBufs> SendBehind<V> {
     }
 }
 
+/// With MSG_WAITALL a final short send leaves a gap in the byte stream.
+/// The kernel reports the progress made, not the error that stopped it.
+fn send_error(sent: io::Result<usize>, expected: usize, timed: bool) -> Option<i32> {
+    match sent {
+        Ok(n) if n == expected => None,
+        Ok(_) if timed => Some(libc::ETIMEDOUT),
+        Ok(_) => Some(libc::EPIPE),
+        Err(err) => Some(err.raw_os_error().unwrap_or(libc::EIO)),
+    }
+}
+
 // SAFETY: as for the send it wraps, which it prepares and completes, and
 // which posts one completion.
 unsafe impl<V: IoBufs> Operation for SendBehind<V> {
@@ -272,15 +283,7 @@ unsafe impl<V: IoBufs> Operation for SendBehind<V> {
     fn complete(self, completion: Completion) {
         let len = self.send.byte_limit();
         let (sent, bufs) = self.send.complete(completion);
-        // Asked to carry on through short sends, the kernel stops short only
-        // when the send is cancelled, by its timeout, or the connection
-        // breaks; either way it reports the bytes sent rather than why.
-        let error = match sent {
-            Ok(sent) if sent == len => None,
-            Ok(_) if self.timed => Some(libc::ETIMEDOUT),
-            Ok(_) => Some(libc::EPIPE),
-            Err(err) => Some(err.raw_os_error().unwrap_or(libc::EIO)),
-        };
+        let error = send_error(sent, len, self.timed);
         if self.behind.in_flight.get() == 1
             && let Some(tail) = self.behind.tail.take()
             && error.is_none()
@@ -315,6 +318,7 @@ pub struct WriteBehind<'a, V: IoBufs> {
     fd: Fd,
     bufs: Option<V>,
     timeout: Option<Duration>,
+    zero_copy: bool,
 }
 
 impl<'a, V: IoBufs> WriteBehind<'a, V> {
@@ -325,7 +329,13 @@ impl<'a, V: IoBufs> WriteBehind<'a, V> {
             fd,
             bufs: Some(bufs),
             timeout: None,
+            zero_copy: false,
         }
+    }
+
+    pub(super) fn prefer_zero_copy(mut self) -> Self {
+        self.zero_copy = true;
+        self
     }
 
     /// Fails the send with [`io::ErrorKind::TimedOut`] if the kernel has not
@@ -367,7 +377,16 @@ impl<V: IoBufs> Future for WriteBehind<'_, V> {
         if segments == 1 && count <= SendVectored::<V>::MAX_BUFFERS && len <= MAX_SEND {
             behind.in_flight.set(1);
             let send = cursor.send(this.fd, bufs).limit_span(len, count);
-            SendBehind::op(&this.driver, behind, send, this.timeout).detach();
+            if this.zero_copy && this.timeout.is_none() {
+                // Only the result orders writes. The release notification
+                // retains the buffers, not the gate or a closing descriptor.
+                let gate = Rc::clone(behind);
+                send.detach_zc(&this.driver, move |sent| {
+                    gate.finish(send_error(sent, len, false));
+                });
+            } else {
+                SendBehind::op(&this.driver, behind, send, this.timeout).detach();
+            }
             return Poll::Ready(Ok(()));
         }
         // Every send of the chain holds the buffers, and the last to finish

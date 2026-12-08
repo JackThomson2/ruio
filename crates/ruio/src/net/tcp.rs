@@ -510,6 +510,18 @@ impl TcpStream {
         self.sock.write_behind(&self.sock.behind, bufs)
     }
 
+    /// Like [`write_behind`](Self::write_behind), but requests zero-copy
+    /// when the write goes as one untimed send. Segmented writes and writes
+    /// with a timeout take their ordinary path; the kernel may also copy.
+    ///
+    /// Later writes and [`flush`](Self::flush) wait for the send result,
+    /// not for the kernel to release the memory. Buffers can stay in use
+    /// until TCP acknowledgements arrive, even after a successful flush.
+    /// Allow for those outstanding leases when sizing a receive pool.
+    pub fn write_behind_zc<V: IoBufs>(&self, bufs: V) -> WriteBehind<'_, V> {
+        self.write_behind(bufs).prefer_zero_copy()
+    }
+
     /// Waits for a [`write_behind`](Self::write_behind) in flight to finish,
     /// and reports whether one failed; see [`Flush`].
     pub fn flush(&self) -> Flush<'_> {

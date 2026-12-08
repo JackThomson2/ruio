@@ -822,6 +822,45 @@ async fn a_stream_sends_zero_copy() -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(ruio_uring)]
+#[ruio::test]
+async fn zero_copy_writes_behind_share_the_write_gate_and_outlive_close() -> io::Result<()> {
+    for direct in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        listener.set_direct(direct);
+        let peer = ruio::spawn(TcpStream::connect(listener.local_addr()?));
+        let (writer, _) = within(listener.accept()).await?;
+        let peer = peer.await.unwrap()?;
+
+        within(writer.write_behind(["head"])).await?;
+        within(writer.write_behind_zc(["one", "two"])).await?;
+        assert!(writer.try_flush().is_none());
+        within(writer.write_all("three")).await.0?;
+        within(writer.write_behind_zc(["tail"])).await?;
+        drop(writer);
+
+        let expected = b"headonetwothreetail";
+        let (read, data) = within(peer.read_exact(Vec::with_capacity(expected.len()))).await;
+        read?;
+        assert_eq!(&data, expected);
+        assert_eq!(within(peer.read(Vec::with_capacity(1))).await.0?, 0);
+    }
+    Ok(())
+}
+
+#[cfg(ruio_uring)]
+#[ruio::test]
+async fn a_failed_zero_copy_write_behind_fails_flush_and_the_next_write() -> io::Result<()> {
+    let (writer, _peer) = pair().await?;
+    within(writer.shutdown(Shutdown::Write)).await?;
+    within(writer.write_behind_zc(["head", "tail"])).await?;
+    let error = within(writer.flush()).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::BrokenPipe);
+    let (sent, _) = within(writer.write("after")).await;
+    assert_eq!(sent.unwrap_err().raw_os_error(), error.raw_os_error());
+    Ok(())
+}
+
 /// A direct stream's options are set and read as a plain one's are, through
 /// the ring; its addresses, which only a file descriptor can ask for, come
 /// through one installed for the call.
