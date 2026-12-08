@@ -282,3 +282,37 @@ cargo run --release -p ruio-bench -- echo   the echo benchmark; also http, randr
 
 [DESIGN.md](DESIGN.md) describes the design, its soundness model, and what
 the benchmarks found.
+
+### Run the macOS tests on Linux
+
+On an **x86_64 Linux** machine with [Darling](https://github.com/darlinghq/darling),
+you can run the macOS binaries, not just type-check them. Use an Ubuntu 24.04
+VM for the [upstream amd64 packages](https://github.com/darlinghq/darling/releases/tag/v0.1.20260608).
+Install Darling's CLI and its dependencies; `darling shell uname -sm` should
+print `Darwin x86_64` when run as your normal user.
+
+From the checkout, install the Rust target and the cross-linker. These tests
+link with Zig's system library stubs; they don't require Xcode or a macOS SDK.
+
+```sh
+rustup target add x86_64-apple-darwin
+python3 -m venv ~/.venvs/ruio-darling
+. ~/.venvs/ruio-darling/bin/activate
+python -m pip install cargo-zigbuild==0.24.1 ziglang==0.14.1
+
+bash ci/darling.sh
+```
+
+The default covers kqueue engine conformance, descriptor readiness, file I/O
+and network streams. To select other tests, pass Cargo's test selectors and
+harness arguments:
+
+```sh
+bash ci/darling.sh -p ruio --test kqueue tcp_roundtrip -- --nocapture
+```
+
+Use `darling shutdown` when finished. Confirm failures on native macOS; that
+CI job remains the reference. On Darling, `readiness` can intermittently fail
+an immediate `has_work()` check after a socket write. The `kqueue` suite can
+also see `/private/tmp` in a bound Unix socket's address where it expects
+`/tmp`. Neither assertion is skipped or retried.

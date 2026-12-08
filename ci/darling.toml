@@ -1,0 +1,8 @@
+[target.x86_64-apple-darwin]
+runner = [
+    "timeout", "-k", "5s", "2m",
+    "darling", "shell", "/bin/sh", "-c",
+    # Cargo supplies the absolute host executable as $0. Keep the guest shell
+    # alive to turn a signalled test into a normal, nonzero exit for Darling.
+    '"/Volumes/SystemRoot$0" "$@"; exit $?',
+]
