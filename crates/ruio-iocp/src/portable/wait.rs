@@ -1,20 +1,18 @@
 //! Waits for handles to be signaled, which any thread may hold and poll.
 //!
 //! A [`HandleWait`] runs on the current engine's port or, off-runtime,
-//! on the port selected by [`set_foreign_handle_port`]. It associates a
-//! wait completion packet with the handle, which the system posts under the
-//! engine's key for such packets, once the handle is signaled, and the
-//! engine's turn hands it on as a wake of the task that polled the wait
-//! last, on whichever thread that task runs.
+//! on the port selected by [`set_foreign_handle_port`]. An NT wait packet
+//! posts to that port when the handle is signaled. Where those packets
+//! are unavailable, a one-shot Windows thread-pool wait posts instead.
+//! The engine's turn wakes the task that polled last.
 //!
 //! The engine keeps the waits it has, in [`Waits`], so that it can cancel
 //! them as it is dropped: their tasks are woken, and their next polls
 //! select a live port again. A wait dropped or
 //! cancelled on any thread takes its packet back from the system, unless
 //! the engine has taken the packet from the port already, in which case
-//! the engine lets go of the wait as it delivers it. The system holds the
-//! object a packet waits for while it does, so closing the handle meanwhile
-//! changes nothing.
+//! the engine lets go of the wait as it delivers it. Native packets
+//! reference the object; a pool wait owns a duplicate through rundown.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -28,7 +26,9 @@ use crate::engine::{Iocp, Shared};
 use crate::sys;
 
 mod native;
+mod pool;
 use native::Native;
+use pool::Pool;
 
 /// A routing choice, not an owner of a runtime or port.
 static FOREIGN: Mutex<Weak<Shared>> = Mutex::new(Weak::new());
@@ -40,7 +40,11 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 fn notify(waker: Waker) {
     // The waker may belong to an unrelated executor. Do not unwind past
     // packets already removed from the port, or interrupt its shutdown.
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker.wake()));
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker.wake())) {
+        // Even dropping a user-supplied panic payload can unwind. On a
+        // failed relay this boundary can be inside a Win32 callback.
+        std::mem::forget(payload);
+    }
 }
 
 /// Makes the current engine's completion port the process-wide fallback
@@ -73,18 +77,17 @@ pub fn clear_foreign_handle_port() {
 }
 
 /// A wait for a handle to be signaled, which any thread may hold and poll:
-/// it runs on the current port, or the process's foreign handle port, with
-/// a wait completion packet of its own that the system
-/// posts to that port once the handle is signaled, and the engine's turn
-/// wakes the task that polled it last, on whichever thread that task runs.
+/// it runs on the current port, or the process's foreign handle port.
+/// The engine receiving the signal wakes the task that polled it last.
 /// Dropped or cancelled on any thread, it takes its packet back; an engine
 /// dropped first cancels the waits it has and wakes their tasks, whose next
 /// polls start them again where they are.
 ///
 /// [`poll_wait`](HandleWait::poll_wait) starts it, and is ready once the
 /// handle has been signaled since; the wait is then idle, for the next poll
-/// to start again. A wait is a packet of the system's, which the first
-/// wait to start makes and a dropped one leaves for the next.
+/// to start again. Native wait packets are preferred and can be reused.
+/// Without those packets, Windows' thread pool can relay signals for
+/// events, processes and threads, without a dedicated ruio waiter thread.
 #[derive(Default)]
 pub struct HandleWait {
     slot: Option<Arc<Slot>>,
@@ -93,9 +96,47 @@ pub struct HandleWait {
 /// A wait's packet, and where it stands, which the wait shares with the
 /// engine that has it.
 pub(crate) struct Slot {
-    /// Taken on drop only when the packet is safe to recycle.
-    packet: Option<Native>,
+    packet: Packet,
     state: Mutex<State>,
+}
+
+enum Packet {
+    // Taken on drop only when the packet is safe to recycle.
+    Native(Option<Native>),
+    Pool(Pool),
+}
+
+enum Retraction {
+    Idle,
+    Queued,
+    Failed(io::Error),
+}
+
+impl Packet {
+    fn associate(
+        &self,
+        port: &Arc<Shared>,
+        target: BorrowedHandle<'_>,
+        key: usize,
+    ) -> io::Result<bool> {
+        match self {
+            Self::Native(packet) => packet.as_ref().unwrap().associate(port, target, key),
+            Self::Pool(pool) => pool.associate(port, target, key),
+        }
+    }
+
+    fn retract(&self, remove_signaled: bool) -> Retraction {
+        match self {
+            Self::Native(packet) => {
+                if packet.as_ref().unwrap().retract(remove_signaled) {
+                    Retraction::Idle
+                } else {
+                    Retraction::Queued
+                }
+            }
+            Self::Pool(pool) => pool.retract(remove_signaled),
+        }
+    }
 }
 
 enum State {
@@ -104,8 +145,8 @@ enum State {
     /// The packet waits for the handle, to post to the port of `engine`,
     /// whose turn then wakes `waker`.
     Waiting { engine: Arc<Shared>, waker: Waker },
-    /// The handle was signaled, which the wait's next poll returns.
-    Signaled,
+    /// The handle signaled, or the one-shot pool relay could not post.
+    Ready(io::Result<()>),
     /// The wait is gone but retirement of its packet is unconfirmed.
     /// Do not rearm or pool it unless delivery confirms retirement.
     Retired,
@@ -138,9 +179,9 @@ impl HandleWait {
     ///
     /// # Errors
     ///
-    /// `Unsupported` if no live port is selected when a wait needs one or
-    /// the system has no wait completion packets, and what the system
-    /// reports for a handle that cannot be waited for.
+    /// `Unsupported` if no live port is selected or the fallback cannot
+    /// wait on this kind of object. Other errors from duplicating,
+    /// registering or delivering a handle wait are passed through.
     pub fn poll_wait(
         &mut self,
         cx: &mut Context<'_>,
@@ -155,9 +196,11 @@ impl HandleWait {
                     std::mem::swap(waker, &mut next);
                     return Poll::Pending;
                 }
-                State::Signaled => {
-                    *state = State::Idle;
-                    return Poll::Ready(Ok(()));
+                State::Ready(_) => {
+                    let State::Ready(result) = std::mem::replace(&mut *state, State::Idle) else {
+                        unreachable!()
+                    };
+                    return Poll::Ready(result);
                 }
                 State::Idle => {}
                 State::Retired => {
@@ -227,20 +270,14 @@ impl fmt::Debug for HandleWait {
 impl Slot {
     /// A slot with an idle packet: one a dropped wait left, or a new one.
     fn new() -> io::Result<Self> {
-        let api = sys::WaitPacketApi::get().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::Unsupported,
-                "wait completion packets unavailable",
-            )
-        })?;
+        let packet = match sys::WaitPacketApi::get() {
+            Some(api) => Packet::Native(Some(Native::new(api)?)),
+            None => Packet::Pool(Pool::default()),
+        };
         Ok(Self {
-            packet: Some(Native::new(api)?),
+            packet,
             state: Mutex::new(State::Idle),
         })
-    }
-
-    fn packet(&self) -> &Native {
-        self.packet.as_ref().expect("a live wait owns its packet")
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -276,7 +313,7 @@ impl Slot {
             .waits
             .count
             .store(registry.armed.len(), Ordering::SeqCst);
-        let result = self.packet().associate(engine, handle, key);
+        let result = self.packet.associate(engine, handle, key);
         if matches!(result, Ok(false)) {
             *self.lock() = State::Waiting {
                 engine: Arc::clone(engine),
@@ -297,7 +334,7 @@ impl Slot {
             let mut state = self.lock();
             match &*state {
                 State::Waiting { engine, .. } => Arc::clone(engine),
-                State::Signaled => {
+                State::Ready(_) => {
                     *state = State::Idle;
                     return true;
                 }
@@ -312,7 +349,7 @@ impl Slot {
         if !registry.armed.contains_key(&self.key()) {
             return false;
         }
-        let retracted = self.packet().retract(true);
+        let retracted = !matches!(self.packet.retract(true), Retraction::Queued);
         let state = if retracted {
             engine.waits.remove(&mut registry, self.key());
             State::Idle
@@ -340,8 +377,9 @@ impl Drop for Slot {
     fn drop(&mut self) {
         if matches!(
             self.state.get_mut().unwrap_or_else(PoisonError::into_inner),
-            State::Idle | State::Signaled
-        ) && let Some(packet) = self.packet.take()
+            State::Idle | State::Ready(_)
+        ) && let Packet::Native(packet) = &mut self.packet
+            && let Some(packet) = packet.take()
         {
             packet.recycle();
         }
@@ -382,13 +420,35 @@ impl Waits {
     /// Delivers the packet of the wait `key`, which a turn took from the
     /// port: its task is woken, and the engine lets go of it.
     pub(crate) fn signaled(&self, key: usize) {
-        let slot = self.remove(&mut self.lock(), key);
-        let Some(slot) = slot else {
+        self.complete(key, Ok(()), None);
+    }
+
+    fn failed(&self, key: usize, generation: usize, error: io::Error) {
+        self.complete(key, Err(error), Some(generation));
+    }
+
+    fn complete(&self, key: usize, outcome: io::Result<()>, generation: Option<usize>) {
+        let mut registry = self.lock();
+        if let Some(generation) = generation
+            && !registry.armed.get(&key).is_some_and(|slot| {
+                matches!(
+                    &slot.packet, Packet::Pool(pool) if pool.is_generation(generation)
+                )
+            })
+        {
+            // A failed post has no kernel packet pinning its slot key.
+            // Cancel or shutdown already collected this arm's error.
+            return;
+        }
+        let Some(slot) = self.remove(&mut registry, key) else {
             return;
         };
-        // Woken once the slot's lock is let go of, as the wake may run code
-        // of its own.
-        if let Some(waker) = slot.finish(State::Signaled) {
+        if let Packet::Pool(pool) = &slot.packet {
+            pool.released();
+        }
+        let waker = slot.finish(State::Ready(outcome));
+        drop(registry);
+        if let Some(waker) = waker {
             notify(waker);
         }
     }
@@ -398,19 +458,36 @@ impl Waits {
     /// in the port are delivered as the engine takes what is left there.
     pub(crate) fn cancel_all(&self) {
         let mut woken = Vec::new();
+        let mut pool = Vec::new();
         {
             let mut registry = self.lock();
             registry.closed = true;
-            registry.armed.retain(|_, slot| {
-                // Leave already posted signals for the final drain. Their
-                // targets need not still be signaled when the task repolls.
-                if !slot.packet().retract(false) {
-                    return true;
+            registry.armed.retain(|&key, slot| match &slot.packet {
+                Packet::Pool(_) => {
+                    pool.push((key, Arc::clone(slot)));
+                    true
                 }
-                woken.extend(slot.finish(State::Idle));
-                false
+                Packet::Native(packet) if packet.as_ref().unwrap().retract(false) => {
+                    woken.extend(slot.finish(State::Idle));
+                    false
+                }
+                Packet::Native(_) => true,
             });
             self.count.store(registry.armed.len(), Ordering::SeqCst);
+        }
+        // Admission is now closed. Join pool callbacks without holding the
+        // registry gate; unrelated foreign waiters must not be blocked by
+        // a queued callback. Preserve posted signals for the final drain.
+        for (key, slot) in pool {
+            let next = match slot.packet.retract(false) {
+                Retraction::Queued => continue,
+                Retraction::Idle => State::Idle,
+                Retraction::Failed(err) => State::Ready(Err(err)),
+            };
+            let mut registry = self.lock();
+            if self.remove(&mut registry, key).is_some() {
+                woken.extend(slot.finish(next));
+            }
         }
         for waker in woken {
             notify(waker);
@@ -439,8 +516,9 @@ impl Waits {
 #[cfg(test)]
 mod tests {
     use std::future::{Future, poll_fn};
-    use std::os::windows::io::AsHandle;
+    use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
     use std::pin::pin;
+    use std::ptr;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
@@ -452,6 +530,18 @@ mod tests {
 
     use super::{HandleWait, Slot};
     use crate::engine::{Builder, Iocp};
+    use crate::sys;
+
+    /// Exercise the relay on native CI without changing process-wide
+    /// capability discovery or the independent fine timer.
+    fn pool_wait() -> HandleWait {
+        HandleWait {
+            slot: Some(Arc::new(Slot {
+                packet: super::Packet::Pool(super::Pool::default()),
+                state: std::sync::Mutex::new(super::State::Idle),
+            })),
+        }
+    }
 
     /// A waker that counts its wakes.
     struct Woken(AtomicUsize);
@@ -654,13 +744,21 @@ mod tests {
 
     #[test]
     fn a_dequeued_packet_cannot_complete_a_replacement_wait() {
+        check_stale_packet(HandleWait::new());
+    }
+
+    #[test]
+    fn a_dequeued_pool_post_cannot_complete_a_replacement_wait() {
+        check_stale_packet(pool_wait());
+    }
+
+    fn check_stale_packet(mut wait: HandleWait) {
         let engine = Builder::new().build().unwrap();
         let _entered = engine.enter();
         let (first, signal_first) = thread_to_end();
         let (second, signal_second) = thread_to_end();
         let (old, old_waker) = task();
         let (new, new_waker) = task();
-        let mut wait = HandleWait::new();
         assert!(
             wait.poll_wait(&mut Context::from_waker(&old_waker), first.as_handle())
                 .is_pending()
@@ -685,6 +783,62 @@ mod tests {
         ));
         first.join().unwrap();
         second.join().unwrap();
+    }
+
+    #[test]
+    fn pool_wait_preserves_an_auto_reset_signal_after_the_borrow_ends() {
+        let engine = Builder::new().build().unwrap();
+        let _entered = engine.enter();
+        let mut wait = pool_wait();
+        let (woken, waker) = task();
+        let mut cx = Context::from_waker(&waker);
+        // SAFETY: unnamed auto-reset event with default security, initially set.
+        let raw = unsafe { sys::CreateEventW(ptr::null(), 0, 1, ptr::null()) };
+        assert!(!raw.is_null());
+        // SAFETY: CreateEventW transferred this handle.
+        let event = unsafe { OwnedHandle::from_raw_handle(raw) };
+        assert!(matches!(
+            wait.poll_wait(&mut cx, event.as_handle()),
+            Poll::Ready(Ok(()))
+        ));
+        assert!(!engine.has_work());
+        let producer = event.try_clone().unwrap();
+        assert!(wait.poll_wait(&mut cx, event.as_handle()).is_pending());
+        drop(event);
+        // SAFETY: the producer still owns a handle to the same event.
+        assert_ne!(unsafe { sys::SetEvent(producer.as_raw_handle()) }, 0);
+        turn_until_woken(&engine, &woken);
+        assert!(matches!(
+            wait.poll_wait(&mut cx, producer.as_handle()),
+            Poll::Ready(Ok(()))
+        ));
+        assert!(
+            wait.poll_wait(&mut cx, producer.as_handle()).is_pending(),
+            "the signal is consumed once"
+        );
+        wait.cancel();
+        assert_eq!(engine.shared().waits.count(), 0);
+    }
+
+    #[test]
+    fn pool_wait_rejects_a_mutex_without_acquiring_it() {
+        let engine = Builder::new().build().unwrap();
+        let _entered = engine.enter();
+        // SAFETY: unnamed unowned mutex with default security.
+        let raw = unsafe { sys::CreateMutexW(ptr::null(), 0, ptr::null()) };
+        assert!(!raw.is_null());
+        // SAFETY: CreateMutexW transferred this handle.
+        let mutex = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let mut wait = pool_wait();
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(wait.poll_wait(&mut cx, mutex.as_handle()),
+            Poll::Ready(Err(err)) if err.kind() == std::io::ErrorKind::Unsupported));
+        assert_eq!(engine.shared().waits.count(), 0);
+        let (thread, end) = thread_to_end();
+        assert!(wait.poll_wait(&mut cx, thread.as_handle()).is_pending());
+        wait.cancel();
+        drop(end);
+        thread.join().unwrap();
     }
 
     #[cfg(panic = "unwind")]

@@ -806,6 +806,11 @@ unsafe extern "system" {
     #[cfg(test)]
     pub(crate) fn ResetEvent(event: Handle) -> Bool;
 
+    #[cfg(test)]
+    pub(crate) fn SetEvent(event: Handle) -> Bool;
+    #[cfg(test)]
+    pub(crate) fn CreateMutexW(attributes: *const c_void, owner: Bool, name: *const u16) -> Handle;
+
     /// The outcome of the operation on `file` that `overlapped` names: true
     /// and how many bytes it transferred, or false, with its error as the
     /// thread's last error, `ERROR_IO_INCOMPLETE` if it has not completed
@@ -830,6 +835,9 @@ unsafe extern "system" {
     /// Has the pool's `wait` wait for `handle`, with no timeout if `timeout`
     /// is null, and call its callback once.
     pub(crate) fn SetThreadpoolWait(wait: *mut c_void, handle: Handle, timeout: *const i64);
+
+    pub(crate) fn WaitForThreadpoolWaitCallbacks(wait: *mut c_void, cancel_pending: Bool);
+    pub(crate) fn DisassociateCurrentThreadFromCallback(instance: *mut c_void);
 
     /// Frees the pool's `wait`, at once, or once its callback has returned
     /// if it is running, as in a call from the callback itself.
@@ -936,6 +944,15 @@ unsafe extern "system" {
         create_options: u32,
         extended_attributes: *const c_void,
         extended_attributes_len: u32,
+    ) -> i32;
+
+    /// Queries an object manager handle, including its kernel object type.
+    pub(crate) fn NtQueryObject(
+        object: Handle,
+        class: u32,
+        output: *mut c_void,
+        len: u32,
+        returned: *mut u32,
     ) -> i32;
 
     /// Starts the control operation `code` on `file`, with `input` and
