@@ -1,8 +1,8 @@
 //! The engine the executor runs on, chosen when the crate is built: the
 //! io_uring driver of `ruio-driver` on Linux, the I/O completion port of
-//! `ruio-iocp` on Windows, `ruio-kqueue` on macOS, and the park engine, which runs
-//! no I/O, elsewhere and wherever the build asks for it with
-//! `--cfg ruio_engine="park"`. build.rs makes the choice, as
+//! `ruio-iocp` on Windows, `ruio-kqueue` on macOS and iOS, and the park
+//! engine, which runs no I/O, elsewhere and wherever the build asks for it
+//! with `--cfg ruio_engine="park"`. build.rs makes the choice, as
 //! `cfg(ruio_uring)`, `cfg(ruio_iocp)` or `cfg(ruio_kqueue)`, and Cargo.toml chooses the
 //! dependencies by the same rule.
 //!

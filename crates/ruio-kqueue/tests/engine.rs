@@ -1,5 +1,5 @@
 //! Drives the backend through the same contract as the scheduler.
-#![cfg(target_os = "macos")]
+#![cfg(any(target_os = "macos", target_os = "ios"))]
 
 use std::io::{self, Write};
 use std::os::fd::AsFd;

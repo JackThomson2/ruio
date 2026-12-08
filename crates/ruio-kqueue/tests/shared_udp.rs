@@ -1,5 +1,5 @@
 //! Native ingress and wakeup through the shared UDP router.
-#![cfg(target_os = "macos")]
+#![cfg(any(target_os = "macos", target_os = "ios"))]
 
 use std::io;
 use std::mem::MaybeUninit;

@@ -1,12 +1,12 @@
 [package]
 name = "ruio-kqueue"
-description = "The kqueue readiness engine of ruio, for macOS"
+description = "The kqueue readiness engine of ruio, for macOS and iOS"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 libc.workspace = true
 ruio-engine.workspace = true
 socket2 = { version = "0.6.5", features = ["all"] }

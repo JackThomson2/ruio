@@ -34,7 +34,10 @@ ruio-sys.workspace = true
 [target.'cfg(all(windows, not(ruio_engine = "park")))'.dependencies]
 ruio-iocp.workspace = true
 
-[target.'cfg(all(target_os = "macos", not(ruio_engine = "park")))'.dependencies]
+# The kqueue engine's sockets, descriptors and files, which the I/O runs on
+# on macOS and iOS, unless built with `--cfg ruio_engine="park"`. build.rs
+# tells the code the same, as `cfg(ruio_kqueue)`.
+[target.'cfg(all(any(target_os = "macos", target_os = "ios"), not(ruio_engine = "park")))'.dependencies]
 ruio-buf = { workspace = true, features = ["local-pool"] }
 ruio-kqueue.workspace = true
 socket2 = "0.6.5"

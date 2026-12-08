@@ -1,8 +1,8 @@
 //! The contract between ruio's executor and the I/O engine it runs on.
 //!
 //! An engine is a thread's source of events: io_uring's ring on Linux,
-//! kqueue on macOS or an I/O completion port on Windows by default. The
-//! executor runs the ready tasks, and when none is, parks on its engine
+//! kqueue on macOS and iOS or an I/O completion port on Windows by default.
+//! The executor runs the ready tasks, and when none is, parks on its engine
 //! ([`Engine::park`]) until an operation completes, the engine's timer is
 //! due, or another thread [unparks](Unpark::unpark) it. The engine wakes
 //! the tasks whose operations completed through the wakers they were polled

@@ -11,9 +11,9 @@
 //! The engine is the thread's source of events, which the runtime turns
 //! between its tasks and parks on while none is ready: on Linux, the
 //! io_uring ring of `ruio-driver`; on Windows, the I/O completion port of
-//! `ruio-iocp`; on macOS, the kqueue of `ruio-kqueue`; elsewhere, the park engine
-//! of `ruio-engine`, which runs no I/O, and which building with
-//! `--cfg ruio_engine="park"` chooses on any target. The
+//! `ruio-iocp`; on macOS and iOS, the kqueue of `ruio-kqueue`; elsewhere,
+//! the park engine of `ruio-engine`, which runs no I/O, and which building
+//! with `--cfg ruio_engine="park"` chooses on any target. The
 //! runtime drives its engine through the contract of `ruio-engine` alone,
 //! so the engine is chosen when the crate is built, and no engine pays at
 //! run time for the others being possible.
