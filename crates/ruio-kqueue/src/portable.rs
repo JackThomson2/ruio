@@ -3,6 +3,7 @@
 use std::collections::{HashMap, hash_map::Entry};
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::{Context, Poll, Waker};
 
@@ -63,6 +64,8 @@ impl Interest {
 struct Tickets {
     closed: bool,
     last: u64,
+    /// Number of Waiting slots; a Delivered ticket no longer has a filter.
+    waiting: usize,
     slots: HashMap<u64, Slot>,
 }
 
@@ -87,11 +90,44 @@ impl ReadinessEvent {
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct PortableWaits(Mutex<Tickets>);
+pub(crate) struct PortableWaits {
+    tickets: Mutex<Tickets>,
+    /// Mirrors `waiting != 0`. Only transitions under the ticket lock write
+    /// it; a busy engine need not contend with registration to test it.
+    armed: AtomicBool,
+}
 
 impl PortableWaits {
     fn lock(&self) -> MutexGuard<'_, Tickets> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.tickets.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn has_pending(&self) -> bool {
+        self.armed.load(Ordering::Acquire)
+    }
+
+    fn insert(&self, tickets: &mut Tickets, ticket: u64, waker: Waker) {
+        tickets.slots.insert(ticket, Slot::Waiting(waker));
+        tickets.waiting += 1;
+        if tickets.waiting == 1 {
+            self.armed.store(true, Ordering::Release);
+        }
+    }
+
+    fn retire(&self, tickets: &mut Tickets) {
+        tickets.waiting -= 1;
+        if tickets.waiting == 0 {
+            self.armed.store(false, Ordering::Release);
+        }
+    }
+
+    fn remove(&self, ticket: u64) -> Option<Slot> {
+        let mut tickets = self.lock();
+        let slot = tickets.slots.remove(&ticket);
+        if matches!(slot, Some(Slot::Waiting(_))) {
+            self.retire(&mut tickets);
+        }
+        slot
     }
 
     fn live(&self) -> io::Result<MutexGuard<'_, Tickets>> {
@@ -119,6 +155,7 @@ impl PortableWaits {
             })
         };
         let old = entry.insert(Slot::Delivered(result));
+        self.retire(&mut tickets);
         drop(tickets);
         if let Slot::Waiting(waker) = old {
             waker.wake();
@@ -131,6 +168,8 @@ impl PortableWaits {
         let slots = {
             let mut tickets = self.lock();
             tickets.closed = true;
+            tickets.waiting = 0;
+            self.armed.store(false, Ordering::Release);
             std::mem::take(&mut tickets.slots)
         };
         for slot in slots.into_values() {
@@ -170,7 +209,7 @@ impl Armed {
 impl Drop for Armed {
     fn drop(&mut self) {
         if let Some(shared) = self.owner.upgrade() {
-            let slot = shared.portable.lock().slots.remove(&self.ticket);
+            let slot = shared.portable.remove(self.ticket);
             if matches!(slot, Some(Slot::Waiting(_))) {
                 // Only this wait uses the duplicate fd. A one-shot may have
                 // been dequeued already; its stale ticket cannot wake a new wait.
@@ -300,7 +339,7 @@ impl PortableReadiness {
         };
         let result = sys::change(&shared.queue, armed.event(libc::EV_ADD | libc::EV_ONESHOT));
         if result.is_ok() {
-            tickets.slots.insert(armed.ticket, Slot::Waiting(waker));
+            shared.portable.insert(&mut tickets, armed.ticket, waker);
         }
         drop(tickets);
         result?;

@@ -125,6 +125,10 @@ pub(crate) struct Waits {
 }
 
 impl Waits {
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.pending.borrow().is_empty()
+    }
+
     fn take(&self, key: (RawFd, i16), ticket: u64) -> Option<Pending> {
         let mut pending = self.pending.borrow_mut();
         if pending.get(&key)?.ticket == ticket {

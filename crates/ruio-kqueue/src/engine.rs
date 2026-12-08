@@ -118,6 +118,10 @@ impl Inner {
         if parking {
             self.shared.permit.swap(false, Ordering::AcqRel);
         }
+        self.dispatch()
+    }
+
+    fn dispatch(&self) -> io::Result<()> {
         if self.timer_due() {
             self.armed.set(None);
             self.fired.set(true);
@@ -161,6 +165,18 @@ impl Engine for Kqueue {
 
     fn submit(&self) -> io::Result<()> {
         self.inner.turn(false, Some(Duration::ZERO))
+    }
+
+    fn turn_while_busy(&self) -> io::Result<()> {
+        let inner = &self.inner;
+        if inner.waits.has_pending() || inner.shared.portable.has_pending() {
+            self.submit()
+        } else {
+            // No descriptor filter needs a probe. An arm racing this check
+            // is visible to the next busy turn, or wakes an unconditional
+            // park. Keep buffered events and the deadline moving either way.
+            inner.dispatch()
+        }
     }
 
     fn has_work(&self) -> bool {
@@ -300,5 +316,54 @@ impl Unpark for Unparker {
             // concurrently exits. A sleeping park will recheck the permit.
             sys::trigger(&shared.queue).expect("failed to trigger an installed kqueue user event");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::fd::AsFd;
+    use std::task::{Context, Waker};
+
+    use super::*;
+    use crate::{Interest, PortableReadiness};
+
+    #[test]
+    fn busy_turn_without_filters_services_the_deadline_without_a_receive() -> io::Result<()> {
+        let engine = Builder::new().build()?;
+        let _entered = engine.enter();
+        let (reader, writer) = io::pipe()?;
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut delivered = PortableReadiness::new();
+        assert!(
+            delivered
+                .poll_ready(&mut cx, writer.as_fd(), Interest::Writable)
+                .is_pending()
+        );
+        engine.park(Some(Duration::from_secs(5)))?;
+        // Leave the result in its slot and cancel a fresh sibling. Neither
+        // ticket should cause another receive.
+        assert!(
+            PortableReadiness::new()
+                .poll_ready(&mut cx, reader.as_fd(), Interest::Readable)
+                .is_pending()
+        );
+
+        engine.unparker().unpark();
+        engine.wake_at(Duration::ZERO)?;
+        engine.turn_while_busy()?;
+        assert!(engine.timer_fired());
+
+        // A receive, even a zero-timeout probe, would take this EV_CLEAR
+        // event. The sticky permit belongs to park independently of it.
+        let mut events = [sys::EMPTY];
+        assert_eq!(
+            sys::wait(engine.inner.queue(), &mut events, Some(Duration::ZERO))?,
+            1
+        );
+        assert_eq!(events[0].filter, libc::EVFILT_USER);
+        assert!(engine.has_work());
+        engine.park(Some(Duration::ZERO))?;
+        assert!(!engine.has_work());
+        Ok(())
     }
 }

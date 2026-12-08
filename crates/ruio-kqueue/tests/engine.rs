@@ -1,16 +1,76 @@
 //! Drives the backend through the same contract as the scheduler.
 #![cfg(target_os = "macos")]
 
+use std::io::{self, Write};
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
+use std::pin::pin;
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use ruio_engine::{Build, Engine, Unpark};
-use ruio_kqueue::{Builder, Handle, Kqueue};
+use ruio_kqueue::{
+    Builder, Handle, Interest, Kqueue, PortableReadiness, clear_foreign_kqueue, set_foreign_kqueue,
+};
 
 #[test]
 fn engine_conformance() {
     ruio_engine::conformance::check::<Kqueue>(&Builder::new());
+}
+
+// No park, submit or has_work may probe the queue on behalf of the busy turn.
+fn drive_busy(engine: &Kqueue, mut poll: impl FnMut() -> Poll<io::Result<()>>) -> io::Result<()> {
+    let start = Instant::now();
+    loop {
+        engine.turn_while_busy()?;
+        if let Poll::Ready(result) = poll() {
+            return result;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "readiness starved"
+        );
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn busy_turns_deliver_local_and_off_thread_filters() -> io::Result<()> {
+    let engine = Builder::new().build()?;
+    let (socket, mut peer) = UnixStream::pair()?;
+    let reg = engine.handle().register(socket.as_fd())?;
+    let mut local = pin!(reg.readable());
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(local.as_mut().poll(&mut cx).is_pending());
+    peer.write_all(b"x")?;
+    drive_busy(&engine, || local.as_mut().poll(&mut cx))?;
+
+    {
+        let _entered = engine.enter();
+        set_foreign_kqueue()?;
+    }
+    // Arm from another thread, then cancel a sibling and unpublish the
+    // fallback. Only the outstanding ticket still requires a kernel probe.
+    let mut remote = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let mut cx = Context::from_waker(Waker::noop());
+                let mut keep = PortableReadiness::new();
+                for wait in [&mut keep, &mut PortableReadiness::new()] {
+                    assert!(
+                        wait.poll_ready(&mut cx, socket.as_fd(), Interest::Readable)
+                            .is_pending()
+                    );
+                }
+                keep
+            })
+            .join()
+            .unwrap()
+    });
+    clear_foreign_kqueue();
+    drive_busy(&engine, || {
+        remote.poll_ready(&mut cx, socket.as_fd(), Interest::Readable)
+    })
 }
 
 #[test]
