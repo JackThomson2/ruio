@@ -240,6 +240,9 @@ pub mod net;
 #[cfg(ruio_kqueue)]
 #[path = "net/kqueue.rs"]
 pub mod net;
+#[cfg(ruio_kqueue)]
+#[path = "process/kqueue.rs"]
+pub mod process;
 #[cfg(ruio_uring)]
 pub mod process;
 // The completion port engine's `process`, under io_uring's names.

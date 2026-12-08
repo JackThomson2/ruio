@@ -10,16 +10,14 @@ use std::future::poll_fn;
 use std::io::{self, IoSlice, Read as _};
 use std::mem::MaybeUninit;
 use std::net::{self, Shutdown, SocketAddr};
-use std::ops::Deref;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::os::unix::net as unix;
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::{Arc, Weak};
-use std::task::{Context, Poll, Waker, ready};
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
-use ruio_kqueue::{Handle, Interest, PortableReadiness};
+use ruio_kqueue::Interest;
 use socket2::{SockAddr, Socket};
 
 use super::{
@@ -27,169 +25,10 @@ use super::{
     pathname, socket, tcp_pending, unix_addr, unix_pending, vectored::Cursor, writable,
 };
 use crate::buf::{BufResult, IoBuf, IoBufMut, IoBufs};
-use crate::io::foreign::{Foreign, level};
-use crate::io::portable::Interest as ForeignInterest;
+use crate::io::kqueue_portable::{Portable, Wait};
 use crate::io::{AsyncRead, AsyncWrite};
 
-fn foreign_interest(interest: Interest) -> (ForeignInterest, u32) {
-    match interest {
-        Interest::Readable => (ForeignInterest::READABLE, libc::POLLIN as u32),
-        Interest::Writable => (ForeignInterest::WRITABLE, libc::POLLOUT as u32),
-    }
-}
-
-#[derive(Debug, Default)]
-struct Wait {
-    native: PortableReadiness,
-    foreign: Option<Arc<Waker>>,
-}
-
-impl Wait {
-    fn resume_native(
-        &mut self,
-        cx: &mut Context<'_>,
-        fd: BorrowedFd<'_>,
-        interest: Interest,
-    ) -> Poll<io::Result<()>> {
-        if self.native.is_waiting() {
-            if Handle::current().is_some() {
-                return self.native.poll_ready(cx, fd, interest);
-            }
-            // Disarm the old kqueue even if its runtime is not turning.
-            self.native = PortableReadiness::new();
-        }
-        Poll::Ready(Ok(()))
-    }
-
-    // One independent subscription per pending operation, even when two
-    // are polled by the same task. Only the operation keeps the task alive.
-    fn subscribe(&mut self, waker: &Waker) -> Weak<Waker> {
-        let owner = match &mut self.foreign {
-            Some(old) if old.will_wake(waker) => old,
-            slot => slot.insert(Arc::new(waker.clone())),
-        };
-        Arc::downgrade(owner)
-    }
-}
-
-#[derive(Debug)]
-struct PortableSocket {
-    // Deregister while the descriptor is still open and nonblocking.
-    foreign: Foreign,
-    socket: Socket,
-}
-
-impl PortableSocket {
-    fn new(socket: Socket) -> Self {
-        Self {
-            foreign: Foreign::new(),
-            socket,
-        }
-    }
-
-    fn into_socket(self) -> Socket {
-        let Self { foreign, socket } = self;
-        drop(foreign);
-        socket
-    }
-
-    fn poll_call<T>(
-        &self,
-        cx: &mut Context<'_>,
-        wait: &mut Wait,
-        interest: Interest,
-        len: impl Fn() -> usize,
-        mut syscall: impl FnMut() -> io::Result<T>,
-        moved: impl Fn(&T) -> usize,
-    ) -> Poll<io::Result<T>> {
-        let fd = self.as_fd();
-        ready!(wait.resume_native(cx, fd, interest))?;
-        if wait.foreign.is_some() && Handle::current().is_some() {
-            wait.foreign = None;
-        }
-        let budget = ready!(crate::coop::poll_proceed(cx));
-        let mut retry = wait.foreign.is_some();
-        loop {
-            if !retry {
-                match interrupted(&mut syscall) {
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                    result => {
-                        budget.made_progress();
-                        return Poll::Ready(result);
-                    }
-                }
-            }
-            if let Some(registered) = self.foreign.here(fd)
-                && let Some(result) = registered.poll_call(
-                    || wait.subscribe(cx.waker()),
-                    foreign_interest(interest).0,
-                    len(),
-                    || interrupted(&mut syscall),
-                    &moved,
-                )
-            {
-                if result.is_ready() {
-                    wait.foreign = None;
-                    budget.made_progress();
-                }
-                return result;
-            }
-            if retry {
-                // The foreign wait cannot follow this poll. Try the syscall
-                // before arming a native wait or returning Unsupported.
-                wait.foreign = None;
-                retry = false;
-                continue;
-            }
-            ready!(wait.native.poll_ready(cx, fd, interest))?;
-        }
-    }
-
-    fn poll_transfer(
-        &self,
-        cx: &mut Context<'_>,
-        wait: &mut Wait,
-        interest: Interest,
-        len: impl Fn() -> usize,
-        syscall: impl FnMut() -> io::Result<usize>,
-    ) -> Poll<io::Result<usize>> {
-        self.poll_call(cx, wait, interest, len, syscall, |n| *n)
-    }
-
-    async fn readiness(&self, interest: Interest) -> io::Result<()> {
-        let mut wait = Wait::default();
-        poll_fn(|cx| {
-            let fd = self.as_fd();
-            if Handle::current().is_some() {
-                wait.foreign = None;
-                return wait.native.poll_ready(cx, fd, interest);
-            }
-            wait.native = PortableReadiness::new();
-            let (interest, events) = foreign_interest(interest);
-            if let Some(registered) = self.foreign.here(fd)
-                && let Some(result) = registered.poll_call(
-                    || wait.subscribe(cx.waker()),
-                    interest,
-                    0,
-                    || level(&fd, events),
-                    |_| 0,
-                )
-            {
-                return result.map_ok(|_| ());
-            }
-            Poll::Ready(Err(io::ErrorKind::Unsupported.into()))
-        })
-        .await
-    }
-}
-
-impl Deref for PortableSocket {
-    type Target = Socket;
-
-    fn deref(&self) -> &Socket {
-        &self.socket
-    }
-}
+type PortableSocket = Portable<Socket>;
 
 fn poll_recv(
     stream: &PortableSocket,
@@ -558,7 +397,7 @@ macro_rules! socket_impls {
             pub fn into_std(self) -> $std {
                 let Self { socket, $($wait),+ } = self;
                 drop(($($wait,)+));
-                let socket = socket.into_socket();
+                let socket = socket.into_inner();
                 let _ = socket.set_nonblocking(false);
                 OwnedFd::from(socket).into()
             }

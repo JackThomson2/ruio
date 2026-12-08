@@ -8,8 +8,8 @@
 
 use std::ffi::{CStr, OsStr};
 use std::future::poll_fn;
-use std::io::{self, IoSlice};
-use std::mem::{MaybeUninit, offset_of};
+use std::io;
+use std::mem::offset_of;
 use std::net::{self, SocketAddr};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::{SocketAddr as UnixAddr, UnixStream as StdUnixStream};
@@ -22,9 +22,9 @@ use std::time::Duration;
 use ruio_kqueue::{Readiness, Registration};
 use socket2::{Domain, SockAddr, SockRef, Socket, Type};
 
-use crate::buf::{IoBuf, IoBufMut};
 use crate::io::current;
 use crate::io::kqueue_op::{MAX_BYTES, poll_retry};
+use crate::io::kqueue_portable::{initialized, interrupted, iov_batch, writable};
 
 #[path = "addr.rs"]
 mod addr;
@@ -102,32 +102,6 @@ fn unix_addr(addr: SockAddr) -> io::Result<UnixAddr> {
     let path = CStr::from_bytes_until_nul(bytes).map_or(bytes, CStr::to_bytes);
     UnixAddr::from_pathname(OsStr::from_bytes(path))
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
-}
-
-fn initialized<B: IoBuf>(buf: &B) -> &[u8] {
-    match buf.bytes_init() {
-        0 => &[],
-        // SAFETY: IoBuf provides len initialized bytes for the borrow.
-        len => unsafe { slice::from_raw_parts(buf.stable_ptr(), len) },
-    }
-}
-
-fn writable<B: IoBufMut>(buf: &mut B) -> &mut [MaybeUninit<u8>] {
-    match buf.bytes_total() {
-        0 => &mut [],
-        // SAFETY: IoBufMut provides len writable bytes for the exclusive borrow.
-        len => unsafe { slice::from_raw_parts_mut(buf.stable_mut_ptr().cast(), len) },
-    }
-}
-
-/// One sendmsg batch. Skip leading empty slices before applying IOV_MAX
-/// so a nonempty write never reports zero solely because of that limit.
-fn iov_batch<'a, 'b>(bufs: &'a [IoSlice<'b>]) -> &'a [IoSlice<'b>] {
-    let first = bufs
-        .iter()
-        .position(|buf| !buf.is_empty())
-        .unwrap_or(bufs.len());
-    &bufs[first..][..(bufs.len() - first).min(libc::IOV_MAX as usize)]
 }
 
 fn listening_socket(addr: &SockAddr) -> io::Result<Socket> {
@@ -343,15 +317,6 @@ impl<'a, S> Incoming<'a, S> {
             ..*self
         };
         poll_fn(|cx| incoming.poll_next(cx)).await
-    }
-}
-
-fn interrupted<T>(mut syscall: impl FnMut() -> io::Result<T>) -> io::Result<T> {
-    loop {
-        match syscall() {
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            result => return result,
-        }
     }
 }
 

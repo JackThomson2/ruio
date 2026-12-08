@@ -8,6 +8,8 @@ use ruio_kqueue::{Handle, Registration as NativeRegistration};
 #[path = "kqueue/descriptor.rs"]
 mod descriptor;
 pub(crate) mod foreign;
+#[path = "kqueue/portable.rs"]
+pub(crate) mod kqueue_portable;
 #[path = "portable.rs"]
 pub mod portable;
 #[path = "traits.rs"]
