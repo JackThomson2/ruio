@@ -38,6 +38,8 @@ impl Handle {
                 key: Cell::new(key),
                 installed: Cell::new(false),
                 ready: Cell::new(true),
+                left: Cell::new(0),
+                eof: Cell::new(false),
                 waiter: RefCell::new(None),
                 error: Cell::new(None),
             },
@@ -81,6 +83,12 @@ struct Reader {
     /// Whether a read may make progress: cleared when one would block, and
     /// set again by the read filter's next event.
     ready: Cell<bool>,
+    /// The bytes the read filter's latest event reported that stream reads
+    /// have not taken since.
+    left: Cell<i64>,
+    /// Whether the read filter has reported EOF, after which a stream read
+    /// never blocks.
+    eof: Cell<bool>,
     waiter: RefCell<Option<Pending>>,
     /// The kernel's error installing the filter, for the waiter it woke.
     error: Cell<Option<i32>>,
@@ -158,6 +166,25 @@ impl Registration {
     pub fn clear_ready(&self, interest: Interest) {
         if interest == Interest::Readable {
             self.0.reader.ready.set(false);
+        }
+    }
+
+    /// Records a read of `read` of `requested` bytes from a byte stream. A
+    /// short read, or one that takes the last of the bytes the read
+    /// filter's latest event reported, has drained the stream: any byte
+    /// that arrives after the event brings another, so the next read would
+    /// block until the filter reports one. A stream at EOF stays ready.
+    /// Only for stream sockets: a short read from a datagram socket or a
+    /// terminal leaves no such knowledge.
+    pub fn stream_read(&self, read: usize, requested: usize) {
+        let reader = &self.0.reader;
+        if read == 0 || reader.eof.get() {
+            return;
+        }
+        let left = reader.left.get().saturating_sub_unsigned(read as u64);
+        reader.left.set(left);
+        if read < requested || left <= 0 {
+            reader.ready.set(false);
         }
     }
 
@@ -515,6 +542,10 @@ impl Waits {
             reader.error.set(Some(event.data as i32));
         } else {
             reader.ready.set(true);
+            reader.left.set(event.data);
+            if event.flags & libc::EV_EOF != 0 {
+                reader.eof.set(true);
+            }
         }
         let wait = reader.waiter.borrow_mut().take();
         if let Some(wait) = wait {

@@ -9,7 +9,7 @@ use std::time::Duration;
 use ruio_kqueue::{Interest, Registration, SharedUdp};
 use socket2::{MaybeUninitSlice, SockAddr, SockAddrStorage, SockRef};
 
-use super::{UdpRecvMeta, initialized, op::Operation, udp_message, writable};
+use super::{UdpRecvMeta, initialized, op::Operation, stream::recv_stream, udp_message, writable};
 use crate::buf::{BufResult, IoBuf, IoBufMut};
 
 /// Darwin can report the full, untruncated length of a Unix address that
@@ -118,7 +118,11 @@ impl<'a> Input<'a> {
     pub(super) fn read<B: IoBufMut>(self, buf: &mut B) -> io::Result<usize> {
         match self {
             Self::Stream(_) if buf.bytes_total() == 0 => Ok(0),
-            Self::Stream(reg) | Self::Packet(reg) => {
+            Self::Stream(reg) => {
+                // SAFETY: recv without MSG_TRUNC reports only copied bytes.
+                unsafe { receive(buf, |dst| Ok((recv_stream(reg, dst)?, ()))) }.map(|(n, ())| n)
+            }
+            Self::Packet(reg) => {
                 // SAFETY: recv without MSG_TRUNC reports only copied bytes.
                 unsafe { receive(buf, |dst| Ok((SockRef::from(reg).recv(dst)?, ()))) }
                     .map(|(n, ())| n)

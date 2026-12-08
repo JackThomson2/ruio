@@ -7,7 +7,7 @@ use std::task::{Context, Poll, Waker, ready};
 use ruio_kqueue::{Interest, Readiness, Registration};
 use socket2::SockRef;
 
-use super::{TcpStream, UnixStream, poll_retry};
+use super::{TcpStream, UnixStream, poll_retry, stream::recv_stream};
 
 mod sealed {
     use super::*;
@@ -74,7 +74,7 @@ pub(super) fn recv(
         return Poll::Ready(Ok(0));
     }
     poll_retry(cx, wait, registration, Interest::Readable, || {
-        SockRef::from(registration).recv(dst)
+        recv_stream(registration, dst)
     })
 }
 

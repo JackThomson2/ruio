@@ -206,6 +206,43 @@ fn taking_back_a_descriptor_deletes_its_read_filter() {
 }
 
 #[test]
+fn a_stream_read_that_drains_the_socket_is_known_to_block() {
+    let (engine, mut socket, mut peer) = setup();
+    let reg = engine.handle().register(socket.as_fd()).unwrap();
+    let mut buf = [0; 8];
+    // Taking every byte the event reported, or reading short, drains it.
+    for (sent, requested) in [(&b"abc"[..], 3), (&b"defg"[..], 8)] {
+        reg.clear_ready(Interest::Readable);
+        let mut wait = reg.ready(Interest::Readable);
+        assert!(poll(&mut wait, Waker::noop()).is_pending());
+        peer.write_all(sent).unwrap();
+        engine.park(Some(LIMIT)).unwrap();
+        assert!(matches!(
+            poll(&mut wait, Waker::noop()),
+            Poll::Ready(Ok(()))
+        ));
+        let n = socket.read(&mut buf[..requested]).unwrap();
+        assert_eq!(n, sent.len());
+        reg.stream_read(n, requested);
+        assert!(!reg.is_ready(Interest::Readable), "{sent:?}");
+    }
+    // A stream at EOF stays ready, even once its last bytes are read.
+    peer.write_all(b"h").unwrap();
+    drop(peer);
+    let mut wait = reg.ready(Interest::Readable);
+    assert!(poll(&mut wait, Waker::noop()).is_pending());
+    engine.park(Some(LIMIT)).unwrap();
+    assert!(matches!(
+        poll(&mut wait, Waker::noop()),
+        Poll::Ready(Ok(()))
+    ));
+    let n = socket.read(&mut buf).unwrap();
+    reg.stream_read(n, buf.len());
+    assert!(reg.is_ready(Interest::Readable));
+    assert_eq!(socket.read(&mut buf).unwrap(), 0);
+}
+
+#[test]
 fn shutdown_wakes_pending_waits_and_late_handles_fail() {
     let (engine, socket, _peer) = setup();
     let handle = engine.handle();

@@ -1165,6 +1165,15 @@ UDP, descriptor and file I/O described below. Park runs no I/O.
   streams make no read while their registration knows it would block,
   and wait for the filter's next event after one that does; a
   64-byte request and reply then makes no change to the queue.
+  A TCP or Unix stream read that comes back short, or takes the last of
+  the bytes the filter's latest event reported, has drained the socket:
+  any byte that arrives after the event brings another, so the next read
+  waits for one instead of first failing with `EAGAIN`. A stream at EOF
+  stays readable, and a short read from a datagram socket or a terminal
+  says nothing of what is left. With 64 connections echoing 64 bytes on
+  one runtime of an M2 Pro, the readiness kept so took process CPU per
+  round trip from 10.4 to 8.8 µs, and round trips from 93 to 110
+  thousand a second.
   The first install or re-arm between engine turns is eager. In a burst,
   the entered engine reserves each later ticket immediately and submits up
   to 32 installs together before probing, parking or leaving its scope.

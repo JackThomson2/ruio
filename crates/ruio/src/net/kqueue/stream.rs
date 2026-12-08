@@ -1,4 +1,5 @@
 use std::io;
+use std::mem::MaybeUninit;
 use std::net::Shutdown;
 use std::ops::Range;
 use std::pin::Pin;
@@ -118,6 +119,13 @@ fn send_from(socket: &Socket, src: &[u8], offset: usize) -> io::Result<usize> {
     }
 }
 
+/// Receives from a stream socket, recording a read that drains it.
+pub(super) fn recv_stream(reg: &Registration, dst: &mut [MaybeUninit<u8>]) -> io::Result<usize> {
+    let n = SockRef::from(reg).recv(dst)?;
+    reg.stream_read(n, dst.len());
+    Ok(n)
+}
+
 /// Fills a buffer from the start up to [`IoBuf::bytes_total`]. The original
 /// buffer is returned with the received prefix initialized, including on
 /// timeout or [`io::ErrorKind::UnexpectedEof`].
@@ -147,8 +155,8 @@ impl<B: IoBufMut> Future for ReadExact<'_, B> {
             if *done == len {
                 return Poll::Ready(Ok(()));
             }
-            poll_transfer(cx, reg, wait, Interest::Readable, |socket| {
-                let n = socket.recv(&mut writable(buf)[stream_chunk(*done, len)])?;
+            poll_transfer(cx, reg, wait, Interest::Readable, |_| {
+                let n = recv_stream(reg, &mut writable(buf)[stream_chunk(*done, len)])?;
                 if n == 0 {
                     return Err(io::ErrorKind::UnexpectedEof.into());
                 }
