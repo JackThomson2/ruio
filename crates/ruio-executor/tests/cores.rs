@@ -141,6 +141,41 @@ fn macos_workers_request_the_selected_affinity_tag() -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[test]
+fn runtime_threads_run_at_the_requested_qos() -> std::io::Result<()> {
+    use ruio_executor::{Builder, Qos};
+
+    fn class() -> u32 {
+        let mut class = libc::qos_class_t::QOS_CLASS_UNSPECIFIED;
+        let mut priority = 0;
+        // SAFETY: pthread_self has no preconditions.
+        let thread = unsafe { libc::pthread_self() };
+        // SAFETY: the thread is the caller, live, and both outputs are writable.
+        let result = unsafe { libc::pthread_get_qos_class_np(thread, &mut class, &mut priority) };
+        assert_eq!(result, 0);
+        class as u32
+    }
+
+    // A thread starts at the default class, whatever its creator's.
+    let builder = Builder::new().qos(Qos::Utility);
+    let own = std::thread::spawn(move || builder.build().map(|_runtime| class()))
+        .join()
+        .unwrap()?;
+    assert_eq!(own, libc::qos_class_t::QOS_CLASS_UTILITY as u32);
+    let cores = few().builder(Builder::new().qos(Qos::UserInitiated));
+    // A Mach affinity hint, which can clear the class, comes first.
+    #[cfg(target_os = "macos")]
+    let cores = cores.affinity_hints(true);
+    let classes = cores.run(|_| async { class() })?;
+    let expected = libc::qos_class_t::QOS_CLASS_USER_INITIATED as u32;
+    assert!(
+        classes.iter().all(|&class| class == expected),
+        "{classes:?}"
+    );
+    Ok(())
+}
+
 #[cfg(any(target_os = "linux", windows))]
 #[test]
 fn each_core_runs_main_pinned_to_its_cpu() {

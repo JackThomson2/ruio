@@ -21,6 +21,8 @@ use crate::{context, coop};
 pub struct Builder {
     pub(crate) engine: NativeBuilder,
     spin: Duration,
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    qos: Option<crate::Qos>,
 }
 
 impl Builder {
@@ -61,13 +63,33 @@ impl Builder {
         self
     }
 
+    /// Puts the thread that builds the runtime, the thread it runs on, in
+    /// quality-of-service class `qos`, as it does each core's thread when
+    /// [`Cores`](crate::Cores) builds with it, after any affinity hint,
+    /// which could clear the class. On macOS and iOS a class above
+    /// [`Qos::Default`](crate::Qos::Default) keeps the thread on the
+    /// faster cores under load and lets the system delay its wake-ups
+    /// less, at a cost in energy that matters most on a phone.
+    ///
+    /// The thread keeps its class unless set.
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    pub fn qos(mut self, qos: crate::Qos) -> Self {
+        self.qos = Some(qos);
+        self
+    }
+
     /// Creates the runtime, and its engine on the calling thread.
     ///
     /// # Errors
     ///
     /// If the engine cannot be created: with io_uring, as for
-    /// `ruio_driver::Builder::build`.
+    /// `ruio_driver::Builder::build`; or if the thread cannot be put in the
+    /// requested quality-of-service class.
     pub fn build(&self) -> io::Result<Runtime> {
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        if let Some(qos) = self.qos {
+            qos.apply()?;
+        }
         let engine = Build::build(&self.engine)?;
         Ok(Runtime {
             idle_main: Cell::new(None),

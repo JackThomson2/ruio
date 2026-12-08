@@ -32,9 +32,10 @@ ruio-iocp.workspace = true
 [target.'cfg(all(any(target_os = "macos", target_os = "ios"), not(ruio_engine = "park")))'.dependencies]
 ruio-kqueue.workspace = true
 
-# CPU pinning on Linux and advisory Mach affinity on macOS, regardless of
-# the I/O engine. On Windows the executor declares its affinity calls.
-[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+# CPU pinning on Linux, advisory Mach affinity on macOS and quality-of-service
+# classes on macOS and iOS, regardless of the I/O engine. On Windows the
+# executor declares its affinity calls.
+[target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))'.dependencies]
 libc.workspace = true
 
 [dev-dependencies]

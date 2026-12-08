@@ -212,6 +212,8 @@ pub use ruio_executor::{
     RemoteJoinHandle, Runtime, core, core_count, handle, handle_of, spawn, spawn_blocking,
     spawn_on, try_handle, yield_now,
 };
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub use ruio_executor::Qos;
 pub use ruio_executor::{blocking, coop, sync, time};
 pub use ruio_macros::{main, test};
 

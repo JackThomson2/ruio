@@ -72,6 +72,8 @@ mod engine;
 mod futures_impls;
 mod handle;
 mod join_set;
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+mod qos;
 mod runtime;
 mod scheduler;
 pub mod sync;
@@ -90,6 +92,8 @@ pub use cores::{Core, Cores, core, core_count, handle_of, spawn_on};
 pub use engine::public::*;
 pub use handle::Handle;
 pub use join_set::JoinSet;
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub use qos::Qos;
 pub use runtime::{Builder, Runtime};
 pub use task::{AbortHandle, JoinError, JoinHandle, RemoteAbortHandle, RemoteJoinHandle};
 

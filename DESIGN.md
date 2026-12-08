@@ -949,6 +949,14 @@ baseline are used only when probed.
   Hints are off by default because setting thread policy can clear the
   worker's requested QoS class. A disabled or unsupported affinity policy
   leaves the choice to the scheduler; other placement errors fail startup.
+  On macOS and iOS, `Builder::qos` puts the thread that builds a runtime in
+  a quality-of-service class, after any hint, so that the class stands. A
+  thread the program starts has the default class, at which the system
+  delays timers under load: with the host busy, a 1 ms kqueue timeout ran
+  2.1 ms on average and up to 17 ms, and 100 µs ones up to 3 ms, against
+  1.13 ms and 126 µs at most at `Qos::UserInteractive`; a single
+  connection's loopback round trips rose from 39-45k a second to 47-51k.
+  The class is the program's to choose, as a higher one costs energy.
   The cores meet before any `main` starts, each putting in its `Handle`, so
   that every core can reach every other (`spawn_on`, `handle_of`). A core
   whose `main` has returned keeps running what the others spawn onto it

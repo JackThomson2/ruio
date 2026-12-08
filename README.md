@@ -120,6 +120,13 @@ changing Mach thread policy can clear a worker's requested QoS class.
 If the kernel does not support affinity sets, as on current Apple Silicon,
 workers still run normally. `spawn_on` always selects a runtime, not a CPU.
 
+On macOS and iOS, `Builder::qos` puts a runtime's thread, or each of a
+`Cores` run's, in a quality-of-service class, after any affinity hint. A
+thread the program starts runs at the default class, whose timers the
+system may put off under load: on a busy M2 Pro, a 1 ms kqueue timeout
+averaged 2.1 ms and once took 17 ms, and at `Qos::UserInteractive` 1.13 ms
+at most 1.18. A higher class costs energy, so it is the program's choice.
+
 iOS has the same engine and the same `net`, `io`, `fs`, `process` and
 `signal`, built for `aarch64-apple-ios` or, for the simulator,
 `aarch64-apple-ios-sim`. The affinity hints are macOS's alone. An app's

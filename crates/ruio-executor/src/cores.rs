@@ -185,7 +185,8 @@ impl Cores {
 
     /// Requests a Mach cache-affinity hint on each macOS worker, before
     /// building its runtime. Off by default: changing Mach thread policy
-    /// can clear the worker's requested quality-of-service (QoS) class.
+    /// can clear the worker's requested quality-of-service (QoS) class,
+    /// which [`Builder::qos`] sets again after the hint.
     ///
     /// Equal CPU selections request the same affinity tag, including across
     /// runs in the process. Different tags do not guarantee separate caches,
