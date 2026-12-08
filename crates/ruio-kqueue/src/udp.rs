@@ -38,7 +38,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// sender. With unchanged membership and peers a sender's choice is stable,
 /// including when its chosen inbox overflows. Each inbox holds up to 256
 /// packets or 1 MiB of payload, dropping new arrivals at either limit.
-/// Each group uses one 64 KiB receive scratch buffer.
+/// Small payload allocations are recycled; an empty inbox retains at most
+/// 28 KiB of spare payload capacity. Each group uses one 64 KiB receive
+/// scratch buffer.
 /// Packets the kernel delivers to other processes or to distinct (e.g.
 /// wildcard and specific) binds are outside the group.
 ///
@@ -167,14 +169,7 @@ impl SharedUdp {
     /// initialized bytes, the sender, and whether ingress or this copy
     /// truncated the payload.
     pub fn recv(&self, dst: &mut [MaybeUninit<u8>]) -> io::Result<(usize, SocketAddr, bool)> {
-        let packet = lock(&self.member.inbox).pop(self.readable.as_fd())?;
-        let len = dst.len().min(packet.data.len());
-        dst[..len].write_copy_of_slice(&packet.data[..len]);
-        Ok((
-            len,
-            packet.from,
-            packet.truncated || len < packet.data.len(),
-        ))
+        Inbox::recv(&self.member.inbox, self.readable.as_fd(), dst)
     }
 }
 

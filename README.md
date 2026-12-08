@@ -389,6 +389,7 @@ On native macOS with the default kqueue backend, run:
 cargo run --release --locked -p ruio --example speed
 cargo run --release --locked -p ruio --example scan_speed
 cargo run --release --locked -p ruio --example dir_walk_speed
+cargo run --release --locked -p ruio --example shared_udp_speed
 ```
 
 The `speed` example includes 64-byte portable TCP request/reply exchanges.
@@ -439,6 +440,21 @@ current `speed` harness against the revision the push replaced on that
 same runner, if the base can be built. Run `ci/compare.sh BASE_SHA` to
 repeat that comparison locally. Darling is useful for functional checks,
 not for native macOS timings.
+
+For local filter installs, `speed arms 1`, `arms 16`, and `arms 128` report
+CPU per arm and p99 time from burst start to the first readiness observed
+by the waiting task. Profile one width at a time when counting syscalls.
+
+[`shared_udp_speed`](crates/ruio/examples/shared_udp_speed.rs) exercises
+64-byte and MTU-sized loopback datagrams singly and in bursts of 16.
+It reports process CPU, p99, and how many datagrams were received, late or
+still missing at the end. Missing is not a measurement of kernel drops
+alone. Compare **shared to shared** across revisions with
+`ci/compare.sh --example shared_udp_speed BASE_SHA` on a Mac; the ordinary
+bind is a control. For allocation counts use the Allocations trace described
+in the example. A shared inbox may retain 28 KiB of spare payload capacity;
+queued packets can also have size-class slack. The 256-packet and 1 MiB
+payload admission limits have not changed.
 
 ## Development
 

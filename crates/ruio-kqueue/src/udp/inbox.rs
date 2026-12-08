@@ -1,23 +1,45 @@
 use std::collections::VecDeque;
 use std::io;
+use std::mem::MaybeUninit;
 use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
+use std::sync::Mutex;
 
-use super::{copy_error, native::Datagram, peer_key};
+use super::{copy_error, lock, native::Datagram, peer_key};
 
 const MAX_PACKETS: usize = 256;
 const MAX_BYTES: usize = 1024 * 1024;
 
-pub(super) struct Packet {
-    pub(super) data: Box<[u8]>,
-    pub(super) from: SocketAddr,
-    pub(super) truncated: bool,
+// Cover short datagrams and an Ethernet MTU without rounding a short packet
+// up to the MTU class. Keep one ingress batch of idle buffers per class (28
+// KiB total), even after a burst fills the inbox. On top of the payload
+// budget, queued packets can add at most 1279 bytes of rounding per packet;
+// large packets request only their payload length; empty packets don't
+// allocate payload storage.
+const CAPACITIES: [usize; 2] = [256, 1536];
+const MAX_SPARES: usize = 16;
+
+struct Packet {
+    data: Vec<u8>,
+    from: SocketAddr,
+    truncated: bool,
+}
+
+impl Packet {
+    fn copy_to(&self, dst: &mut [MaybeUninit<u8>]) -> (usize, SocketAddr, bool) {
+        let len = dst.len().min(self.data.len());
+        dst[..len].write_copy_of_slice(&self.data[..len]);
+        (len, self.from, self.truncated || len < self.data.len())
+    }
 }
 
 pub(super) struct Inbox {
     packets: VecDeque<Packet>,
     bytes: usize,
+    spares: [Vec<Vec<u8>>; CAPACITIES.len()],
+    #[cfg(test)]
+    payload_allocations: usize,
     pending_error: Option<io::Error>,
     terminal_error: Option<io::Error>,
     writer: Option<UnixStream>,
@@ -33,6 +55,9 @@ impl Inbox {
             Self {
                 packets: VecDeque::new(),
                 bytes: 0,
+                spares: Default::default(),
+                #[cfg(test)]
+                payload_allocations: 0,
                 pending_error: None,
                 terminal_error: None,
                 writer: Some(writer),
@@ -52,15 +77,36 @@ impl Inbox {
             return;
         }
         let notify = !self.pending();
+        let data = self.copy_in(packet.data);
         self.bytes += packet.data.len();
         self.packets.push_back(Packet {
-            data: packet.data.into(),
+            data,
             from: packet.from,
             truncated: packet.truncated,
         });
         if notify {
             self.signal();
         }
+    }
+
+    fn copy_in(&mut self, payload: &[u8]) -> Vec<u8> {
+        if payload.is_empty() {
+            return Vec::new();
+        }
+        let class = CAPACITIES.iter().position(|&cap| payload.len() <= cap);
+        let (spare, capacity) = match class {
+            Some(class) => (self.spares[class].pop(), CAPACITIES[class]),
+            None => (None, payload.len()),
+        };
+        let mut data = spare.unwrap_or_else(|| {
+            #[cfg(test)]
+            {
+                self.payload_allocations += 1;
+            }
+            Vec::with_capacity(capacity)
+        });
+        data.extend_from_slice(payload);
+        data
     }
 
     pub(super) fn note_error(&mut self, error: io::Error) {
@@ -98,7 +144,32 @@ impl Inbox {
         }
     }
 
-    pub(super) fn pop(&mut self, reader: BorrowedFd<'_>) -> io::Result<Packet> {
+    pub(super) fn recv(
+        inbox: &Mutex<Self>,
+        reader: BorrowedFd<'_>,
+        dst: &mut [MaybeUninit<u8>],
+    ) -> io::Result<(usize, SocketAddr, bool)> {
+        let mut inbox = lock(inbox);
+        let mut packet = inbox.pop(reader)?;
+        let class = CAPACITIES
+            .iter()
+            .position(|&capacity| packet.data.capacity() == capacity);
+        if let Some(class) = class
+            && inbox.spares[class].len() < MAX_SPARES
+        {
+            // Copy at most one MTU while locked so the worker can reuse this
+            // buffer without a second lock acquisition on the receive path.
+            let result = packet.copy_to(dst);
+            packet.data.clear();
+            inbox.spares[class].push(packet.data);
+            return Ok(result);
+        }
+        // In particular, never hold the lock over the jumbo copy or free.
+        drop(inbox);
+        Ok(packet.copy_to(dst))
+    }
+
+    fn pop(&mut self, reader: BorrowedFd<'_>) -> io::Result<Packet> {
         let was_pending = self.pending();
         let result = if let Some(error) = self.pending_error.take() {
             Err(error)
@@ -205,25 +276,23 @@ mod tests {
 
     use super::*;
 
-    fn assert_limit(data: &[u8], count: usize) {
-        let (reader, mut inbox) = Inbox::pair().unwrap();
-        let from = "127.0.0.1:1234".parse().unwrap();
-        for _ in 0..count {
-            inbox.push(Datagram {
-                data,
-                from,
-                truncated: false,
-                unicast: true,
-            });
-        }
-        inbox.push(Datagram {
-            data: b"overflow",
-            from,
+    fn packet(data: &[u8]) -> Datagram<'_> {
+        Datagram {
+            data,
+            from: SocketAddr::from(([127, 0, 0, 1], 1234)),
             truncated: false,
             unicast: true,
-        });
+        }
+    }
+
+    fn assert_limit(data: &[u8], count: usize) {
+        let (reader, mut inbox) = Inbox::pair().unwrap();
         for _ in 0..count {
-            assert_eq!(&*inbox.pop(reader.as_fd()).unwrap().data, data);
+            inbox.push(packet(data));
+        }
+        inbox.push(packet(b"overflow"));
+        for _ in 0..count {
+            assert_eq!(inbox.pop(reader.as_fd()).unwrap().data, data);
         }
         assert!(matches!(
             inbox.pop(reader.as_fd()),
@@ -236,5 +305,103 @@ mod tests {
         assert_limit(&[], MAX_PACKETS);
         let data = [42; 64 * 1024];
         assert_limit(&data, MAX_BYTES / data.len());
+    }
+
+    #[test]
+    fn recv_reuses_the_same_buffers_for_shorter_packets() {
+        let (reader, inbox) = Inbox::pair().unwrap();
+        let inbox = Mutex::new(inbox);
+        let mut dst = [MaybeUninit::uninit(); 1536];
+        for (class, capacity) in CAPACITIES.into_iter().enumerate() {
+            let mut reused = None;
+            for len in (capacity - 8..=capacity).rev() {
+                let bytes = [len as u8; 1536];
+                let mut datagram = packet(&bytes[..len]);
+                datagram.truncated = len == capacity - 1;
+                let expected = (len, datagram.from, datagram.truncated);
+                let ptr = {
+                    let mut inbox = lock(&inbox);
+                    inbox.push(datagram);
+                    inbox.packets[0].data.as_ptr()
+                };
+                if let Some(reused) = reused {
+                    assert_eq!(ptr, reused);
+                }
+                let result = Inbox::recv(&inbox, reader.as_fd(), &mut dst).unwrap();
+                assert_eq!(result, expected);
+                // SAFETY: recv returned the initialized prefix length.
+                assert_eq!(unsafe { dst[..result.0].assume_init_ref() }, &bytes[..len]);
+
+                let inbox = lock(&inbox);
+                let spare = inbox.spares[class].last().unwrap();
+                assert_eq!((spare.as_ptr(), spare.capacity()), (ptr, capacity));
+                reused = Some(ptr);
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_burst_preserves_limits_and_does_not_keep_its_high_water_capacity() {
+        const PACKETS: usize = 256;
+        const BYTES: usize = 1024 * 1024;
+        let (reader, mut inbox) = Inbox::pair().unwrap();
+        let short = [1; 1];
+        let medium = [2; 257];
+        let large = [3; 64 * 1024];
+        let mut expected = Vec::new();
+        for _ in 0..64 {
+            expected.extend([&short[..], &medium[..]]);
+        }
+        let remaining = BYTES - 64 * (short.len() + medium.len());
+        expected.extend(std::iter::repeat_n(&large[..], remaining / large.len()));
+        expected.push(&large[..remaining % large.len()]);
+        for data in &expected {
+            inbox.push(packet(data));
+        }
+        assert_eq!(inbox.bytes, BYTES);
+        inbox.push(packet(b"too many bytes"));
+        for _ in expected.len()..PACKETS {
+            // Empty datagrams still fit in the payload budget.
+            inbox.push(packet(b""));
+        }
+        expected.resize(PACKETS, b"");
+        inbox.push(packet(b"")); // No more packet slots.
+        assert_eq!(inbox.packets.len(), PACKETS);
+        let queued_capacity: usize = inbox.packets.iter().map(|p| p.data.capacity()).sum();
+        assert_eq!(queued_capacity, BYTES + 64 * (255 + 1279));
+
+        let inbox = Mutex::new(inbox);
+        let mut dst = [MaybeUninit::uninit(); 64 * 1024];
+        for data in expected {
+            let (read, from, truncated) = Inbox::recv(&inbox, reader.as_fd(), &mut dst).unwrap();
+            assert_eq!(
+                (read, from, truncated),
+                (data.len(), packet(data).from, false)
+            );
+            // SAFETY: recv returned the initialized prefix length.
+            assert_eq!(unsafe { dst[..read].assume_init_ref() }, data);
+        }
+        let before = {
+            let state = lock(&inbox);
+            assert_eq!(state.peek().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+            assert_eq!(state.bytes, 0);
+            let idle_capacity: usize = state.spares.iter().flatten().map(Vec::capacity).sum();
+            assert_eq!(idle_capacity, 28 * 1024);
+            state.payload_allocations
+        };
+        // An entire warm ingress batch of either size should reuse payload
+        // storage, not depend on malloc returning the same addresses.
+        for size in [64, 1472] {
+            for _ in 0..16 {
+                lock(&inbox).push(packet(&large[..size]));
+            }
+            for _ in 0..16 {
+                assert_eq!(
+                    Inbox::recv(&inbox, reader.as_fd(), &mut dst).unwrap().0,
+                    size
+                );
+            }
+        }
+        assert_eq!(lock(&inbox).payload_allocations, before);
     }
 }

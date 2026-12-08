@@ -95,13 +95,19 @@ jobs:
         run: |
           cargo run --release --locked -p ruio --example speed | tee speed.txt
           ci/annotate.sh notice "Speed on kqueue" speed.txt
-      - name: Time staged and pooled file scans
+      - name: Time macOS workload examples
         if: ${{ !cancelled() }}
         shell: bash
         timeout-minutes: 5
         run: |
-          cargo run --release --locked -p ruio --example scan_speed | tee scan_speed.txt
-          ci/annotate.sh notice "Cached file scans on macOS" scan_speed.txt
+          for path in crates/ruio/examples/*_speed.rs; do
+            example=${path##*/}
+            example=${example%.rs}
+            echo "::group::$example"
+            cargo run --release --locked -p ruio --example "$example" | tee "$example.txt"
+            echo "::endgroup::"
+            ci/annotate.sh notice "$example on macOS" "$example.txt"
+          done
       - name: Time kqueue against what the push replaced
         if: ${{ !cancelled() && github.event_name == 'push' && !startsWith(github.event.before, '0000000') }}
         shell: bash
@@ -109,8 +115,10 @@ jobs:
         env:
           PUSH_BASE: ${{ github.event.before }}
         run: |
-          ci/compare.sh "$PUSH_BASE" | tee compared.txt
-          ci/annotate.sh notice "kqueue before and after the push" compared.txt
+          for example in speed shared_udp_speed; do
+            ci/compare.sh --example "$example" "$PUSH_BASE" | tee "$example-compared.txt"
+            ci/annotate.sh notice "$example before and after the push" "$example-compared.txt"
+          done
 
   macos-intel-affinity:
     # An Apple Silicon runner covers the unsupported policy, not Intel tag readback.
