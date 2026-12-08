@@ -57,8 +57,29 @@ impl UdpSocket {
     /// if `addr` resolves to no address, and an error of kind `Other` if
     /// the thread has no current engine, as outside a runtime.
     pub fn bind(addr: impl ToSocketAddrs) -> io::Result<Self> {
+        Self::bind_on(addr, None)
+    }
+
+    /// Binds a socket for the calling processor. Sockets bound this way on
+    /// distinct processors can share one address, each on its own port.
+    /// Winsock steers incoming RSS flows to the socket for their processor.
+    /// Loopback traffic can follow the sending thread's CPU instead.
+    ///
+    /// # Errors
+    ///
+    /// As for [`bind`](Self::bind), or the system's error if the provider
+    /// does not support `SIO_CPU_AFFINITY`. There is no `SO_REUSEADDR`
+    /// fallback: that option does not distribute unicast datagrams by flow.
+    pub fn bind_reuseport(addr: impl ToSocketAddrs) -> io::Result<Self> {
+        Self::bind_on(addr, Some(current_processor()?))
+    }
+
+    fn bind_on(addr: impl ToSocketAddrs, processor: Option<u16>) -> io::Result<Self> {
         let socket = first_bound(addr, |addr| {
             let socket = open_socket(family(addr), sys::SOCK_DGRAM, sys::IPPROTO_UDP)?;
+            if let Some(processor) = processor {
+                set_udp_control(&socket, sys::SIO_CPU_AFFINITY, &processor)?;
+            }
             bind_to(&socket, addr)?;
             Ok(net::UdpSocket::from(socket))
         })?;
@@ -232,21 +253,46 @@ impl From<net::UdpSocket> for UdpSocket {
     }
 }
 
+/// Winsock numbers processors across groups. Count the active processors
+/// in preceding groups: a group need not have all 64 processors.
+fn current_processor() -> io::Result<u16> {
+    let mut cpu = sys::ProcessorNumber::default();
+    sys::GetCurrentProcessorNumberEx(&mut cpu);
+    let mut index = u32::from(cpu.number);
+    for group in 0..cpu.group {
+        let count = sys::GetActiveProcessorCount(group);
+        if count == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        index += count;
+    }
+    u16::try_from(index).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            "UDP processor index exceeds USHORT",
+        )
+    })
+}
+
 /// Keeps `socket`'s receives from failing after it sent a datagram that
 /// found nobody at its port, which by default has Windows fail them with a
 /// reset, until one reports it.
 fn report_no_resets(socket: &net::UdpSocket) -> io::Result<()> {
-    let report: u32 = 0;
+    set_udp_control(socket, sys::SIO_UDP_CONNRESET, &0_u32)
+}
+
+/// Sets an input-only UDP control whose argument is a Winsock integer.
+fn set_udp_control<T>(socket: &impl AsRawSocket, code: u32, value: &T) -> io::Result<()> {
     let mut returned = 0;
-    // SAFETY: the socket is open; the call reads the flag and writes how
-    // much it returned, which is nothing, and given no `OVERLAPPED` is done
-    // when it returns.
+    // SAFETY: both control codes read the integer supplied, with its size,
+    // and write only the returned count. Without an OVERLAPPED the call is
+    // done with those arguments when it returns.
     let failed = unsafe {
         sys::WSAIoctl(
             socket.as_raw_socket() as sys::Socket,
-            sys::SIO_UDP_CONNRESET,
-            ptr::from_ref(&report).cast(),
-            size_of::<u32>() as u32,
+            code,
+            ptr::from_ref(value).cast(),
+            size_of::<T>() as u32,
             ptr::null_mut(),
             0,
             &mut returned,

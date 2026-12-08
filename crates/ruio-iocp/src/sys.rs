@@ -1,7 +1,8 @@
 //! The Windows functions and structures the engine uses, declared by hand
 //! from the Windows SDK's headers (`minwinbase.h`, `winbase.h`,
 //! `ioapiset.h`, `fileapi.h`, `namedpipeapi.h`, `handleapi.h`,
-//! `synchapi.h`, `winternl.h`, `winsock2.h`, `mswsock.h`), as `ruio-sys`
+//! `synchapi.h`, `processthreadsapi.h`, `winternl.h`, `winsock2.h`,
+//! `mswsock.h`, `mstcpip.h`), as `ruio-sys`
 //! declares io_uring's; and the wait completion packets of `ntdll`, which
 //! the headers do not declare.
 
@@ -267,6 +268,10 @@ pub(crate) const SIO_GET_EXTENSION_FUNCTION_POINTER: u32 = 0xC800_0006;
 /// port.
 pub(crate) const SIO_UDP_CONNRESET: u32 = 0x9800_000C;
 
+/// `SIO_CPU_AFFINITY`: share a UDP port by processor. The input is the
+/// system-wide processor index as a `USHORT`, supplied before `bind`.
+pub(crate) const SIO_CPU_AFFINITY: u32 = 0x9800_0015;
+
 /// `WSAID_ACCEPTEX`: names `AcceptEx`.
 pub(crate) const WSAID_ACCEPTEX: Guid = Guid {
     data1: 0xb536_7df1,
@@ -290,6 +295,15 @@ pub(crate) const WSAID_GETACCEPTEXSOCKADDRS: Guid = Guid {
     data3: 0x11cf,
     data4: [0x95, 0xca, 0x00, 0x80, 0x5f, 0x48, 0xa1, 0x92],
 };
+
+/// `PROCESSOR_NUMBER`: a logical processor within a processor group.
+#[repr(C)]
+#[derive(Default)]
+pub(crate) struct ProcessorNumber {
+    pub(crate) group: u16,
+    pub(crate) number: u8,
+    reserved: u8,
+}
 
 /// `OVERLAPPED`: an operation's state, which the system fills in as it
 /// runs, and where in a file it reads or writes.
@@ -555,6 +569,12 @@ const _: () = assert!(
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
+    /// The processor the calling thread is running on.
+    pub(crate) safe fn GetCurrentProcessorNumberEx(number: &mut ProcessorNumber);
+
+    /// The number of active processors in `group`, or zero on failure.
+    pub(crate) safe fn GetActiveProcessorCount(group: u16) -> u32;
+
     /// Makes a port, given no file and no port, or associates a file's
     /// handle with a port under a completion key. Null on failure.
     pub(crate) fn CreateIoCompletionPort(
