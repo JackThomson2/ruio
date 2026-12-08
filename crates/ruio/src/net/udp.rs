@@ -1,20 +1,22 @@
 //! UDP sockets.
 
 use std::fmt;
-use std::future::poll_fn;
+use std::future::{Ready, poll_fn, ready};
 use std::io;
 use std::marker::PhantomData;
 use std::net::{self, SocketAddr};
 use std::ops::{Deref, DerefMut};
+use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use ruio_driver::buf::{BufLease, BufPool, IoBuf, IoBufMut};
+use ruio_driver::buf::{BufLease, BufPool, BufResult, IoBuf, IoBufMut};
 use ruio_driver::ops;
 use ruio_driver::{Fd, SockAddr};
 
 use super::socket::{
     Desc, Read, RecvFrom, RecvStream, SendTo, SendZc, Sock, ThreadBound, Write, bind_reuseport,
 };
+use super::{SocketOp, UdpSendMeta};
 
 /// A UDP socket.
 ///
@@ -144,6 +146,18 @@ impl UdpSocket {
         self.sock.op(|fd| ops::SendTo::new(fd, buf, addr))
     }
 
+    /// Sends the initialized bytes according to `meta`, without changing
+    /// options on the socket. A segmented send fails if the route cannot
+    /// carry it; it is not retried as one datagram. Success and error both
+    /// return the original buffer.
+    pub fn send_msg<B: IoBuf>(&self, buf: B, meta: UdpSendMeta) -> SendMsg<'_, B> {
+        let (driver, fd) = self.sock.target();
+        SendMsg(match ops::SendMsg::new(fd, buf, meta) {
+            Ok(op) => Sending::OnRing(SocketOp::new(driver.op(op), |out| out)),
+            Err((err, buf)) => Sending::Rejected(ready((Err(err), buf))),
+        })
+    }
+
     /// Receives a datagram, and reports the address it came from.
     pub fn recv_from<B: IoBufMut>(&self, buf: B) -> RecvFrom<'_, B> {
         self.sock.op_map(
@@ -237,6 +251,28 @@ impl fmt::Debug for UdpSocket {
 impl From<net::UdpSocket> for UdpSocket {
     fn from(socket: net::UdpSocket) -> Self {
         Self::from_std(socket)
+    }
+}
+
+/// The completion of one [`UdpSocket::send_msg`], with its buffer.
+#[must_use = "a send does nothing until polled"]
+#[derive(Debug)]
+pub struct SendMsg<'a, B: IoBuf>(Sending<'a, B>);
+
+#[derive(Debug)]
+enum Sending<'a, B: IoBuf> {
+    OnRing(SocketOp<'a, ops::SendMsg<B>>),
+    Rejected(Ready<BufResult<usize, B>>),
+}
+
+impl<B: IoBuf> Future for SendMsg<'_, B> {
+    type Output = BufResult<usize, B>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        match &mut self.get_mut().0 {
+            Sending::OnRing(op) => Pin::new(op).poll(cx),
+            Sending::Rejected(result) => Pin::new(result).poll(cx),
+        }
     }
 }
 

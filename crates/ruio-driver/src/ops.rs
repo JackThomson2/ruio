@@ -32,6 +32,7 @@ mod net;
 mod process;
 mod sockopt;
 mod splice;
+mod udp;
 
 pub(crate) use fs::CloseSlot;
 pub use fs::{
@@ -45,6 +46,7 @@ pub use net::{
 pub use process::{ChildState, Waitid};
 pub use sockopt::{GetSockOpt, InstallFd, OptionValue, SetSockOpt, UnreadBytes, UnsentBytes};
 pub use splice::{PollAdd, PollMulti, PollStream, Splice, Tee};
+pub use udp::SendMsg;
 
 /// Where an operation that makes a file puts it.
 #[derive(Clone, Copy, Debug)]
