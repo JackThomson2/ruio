@@ -75,7 +75,7 @@ pub use datagrams::{Datagram, RecvFromStream};
 pub use recv::RecvStream;
 pub use sent::SentTcpStream;
 pub use shared::{SharedAccept, SharedListener};
-pub use udp::{RecvFrom, SendTo, UdpSocket};
+pub use udp::{RecvFrom, RecvMsgStream, SendMsg, SendTo, UdpMessage, UdpSocket};
 pub use vectored::WriteAllVectored;
 pub use write_behind::{Flush, WriteBehind};
 
@@ -500,6 +500,12 @@ unsafe fn extension(socket: sys::Socket, id: &sys::Guid, function: *mut c_void) 
     };
     if failed != 0 {
         return Err(last_error());
+    }
+    if returned as usize != size_of::<usize>() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Winsock did not return a complete extension pointer",
+        ));
     }
     Ok(())
 }

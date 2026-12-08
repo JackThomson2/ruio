@@ -2,6 +2,7 @@
 //! from any address with `WSASendTo` and `WSARecvFrom`, and to and from a
 //! connected socket's peer with `WSASend` and `WSARecv`.
 
+use std::cell::Cell;
 use std::fmt;
 use std::future::Future;
 use std::io;
@@ -24,6 +25,10 @@ use crate::handle::{IoHandle, Raw};
 use crate::op::{Limit, Op, Read, Started, Write};
 use crate::sys;
 
+mod messages;
+
+pub use messages::{RecvMsgStream, SendMsg, UdpMessage};
+
 impl Raw for net::UdpSocket {
     fn raw(&self) -> sys::Handle {
         handle_of(self.as_raw_socket())
@@ -42,6 +47,7 @@ impl Raw for net::UdpSocket {
 /// bound to fails no later receive of the socket's.
 pub struct UdpSocket {
     socket: IoHandle<net::UdpSocket>,
+    send_msg: Cell<Option<sys::WsaSendMsg>>,
 }
 
 impl UdpSocket {
@@ -83,10 +89,7 @@ impl UdpSocket {
             bind_to(&socket, addr)?;
             Ok(net::UdpSocket::from(socket))
         })?;
-        report_no_resets(&socket)?;
-        Ok(Self {
-            socket: IoHandle::new(socket)?,
-        })
+        Self::adopt(socket)
     }
 
     /// Takes a socket from the standard library, for the port of the
@@ -102,12 +105,15 @@ impl UdpSocket {
     /// another port has it already, or to keep its receives from failing,
     /// as for a socket that is not UDP's.
     pub fn from_std(socket: net::UdpSocket) -> Self {
-        if let Err(err) = report_no_resets(&socket) {
-            panic!("cannot keep a UDP socket's receives from failing with resets: {err}");
-        }
-        Self {
-            socket: IoHandle::taken(socket),
-        }
+        Self::adopt(socket).unwrap_or_else(|err| panic!("cannot adopt UDP socket: {err}"))
+    }
+
+    fn adopt(socket: net::UdpSocket) -> io::Result<Self> {
+        report_no_resets(&socket)?;
+        Ok(Self {
+            socket: IoHandle::new(socket)?,
+            send_msg: Cell::new(None),
+        })
     }
 
     /// The address the socket is bound to.

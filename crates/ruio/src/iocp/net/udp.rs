@@ -8,8 +8,13 @@ use std::task::{Context, Poll};
 
 use ruio_iocp::net as iocp;
 
-use super::{Datagram, Read, RecvFrom, RecvStream, SendTo, Write};
+use super::{
+    Datagram, Read, RecvFrom, RecvStream, SendTo, UdpCapabilities, UdpMessage, UdpRecvOptions,
+    UdpSendMeta, Write,
+};
 use crate::buf::{BufPool, IoBuf, IoBufMut};
+
+pub use iocp::SendMsg;
 
 /// A UDP socket.
 ///
@@ -81,6 +86,23 @@ impl UdpSocket {
         }
     }
 
+    /// Adopts a socket on the current runtime without rebinding it, and
+    /// applies [`configure_messages`](Self::configure_messages).
+    pub fn from_std_with_messages(
+        socket: net::UdpSocket,
+        options: UdpRecvOptions,
+    ) -> io::Result<(Self, UdpCapabilities)> {
+        let (socket, capabilities) = iocp::UdpSocket::from_std_with_messages(socket, options)?;
+        Ok((Self { socket }, capabilities))
+    }
+
+    /// Enables requested packet information and ECN if supported. Options
+    /// not requested are left alone. IOCP does not enable coalescing or
+    /// timestamps, and rejects sockets already set to coalesce datagrams.
+    pub fn configure_messages(&mut self, options: UdpRecvOptions) -> io::Result<UdpCapabilities> {
+        self.socket.configure_messages(options)
+    }
+
     /// The address the socket is bound to.
     ///
     /// # Errors
@@ -149,6 +171,13 @@ impl UdpSocket {
         self.socket.send_to(buf, addr)
     }
 
+    /// Sends one datagram, applying the source and ECN controls to it
+    /// alone. Unsupported controls, including segmentation, fail the send
+    /// and return the buffer.
+    pub fn send_msg<B: IoBuf>(&self, buf: B, meta: UdpSendMeta) -> SendMsg<'_, B> {
+        self.socket.send_msg(buf, meta)
+    }
+
     /// Receives a datagram into `buf`, up to its `bytes_total`, and reports
     /// the address it came from; see [`RecvFrom`].
     pub fn recv_from<B: IoBufMut>(&self, buf: B) -> RecvFrom<'_, B> {
@@ -204,6 +233,14 @@ impl UdpSocket {
     pub fn recv_from_stream(&self, pool: &BufPool) -> io::Result<RecvFromStream<'_>> {
         Ok(RecvFromStream {
             stream: self.socket.recv_from_stream(pool)?,
+        })
+    }
+
+    /// Receives into the pool's full buffers with per-packet metadata when
+    /// the provider supports it. A received empty datagram is one item.
+    pub fn recv_msg_stream(&self, pool: &BufPool) -> io::Result<RecvMsgStream<'_>> {
+        Ok(RecvMsgStream {
+            stream: self.socket.recv_msg_stream(pool)?,
         })
     }
 }
@@ -301,6 +338,51 @@ impl futures_core::Stream for RecvFromStream<'_> {
 #[cfg(feature = "futures")]
 impl futures_core::stream::FusedStream for RecvFromStream<'_> {
     #[inline]
+    fn is_terminated(&self) -> bool {
+        self.is_ended()
+    }
+}
+
+/// Receives UDP messages into buffers from a [`BufPool`]. Created by
+/// [`UdpSocket::recv_msg_stream`].
+#[derive(Debug)]
+pub struct RecvMsgStream<'a> {
+    stream: iocp::RecvMsgStream<'a>,
+}
+
+impl RecvMsgStream<'_> {
+    /// Polls for the next message, or `None` after an error ends the stream.
+    pub fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<io::Result<UdpMessage>>> {
+        self.stream.poll_next(cx)
+    }
+
+    /// Waits for the next message.
+    pub async fn next(&mut self) -> Option<io::Result<UdpMessage>> {
+        self.stream.next().await
+    }
+
+    /// Takes the next message if it can be received without waiting.
+    pub fn next_ready(&mut self) -> Option<io::Result<UdpMessage>> {
+        self.stream.next_ready()
+    }
+
+    /// Whether the stream ended after yielding an error.
+    pub fn is_ended(&self) -> bool {
+        self.stream.is_ended()
+    }
+}
+
+#[cfg(feature = "futures")]
+impl futures_core::Stream for RecvMsgStream<'_> {
+    type Item = io::Result<UdpMessage>;
+
+    fn poll_next(self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        RecvMsgStream::poll_next(self.get_mut(), cx)
+    }
+}
+
+#[cfg(feature = "futures")]
+impl futures_core::stream::FusedStream for RecvMsgStream<'_> {
     fn is_terminated(&self) -> bool {
         self.is_ended()
     }

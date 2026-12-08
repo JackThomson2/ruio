@@ -254,8 +254,8 @@ enum State<'a> {
 /// cut it short.
 pub(super) struct Received {
     pub(super) lease: BufLease,
-    from: RawAddr,
-    truncated: bool,
+    pub(super) from: RawAddr,
+    pub(super) truncated: bool,
 }
 
 impl<'a> Datagrams<'a> {
@@ -281,8 +281,18 @@ impl<'a> Datagrams<'a> {
     /// to be woken, or, without one, starts nothing and arranges nothing.
     pub(super) fn step(
         &mut self,
-        mut cx: Option<&mut Context<'_>>,
+        cx: Option<&mut Context<'_>>,
     ) -> Poll<Option<io::Result<Received>>> {
+        self.step_with(cx, receive_from)
+    }
+
+    /// Waits as in `step`, then takes one datagram with a nonblocking
+    /// receive. Only the peek can be in flight while the stream waits.
+    pub(super) fn step_with<T>(
+        &mut self,
+        mut cx: Option<&mut Context<'_>>,
+        mut receive: impl FnMut(sys::Handle, BufLease) -> io::Result<T>,
+    ) -> Poll<Option<io::Result<T>>> {
         loop {
             match &mut self.state {
                 State::Ended => return Poll::Ready(None),
@@ -311,17 +321,11 @@ impl<'a> Datagrams<'a> {
                     let engine = self.socket.engine();
                     let mut lease = ready!(poll_lease(engine, &mut self.claim, cx.as_deref_mut()));
                     lease.leave_out(self.header);
-                    let mut from = RawAddr::room();
-                    match receive(self.socket.raw(), &mut lease, &mut from) {
+                    match receive(self.socket.raw(), lease) {
                         // Others may wait behind it, so the stream stays
                         // where it is.
-                        Ok(truncated) => {
+                        Ok(received) => {
                             engine.finished_at_once();
-                            let received = Received {
-                                lease,
-                                from,
-                                truncated,
-                            };
                             return Poll::Ready(Some(Ok(received)));
                         }
                         // The socket has no datagram left.
@@ -336,18 +340,15 @@ impl<'a> Datagrams<'a> {
     }
 
     /// Ends the datagrams with `err`, which they yield.
-    fn fail(&mut self, err: io::Error) -> Poll<Option<io::Result<Received>>> {
+    fn fail<T>(&mut self, err: io::Error) -> Poll<Option<io::Result<T>>> {
         self.state = State::Ended;
         Poll::Ready(Some(Err(err)))
     }
 }
 
-/// Receives a datagram that has arrived on `socket`, a UDP socket that does
-/// not block, into `lease`'s room without waiting, and the address it came
-/// from into `from`: whether the datagram was longer than the room, which
-/// then holds its start, the rest of it lost; or `WouldBlock` if the socket
-/// has none.
-fn receive(socket: sys::Handle, lease: &mut BufLease, from: &mut RawAddr) -> io::Result<bool> {
+/// Receives a datagram without controls on a nonblocking UDP socket.
+pub(super) fn receive_from(socket: sys::Handle, mut lease: BufLease) -> io::Result<Received> {
+    let mut from = RawAddr::room();
     let mut truncated = false;
     lease.fill(|room| {
         let mut buffer = sys::WsaBuf {
@@ -385,5 +386,9 @@ fn receive(socket: sys::Handle, lease: &mut BufLease, from: &mut RawAddr) -> io:
             code => Err(io::Error::from_raw_os_error(code)),
         }
     })?;
-    Ok(truncated)
+    Ok(Received {
+        lease,
+        from,
+        truncated,
+    })
 }

@@ -182,8 +182,9 @@ pub(crate) const INVALID_SOCKET: Socket = usize::MAX;
 /// `WSA_IO_PENDING`: Winsock took an operation, which completes later.
 pub(crate) const WSA_IO_PENDING: i32 = 997;
 
-/// `WSAEMSGSIZE`: a datagram was longer than the buffer it was received
-/// into, which holds its start.
+pub(crate) const WSAEINVAL: i32 = 10022;
+
+/// `WSAEMSGSIZE`: a datagram or its controls did not fit.
 pub(crate) const WSAEMSGSIZE: i32 = 10040;
 
 /// `WSAESHUTDOWN`: the half of the socket that an operation needs was shut
@@ -206,6 +207,11 @@ pub(crate) const FIONBIO: i32 = 0x8004_667E_u32 as i32;
 /// `MSG_PEEK`: a receive that leaves what it receives in the socket, for
 /// the next receive to take.
 pub(crate) const MSG_PEEK: u32 = 0x2;
+pub(crate) const MSG_TRUNC: u32 = 0x100;
+pub(crate) const MSG_CTRUNC: u32 = 0x200;
+
+pub(crate) const WSAENOPROTOOPT: i32 = 10042;
+pub(crate) const WSAEOPNOTSUPP: i32 = 10045;
 
 /// `POLLRDNORM`: data to receive, a connection to accept, or the end, for
 /// `WSAPoll`.
@@ -240,6 +246,8 @@ pub(crate) const SOCK_STREAM: i32 = 1;
 /// `SOCK_DGRAM`: a datagram socket.
 pub(crate) const SOCK_DGRAM: i32 = 2;
 
+pub(crate) const IPPROTO_IP: i32 = 0;
+
 /// `IPPROTO_TCP`.
 pub(crate) const IPPROTO_TCP: i32 = 6;
 
@@ -253,6 +261,15 @@ pub(crate) const IPPROTO_IPV6: i32 = 41;
 /// rather than IPv4 ones too, in their IPv6 form; a `DWORD`, which Windows
 /// sets by default.
 pub(crate) const IPV6_V6ONLY: i32 = 27;
+
+// The option and control numbers below are the same at IPPROTO_IP and
+// IPPROTO_IPV6. IP_ECN/IPV6_ECN (control) share the receive option number.
+pub(crate) const IP_PKTINFO: i32 = 19;
+pub(crate) const IP_RECVECN: i32 = 50;
+pub(crate) const IP_MTU_DISCOVER: i32 = 71;
+pub(crate) const IP_PMTUDISC_DO: u32 = 1;
+pub(crate) const UDP_SEND_MSG_SIZE: i32 = 2;
+pub(crate) const UDP_RECV_MAX_COALESCED_SIZE: i32 = 3;
 
 /// `WSA_FLAG_OVERLAPPED`: a socket for overlapped I/O.
 pub(crate) const WSA_FLAG_OVERLAPPED: u32 = 0x01;
@@ -319,6 +336,20 @@ pub(crate) const WSAID_GETACCEPTEXSOCKADDRS: Guid = Guid {
     data2: 0xcbac,
     data3: 0x11cf,
     data4: [0x95, 0xca, 0x00, 0x80, 0x5f, 0x48, 0xa1, 0x92],
+};
+
+pub(crate) const WSAID_WSASENDMSG: Guid = Guid {
+    data1: 0xa441_e712,
+    data2: 0x754f,
+    data3: 0x43ca,
+    data4: [0x84, 0xa7, 0x0d, 0xee, 0x44, 0xcf, 0x60, 0x6d],
+};
+
+pub(crate) const WSAID_WSARECVMSG: Guid = Guid {
+    data1: 0xf689_d7c8,
+    data2: 0x6f1f,
+    data3: 0x436b,
+    data4: [0x8a, 0x53, 0xe5, 0x4f, 0xe3, 0x51, 0xc3, 0x22],
 };
 
 /// `PROCESSOR_NUMBER`: a logical processor within a processor group.
@@ -393,6 +424,36 @@ pub(crate) struct WsaBuf {
     /// `buf`: where they are.
     pub(crate) buf: *mut u8,
 }
+
+/// `WSAMSG`: the address, payload buffers and ancillary data of a message.
+#[repr(C)]
+pub(crate) struct WsaMsg {
+    pub(crate) name: *mut u8,
+    pub(crate) name_len: i32,
+    pub(crate) buffers: *mut WsaBuf,
+    pub(crate) buffer_count: u32,
+    pub(crate) control: WsaBuf,
+    pub(crate) flags: u32,
+}
+
+pub(crate) type WsaSendMsg = unsafe extern "system" fn(
+    Socket,
+    *const WsaMsg,
+    u32,
+    *mut u32,
+    *mut Overlapped,
+    Option<WsaCompletion>,
+) -> i32;
+
+pub(crate) type WsaRecvMsg = unsafe extern "system" fn(
+    Socket,
+    *mut WsaMsg,
+    *mut u32,
+    *mut Overlapped,
+    Option<WsaCompletion>,
+) -> i32;
+
+type WsaCompletion = unsafe extern "system" fn(u32, u32, *mut Overlapped, u32);
 
 /// `WSAPOLLFD`: a socket that `WSAPoll` polls, the events it asks for, and
 /// those it found.

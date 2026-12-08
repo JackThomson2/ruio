@@ -156,7 +156,7 @@ pub use addr::{ToSocketAddrs, lookup_host};
 pub use message::*;
 pub use ruio_iocp::net::{Datagram, Flush, RecvFrom, SendTo, WriteAllVectored, WriteBehind};
 pub use ruio_iocp::{Read, ReadExact, Write, WriteAll};
-pub use udp::{RecvFromStream, UdpSocket};
+pub use udp::{RecvFromStream, RecvMsgStream, SendMsg, UdpSocket};
 
 /// A TCP listener.
 ///
