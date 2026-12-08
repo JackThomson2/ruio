@@ -1532,7 +1532,12 @@ descriptor and file I/O described below. Park runs no I/O.
   engine current where it starts, and handles that no port has. A
   `HandleWait` associates a wait completion packet of `ntdll`'s with a
   handle, which the system posts to that port once the handle is
-  signaled; a `ReadyWait` polls a socket's readiness through the
+  signaled. Without the NT wait-packet API, a one-shot Windows
+  thread-pool wait relays signals for events, threads and processes.
+  Its duplicate keeps the object open through callback rundown. A
+  queued relay post pins its old registration until dispatch, even
+  across cancellation. The fine timer remains independent.
+  A `ReadyWait` polls a socket's readiness through the
   engine's handle of the AFD driver, as mio does, and the poll completes
   to the port as any operation does. Each port keeps one poll per base
   socket: with overlapping [AFD polls](https://github.com/python-trio/trio/wiki/notes-to-self#afd-labpy)
@@ -1639,7 +1644,7 @@ descriptor and file I/O described below. Park runs no I/O.
   `ruio-executor`'s, and `ruio-compat`'s `tests/adapter.rs`,
   `tests/rustls.rs`, `tests/client.rs`, `tests/portable.rs`,
   `tests/portable_file.rs`, `tests/pipes.rs` and
-  `tests/tokio_reactor.rs`, whose children are `findstr` and `cmd` on
+  `tests/tokio_reactor.rs`, whose children include a copying filter and `cmd` on
   Windows. They run on io_uring and on the
   completion port alike, so that the API the engines share is held to
   one behaviour; what the port does its own way, a file's stream into a

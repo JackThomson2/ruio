@@ -1,13 +1,13 @@
 //! Child processes inside the runtime, on Windows.
 //!
-//! The children are programs every Windows has: `cmd`; `findstr ^`, which
-//! copies its input to its output, as `cat` does, for lines that end in
-//! CRLF; and `ping -n`, which takes about a second for each echo after the
-//! first.
+//! The children include a copying filter, `cmd`, and `ping -n`, which
+//! takes about a second for each echo after the first.
 
 #![cfg(ruio_iocp)]
 
 mod support;
+#[path = "support/windows_echo.rs"]
+mod windows_echo;
 
 use std::future::{Future, poll_fn};
 use std::io::{self, ErrorKind, IoSlice};
@@ -21,6 +21,7 @@ use ruio::io::{AsyncRead, AsyncWrite};
 use ruio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 
 use support::{PATIENCE, within};
+use windows_echo::command as cat;
 
 /// `CREATE_NO_WINDOW`, a flag of `CreateProcessW`'s.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -31,13 +32,6 @@ fn assert_send<T: Send>(_: &T) {}
 fn shell(script: &str) -> Command {
     let mut command = Command::new("cmd");
     command.args(["/d", "/c"]).raw_arg(script);
-    command
-}
-
-/// A child that copies its input to its output, line by line.
-fn cat() -> Command {
-    let mut command = Command::new("findstr");
-    command.arg("^");
     command
 }
 
@@ -98,7 +92,7 @@ async fn output_collects_both_streams_with_no_input() -> io::Result<()> {
     assert_eq!(output.status.code(), Some(2));
     assert_eq!(
         output.stdout, b"out\r\n",
-        "the input is null, so findstr ends at once"
+        "the input is null, so the text filter ends at once"
     );
     assert_eq!(output.stderr, b"err\r\n");
     // Streams set explicitly stay as they are.
@@ -201,8 +195,8 @@ async fn poll_write_vectored_writes_the_buffers_in_order() -> io::Result<()> {
 
 /// The calls made with no wait: a read before anything has arrived would
 /// block, and one once the pipe is readable takes what arrived; a write
-/// once the pipe is writable goes at once. `findstr` holds its output back
-/// until its input ends, so the input is closed before the output is read.
+/// once the pipe is writable goes at once. Close the input before reading
+/// the output so the child can finish even if it buffers its last line.
 #[ruio::test]
 async fn try_read_and_try_write_wait_for_nothing() -> io::Result<()> {
     let mut child = cat().stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;

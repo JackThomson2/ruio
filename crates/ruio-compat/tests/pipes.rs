@@ -1,6 +1,6 @@
 //! The adapter for a child's pipes: tokio's, futures-io's and hyper's
 //! traits over the pipes of a child that copies its input to its output,
-//! `cat`, or on Windows `findstr`, each pipe with its own direction.
+//! `cat`, or a Windows copying filter, each pipe with its own direction.
 
 #![cfg(all(
     feature = "tokio",
@@ -10,6 +10,9 @@
 ))]
 
 mod support;
+#[cfg(ruio_iocp)]
+#[path = "../../ruio/tests/support/windows_echo.rs"]
+mod windows_echo;
 
 use std::io;
 use std::process::Stdio;
@@ -35,13 +38,10 @@ fn cat() -> io::Result<Child> {
         .spawn()
 }
 
-/// A `findstr` matching the start of every line, which copies lines that
-/// end in CRLF byte for byte, its input and output piped. It holds a small
-/// output back until its input ends.
+/// A Windows text filter or the byte-copy fixture selected by cross CI.
 #[cfg(ruio_iocp)]
 fn cat() -> io::Result<Child> {
-    Command::new("findstr")
-        .arg("^")
+    windows_echo::command()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .kill_on_drop(true)
@@ -55,7 +55,7 @@ fn payload(len: usize, seed: usize) -> Vec<u8> {
 }
 
 /// `len` bytes or so that differ with `seed`, for the child to copy:
-/// lines of text, each ending in CRLF, as `findstr` copies them.
+/// lines of printable text, each ending in CRLF.
 #[cfg(ruio_iocp)]
 fn payload(len: usize, seed: usize) -> Vec<u8> {
     let mut data = Vec::with_capacity(len + 64);
@@ -332,7 +332,7 @@ async fn hyper_traits_carry_data_through_a_child() -> io::Result<()> {
     // Still open: the child copies what is written after the shutdown.
     #[cfg(unix)]
     let last = "!";
-    // The line's end too, which findstr copies a line by.
+    // Finish the last line sent to the Windows text filter.
     #[cfg(ruio_iocp)]
     let last = "!\r\n";
     within(poll_fn(|cx| {

@@ -16,10 +16,10 @@
 //! once its last handle closes.
 //!
 //! [`Child::wait`] waits on the port of the thread that polls it for the
-//! process's handle to be signaled, as it is once the process has exited,
-//! with a wait completion packet that the system posts to the port then,
-//! and no thread blocks meanwhile. A wait dropped before it completes, under
-//! a timeout say, takes its packet back, and leaves the status to the next.
+//! process's handle to be signaled on exit. The port receives a native
+//! wait packet or, where those packets are unavailable, a signal relayed
+//! by the Windows thread pool. No executor thread blocks. Dropping a wait
+//! cancels its registration and leaves the exit status for the next wait.
 //! Off-runtime, waits for a running child and for its pipes can use the
 //! port selected by [`set_foreign_handle_port`](crate::io::set_foreign_handle_port).
 //! With no live port they fail with [`io::ErrorKind::Unsupported`]. The

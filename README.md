@@ -62,7 +62,7 @@ and tokio's reactor included, so that hyper and rustls run there.
 To wait for portable files, child pipes or child exit from another
 executor, call `ruio::io::set_foreign_handle_port()` inside a ruio
 runtime that will keep driving its port. This is opt-in and separate
-from socket readiness; no helper thread is started.
+from socket readiness; ruio starts no dedicated waiter thread.
 On `fs::portable::File`, `read`, `write`, `read_at` and `write_at` accept
 `.timeout(duration)`. If Windows cancels the transfer at its deadline,
 it returns `TimedOut` with the original buffer. A timed-out write is not
@@ -399,8 +399,10 @@ To set up Wine and run the Windows suite in the same kind of VM:
 bash ci/wine.sh --setup
 ```
 
-This runs the IOCP facade, named pipe and socket readiness suites. No Windows
-SDK, display or 32-bit Wine is needed. The runner uses a dedicated Wine prefix
+This runs the IOCP facade, handle-wait and socket readiness suites, plus
+portable file and child-pipe tests on ruio and Tokio. The launcher builds
+a byte-copy child so the pipe tests do not depend on Wine's text filters.
+No Windows SDK, display or 32-bit Wine is needed. The runner uses a dedicated Wine prefix
 under `${XDG_CACHE_HOME:-$HOME/.cache}/ruio-wine` unless you set `WINEPREFIX`.
 Pass Cargo selectors and harness arguments to try another test:
 
@@ -408,8 +410,11 @@ Pass Cargo selectors and harness arguments to try another test:
 bash ci/wine.sh -p ruio-iocp --test net streams_of_one_runtime_echo_a_megabyte -- --exact
 ```
 
-Wine 9 lacks Windows' wait completion packets. The engine uses port timeouts
-instead of its fine timer; explicit handle waits return `Unsupported`.
+Wine 9 lacks Windows' native wait completion packets. For event, process
+and thread handles, ruio uses a one-shot Windows thread-pool wait that
+posts to the same current or designated IOCP. Without a live port a
+pending wait still returns `Unsupported`; a socket reactor alone does
+not serve handles. The fine timer still falls back to port timeouts.
 The full `net` suite also shows differences in socket linger and transferring
 a stream between engines. Confirm these paths on Windows rather than
 weakening the assertions for Wine.

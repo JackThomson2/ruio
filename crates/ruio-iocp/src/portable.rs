@@ -9,8 +9,9 @@
 //!
 //! - [`HandleWait`] waits for a handle to be signaled, as a process is once
 //!   it has exited, or an event once an operation that names it has
-//!   completed, with a wait completion packet that the system posts to the
-//!   port. Off-runtime it can use an explicitly selected port instead.
+//!   completed. The port receives a native wait packet or, where that API
+//!   is absent, a notification posted by a Windows thread-pool wait.
+//!   Off-runtime it can use an explicitly selected port instead.
 //! - [`ReadyWait`] waits for a socket to be ready, with a poll of the AFD
 //!   driver's that completes to the port, through a handle of the driver's
 //!   that each engine opens: so a socket that no port has, read and written

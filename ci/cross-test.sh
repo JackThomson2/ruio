@@ -36,7 +36,9 @@ case $runtime in
         export WINEDEBUG="${WINEDEBUG:--all,err+all}"
         mkdir -p -m 700 -- "$WINEPREFIX"
         warmup=(wine cmd /d /c exit 0)
-        suite=(-p ruio-iocp --test ready --test pipe -p ruio --test iocp)
+        suite=(-p ruio-iocp --test ready --test pipe --test wait --test foreign_handle_port
+               -p ruio --test iocp --test fs_portable --test process_iocp
+               -p ruio-compat --test pipes --test portable_file --test tokio_reactor)
         ;;
     *)
         echo "Usage: $0 {darling|wine} [--setup] [cargo test arguments...]" >&2
@@ -73,6 +75,16 @@ if ! timeout -k 5s 1m "${warmup[@]}" </dev/null >"$log" 2>&1; then
     cat "$log" >&2
     echo "Could not start ${warmup[0]} for $target." >&2
     exit 1
+fi
+
+if [[ $runtime == wine ]]; then
+    # Wine 9's findstr does not echo "^" matches, and its pager inserts
+    # prompts even with stdout redirected. Preserve exact byte assertions.
+    fixture_dir="$PWD/target/cross-fixtures"
+    cargo-zigbuild build --locked --target "$target" --target-dir "$fixture_dir" \
+        --manifest-path ci/fixtures/windows-echo/Cargo.toml
+    RUIO_TEST_ECHO=$(winepath -w "$fixture_dir/$target/debug/ruio-test-echo.exe")
+    export RUIO_TEST_ECHO
 fi
 
 cargo-zigbuild test --config ci/cross-test.toml --target "$target" \
