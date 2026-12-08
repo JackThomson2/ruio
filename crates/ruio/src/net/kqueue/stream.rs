@@ -21,14 +21,14 @@ use crate::io::{AsyncRead, AsyncWrite};
 #[derive(Debug)]
 pub struct Read<'a, B> {
     op: Operation<'a, B>,
-    input: Input,
+    input: Input<'a>,
 }
 
 impl<'a, B: IoBufMut> Read<'a, B> {
-    pub(super) fn packet(reg: &'a Registration, buf: B) -> Self {
+    pub(super) fn new(input: Input<'a>, buf: B) -> Self {
         Self {
-            op: Operation::new(reg, buf),
-            input: Input::Packet,
+            op: Operation::new(input.registration(), buf),
+            input,
         }
     }
 
@@ -44,8 +44,8 @@ impl<B: IoBufMut> Future for Read<'_, B> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let Self { op, input } = self.get_mut();
-        op.poll_with(cx, Registration::readable, |socket, buf| {
-            input.read(socket, buf)
+        op.poll(cx, |cx, reg, wait, buf| {
+            poll_retry(cx, wait, reg, Registration::readable, || input.read(buf))
         })
     }
 }
@@ -257,10 +257,7 @@ macro_rules! stream_io {
             /// Reads from the start of `buf` up to its capacity, returning
             /// the byte count (zero at EOF) and the original buffer.
             pub fn read<B: IoBufMut>(&self, buf: B) -> Read<'_, B> {
-                Read {
-                    op: Operation::new(&self.registration, buf),
-                    input: Input::Stream,
-                }
+                Read::new(Input::Stream(&self.registration), buf)
             }
 
             /// Fills `buf` from its start, returning it even on error.

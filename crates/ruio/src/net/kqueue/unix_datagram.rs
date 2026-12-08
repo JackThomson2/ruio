@@ -6,7 +6,7 @@ use std::path::Path;
 use ruio_kqueue::{Handle, Registration};
 use socket2::{Domain, SockRef, Socket, Type};
 
-use super::datagram::read_addr;
+use super::datagram::{Input, read_addr};
 use super::{Read, RecvFrom, RecvStream, SendTo, UnixAddr, Write, current, pathname, unix_addr};
 use crate::buf::{BufPool, IoBuf, IoBufMut};
 
@@ -77,13 +77,13 @@ impl UnixDatagram {
     /// Receives one datagram. Returns the number of bytes copied, discarding
     /// any tail that did not fit, even if the buffer has zero capacity.
     pub fn recv<B: IoBufMut>(&self, buf: B) -> Read<'_, B> {
-        Read::packet(&self.0, buf)
+        Read::new(Input::Packet(&self.0), buf)
     }
 
     /// Receives datagrams into buffers of `pool` without their sender
     /// addresses; see [`RecvStream`].
     pub fn recv_stream(&self, pool: &BufPool) -> RecvStream<'_> {
-        RecvStream::packets(&self.0, pool)
+        RecvStream::packets(Input::Packet(&self.0), pool)
     }
 
     /// Sends the initialized bytes as one datagram to `path`, even when
@@ -101,6 +101,6 @@ impl UnixDatagram {
     /// Receives one datagram and its sender, which may be unnamed. The result
     /// counts the bytes copied; any tail beyond the buffer's capacity is discarded.
     pub fn recv_from<B: IoBufMut>(&self, buf: B) -> RecvFrom<'_, B, UnixAddr> {
-        RecvFrom::new(&self.0, buf, unix_addr)
+        RecvFrom::new(Input::Packet(&self.0), buf, unix_addr)
     }
 }

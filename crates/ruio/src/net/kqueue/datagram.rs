@@ -6,7 +6,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use ruio_kqueue::Registration;
+use ruio_kqueue::{Registration, SharedUdp};
 use socket2::{MaybeUninitSlice, SockAddr, SockAddrStorage, SockRef};
 
 use super::{initialized, op::Operation, writable};
@@ -84,58 +84,87 @@ unsafe fn receive<B: IoBufMut, A>(
     Ok((n, addr))
 }
 
-/// What a readable registration supplies. A receive always initializes
-/// exactly the copied prefix; only a byte stream interprets zero as EOF.
+/// The same source selects both where to take bytes and where to wait.
+/// For a shared UDP member the readable fd signals the inbox, not the
+/// member's real socket. No receive may bypass the router.
 #[derive(Clone, Copy, Debug)]
-pub(super) enum Input {
-    Stream,
-    Packet,
+pub(super) enum Input<'a> {
+    Stream(&'a Registration),
+    Packet(&'a Registration),
+    Shared(&'a SharedUdp),
 }
 
-impl Input {
-    pub(super) fn eof(self, n: usize) -> bool {
-        n == 0 && matches!(self, Self::Stream)
-    }
-
-    pub(super) fn peek(self, socket: &SockRef<'_>) -> io::Result<()> {
-        socket.peek(&mut [MaybeUninit::uninit()]).map(drop)
-    }
-
-    pub(super) fn read<B: IoBufMut>(self, socket: &SockRef<'_>, buf: &mut B) -> io::Result<usize> {
-        if self.eof(buf.bytes_total()) {
-            // A zero-capacity stream read, unlike a datagram, consumes nothing.
-            return Ok(0);
+impl<'a> Input<'a> {
+    pub(super) fn registration(self) -> &'a Registration {
+        match self {
+            Self::Stream(reg) | Self::Packet(reg) => reg,
+            Self::Shared(member) => member.readable(),
         }
-        // SAFETY: recv without MSG_TRUNC reports the number of bytes copied.
-        let (n, ()) = unsafe { receive(buf, |dst| Ok((socket.recv(dst)?, ())))? };
-        Ok(n)
     }
 
-    fn read_from<B: IoBufMut>(
-        self,
-        socket: &SockRef<'_>,
-        buf: &mut B,
-    ) -> io::Result<(usize, SockAddr)> {
-        // SAFETY: recv_from reports the number of bytes copied.
-        unsafe { receive(buf, |dst| recv_from(socket, dst)) }
+    pub(super) fn eof(self, n: usize) -> bool {
+        n == 0 && matches!(self, Self::Stream(_))
     }
 
-    pub(super) fn addressed<B: IoBufMut>(
-        self,
-        socket: &SockRef<'_>,
-        buf: &mut B,
-    ) -> io::Result<(SocketAddr, bool)> {
+    pub(super) fn peek(self) -> io::Result<()> {
+        match self {
+            Self::Stream(reg) | Self::Packet(reg) => SockRef::from(reg)
+                .peek(&mut [MaybeUninit::uninit()])
+                .map(drop),
+            Self::Shared(member) => member.peek(),
+        }
+    }
+
+    pub(super) fn read<B: IoBufMut>(self, buf: &mut B) -> io::Result<usize> {
+        match self {
+            Self::Stream(_) if buf.bytes_total() == 0 => Ok(0),
+            Self::Stream(reg) | Self::Packet(reg) => {
+                // SAFETY: recv without MSG_TRUNC reports only copied bytes.
+                unsafe { receive(buf, |dst| Ok((SockRef::from(reg).recv(dst)?, ()))) }
+                    .map(|(n, ())| n)
+            }
+            Self::Shared(member) => shared_packet(member, buf).map(|(n, _, _)| n),
+        }
+    }
+
+    fn read_from<B: IoBufMut>(self, buf: &mut B) -> io::Result<(usize, SockAddr)> {
+        match self {
+            Self::Stream(reg) | Self::Packet(reg) => {
+                // SAFETY: recv_from reports the number of bytes copied.
+                unsafe { receive(buf, |dst| recv_from(&SockRef::from(reg), dst)) }
+            }
+            Self::Shared(member) => shared_packet(member, buf).map(|(n, from, _)| (n, from.into())),
+        }
+    }
+
+    pub(super) fn addressed<B: IoBufMut>(self, buf: &mut B) -> io::Result<(SocketAddr, bool)> {
+        let reg = match self {
+            Self::Stream(reg) | Self::Packet(reg) => reg,
+            Self::Shared(member) => {
+                return shared_packet(member, buf).map(|(_, from, cut)| (from, cut));
+            }
+        };
         // SAFETY: recvmsg without input MSG_TRUNC reports the copied
         // length; truncation of the original packet is an output flag.
         let (_, (addr, truncated)) = unsafe {
             receive(buf, |dst| {
                 let mut bufs = [MaybeUninitSlice::new(dst)];
-                let (n, flags, addr) = socket.recv_from_vectored(&mut bufs)?;
+                let (n, flags, addr) = SockRef::from(reg).recv_from_vectored(&mut bufs)?;
                 Ok((n, (addr, flags.is_truncated())))
             })
         }?;
         Ok((super::inet(addr)?, truncated))
     }
+}
+
+fn shared_packet<B: IoBufMut>(
+    member: &SharedUdp,
+    buf: &mut B,
+) -> io::Result<(usize, SocketAddr, bool)> {
+    let (n, from, cut) = member.recv(writable(buf))?;
+    // SAFETY: SharedUdp::recv copied n initialized bytes into the buffer.
+    unsafe { buf.set_init(n) };
+    Ok((n, from, cut))
 }
 
 /// Sends a datagram to an address, returning the buffer on
@@ -184,19 +213,15 @@ impl<B: IoBuf> Future for SendTo<'_, B> {
 #[derive(Debug)]
 pub struct RecvFrom<'a, B, A = SocketAddr> {
     op: Operation<'a, B>,
-    input: Input,
+    input: Input<'a>,
     decode: fn(SockAddr) -> io::Result<A>,
 }
 
 impl<'a, B: IoBufMut, A> RecvFrom<'a, B, A> {
-    pub(super) fn new(
-        registration: &'a Registration,
-        buf: B,
-        decode: fn(SockAddr) -> io::Result<A>,
-    ) -> Self {
+    pub(super) fn new(input: Input<'a>, buf: B, decode: fn(SockAddr) -> io::Result<A>) -> Self {
         Self {
-            op: Operation::new(registration, buf),
-            input: Input::Packet,
+            op: Operation::new(input.registration(), buf),
+            input,
             decode,
         }
     }
@@ -214,9 +239,11 @@ impl<B: IoBufMut, A> Future for RecvFrom<'_, B, A> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let Self { op, input, decode } = self.get_mut();
-        op.poll_with(cx, Registration::readable, |socket, buf| {
-            let (n, from) = input.read_from(socket, buf)?;
-            Ok((n, decode(from)?))
+        op.poll(cx, |cx, reg, wait, buf| {
+            super::poll_retry(cx, wait, reg, Registration::readable, || {
+                let (n, from) = input.read_from(buf)?;
+                Ok((n, decode(from)?))
+            })
         })
     }
 }

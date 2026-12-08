@@ -118,14 +118,14 @@ fn listen(addr: SockAddr) -> io::Result<Registration> {
     current()?.register_owned(listening_socket(&addr)?.into())
 }
 
-fn bind_tcp<T>(
+fn first_bound<T>(
     addr: impl net::ToSocketAddrs,
     mut bind: impl FnMut(SocketAddr) -> io::Result<T>,
 ) -> io::Result<T> {
     let mut last = None;
     for addr in addr.to_socket_addrs()? {
         match bind(addr) {
-            Ok(listener) => return Ok(listener),
+            Ok(bound) => return Ok(bound),
             Err(e) => last = Some(e),
         }
     }
@@ -212,7 +212,7 @@ impl TcpListener {
     ///
     /// Returns the last bind error, or `InvalidInput` for an empty list.
     pub fn bind(addr: impl net::ToSocketAddrs) -> io::Result<Self> {
-        bind_tcp(addr, |addr| {
+        first_bound(addr, |addr| {
             Ok(Self {
                 registration: listen(addr.into())?,
                 _share: None,
@@ -231,7 +231,7 @@ impl TcpListener {
     /// closes when the last listener is dropped. An ordinary bind and
     /// a shared bind to the same address conflict with `AddrInUse`.
     pub fn bind_reuseport(addr: impl net::ToSocketAddrs) -> io::Result<Self> {
-        bind_tcp(addr, |addr| {
+        first_bound(addr, |addr| {
             let (registration, share) = shared::bind(addr)?;
             Ok(Self {
                 registration,

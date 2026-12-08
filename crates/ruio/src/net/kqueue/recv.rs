@@ -8,7 +8,6 @@ use std::task::{Context, Poll, Waker, ready};
 
 use ruio_buf::pool::Claim;
 use ruio_kqueue::{Readiness, Registration};
-use socket2::SockRef;
 
 use super::datagram::Input;
 use crate::buf::{BufBundle, BufLease, BufPool};
@@ -27,11 +26,11 @@ pub struct RecvStream<'a>(Receiver<'a, Payload>);
 
 impl<'a> RecvStream<'a> {
     pub(super) fn bytes(socket: &'a Registration, pool: &BufPool) -> Self {
-        Self(Receiver::new(socket, pool, Input::Stream, Payload))
+        Self(Receiver::new(Input::Stream(socket), pool, Payload))
     }
 
-    pub(super) fn packets(socket: &'a Registration, pool: &BufPool) -> Self {
-        Self(Receiver::new(socket, pool, Input::Packet, Payload))
+    pub(super) fn packets(input: Input<'a>, pool: &BufPool) -> Self {
+        Self(Receiver::new(input, pool, Payload))
     }
 
     /// The next data, or `None` after EOF or after an error has been yielded.
@@ -72,11 +71,7 @@ impl<'a> RecvStream<'a> {
 pub struct RecvFromStream<'a>(Receiver<'a, Addressed>);
 
 impl<'a> RecvFromStream<'a> {
-    pub(super) fn new(
-        socket: &'a Registration,
-        pool: &BufPool,
-        local: SocketAddr,
-    ) -> io::Result<Self> {
+    pub(super) fn new(input: Input<'a>, pool: &BufPool, local: SocketAddr) -> io::Result<Self> {
         let headroom = match local {
             SocketAddr::V4(_) => 32,
             SocketAddr::V6(_) => 48,
@@ -87,12 +82,7 @@ impl<'a> RecvFromStream<'a> {
                 "the pool's buffers have no room for a datagram after its header and address",
             ));
         }
-        Ok(Self(Receiver::new(
-            socket,
-            pool,
-            Input::Packet,
-            Addressed { headroom },
-        )))
+        Ok(Self(Receiver::new(input, pool, Addressed { headroom })))
     }
 
     /// The next datagram, or `None` after an error has been yielded.
@@ -175,12 +165,7 @@ trait Receive {
     type Item;
 
     /// Receives into a lease without waiting. Only byte-stream EOF is `None`.
-    fn recv(
-        &self,
-        input: Input,
-        socket: &SockRef<'_>,
-        lease: BufLease,
-    ) -> io::Result<Option<Self::Item>>;
+    fn recv(&self, input: Input<'_>, lease: BufLease) -> io::Result<Option<Self::Item>>;
 }
 
 #[derive(Debug)]
@@ -189,13 +174,8 @@ struct Payload;
 impl Receive for Payload {
     type Item = BufBundle;
 
-    fn recv(
-        &self,
-        input: Input,
-        socket: &SockRef<'_>,
-        mut lease: BufLease,
-    ) -> io::Result<Option<BufBundle>> {
-        let n = input.read(socket, &mut lease)?;
+    fn recv(&self, input: Input<'_>, mut lease: BufLease) -> io::Result<Option<BufBundle>> {
+        let n = input.read(&mut lease)?;
         if input.eof(n) {
             return Ok(None);
         }
@@ -211,14 +191,9 @@ struct Addressed {
 impl Receive for Addressed {
     type Item = Datagram;
 
-    fn recv(
-        &self,
-        input: Input,
-        socket: &SockRef<'_>,
-        mut lease: BufLease,
-    ) -> io::Result<Option<Datagram>> {
+    fn recv(&self, input: Input<'_>, mut lease: BufLease) -> io::Result<Option<Datagram>> {
         lease.leave_out(self.headroom);
-        let (from, truncated) = input.addressed(socket, &mut lease)?;
+        let (from, truncated) = input.addressed(&mut lease)?;
         Ok(Some(Datagram {
             data: lease,
             from,
@@ -231,8 +206,7 @@ impl Receive for Addressed {
 /// never both. It only holds a checked-out lease during a synchronous read.
 #[derive(Debug)]
 struct Receiver<'a, R> {
-    socket: &'a Registration,
-    input: Input,
+    input: Input<'a>,
     claim: Claim,
     wait: Option<Readiness>,
     receive: R,
@@ -240,9 +214,8 @@ struct Receiver<'a, R> {
 }
 
 impl<'a, R: Receive> Receiver<'a, R> {
-    fn new(socket: &'a Registration, pool: &BufPool, input: Input, receive: R) -> Self {
+    fn new(input: Input<'a>, pool: &BufPool, receive: R) -> Self {
         Self {
-            socket,
             input,
             claim: Claim::new(pool),
             wait: None,
@@ -262,7 +235,7 @@ impl<'a, R: Receive> Receiver<'a, R> {
         // Before joining or rejoining the pool queue, check that the socket
         // has data. A previous receive (or readiness notification) need not
         // imply there's still data when the pool runs out.
-        if let Err(err) = self.input.peek(&SockRef::from(self.socket)) {
+        if let Err(err) = self.input.peek() {
             if err.kind() == io::ErrorKind::WouldBlock {
                 self.claim.cancel();
             }
@@ -291,9 +264,7 @@ impl<'a, R: Receive> Receiver<'a, R> {
                 cx.as_deref_mut().unwrap_or(&mut noop)
             ));
             let result = match ready!(self.poll_lease(cx.as_deref_mut())) {
-                Ok(lease) => self
-                    .receive
-                    .recv(self.input, &SockRef::from(self.socket), lease),
+                Ok(lease) => self.receive.recv(self.input, lease),
                 Err(err) => Err(err),
             };
             match result {
@@ -302,7 +273,7 @@ impl<'a, R: Receive> Receiver<'a, R> {
                     if cx.is_none() {
                         return Poll::Pending;
                     }
-                    self.wait = Some(self.socket.readable());
+                    self.wait = Some(self.input.registration().readable());
                 }
                 Ok(Some(item)) => {
                     self.wait = None;
