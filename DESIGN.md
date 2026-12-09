@@ -4012,6 +4012,36 @@ With both workers occupied, finishing sooner also shortened the probe's wait.
 The gain is in counting bytes in warm memory, not in the blocking pool;
 it does not imply shorter file reads, parsing or SQLite queries.
 
+`blocking_burst` measures the pool instead of the scan. When a batch
+reserves every existing worker from the idle count, and needs at least
+two, one condition-variable broadcast replaces a wake per worker. The
+reservation is made under the queue lock; the wake is sent after unlocking.
+A partial burst, or one arriving with a worker busy, spinning or already
+notified, does not broadcast. Workers still dequeue one job at a time in
+FIFO order.
+
+`taskset -c 24-40 cargo bench -p ruio-executor --bench blocking_burst`,
+Linux 7.0, io_uring, Xeon Platinum 8488C: median p50 / p99 in µs from
+eight interleaved runs per build. The pool is warm, spin is off and the
+submitter waits 250 µs between bursts. Each job timestamps entry before
+meeting its peers at a barrier, so the last start measures dispatch to
+distinct workers, not one worker draining no-ops. Submit is time inside
+`spawn_batch`, including preparing the jobs.
+
+| Jobs / workers | Submit, individual wakes | Submit, group if full | Last start, individual wakes | Last start, group if full |
+|---|---:|---:|---:|---:|
+| 1 / 4 | 1.15 / 1.80 | 1.17 / 1.83 | 3.86 / 7.02 | 3.87 / 7.07 |
+| 2 / 4 | 1.81 / 2.53 | 1.84 / 2.54 | 4.24 / 7.82 | 4.25 / 7.71 |
+| 4 / 4 | 3.26 / 4.41 | 2.51 / 3.67 | 5.58 / 9.49 | 4.87 / 8.86 |
+| 1 / 16 | 1.06 / 1.43 | 1.06 / 1.40 | 4.02 / 6.79 | 4.02 / 6.91 |
+| 8 / 16 | 6.22 / 7.61 | 6.26 / 7.73 | 8.71 / 12.65 | 8.88 / 13.13 |
+| 16 / 16 | 12.60 / 15.73 | 8.26 / 10.82 | 15.19 / 20.57 | 10.99 / 15.75 |
+
+This reduces the cost of waking a group, not the wait behind a running
+closure. With no barrier or quiet interval, submitting and joining batches
+of 128 no-ops gave 3.83M → 3.69M jobs/s with four workers and 2.52M →
+2.66M with sixteen: not a uniform throughput gain.
+
 `read dir`, added as the directory reads moved to the pool, lists a
 directory of a thousand empty files: opened through the ring, its entries
 read in batches on the blocking pool and every entry taken, against

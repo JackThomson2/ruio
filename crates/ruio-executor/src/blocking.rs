@@ -367,7 +367,7 @@ impl Inner {
         if count == 0 {
             return;
         }
-        let (notify, make) = {
+        let (notify, wake_all, make) = {
             let mut shared = lock(&self.shared);
             // A spinner covers one new job only if none was queued before.
             let spin = shared.spinning && shared.queue.is_empty();
@@ -383,11 +383,18 @@ impl Inner {
             shared.idle -= notify;
             shared.notified += notify;
             let make = (need - notify).min(self.limit - shared.threads);
+            // Broadcast only if this batch claimed every existing worker
+            // from the idle count, not including threads about to be made.
+            let wake_all = notify > 1 && notify == shared.threads;
             shared.threads += make;
-            (notify, make)
+            (notify, wake_all, make)
         };
-        for _ in 0..notify {
-            self.condvar.notify_one();
+        if wake_all {
+            self.condvar.notify_all();
+        } else {
+            for _ in 0..notify {
+                self.condvar.notify_one();
+            }
         }
         if make != 0 {
             self.make_threads(make);
