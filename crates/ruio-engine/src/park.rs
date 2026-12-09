@@ -7,7 +7,6 @@
 //! and nothing does I/O; and, as the smallest engine that keeps the
 //! contract, where a new engine can start from.
 
-use std::cell::Cell;
 use std::fmt;
 use std::io;
 use std::marker::PhantomData;
@@ -21,7 +20,7 @@ use loom::sync::{Arc, Condvar, Mutex, atomic::AtomicBool};
 #[cfg(not(all(test, ruio_loom)))]
 use std::sync::{Arc, Condvar, Mutex, atomic::AtomicBool};
 
-use crate::{Build, Engine, Unpark};
+use crate::{Build, Engine, Unpark, WakeTimers, Window};
 
 /// The ID of the next parker.
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -45,10 +44,7 @@ pub struct Parker {
 struct Inner {
     id: u64,
     notify: Arc<Notify>,
-    /// The deadline the timer is armed for, if it is.
-    armed: Cell<Option<Duration>>,
-    /// Whether the timer has fired since `timer_fired` last asked.
-    fired: Cell<bool>,
+    timers: WakeTimers,
 }
 
 /// What a parker shares with its unparkers.
@@ -82,19 +78,8 @@ impl Parker {
             inner: Rc::new(Inner {
                 id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
                 notify: Arc::default(),
-                armed: Cell::new(None),
-                fired: Cell::new(false),
+                timers: WakeTimers::default(),
             }),
-        }
-    }
-
-    /// Records that the timer fired, if its deadline has passed.
-    fn check_timer(&self) {
-        if let Some(deadline) = self.inner.armed.get()
-            && deadline <= Self::monotonic_now()
-        {
-            self.inner.armed.set(None);
-            self.inner.fired.set(true);
         }
     }
 }
@@ -114,7 +99,7 @@ impl Engine for Parker {
     }
 
     fn submit(&self) -> io::Result<()> {
-        self.check_timer();
+        self.inner.timers.fire_due(Self::monotonic_now);
         Ok(())
     }
 
@@ -122,14 +107,14 @@ impl Engine for Parker {
         self.inner.notify.notified.load(Ordering::Acquire)
             || self
                 .inner
-                .armed
-                .get()
-                .is_some_and(|deadline| deadline <= Self::monotonic_now())
+                .timers
+                .window()
+                .is_some_and(|w| w.earliest() <= Self::monotonic_now())
     }
 
     fn park(&self, timeout: Option<Duration>) -> io::Result<()> {
         let after = timeout.map(|timeout| Self::monotonic_now().saturating_add(timeout));
-        let until = match (after, self.inner.armed.get()) {
+        let until = match (after, self.inner.timers.window().map(Window::roundest)) {
             (Some(after), Some(armed)) => Some(after.min(armed)),
             (after, armed) => after.or(armed),
         };
@@ -155,20 +140,26 @@ impl Engine for Parker {
             };
         }
         drop(guard);
-        self.check_timer();
+        self.inner.timers.fire_due(Self::monotonic_now);
         Ok(())
     }
 
     fn wake_at(&self, deadline: Duration) -> io::Result<()> {
-        let armed = &self.inner.armed;
-        if armed.get().is_none_or(|armed| deadline < armed) {
-            armed.set(Some(deadline));
-        }
+        self.inner.timers.request(Window::new(deadline, deadline));
         Ok(())
     }
 
     fn timer_fired(&self) -> bool {
-        self.inner.fired.replace(false)
+        self.inner.timers.timer_fired()
+    }
+
+    fn set_wheel_wake(&self, window: Option<Window>) -> io::Result<()> {
+        self.inner.timers.set_wheel(window);
+        Ok(())
+    }
+
+    fn wheel_fired(&self) -> bool {
+        self.inner.timers.wheel_fired()
     }
 
     fn unparker(&self) -> Unparker {

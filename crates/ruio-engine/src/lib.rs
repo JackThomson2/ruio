@@ -29,11 +29,14 @@
 
 pub mod conformance;
 pub mod park;
+mod wake;
 
 use std::fmt;
 use std::io;
 use std::task::RawWakerVTable;
 use std::time::Duration;
+
+pub use wake::WakeTimers;
 
 /// A thread's I/O engine, as the executor running on the thread drives it.
 ///
@@ -160,6 +163,35 @@ pub trait Engine: Sized + 'static {
     /// Whether the timer [`wake_at`](Engine::wake_at) armed has fired since
     /// this was last asked. Asking clears it.
     fn timer_fired(&self) -> bool;
+
+    /// Publishes the executor's current wheel window. Unlike a
+    /// [`wake_between`](Self::wake_between) request, this is a snapshot:
+    /// a later window supersedes an earlier one, and `None` withdraws it.
+    /// It must not postpone or withdraw a public wake request. The
+    /// executor republishes after [`wheel_fired`](Self::wheel_fired).
+    ///
+    /// Engines may conservatively wake for a superseded snapshot. The
+    /// default uses the public alarm for both purposes; override both
+    /// methods to let an idle thread sleep through obsolete deadlines.
+    ///
+    /// # Errors
+    ///
+    /// As for [`wake_between`](Self::wake_between).
+    #[inline]
+    fn set_wheel_wake(&self, window: Option<Window>) -> io::Result<()> {
+        match window {
+            Some(window) => self.wake_between(window.earliest(), window.latest()),
+            None => Ok(()),
+        }
+    }
+
+    /// Takes the notification that the wheel may have timers due. An
+    /// engine with a separate wheel alarm leaves [`timer_fired`](Self::timer_fired)
+    /// for the caller that armed the public timer.
+    #[inline]
+    fn wheel_fired(&self) -> bool {
+        self.timer_fired()
+    }
 
     /// A handle that wakes this engine from any thread.
     fn unparker(&self) -> Self::Unparker;
