@@ -7,8 +7,9 @@
 //! of a pool the process shares, and gives a [`BlockingHandle`] that awaits
 //! the output from any thread, inside a runtime or not. The pool makes
 //! threads as jobs come, up to a limit, and lets them go once they have been
-//! idle for a while; a program that wants other limits, or a pool of its
-//! own for some of its work, makes a [`Pool`].
+//! idle for a while; a program that wants other limits for it builds it
+//! with [`Builder::build_global`] before its first use, and one that wants a
+//! pool of its own for some of its work makes a [`Pool`].
 //!
 //! A job is one allocation: the closure, its output and the waker of the
 //! task awaiting it, with one word of state they are handed over through,
@@ -34,6 +35,7 @@ use std::cell::UnsafeCell;
 use std::collections::VecDeque;
 use std::fmt;
 use std::future::Future;
+use std::io;
 use std::panic::{self, AssertUnwindSafe};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -79,8 +81,9 @@ impl Class {
 /// Runs `f` on a thread of the process's pool of threads for blocking work,
 /// and gives a handle that awaits its output; see [`Pool::spawn`].
 ///
-/// The pool has the default configuration of [`Builder`]: up to 512
-/// threads, each let go after ten seconds idle, and no spinning.
+/// The pool has the default configuration of [`Builder`], up to 512
+/// threads, each let go after ten seconds idle, and no spinning, unless the
+/// program built it with [`Builder::build_global`].
 ///
 /// ```
 /// # ruio_executor::Runtime::new()?.block_on(async {
@@ -99,12 +102,15 @@ where
     global().spawn(f)
 }
 
-/// The pool [`spawn_blocking`] runs its closures on, made at the first use
-/// and never dropped.
+/// The pool [`spawn_blocking`] runs its closures on, and ruio's I/O its
+/// blocking work: made at the first use, unless [`Builder::build_global`]
+/// made it before, and never dropped.
 pub fn global() -> &'static Pool {
-    static GLOBAL: OnceLock<Pool> = OnceLock::new();
     GLOBAL.get_or_init(Pool::new)
 }
+
+/// The process's pool; see [`global`].
+static GLOBAL: OnceLock<Pool> = OnceLock::new();
 
 /// Configures and creates a [`Pool`].
 #[derive(Clone, Debug)]
@@ -209,6 +215,32 @@ impl Builder {
                 class: self.class,
             }),
         }
+    }
+
+    /// Creates the pool as the process's, the one [`global`] gives, which
+    /// [`spawn_blocking`] and ruio's I/O use for blocking work: so that a
+    /// program can bound the threads that work takes, or give them a stack
+    /// of its choosing. It must come before the pool's first use, as the
+    /// program starts.
+    ///
+    /// ```
+    /// ruio_executor::blocking::Pool::builder()
+    ///     .threads(8)
+    ///     .build_global()?;
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// `AlreadyExists` if the process's pool has been made, by an earlier
+    /// call or by its first use.
+    pub fn build_global(&self) -> io::Result<()> {
+        GLOBAL.set(self.build()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "the process's blocking pool is in use",
+            )
+        })
     }
 }
 

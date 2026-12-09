@@ -957,7 +957,9 @@ baseline are used only when probed.
   `BlockingHandle` that awaits the output from any thread, inside a runtime
   or not; `blocking::Pool` is a pool of a program's own, with a limit on its
   threads, 512 unless set, a keep-alive after which an idle thread goes, ten
-  seconds unless set, and a spin budget. A job is one allocation, the
+  seconds unless set, and a spin budget, and `Builder::build_global` makes
+  one the shared pool, if nothing has used that yet, so that a program can
+  bound the shared pool too. A job is one allocation, the
   closure, its output and the awaiting task's waker behind one word of
   state, handed over as a `oneshot`'s value is: the worker that takes the
   job checks for cancellation with one load, and publishes its output and
