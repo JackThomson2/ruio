@@ -26,7 +26,8 @@
 //!
 //! A socket that is ready again and again, as one a peer keeps full, is
 //! read with no wait at all, so each read and write spends a step of the
-//! task's budget ([`coop`]), and once the budget is spent the task yields.
+//! task's budget ([`coop`](crate::coop)), and once the budget is spent the
+//! task yields.
 //!
 //! Polled where no runtime runs, by another executor's task say, a read or
 //! a write is the same call. A wait goes to the foreign reactor
@@ -55,25 +56,26 @@
 //! [foreign handle port](super::set_foreign_handle_port).
 
 use std::fmt;
-use std::future::{Future, poll_fn};
+use std::future::Future;
 use std::io::{self, IoSlice};
 use std::mem::MaybeUninit;
 use std::os::windows::io::{AsRawHandle, AsRawSocket, AsSocket, OwnedHandle, OwnedSocket};
 use std::pin::Pin;
 use std::slice;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, ready};
 
 use ruio_iocp::portable::{HandleWait, Pipe, ReadyWait, Socket, events};
 
-use super::foreign::{Foreign, Subscription, Task};
+use super::foreign::{Foreign, Registered, Subscription};
 use super::portable::Interest;
 use crate::buf::{BufResult, IoBufs};
-use crate::coop;
 
+#[path = "../../shared/io/portable_calls.rs"]
+mod calls;
 #[path = "../../shared/io/portable_scalar.rs"]
 mod scalar;
 
+use calls::Hint;
 pub use scalar::{PortableRead, PortableReadExact, PortableWrite, PortableWriteAll};
 
 /// The events a read, and an accept, wait for.
@@ -114,20 +116,6 @@ pub(crate) struct Nonblocking {
     read: Hint,
     /// What the last writes found.
     write: Hint,
-}
-
-/// What the last transfers one way found, which says whether the next makes
-/// its call at once, or waits for the socket to be ready first.
-#[derive(Debug, Default)]
-struct Hint {
-    /// Whether the next transfer this way waits first: the last moved less
-    /// than it was to, and so drained the socket or filled it; or, on the
-    /// foreign reactor, it had to wait, or was made as the task woke from
-    /// such a wait, so that the next is likely to wait too.
-    first: AtomicBool,
-    /// Whether the last transfer this way waited on the foreign reactor, so
-    /// that the one made as the task wakes keeps `first` set.
-    waited: AtomicBool,
 }
 
 /// What a [`Nonblocking`] reads and writes.
@@ -282,30 +270,6 @@ impl Nonblocking {
         }
     }
 
-    /// Reads into `buf` what has arrived, 0 at the end, waiting with `wait`
-    /// for something to arrive if nothing has; see the module's
-    /// documentation.
-    pub(crate) fn poll_read(
-        &self,
-        cx: &mut Context<'_>,
-        buf: &mut [MaybeUninit<u8>],
-        wait: &mut Wait,
-    ) -> Poll<io::Result<usize>> {
-        let len = buf.len();
-        self.poll_transfer(cx, READABLE, wait, len, |io| io.try_read(buf))
-    }
-
-    /// Writes as much of `buf` as there is room for, waiting with `wait` for
-    /// room if there is none.
-    pub(crate) fn poll_write(
-        &self,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-        wait: &mut Wait,
-    ) -> Poll<io::Result<usize>> {
-        self.poll_transfer(cx, WRITABLE, wait, buf.len(), |io| io.try_write(buf))
-    }
-
     /// Writes as much of `bufs`, one after the other, as there is room for,
     /// waiting with `wait` for room if there is none.
     pub(crate) fn poll_write_vectored(
@@ -343,22 +307,14 @@ impl Nonblocking {
             return polled;
         }
         foreign.clear();
-        self.poll_port(cx, events, wait)
-    }
-
-    /// Waits for the socket to have any of `events`, as
-    /// [`poll_ready`](Nonblocking::poll_ready) does, with a wait of its own.
-    pub(crate) async fn ready(&self, events: u32) -> io::Result<u32> {
-        let mut wait = Wait::new();
-        let mut foreign = Subscription::default();
-        poll_fn(|cx| self.poll_ready(cx, events, &mut wait, &mut foreign)).await
+        self.poll_engine(cx, events, wait)
     }
 
     /// Waits with `wait` for any of `events` on the port of the thread that
     /// polls it: a socket as [`Socket::poll_ready`] does, a pipe as
     /// [`poll_ready`](Nonblocking::poll_ready) says.
     #[inline]
-    fn poll_port(
+    fn poll_engine(
         &self,
         cx: &mut Context<'_>,
         events: u32,
@@ -377,148 +333,16 @@ impl Nonblocking {
         }
     }
 
-    /// Runs `transfer`, a call made at once that is to move `len` bytes,
-    /// once the task's budget allows, waiting with `wait` for `events` while
-    /// it finds the socket not ready; after a transfer this way that moved
-    /// less than it was to, it waits first. See the module's documentation.
+    /// The socket's registration with the foreign reactor to wait with on
+    /// this thread, made now if it has none: on a thread of the reactor's,
+    /// where no runtime of ruio's runs. A pipe has none, as the reactor
+    /// does not serve pipes, and waits on a port.
     #[inline]
-    fn poll_transfer(
-        &self,
-        cx: &mut Context<'_>,
-        events: u32,
-        wait: &mut Wait,
-        len: usize,
-        transfer: impl FnMut(&Self) -> io::Result<usize>,
-    ) -> Poll<io::Result<usize>> {
-        let hint = if events == READABLE {
-            &self.read
-        } else {
-            &self.write
-        };
-        self.poll_call(cx, events, wait, Some(hint), len, transfer, |done| *done)
-    }
-
-    /// Runs `call`, a call made at once that takes something from the
-    /// socket, as accepting a connection does, once the task's budget
-    /// allows, waiting with `wait` for `events` while it finds the socket not
-    /// ready.
-    #[inline]
-    pub(crate) fn poll_take<T>(
-        &self,
-        cx: &mut Context<'_>,
-        events: u32,
-        wait: &mut Wait,
-        call: impl FnMut(&Self) -> io::Result<T>,
-    ) -> Poll<io::Result<T>> {
-        self.poll_call(cx, events, wait, None, 0, call, |_| 0)
-    }
-
-    /// Runs `call`, a call made at once that is to move `len` bytes, and
-    /// that moved as many as `moved` says of its output, waiting with `wait`
-    /// for `events` while it finds the socket not ready; where `hint` says
-    /// the socket is likely not ready, it waits first. On a thread of the
-    /// foreign reactor's, a call that finds the socket not ready, or one that
-    /// would wait first, is made under the reactor's readiness instead, and
-    /// waits on the reactor. Each call that succeeds spends a step of the
-    /// task's budget.
-    #[inline]
-    #[allow(clippy::too_many_arguments)]
-    fn poll_call<T>(
-        &self,
-        cx: &mut Context<'_>,
-        events: u32,
-        wait: &mut Wait,
-        hint: Option<&Hint>,
-        len: usize,
-        mut call: impl FnMut(&Self) -> io::Result<T>,
-        moved: impl Fn(&T) -> usize,
-    ) -> Poll<io::Result<T>> {
-        let proceed = ready!(coop::poll_proceed(cx));
-        // Relaxed: a hint, which says only whether the call or the wait
-        // comes first.
-        if !wait.is_waiting() && hint.is_some_and(|hint| hint.first.swap(false, Ordering::Relaxed))
-        {
-            if let Some(polled) = self.poll_registered(cx, events, hint, len, &mut call, &moved) {
-                return progressed(polled, proceed);
-            }
-            ready!(self.poll_port(cx, events, wait))?;
-        }
-        loop {
-            if wait.is_waiting() {
-                // Woken for something else, or by the poll: the poll knows
-                // which, and costs no call to ask.
-                ready!(self.poll_port(cx, events, wait))?;
-            }
-            match call(self) {
-                Ok(made) => {
-                    proceed.made_progress();
-                    if let Some(hint) = hint
-                        && short(moved(&made), len)
-                    {
-                        hint.first.store(true, Ordering::Relaxed);
-                    }
-                    return Poll::Ready(Ok(made));
-                }
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                    if let Some(polled) =
-                        self.poll_registered(cx, events, hint, len, &mut call, &moved)
-                    {
-                        return progressed(polled, proceed);
-                    }
-                    ready!(self.poll_port(cx, events, wait))?;
-                }
-                Err(err) => return Poll::Ready(Err(err)),
-            }
-        }
-    }
-
-    /// Makes `call` once the foreign reactor says the socket may be ready
-    /// for `events`, as [`Registration::poll_io`](super::Registration::poll_io)
-    /// does, on a thread of the reactor's, where no runtime of ruio's runs
-    /// and the socket is registered with the reactor, or can be; `None`
-    /// elsewhere, and for a pipe, for the wait to go to a port. A call that
-    /// has to wait leaves `hint` so that the next this way waits first, as
-    /// does the call made as the task wakes from that wait, and one that
-    /// moved less than it was to, whose readiness the reactor has cleared.
-    fn poll_registered<T>(
-        &self,
-        cx: &mut Context<'_>,
-        events: u32,
-        hint: Option<&Hint>,
-        len: usize,
-        call: &mut impl FnMut(&Self) -> io::Result<T>,
-        moved: &impl Fn(&T) -> usize,
-    ) -> Option<Poll<io::Result<T>>> {
+    fn registered(&self) -> Option<&Registered> {
         let Io::Socket(socket) = &self.io else {
             return None;
         };
-        let registered = self.foreign.here(socket.as_socket())?;
-        let polled = registered.poll_call(
-            || Task::Transfer(cx.waker().clone()),
-            interest(events),
-            len,
-            || call(self),
-            moved,
-        )?;
-        Some(match polled {
-            Poll::Ready(Ok(output)) => {
-                if let Some(hint) = hint {
-                    let woke = hint.waited.swap(false, Ordering::Relaxed);
-                    if woke || short(moved(&output), len) {
-                        hint.first.store(true, Ordering::Relaxed);
-                    }
-                }
-                Poll::Ready(Ok(output))
-            }
-            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
-            Poll::Pending => {
-                if let Some(hint) = hint {
-                    hint.first.store(true, Ordering::Relaxed);
-                    hint.waited.store(true, Ordering::Relaxed);
-                }
-                Poll::Pending
-            }
-        })
+        self.foreign.here(socket.as_socket())
     }
 
     /// Writes every initialized byte of `bufs`, one after the other, with as
@@ -586,22 +410,6 @@ fn gather<'a, V: IoBufs>(
     (count, total)
 }
 
-/// Whether a call that was to move `len` bytes and moved `done` stopped
-/// short of them, having drained the socket, or filled it.
-#[inline]
-fn short(done: usize, len: usize) -> bool {
-    0 < done && done < len
-}
-
-/// `polled`, having spent `proceed` if it made something.
-#[inline]
-fn progressed<T>(polled: Poll<io::Result<T>>, proceed: coop::Proceed) -> Poll<io::Result<T>> {
-    if let Poll::Ready(Ok(_)) = polled {
-        proceed.made_progress();
-    }
-    polled
-}
-
 /// A write of every initialized byte of several buffers, one after the
 /// other, to a socket, or a pipe, with calls made at once, as many as it
 /// takes, each of up to 64 of the buffers, which wait on the port of the
@@ -610,8 +418,9 @@ fn progressed<T>(polled: Poll<io::Result<T>>, proceed: coop::Proceed) -> Poll<io
 /// buffers, with how the writes went: a write that writes nothing fails
 /// with `WriteZero`.
 ///
-/// It spends a step of the task's budget ([`coop`]) with each write that
-/// moves data. Dropped part way, it has written what it has, and no more.
+/// It spends a step of the task's budget ([`coop`](crate::coop)) with each
+/// write that moves data. Dropped part way, it has written what it has, and
+/// no more.
 /// Its waits run as [`PortableRead`]'s do.
 ///
 /// # Panics
@@ -685,6 +494,7 @@ impl<V> fmt::Debug for PortableWriteAllVectored<'_, V> {
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+    use std::future::poll_fn;
     use std::io::{Read as _, Write as _};
     use std::net;
     use std::rc::Rc;
