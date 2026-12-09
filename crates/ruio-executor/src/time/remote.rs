@@ -668,6 +668,8 @@ mod tests {
             Pin::new(&mut sleep).poll(&mut cx),
             Poll::Ready(Ok(()))
         ));
-        assert!(matches!(Pin::new(&mut outstanding).poll(&mut cx), Poll::Ready(Err(err)) if err.kind() == io::ErrorKind::BrokenPipe));
+        assert!(
+            matches!(Pin::new(&mut outstanding).poll(&mut cx), Poll::Ready(Err(err)) if err.kind() == io::ErrorKind::BrokenPipe)
+        );
     }
 }
