@@ -8,7 +8,7 @@
 use std::future::poll_fn;
 use std::io;
 use std::mem::MaybeUninit;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::task::{Context, Poll, ready};
 
 use super::{Nonblocking, READABLE, WRITABLE, Wait, interest};
@@ -19,14 +19,47 @@ use crate::io::foreign::{Subscription, Task};
 /// its call at once, or waits for the socket or pipe to be ready first.
 #[derive(Debug, Default)]
 pub(super) struct Hint {
-    /// Whether the next transfer this way waits first: the last moved less
-    /// than it was to, and so drained the socket or pipe or filled it; or,
-    /// on the foreign reactor, it had to wait, or was made as the task woke
-    /// from such a wait, so that the next is likely to wait too.
+    /// How many more waits a `WouldBlock` lets this direction predict.
+    /// `None` leaves short-transfer predictions unbounded.
+    remaining: Option<AtomicU8>,
+    /// Whether to consult readiness before trying the system call.
     first: AtomicBool,
-    /// Whether the last transfer this way waited on the foreign reactor, so
-    /// that the one made as the task wakes keeps `first` set.
+    /// Whether the last transfer this way waited on the foreign reactor.
     waited: AtomicBool,
+}
+
+impl Hint {
+    #[cfg(ruio_uring)]
+    pub(super) fn after_would_block() -> Self {
+        Self {
+            remaining: Some(AtomicU8::new(0)),
+            ..Self::default()
+        }
+    }
+
+    fn blocked(&self) {
+        if let Some(left) = &self.remaining {
+            // On a stream of short, delayed reads, probe once in eight.
+            left.store(7, Ordering::Relaxed);
+        }
+    }
+
+    fn transferred(&self, done: usize, len: usize, woke: bool) {
+        let short = done != 0 && done < len;
+        if !woke && !short {
+            return;
+        }
+        if let Some(left) = &self.remaining {
+            // Only a prediction: concurrent readers need not agree on
+            // which of them makes the next probe.
+            let n = left.load(Ordering::Relaxed);
+            if n == 0 {
+                return;
+            }
+            left.store(n - 1, Ordering::Relaxed);
+        }
+        self.first.store(true, Ordering::Relaxed);
+    }
 }
 
 impl Nonblocking {
@@ -63,8 +96,7 @@ impl Nonblocking {
 
     /// Runs `transfer`, a call made at once that is to move `len` bytes,
     /// once the task's budget allows, waiting with `wait` for `events` while
-    /// it finds the socket or pipe not ready; after a transfer this way that
-    /// moved less than it was to, it waits first.
+    /// it finds the socket or pipe not ready.
     #[inline]
     pub(super) fn poll_transfer(
         &self,
@@ -119,12 +151,26 @@ impl Nonblocking {
         let proceed = ready!(coop::poll_proceed(cx));
         // Relaxed: a hint, which says only whether the call or the wait
         // comes first.
-        if !wait.is_waiting() && hint.is_some_and(|hint| hint.first.swap(false, Ordering::Relaxed))
+        if !wait.is_waiting()
+            && let Some(hint) = hint
+            && hint.first.swap(false, Ordering::Relaxed)
         {
-            if let Some(polled) = self.poll_registered(cx, events, hint, len, &mut call, &moved) {
+            if let Some(polled) =
+                self.poll_registered(cx, events, Some(hint), len, &mut call, &moved)
+            {
                 return progressed(polled, proceed);
             }
-            ready!(self.poll_engine(cx, events, wait))?;
+            if let Err(err) = ready!(self.poll_engine(cx, events, wait)) {
+                // A guess cannot require a wait target. Probe the socket;
+                // if it really would block, the actual wait reports why.
+                if let Some(left) = &hint.remaining
+                    && err.kind() == io::ErrorKind::Unsupported
+                {
+                    left.store(0, Ordering::Relaxed);
+                } else {
+                    return Poll::Ready(Err(err));
+                }
+            }
         }
         loop {
             if wait.is_waiting() {
@@ -135,14 +181,15 @@ impl Nonblocking {
             match call(self) {
                 Ok(made) => {
                     proceed.made_progress();
-                    if let Some(hint) = hint
-                        && short(moved(&made), len)
-                    {
-                        hint.first.store(true, Ordering::Relaxed);
+                    if let Some(hint) = hint {
+                        hint.transferred(moved(&made), len, false);
                     }
                     return Poll::Ready(Ok(made));
                 }
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    if let Some(hint) = hint {
+                        hint.blocked();
+                    }
                     if let Some(polled) =
                         self.poll_registered(cx, events, hint, len, &mut call, &moved)
                     {
@@ -159,10 +206,8 @@ impl Nonblocking {
     /// as [`Registration::poll_io`](crate::io::Registration::poll_io) does,
     /// where the thread has a registration to wait with
     /// (`Nonblocking::registered`); `None` elsewhere, for the wait to go to
-    /// the engine. A call that has to wait leaves `hint` so that the next
-    /// this way waits first, as does the call made as the task wakes from
-    /// that wait, and one that moved less than it was to, whose readiness
-    /// the reactor has cleared.
+    /// the engine. A pending transfer consults the registration again on
+    /// repoll, whether or not it predicts waits after successful transfers.
     fn poll_registered<T>(
         &self,
         cx: &mut Context<'_>,
@@ -184,9 +229,7 @@ impl Nonblocking {
             Poll::Ready(Ok(output)) => {
                 if let Some(hint) = hint {
                     let woke = hint.waited.swap(false, Ordering::Relaxed);
-                    if woke || short(moved(&output), len) {
-                        hint.first.store(true, Ordering::Relaxed);
-                    }
+                    hint.transferred(moved(&output), len, woke);
                 }
                 Poll::Ready(Ok(output))
             }
@@ -200,13 +243,6 @@ impl Nonblocking {
             }
         })
     }
-}
-
-/// Whether a call that was to move `len` bytes and moved `done` stopped
-/// short of them, having drained the socket or pipe, or filled it.
-#[inline]
-fn short(done: usize, len: usize) -> bool {
-    0 < done && done < len
 }
 
 /// `polled`, having spent `proceed` if it made something.

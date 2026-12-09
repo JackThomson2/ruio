@@ -14,15 +14,12 @@
 //! task was woken for something else, and the system call would find what
 //! the poll says it would.
 //!
-//! A read that takes less than its buffer has drained the descriptor, and a
-//! write that gives less than it was given has filled it, so the next
-//! transfer that way would only find nothing, or no room: it arms its poll
-//! first instead, without the system call, as tokio clears the readiness it
-//! has after such a transfer. A request whose answer has not come yet, the
-//! common case of a client, so costs one read, not two. The kernel checks
-//! the events as it arms the poll, so a descriptor that became ready
-//! meanwhile completes the wait at the ring's next turn: a hint gone stale
-//! costs that turn, never the readiness.
+//! A short pipe read or a short write predicts that the next transfer needs
+//! to wait: it arms its poll first. A socket read only makes that
+//! prediction after finding the socket empty. Even then it tries the read
+//! again after a few short transfers: once the peer starts sending chunks
+//! faster than the caller asks for them, subsequent reads need neither a
+//! turn of the local ring nor a round trip to a foreign one.
 //!
 //! A descriptor that is ready again and again, as one a peer keeps full, is
 //! read with no wait at all, so each read and write spends a step of the
@@ -36,11 +33,9 @@
 //! there, and a call that finds the descriptor not ready is made again
 //! under the reactor's readiness, which then says when it is worth making,
 //! with no other thread in between, as that executor's own sockets wait.
-//! A call that finds what it came for costs the reactor nothing: the next
-//! one this way goes through the reactor first only if this one had to
-//! wait, or was made as its task woke from a wait, or moved less than it
-//! was to, as a request whose answer has yet to come does. Elsewhere a wait
-//! goes to the foreign ring the embedder set
+//! A pending transfer consults the registration again when polled. Reads
+//! that probe the socket can take data without consulting the reactor.
+//! Elsewhere a wait goes to the foreign ring the embedder set
 //! ([`set_foreign_ring`](ruio_uring::set_foreign_ring)), as any portable
 //! operation first polled there does; with neither, it fails with `ENOSYS`,
 //! whose kind is [`io::ErrorKind::Unsupported`].
@@ -136,7 +131,10 @@ impl Nonblocking {
             foreign: Foreign::new(),
             fd: PortableFd::new(fd),
             kind,
-            read: Hint::default(),
+            read: match kind {
+                Kind::Socket => Hint::after_would_block(),
+                Kind::Pipe => Hint::default(),
+            },
             write: Hint::default(),
         }
     }
@@ -620,6 +618,39 @@ mod tests {
             let read = std::future::poll_fn(|cx| reader.poll_read(cx, &mut buf, &mut wait)).await;
             assert_eq!(read.unwrap(), 3);
         });
+    }
+
+    /// Already queued chunks need no wait target, even when each is much
+    /// smaller than the read buffer.
+    #[test]
+    fn successive_short_socket_reads_need_no_runtime() -> io::Result<()> {
+        let (ours, mut peer) = std::os::unix::net::UnixStream::pair()?;
+        let reader = Nonblocking::new(ours.into(), Kind::Socket)?;
+        // Start with a real wait, then leave its runtime. A prediction
+        // carried to this thread must not turn a ready read into ENOSYS.
+        run(async {
+            let mut wait = ReadyWait::new();
+            let mut buf = [MaybeUninit::uninit(); 16];
+            assert_eq!(read_at_once(&reader, &mut buf, &mut wait).await, None);
+            peer.write_all(b"x")?;
+            assert_eq!(
+                poll_fn(|cx| reader.poll_read(cx, &mut buf, &mut wait)).await?,
+                1
+            );
+            io::Result::Ok(())
+        })?;
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let mut buf = Vec::with_capacity(8192);
+        for chunk in [b"one", b"two"] {
+            peer.write_all(chunk)?;
+            let mut read = reader.read(buf);
+            let Poll::Ready((n, back)) = Pin::new(&mut read).poll(&mut cx) else {
+                panic!("a queued chunk must not park");
+            };
+            assert_eq!(&back[..n?], chunk);
+            buf = back;
+        }
+        Ok(())
     }
 
     /// A read that filled its buffer may have left more, so the next reads at

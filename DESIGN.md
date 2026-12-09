@@ -513,12 +513,11 @@ runs and as it shuts down.
   `Registration::poll_io` makes the nonblocking call under the reactor's
   readiness, which a call that would block clears, as one that moves less
   than it could does, as tokio's `AsyncFd` guard and `PollEvented` do.
-  A read or write still makes its system call at once, and costs the
-  reactor nothing if it finds what it came for: only one that would block
-  goes through the reactor, and so does the next if the last had to wait,
-  ran as its task woke from a wait, or moved less than it could, as a
-  request whose answer has yet to come does, so that it makes one read
-  that finds nothing, as on tokio, and not two. The reactor keeps one
+  A transfer that finds what it came for need not enter the reactor. One
+  that would block goes through the registration and consults it again
+  when woken. Short transfers can also suggest consulting readiness
+  before making the call; Linux socket reads limit these predictions
+  (see [Portable TCP receive](#portable-tcp-receive)). The reactor keeps one
   waker each way, as a poll-based reactor does, and many tasks can wait
   on one descriptor, as concurrent reads and accepts of a shared one do,
   so each way it is given a waker of the descriptor's own, which wakes
@@ -2410,14 +2409,13 @@ another core.
   write would take a turn of the loop, and a read that finds nothing would
   fail in the kernel first, which then arms a poll of its own and tries
   again, as the pipes of [Processes](#processes) showed.
-- A read that takes less than its buffer has drained the socket, and a
-  write that gives less than it was given has filled it, so the next
-  transfer that way arms its poll first, without the system call that
-  would only find nothing, as tokio clears its readiness after such a
-  transfer. The kernel checks the events as it arms the poll, so a hint
-  gone stale costs a ring turn, never the readiness. Through three seconds
-  of hyper-util's client making requests from 16 tasks, the client made two
-  reads a request without the hint, where tokio's made one; with it, one.
+- A short write predicts a full socket, so the next write waits for room
+  first. On Linux a short read alone does not predict an empty socket:
+  the next chunk may already have arrived. Only a read that actually
+  finds `WouldBlock` enables wait-first predictions, for up to seven
+  transfers. A stream of delayed chunks avoids most empty reads; once
+  chunks are arriving between reads it returns to taking them directly.
+  No hint bypasses an in-flight ring poll.
 - Every read and write that moves data spends a step of the task's budget
   (see [Executor](#executor)), so a socket a peer keeps full yields as a
   channel does.
@@ -4288,6 +4286,37 @@ readiness, and the pipes ran 1.5% slower than through the foreign ring;
 what they lack against tokio's own pipes is ruio's owned-buffer futures
 over the system calls, the same on the foreign ring.
 
+### Portable TCP receive
+
+`cargo run --release --locked -p ruio-bench -- portable-tcp --cpu 2 --samples 4000`
+times hostname lookup and fresh numeric TCP connect separately. The lookup
+uses the system resolver for `localhost`, not an uncached Internet DNS query.
+The warm rows reuse a loopback connection and an 8 KiB receive buffer, with
+one 64-byte chunk outstanding. The peer either writes after the read returns
+`Pending` (so the time includes the write and wake), or writes before the
+read (the peer write and receive-queue check are outside the timer). Neither
+row times HTTP, TLS or WebSocket framing.
+
+Median of six paired runs in alternating order, in µs (p50), on a Xeon
+Platinum 8488C running Linux 7.0. The polling thread ran on CPU 2, the
+foreign ring on CPU 4. Setup figures are
+for the bounded predictor; warm figures compare the unconditional short-read
+hint with the bounded one, through `PortableCompat`'s Tokio read trait.
+
+| Wait target | Lookup | Connect | Prequeued, before → after | Waiting, before → after |
+|---|---:|---:|---:|---:|
+| Worker ring | 8.51 | 12.55 | 1.98 → 1.63 | 3.59 → 3.63 |
+| Off-worker, foreign ring | 8.26 | 17.81 | 17.56 → 1.64 | 10.99 → 9.06 |
+| Off-worker, Tokio reactor | 8.19 | 9.46 | 2.19 → 1.63 | 3.82 → 3.84 |
+
+The prequeued rows went from parking on every measured read to parking
+on none, including through the owned-buffer API (1.63–1.65 µs after).
+The largest saving is the avoided trip to another thread. A real wait
+still costs that trip on the foreign ring, with more run-to-run variation
+than on the worker or Tokio reactor. Probing occasionally has a cost on an
+empty stream: waiting p99 rose from 3.68 to 3.97 µs on the worker and
+from 3.96 to 4.20 µs on the Tokio reactor.
+
 ## Milestones
 
 | # | Scope | Done when |
@@ -4550,9 +4579,9 @@ Since M7:
 - Sockets and files that are `Send`: the TCP and Unix streams and
   listeners of `ruio::net::portable` read and write with system calls made
   at once on whichever thread polls them, waiting with polls on that
-  thread's ring only when there is nothing to read or no room, and first
-  after a short read or write, as tokio does; `fs::portable::File` runs its
-  operations as portable ones; `ruio_compat::PortableCompat` gives the
+  thread's ring when they would block or recent transfers predict it;
+  `fs::portable::File` runs its operations as portable ones;
+  `ruio_compat::PortableCompat` gives the
   streams the poll-based traits with no buffers, and `ruio_compat::client`
   runs hyper-util's client on them, one client for every core, as fast as
   on tokio (see [Networking](#networking), [Files](#files) and
