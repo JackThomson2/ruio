@@ -44,18 +44,18 @@ const STAGE_DONE: u8 = 3;
 struct Waiter {
     /// `0` while queued, `1` once ownership has been handed off and unlinked.
     granted: AtomicU8,
-    has_waker: UnsafeCell<bool>,
+    /// Initialized while queued: whoever unlinks the waiter takes it out.
     waker: UnsafeCell<MaybeUninit<Waker>>,
     prev: UnsafeCell<Option<NonNull<Waiter>>>,
     next: UnsafeCell<Option<NonNull<Waiter>>>,
     _pin: PhantomPinned,
 }
 
-// SAFETY: `granted` is atomic; `has_waker`, `waker`, `prev`, and `next` are
-// mutated exclusively under `MutexCore::wait_lock` (and `Waker: Send`).
+// SAFETY: `granted` is atomic; `waker`, `prev`, and `next` are mutated
+// exclusively under `MutexCore::wait_lock` (and `Waker: Send`).
 unsafe impl Send for Waiter {}
-// SAFETY: `granted` is atomic; `has_waker`, `waker`, `prev`, and `next` are
-// synchronized by `MutexCore::wait_lock` (and read-only `waker_eq` while parked).
+// SAFETY: `granted` is atomic; `waker`, `prev`, and `next` are synchronized by
+// `MutexCore::wait_lock` (and read-only `waker_eq` while parked).
 unsafe impl Sync for Waiter {}
 
 struct WaitQueue {
@@ -258,22 +258,20 @@ impl MutexCore {
             // final access to `node`.
             let waker = unsafe { finish_waiter(node) };
             drop(q);
-            if let Some(w) = waker {
-                w.wake();
-            }
+            waker.wake();
             return;
         }
         self.state.store(UNLOCKED, Ordering::Release);
     }
 }
 
-/// Extract the stored waker from a popped `node` and mark `granted = 1` with
+/// Take the waker out of a popped `node` and mark `granted = 1` with
 /// `Release` as the final access to `node`.
 ///
 /// # Safety
 /// Caller holds `wait_lock` and has already unlinked `node`.
 #[inline]
-unsafe fn finish_waiter(node: NonNull<Waiter>) -> Option<Waker> {
+unsafe fn finish_waiter(node: NonNull<Waiter>) -> Waker {
     // SAFETY: Caller holds `wait_lock` and `node` is an initialized, pinned `Waiter`
     // that remains alive until the final `Release` store to `granted`.
     let waiter = unsafe { node.as_ref() };
@@ -281,19 +279,11 @@ unsafe fn finish_waiter(node: NonNull<Waiter>) -> Option<Waker> {
     unsafe { *waiter.prev.get() = None };
     // SAFETY: Exclusive access to unlinked `node` under `wait_lock`.
     unsafe { *waiter.next.get() = None };
-    // SAFETY: Exclusive access to unlinked `node` under `wait_lock`.
-    let has_waker = unsafe { *waiter.has_waker.get() };
-    let w = if has_waker {
-        // SAFETY: Exclusive access to unlinked `node` under `wait_lock`.
-        unsafe { *waiter.has_waker.get() = false };
-        // SAFETY: `has_waker` was `true`, so `waker` holds an initialized `Waker`
-        // and we have cleared `has_waker` under `wait_lock`.
-        Some(unsafe { waiter.waker.get().cast::<Waker>().read() })
-    } else {
-        None
-    };
+    // SAFETY: `node` was queued until the caller unlinked it, so `waker` is
+    // initialized, and no one else can take it out now.
+    let waker = unsafe { waiter.waker.get().cast::<Waker>().read() };
     waiter.granted.store(1, Ordering::Release);
-    w
+    waker
 }
 
 #[inline(always)]
@@ -422,7 +412,6 @@ unsafe fn poll_lock_slow(
     unsafe {
         p.write(Waiter {
             granted: AtomicU8::new(0),
-            has_waker: UnsafeCell::new(true),
             waker: UnsafeCell::new(MaybeUninit::new(cloned)),
             prev: UnsafeCell::new(None),
             next: UnsafeCell::new(None),
@@ -459,16 +448,9 @@ unsafe fn drop_lock_common(core: &MutexCore, stage: u8, node: NonNull<Waiter>) {
     // Still queued: unlink and extract waker.
     // SAFETY: We hold `wait_lock` and `node` is linked in `q` while `granted == 0`.
     unsafe { q.remove(node) };
-    // SAFETY: Exclusive access to unlinked `node` under `wait_lock`.
-    let has_waker = unsafe { *waiter.has_waker.get() };
-    let waker = if has_waker {
-        // SAFETY: Exclusive access to unlinked `node` under `wait_lock`.
-        unsafe { *waiter.has_waker.get() = false };
-        // SAFETY: `has_waker` was `true`, so `waker` holds an initialized `Waker`.
-        Some(unsafe { waiter.waker.get().cast::<Waker>().read() })
-    } else {
-        None
-    };
+    // SAFETY: `node` was queued until the line above, so `waker` is
+    // initialized, and no one else can take it out now.
+    let waker = unsafe { waiter.waker.get().cast::<Waker>().read() };
     if q.is_empty() {
         let _ = core.state.compare_exchange(
             LOCKED_CONTENDED,
