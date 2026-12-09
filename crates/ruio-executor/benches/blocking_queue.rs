@@ -1,4 +1,6 @@
 //! A short blocking job on an idle pool or alongside an in-memory scan.
+//! Only the background scan varies its newline counter; the probe always
+//! uses the slice iterator.
 //! Run with `cargo bench -p ruio-executor --bench blocking_queue`.
 
 use std::error::Error;
@@ -14,9 +16,19 @@ const PROBE_BYTES: usize = 1024;
 const WARMUP: usize = 32;
 const SAMPLES: usize = 1024;
 
-fn scan(bytes: &[u8]) -> (Instant, Instant) {
+type Counter = fn(&[u8]) -> usize;
+
+fn iter_count(bytes: &[u8]) -> usize {
+    bytes.iter().filter(|&&byte| byte == b'\n').count()
+}
+
+fn memchr_count(bytes: &[u8]) -> usize {
+    memchr::memchr_iter(b'\n', bytes).count()
+}
+
+fn scan(bytes: &[u8], count: Counter) -> (Instant, Instant) {
     let start = Instant::now();
-    black_box(bytes.iter().filter(|&&byte| byte == b'\n').count());
+    black_box(count(bytes));
     (start, Instant::now())
 }
 
@@ -37,6 +49,7 @@ async fn sample(
     pool: &Pool,
     data: &Arc<[u8]>,
     shards: usize,
+    count: Counter,
 ) -> Result<(), JoinError> {
     let gate = Arc::new(Barrier::new(shards + 1));
     let mut jobs = Vec::with_capacity(shards);
@@ -51,7 +64,7 @@ async fn sample(
             let gate = Arc::clone(&gate);
             jobs.push(pool.spawn(move || {
                 gate.wait();
-                scan(&bytes[range])
+                scan(&bytes[range], count)
             }));
         }
         // Each shard owns a worker before the probe is submitted. Neither
@@ -59,7 +72,9 @@ async fn sample(
         let bytes = Arc::clone(data);
         gate.wait();
         let submitted = Instant::now();
-        let (start, finish) = pool.spawn(move || scan(&bytes[..PROBE_BYTES])).await?;
+        let (start, finish) = pool
+            .spawn(move || scan(&bytes[..PROBE_BYTES], iter_count))
+            .await?;
         let resumed = Instant::now();
 
         // No scan work carries over to the next sample.
@@ -91,24 +106,29 @@ async fn sample(
     Ok(())
 }
 
-async fn run() -> Result<(), JoinError> {
+async fn run() -> Result<(), Box<dyn Error>> {
     let data: Arc<[u8]> = b"let value = 42;\n"
         .iter()
         .copied()
         .cycle()
         .take(SCAN_BYTES)
         .collect();
+    if memchr_count(&data) != iter_count(&data) {
+        return Err("newline counts disagree on the scan input".into());
+    }
     let pool = Pool::builder().threads(WORKERS).build();
     println!(
         "{WORKERS} pool threads, {SCAN_BYTES} scan bytes, {PROBE_BYTES} probe bytes, \
          {WARMUP} warmups per case"
     );
-    for (label, shards) in [
-        ("idle", 0),
-        ("scan on both workers", WORKERS),
-        ("one worker left free", 1),
+    for (label, shards, count) in [
+        ("idle", 0, iter_count as Counter),
+        ("scan on both workers", WORKERS, iter_count),
+        ("one worker left free", 1, iter_count),
+        ("memchr on both workers", WORKERS, memchr_count),
+        ("memchr, one worker left free", 1, memchr_count),
     ] {
-        sample(label, &pool, &data, shards).await?;
+        sample(label, &pool, &data, shards, count).await?;
     }
     Ok(())
 }

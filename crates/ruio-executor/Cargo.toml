@@ -44,6 +44,7 @@ libc.workspace = true
 
 [dev-dependencies]
 futures-util = { version = "0.3.34", default-features = false }
+memchr = "2.8.3"
 
 [target.'cfg(ruio_loom)'.dev-dependencies]
 loom = { workspace = true, features = ["futures"] }
