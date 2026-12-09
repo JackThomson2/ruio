@@ -75,10 +75,11 @@ mod join_set;
 mod qos;
 mod runtime;
 mod scheduler;
-pub mod sync;
 mod task;
 pub mod time;
 mod wheel;
+
+pub use ruio_sync as sync;
 
 use std::future::{self, Future};
 use std::sync::Arc;

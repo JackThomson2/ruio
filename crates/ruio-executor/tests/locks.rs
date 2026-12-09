@@ -50,7 +50,7 @@ fn a_semaphore_bounds_how_many_hold_permits() {
             .map(|_| {
                 let (semaphore, occupancy) = (semaphore.clone(), occupancy.clone());
                 spawn(async move {
-                    let _permit = semaphore.acquire().await;
+                    let _permit = semaphore.acquire().await.unwrap();
                     occupancy.enter();
                     for _ in 0..3 {
                         yield_now().await;
@@ -79,7 +79,7 @@ fn a_semaphore_serves_its_waiters_in_order() {
         let many = spawn({
             let (semaphore, log) = (semaphore.clone(), log.clone());
             async move {
-                let _permits = semaphore.acquire_many(2).await;
+                let _permits = semaphore.acquire_many(2).await.unwrap();
                 log.borrow_mut().push("two");
             }
         });
@@ -87,17 +87,17 @@ fn a_semaphore_serves_its_waiters_in_order() {
         let one = spawn({
             let (semaphore, log) = (semaphore.clone(), log.clone());
             async move {
-                let _permit = semaphore.acquire().await;
+                let _permit = semaphore.acquire().await.unwrap();
                 log.borrow_mut().push("one");
             }
         });
         yield_now().await;
         drop(first);
         yield_now().await;
-        // The one free permit waits for the waiter at the head.
+        // The one returned permit is eagerly reserved for the waiter at the head.
         assert!(log.borrow().is_empty());
-        assert_eq!(semaphore.available_permits(), 1);
-        assert!(semaphore.try_acquire().is_none(), "nobody jumps the queue");
+        assert_eq!(semaphore.available_permits(), 0);
+        assert!(semaphore.try_acquire().is_err(), "nobody jumps the queue");
         drop(second);
         many.await.unwrap();
         one.await.unwrap();
@@ -120,7 +120,7 @@ fn a_waiter_that_gives_up_holds_nobody_up() {
         assert!(poll_once(behind.as_mut()).await.is_pending());
         drop(head);
         drop(held);
-        let permit = behind.await;
+        let permit = behind.await.unwrap();
 
         let mut granted = Box::pin(semaphore.acquire());
         assert!(poll_once(granted.as_mut()).await.is_pending());
@@ -148,7 +148,7 @@ fn a_waiter_that_gives_up_holds_nobody_up() {
 fn permits_can_be_owned_forgotten_and_added() {
     Runtime::new().unwrap().block_on(async {
         let semaphore = Arc::new(Semaphore::new(2));
-        let permit = semaphore.clone().acquire_owned().await;
+        let permit = semaphore.clone().acquire_owned().await.unwrap();
         assert_eq!(permit.num_permits(), 1);
         assert!(Arc::ptr_eq(permit.semaphore(), &semaphore));
         let holder = spawn(async move {
@@ -156,7 +156,7 @@ fn permits_can_be_owned_forgotten_and_added() {
             drop(permit);
         });
         let other = semaphore.clone().try_acquire_owned().unwrap();
-        assert!(semaphore.try_acquire().is_none());
+        assert!(semaphore.try_acquire().is_err());
         holder.await.unwrap();
         assert_eq!(semaphore.available_permits(), 1);
 
@@ -164,9 +164,9 @@ fn permits_can_be_owned_forgotten_and_added() {
         assert_eq!(semaphore.available_permits(), 1);
         semaphore.add_permits(3);
         assert_eq!(semaphore.available_permits(), 4);
-        let many = semaphore.acquire_many(4).await;
+        let many = semaphore.acquire_many(4).await.unwrap();
         assert_eq!(many.num_permits(), 4);
-        assert!(semaphore.try_acquire().is_none());
+        assert!(semaphore.try_acquire().is_err());
     });
 }
 
@@ -181,7 +181,7 @@ fn a_semaphore_works_across_threads() {
             thread::spawn(move || {
                 Runtime::new().unwrap().block_on(async move {
                     for _ in 0..200 {
-                        let _permit = semaphore.acquire().await;
+                        let _permit = semaphore.acquire().await.unwrap();
                         occupancy.enter();
                         yield_now().await;
                         occupancy.leave();
@@ -219,9 +219,9 @@ fn permits_are_never_held_twice_under_contention() {
                     for round in 0..2000 {
                         let wanted = 1 + (thread + round) % PERMITS;
                         let permit = if round % 5 == 0 {
-                            let mut acquire = pin!(semaphore.acquire_many(wanted));
+                            let mut acquire = pin!(semaphore.acquire_many(wanted as u32));
                             match poll_once(acquire.as_mut()).await {
-                                Poll::Ready(permit) => permit,
+                                Poll::Ready(permit) => permit.unwrap(),
                                 Poll::Pending => {
                                     // Given up, perhaps once its permits
                                     // were set aside for it.
@@ -230,7 +230,7 @@ fn permits_are_never_held_twice_under_contention() {
                                 }
                             }
                         } else {
-                            semaphore.acquire_many(wanted).await
+                            semaphore.acquire_many(wanted as u32).await.unwrap()
                         };
                         let now = held.fetch_add(wanted, Ordering::SeqCst) + wanted;
                         assert!(now <= PERMITS, "{now} permits held at once");
@@ -261,7 +261,7 @@ fn free_permits_do_not_starve_the_other_tasks() {
             let (semaphore, acquired) = (semaphore.clone(), acquired.clone());
             async move {
                 for _ in 0..10_000 {
-                    drop(semaphore.acquire().await);
+                    drop(semaphore.acquire().await.unwrap());
                     acquired.set(acquired.get() + 1);
                 }
             }
@@ -344,16 +344,16 @@ fn try_lock_fails_while_the_mutex_is_held_or_waited_for() {
         let mutex = Mutex::new(String::from("a"));
         let mut guard = mutex.try_lock().unwrap();
         guard.push('b');
-        assert!(mutex.try_lock().is_none());
-        assert_eq!(format!("{mutex:?}"), "Mutex { value: <locked>, .. }");
+        assert!(mutex.try_lock().is_err());
+        assert_eq!(format!("{mutex:?}"), "Mutex { data: <locked> }");
         {
             let mut waiting = pin!(mutex.lock());
             assert!(poll_once(waiting.as_mut()).await.is_pending());
             drop(guard);
-            assert!(mutex.try_lock().is_none(), "the lock is the waiter's");
+            assert!(mutex.try_lock().is_err(), "the lock is the waiter's");
             assert_eq!(*waiting.await, "ab");
         }
-        assert_eq!(format!("{mutex:?}"), "Mutex { value: \"ab\", .. }");
+        assert_eq!(format!("{mutex:?}"), "Mutex { data: \"ab\" }");
         let mut mutex = mutex;
         mutex.get_mut().push('c');
         assert_eq!(mutex.into_inner(), "abc");
@@ -393,12 +393,12 @@ fn readers_share_a_lock_and_writers_have_it_alone() {
         let first = lock.read().await;
         let second = lock.try_read().unwrap();
         assert_eq!(first.len() + second.len(), 2);
-        assert!(lock.try_write().is_none());
+        assert!(lock.try_write().is_err());
         drop((first, second));
         let mut writer = lock.write().await;
         writer.push(2);
-        assert!(lock.try_read().is_none());
-        assert!(lock.try_write().is_none());
+        assert!(lock.try_read().is_err());
+        assert!(lock.try_write().is_err());
         drop(writer);
         assert_eq!(*lock.read().await, [1, 2]);
         let mut lock = lock;
@@ -423,7 +423,7 @@ fn a_waiting_writer_holds_up_later_readers() {
             }
         });
         yield_now().await;
-        assert!(lock.try_read().is_none(), "the writer is waiting");
+        assert!(lock.try_read().is_err(), "the writer is waiting");
         let reader = spawn({
             let (lock, log) = (lock.clone(), log.clone());
             async move {

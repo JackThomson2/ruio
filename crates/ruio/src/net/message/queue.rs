@@ -88,7 +88,7 @@ impl UdpSender {
             if self.packets.is_closed() {
                 return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
             }
-            if let Some(slot) = self.slots.clone().try_acquire_owned() {
+            if let Ok(slot) = self.slots.clone().try_acquire_owned() {
                 let packet = Packet {
                     data: data.to_vec(),
                     meta,

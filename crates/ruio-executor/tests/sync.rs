@@ -98,19 +98,21 @@ fn a_full_channel_holds_back_its_senders() {
         tx.try_send(1).unwrap();
         tx.try_send(2).unwrap();
         assert!(matches!(tx.try_send(3), Err(mpsc::TrySendError::Full(3))));
-        let mut send = pin!(tx.send(3));
-        poll_fn(|cx| {
-            assert!(send.as_mut().poll(cx).is_pending());
-            Poll::Ready(())
-        })
-        .await;
-        assert_eq!(rx.recv().await, Some(1));
-        send.await.unwrap();
+        {
+            let mut send = pin!(tx.send(3));
+            poll_fn(|cx| {
+                assert!(send.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            assert_eq!(rx.recv().await, Some(1));
+            send.await.unwrap();
+        }
         assert_eq!(rx.try_recv(), Ok(2));
         assert_eq!(rx.try_recv(), Ok(3));
         assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
         drop(tx);
-        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Closed));
+        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
     });
 }
 

@@ -9,11 +9,12 @@ publish.workspace = true
 [features]
 # `Stream` and `FusedStream` of futures-core for the channels' receivers and
 # for intervals, so that they compose with futures-util's combinators.
-futures = ["dep:futures-core"]
+futures = ["dep:futures-core", "ruio-sync/futures"]
 
 [dependencies]
 futures-core = { workspace = true, optional = true }
 ruio-engine.workspace = true
+ruio-sync.workspace = true
 
 # The io_uring engine, which the executor runs on on Linux unless it is
 # built with `--cfg ruio_engine="park"`. build.rs tells the code the same,

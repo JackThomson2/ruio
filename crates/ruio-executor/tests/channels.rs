@@ -235,7 +235,7 @@ fn senders_that_go_mid_stream_end_the_channel() {
             while rx.recv().await.is_some() {
                 count += 1;
             }
-            assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Closed));
+            assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
             count
         });
         assert_eq!(count, 3 * round * 10 + 3);

@@ -135,7 +135,7 @@ fn senders_on_many_runtimes_reach_one_receiver_in_order() {
             }
         }
         assert_eq!(count, THREADS * VALUES);
-        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Closed));
+        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
     });
     for thread in threads {
         thread.join().unwrap();
@@ -218,7 +218,7 @@ fn try_recv_reports_empty_then_closed() {
     other.send(3).unwrap();
     drop(other);
     assert_eq!(rx.try_recv(), Ok(3));
-    assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Closed));
+    assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
     assert_eq!(run(rx.recv()), None);
 }
 
@@ -233,7 +233,7 @@ fn a_send_after_the_receiver_is_gone_hands_the_value_back() {
     assert!(tx.is_closed());
     let err = tx.send(Counted(Arc::clone(&drops))).unwrap_err();
     assert_eq!(drops.load(Ordering::Relaxed), 0, "handed back, not dropped");
-    assert_eq!(err.to_string(), "the receiver is gone");
+    assert_eq!(err.to_string(), "channel closed");
     let mpsc::SendError(value) = err;
     drop(value);
     assert_eq!(drops.load(Ordering::Relaxed), 1);
@@ -254,17 +254,17 @@ fn closing_fails_later_sends_while_the_queued_values_drain() {
     for value in 0..40 {
         assert_eq!(rx.try_recv(), Ok(value));
     }
-    assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Closed));
+    assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
     assert_eq!(run(rx.recv()), None);
     rx.close();
     assert_eq!(
         rx.try_recv(),
-        Err(mpsc::TryRecvError::Closed),
+        Err(mpsc::TryRecvError::Disconnected),
         "closed twice"
     );
     assert_eq!(tx.send(41), Err(mpsc::SendError(41)));
     drop(tx);
-    assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Closed));
+    assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
 }
 
 /// A receiver that closes the channel while senders on other runtimes send
@@ -309,7 +309,10 @@ fn closing_takes_every_value_whose_send_succeeded() {
                 drop(value);
                 received += 1;
             }
-            assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Closed)));
+            assert!(matches!(
+                rx.try_recv(),
+                Err(mpsc::TryRecvError::Disconnected)
+            ));
             received
         });
         let sent: usize = threads.into_iter().map(|t| t.join().unwrap()).sum();

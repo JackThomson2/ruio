@@ -300,8 +300,10 @@ fn changed_fails_once_every_sender_is_gone_and_nothing_is_unseen() {
         drop(tx);
         assert_eq!(rx.has_changed(), Ok(true));
         drop(other);
-        // The unseen change comes first.
-        assert_eq!(rx.has_changed(), Ok(true));
+        // `has_changed()` reports closed immediately, while `changed()` still
+        // delivers the unseen final value first.
+        assert!(rx.has_changed().is_err());
+        assert!(rx.borrow().has_changed());
         rx.changed().await.unwrap();
         assert_eq!(*rx.borrow(), 1);
         assert!(rx.has_changed().is_err());
@@ -348,7 +350,8 @@ fn mark_changed_and_mark_unchanged_move_what_is_seen() {
         drop(tx);
         assert!(rx.has_changed().is_err());
         rx.mark_changed();
-        assert_eq!(rx.has_changed(), Ok(true));
+        assert!(rx.has_changed().is_err());
+        assert!(rx.borrow().has_changed());
         rx.changed().await.unwrap();
         assert_eq!(*rx.borrow(), 2);
         assert!(rx.changed().await.is_err());

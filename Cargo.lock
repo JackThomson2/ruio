@@ -602,6 +602,7 @@ dependencies = [
  "ruio-engine",
  "ruio-iocp",
  "ruio-kqueue",
+ "ruio-sync",
 ]
 
 [[package]]
