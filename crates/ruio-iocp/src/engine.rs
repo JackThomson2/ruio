@@ -111,6 +111,9 @@ struct Inner {
     /// timeout, at a tick of Windows' timer within the window, rather than
     /// by the fine timer; see [`room_for_a_tick`].
     tick_room: Option<Duration>,
+    /// Whether a park waits for every window by its own timeout, a narrow
+    /// one too; see [`Builder::coalesce_timer`].
+    coalesce_timer: bool,
     /// Thread-local operations whose completions have not been delivered.
     /// AFD counts its polls separately: another thread can rearm one.
     in_flight: Cell<usize>,
@@ -394,6 +397,7 @@ impl Iocp {
                 fired: Cell::new(false),
                 fine: FineTimer::new(),
                 tick_room: room_for_a_tick(),
+                coalesce_timer: builder.coalesce_timer,
                 in_flight: Cell::new(0),
                 at_once: Cell::new(0),
                 detached: op::DetachedOps::default(),
@@ -650,12 +654,16 @@ impl Inner {
     }
 
     /// The time a park waits for `window` until the first tick of Windows'
-    /// timer after, by its own timeout, if the window has room for a tick:
+    /// timer after, by its own timeout: if the window has room for a tick,
     /// the last from which that tick still comes within the window, so that
-    /// the wake is due for as many of the thread's timers as it can be.
+    /// the wake is due for as many of the thread's timers as it can be; and
+    /// otherwise its start, if the engine coalesces its timer.
     fn tick_after(&self, window: Window) -> Option<Duration> {
-        let last = window.latest().checked_sub(self.tick_room?)?;
-        (last >= window.earliest()).then_some(last)
+        let last = self
+            .tick_room
+            .and_then(|room| window.latest().checked_sub(room))
+            .filter(|&last| last >= window.earliest());
+        last.or(self.coalesce_timer.then_some(window.earliest()))
     }
 
     fn first_deadline(&self) -> Option<Duration> {
@@ -825,6 +833,7 @@ impl fmt::Debug for Iocp {
 #[derive(Clone, Debug)]
 pub struct Builder {
     shutdown_timeout: Duration,
+    coalesce_timer: bool,
 }
 
 impl Builder {
@@ -832,12 +841,25 @@ impl Builder {
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// Has a park wait for every window the engine's timer is armed for
+    /// by its own timeout, which ends at a tick of Windows' timer, rather
+    /// than for a window with no room for a tick by the high-resolution
+    /// timer: the wake then comes as much as a tick late, some 16 ms, as
+    /// the thread's own waits do, and the thread wakes only when Windows
+    /// ends the waits of other threads and programs too. For work whose
+    /// timers need not be on time, as a thread's at EcoQoS. Off unless set.
+    pub fn coalesce_timer(mut self, coalesce: bool) -> Self {
+        self.coalesce_timer = coalesce;
+        self
+    }
 }
 
 impl Default for Builder {
     fn default() -> Self {
         Self {
             shutdown_timeout: Duration::from_secs(1),
+            coalesce_timer: false,
         }
     }
 }
@@ -1314,6 +1336,27 @@ mod tests {
         assert!(
             late < Duration::from_millis(5),
             "the park ended {late:?} late"
+        );
+    }
+
+    #[test]
+    fn an_engine_that_coalesces_its_timer_ends_a_park_at_a_tick_for_any_window() {
+        let engine = Builder::new().coalesce_timer(true).build().unwrap();
+        if !has_fine_timer(&engine) {
+            return;
+        }
+        let room = engine
+            .inner
+            .tick_room
+            .expect("Windows says how long a tick takes");
+        let (late, fine) = park_through_a_window(&engine, Duration::ZERO);
+        assert!(!fine, "the fine timer was set");
+        assert!(late < room, "the park ended {late:?} late");
+        // A park's own timeout still ends it when it comes.
+        let took = parks(&engine, 1, Duration::from_millis(3));
+        assert!(
+            took < Duration::from_millis(15),
+            "a park of 3 ms took {took:?}"
         );
     }
 }

@@ -1639,11 +1639,14 @@ TCP, UDP, descriptor and file I/O described below. Park runs no I/O.
   eight runtimes they woke them 1,650 and 911 times between them, at 761
   and 361 distinct moments, where the high-resolution timer at each
   window's roundest time woke them 1,623 and 1,048 times, at 616 and 306
-  moments that were theirs alone. A stream's socket and a datagram
-  socket, where its provider gives it a handle of the system's own, and
-  a file on a disk ask the system to queue no completion for an
-  operation that succeeds during the call that starts it
-  (`FILE_SKIP_COMPLETION_PORT_ON_SUCCESS`).
+  moments that were theirs alone. An engine built with
+  `Builder::coalesce_timer` waits so for every window, a narrow one too,
+  which may then end as much as a tick late, as any wait of the thread's
+  own does: for work whose timers need not be on time. A stream's socket
+  and a datagram socket, where its provider gives it a handle of the
+  system's own, and a file on a disk ask the system to queue no
+  completion for an operation that succeeds during the call that starts
+  it (`FILE_SKIP_COMPLETION_PORT_ON_SUCCESS`).
   Such an operation is finished by the poll that started it, with the
   count the call gave, and one left to finish by itself is told before
   `detach` returns. A receive that cuts a datagram short fails its call
