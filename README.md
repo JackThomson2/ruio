@@ -345,6 +345,11 @@ for battery to the app:
 - Do not spin. `Builder::spin` does nothing on kqueue, and a
   `blocking::Pool` built with `spin` keeps one of its threads polling for
   the next job; the shared pool does not.
+- Keep blocking work to few threads. The shared pool, which runs the
+  file I/O, makes a thread for each job that finds none idle, up to 64 on
+  iOS and watchOS, as many as the system lets an app's concurrent
+  dispatch queues run; `blocking::Builder::build_global` sets a lower
+  limit, before the pool's first use.
 
 ## Crates
 

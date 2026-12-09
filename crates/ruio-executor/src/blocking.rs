@@ -62,6 +62,18 @@ const RX_TASK: usize = 4;
 /// before its producer has finished building it.
 const SUBMIT_CHUNK: usize = 128;
 
+/// How many threads a pool may have unless set. On iOS and watchOS it is as
+/// many as the system lets the concurrent dispatch queues of an app run on
+/// an iPhone or a watch (`kern.wq_max_constrained_threads`: five a CPU, and
+/// 64 at least), whose work the pool's is like: such a device pays in
+/// energy and memory for each thread that a burst of file I/O would
+/// otherwise make.
+#[cfg(any(target_os = "ios", target_os = "watchos"))]
+const THREADS: usize = 64;
+/// How many threads a pool may have unless set.
+#[cfg(not(any(target_os = "ios", target_os = "watchos")))]
+const THREADS: usize = 512;
+
 /// Where the system has no quality-of-service classes, a job takes none on.
 #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "watchos")))]
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -82,8 +94,8 @@ impl Class {
 /// and gives a handle that awaits its output; see [`Pool::spawn`].
 ///
 /// The pool has the default configuration of [`Builder`], up to 512
-/// threads, each let go after ten seconds idle, and no spinning, unless the
-/// program built it with [`Builder::build_global`].
+/// threads, 64 on iOS and watchOS, each let go after ten seconds idle, and
+/// no spinning, unless the program built it with [`Builder::build_global`].
 ///
 /// ```
 /// # ruio_executor::Runtime::new()?.block_on(async {
@@ -124,13 +136,13 @@ pub struct Builder {
 }
 
 impl Builder {
-    /// A builder with the default configuration: up to 512 threads, each
-    /// let go after ten seconds idle, no spinning, the standard library's
-    /// stack size, and on macOS, iOS and watchOS each job in the class of
-    /// the thread that spawned it.
+    /// A builder with the default configuration: up to 512 threads, 64 on
+    /// iOS and watchOS, each let go after ten seconds idle, no spinning, the
+    /// standard library's stack size, and on macOS, iOS and watchOS each job
+    /// in the class of the thread that spawned it.
     pub fn new() -> Self {
         Self {
-            threads: 512,
+            threads: THREADS,
             keep_alive: Duration::from_secs(10),
             spin: Duration::ZERO,
             stack_size: None,
