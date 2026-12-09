@@ -152,6 +152,16 @@ some 16 ms apart, as the thread's own waits do: a hundred tasks sleeping
 50 to 250 ms at a time woke one runtime 87% less often than at the default
 class, and eight at 88% fewer moments, the ticks.
 
+On Linux, `Builder::qos` sets what an unprivileged thread may set and set
+back: the utilization the scheduler reckons it to need, clamped up for
+the classes the user waits on and down for `Qos::Utility` and
+`Qos::Background`, where the kernel has the clamps, so that the thread
+runs on a fast core or an efficient one; at those two, a lower priority
+for the disk; and timer slack, 4 ms and 30 ms at those two, by which the
+ring's timer comes late as the thread's own sleeps do. The same hundred
+tasks woke one runtime 50% and 88% less often than at the default class.
+A setting the kernel lacks or refuses is left out.
+
 A sleep or interval given a tolerance with `set_tolerance` may end that
 much late, so that the runtime wakes once for the timers due within each
 other's tolerance, and, on macOS and iOS, the system wakes the thread

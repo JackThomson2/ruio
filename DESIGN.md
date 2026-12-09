@@ -1086,7 +1086,34 @@ baseline are used only when probed.
   50 to 250 ms at a time for 4 s with no tolerance woke their runtime 262
   times where it woke 2,006 at the default class, the sleeps ending 8.5
   ms late on average, and spread over eight runtimes woke them at 271
-  moments where they woke them at 2,173. Elsewhere a class changes
+  moments where they woke them at 2,173.
+  On Linux a class is what a thread may set unprivileged and set back,
+  unlike a higher nice value or `SCHED_IDLE`, which only a privileged
+  thread may leave, and so a blocking-pool worker could not take on the
+  class of each job: the utilization the scheduler reckons the thread to
+  need, clamped (`sched_setattr` with `SCHED_FLAG_UTIL_CLAMP`, Linux 5.3)
+  to at least a half and a quarter of the fastest core's at
+  `Qos::UserInteractive` and `Qos::UserInitiated` and at most that at
+  `Qos::Utility` and `Qos::Background`, so that on a machine of fast and
+  efficient cores the scheduler places the thread and sets the cores'
+  speed as the class asks; the thread's priority for the disk
+  (`ioprio_set`), which its io_uring reads and writes take too, the
+  lowest beside others' at `Utility` and only when no one else wants it
+  in the background; and its timer slack, the kernel's default of 50 µs
+  but for 4 ms and 30 ms at those two, as late as macOS fires a
+  millisecond's timer at them, which the ring's timer takes on (see
+  above). Each is set at every class, the default class's to the kernel's
+  own, as a thread starts with the settings of the thread that made it;
+  a kernel that lacks one or refuses it, as one built without the clamps
+  does, leaves it, and the class fails nothing. A class on Linux takes
+  three system calls to read, so the blocking pool keeps one ruio last put
+  a thread in, as on Windows; and a worker made by a thread of another
+  class than its own, which it starts in, puts itself in its own before
+  its first job. A hundred tasks sleeping 50 to 250 ms at a time for 4 s
+  with no tolerance, under WSL 2, woke their runtime 2,004 times at the
+  default class, 996 at `Utility` and 237 in the background, the sleeps
+  ending 1.0, 2.5 and 9.6 ms late on average; spread over eight runtimes,
+  at 2,194, 1,001 and 242 distinct moments. Elsewhere a class changes
   nothing.
   The cores meet before any `main` starts, each putting in its `Handle`, so
   that every core can reach every other (`spawn_on`, `handle_of`). A core

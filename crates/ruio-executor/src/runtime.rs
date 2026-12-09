@@ -92,6 +92,14 @@ impl Builder {
     /// apart, so that the thread wakes only when Windows wakes for other
     /// timers too: a sleep of a millisecond takes as long as a tick.
     ///
+    /// On Linux a class above the default has the scheduler run the thread
+    /// on a fast core, fast, and `Utility` and `Background` on an efficient
+    /// one, slowly, where the kernel can clamp a thread's utilization, and
+    /// those two lower the thread's priority for the disk. At them the
+    /// runtime's timers fire as much as 4 ms and 30 ms late, by the thread's
+    /// timer slack, so that it wakes less often. A setting the kernel lacks
+    /// or refuses is left as it was, and fails nothing.
+    ///
     /// The thread keeps its class unless set.
     pub fn qos(mut self, qos: crate::Qos) -> Self {
         self.qos = Some(qos);

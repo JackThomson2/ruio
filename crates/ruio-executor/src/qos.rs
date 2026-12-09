@@ -9,9 +9,18 @@ mod system;
 #[cfg(windows)]
 #[path = "qos/windows.rs"]
 mod system;
+#[cfg(target_os = "linux")]
+#[path = "qos/linux.rs"]
+mod system;
 
 /// Where the system has no classes, putting a thread in one does nothing.
-#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "watchos", windows)))]
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "watchos",
+    target_os = "linux",
+    windows
+)))]
 mod system {
     use std::io;
 
@@ -40,7 +49,12 @@ pub(crate) use remembered::Class;
 /// Windows, [`Qos::Utility`] has Windows run the thread at EcoQoS, on its
 /// efficient cores at an efficient speed, and [`Qos::Background`] puts it
 /// in background mode too, with the lowest priority for the processor, the
-/// disk and memory. Elsewhere a class changes nothing.
+/// disk and memory. On Linux the classes the user waits on have the
+/// scheduler run the thread on a fast core, fast, and utility and
+/// background work on an efficient one, slowly, where the kernel can clamp
+/// a thread's utilization; and give the thread a lower priority for the
+/// disk, and let its timers fire later, the lower the class, as far as the
+/// kernel lets each. Elsewhere a class changes nothing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Qos {
     /// Work the user is interacting with, as an app's main thread does.
@@ -78,7 +92,9 @@ impl Qos {
 
 /// The class ruio put a thread in, where the system cannot say which a
 /// thread is in: Windows has no call that reads back whether it runs a
-/// thread at EcoQoS.
+/// thread at EcoQoS, and a class on Linux is several settings, any of
+/// which a kernel may lack, and which would take a system call each to
+/// read before every job of the blocking pool.
 #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "watchos")))]
 mod remembered {
     use std::cell::Cell;

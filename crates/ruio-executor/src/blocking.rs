@@ -30,7 +30,10 @@
 //! a worker reads its own class before each job, which the job before may
 //! have changed, and takes on the job's with a system call when the two
 //! differ. Where the system cannot say which class a thread is in, as on
-//! Windows, the class of a thread is the one ruio last put it in.
+//! Windows and Linux, the class of a thread is the one ruio last put it in;
+//! and as a thread on Linux starts in the class of the thread that made
+//! it, a worker made by a thread of another class than its own puts itself
+//! in its own first.
 
 use std::cell::UnsafeCell;
 use std::collections::VecDeque;
@@ -387,13 +390,14 @@ impl Inner {
     /// If the system cannot make the thread.
     #[cold]
     fn make_threads(self: &Arc<Self>, mut remaining: usize) {
+        let maker = Class::current();
         while remaining != 0 {
             let inner = Arc::clone(self);
             let mut builder = thread::Builder::new().name("ruio-blocking".to_owned());
             if let Some(bytes) = self.stack_size {
                 builder = builder.stack_size(bytes);
             }
-            if let Err(err) = builder.spawn(move || inner.work()) {
+            if let Err(err) = builder.spawn(move || inner.work(maker)) {
                 lock(&self.shared).threads -= remaining;
                 panic!("cannot make a thread of the blocking pool: {err}");
             }
@@ -411,8 +415,17 @@ impl Inner {
 
     /// A worker's life: jobs, one after another, each in the class of the
     /// thread that submitted it, until it has waited for one in vain for the
-    /// keep-alive, or the pool is dropped and the queue empty.
-    fn work(&self) {
+    /// keep-alive, or the pool is dropped and the queue empty. `maker` is the
+    /// class of the thread that made the worker.
+    fn work(&self, maker: Class) {
+        // A thread may start in its maker's class, as on Linux, where ruio
+        // takes one it has put in none for one of the default class: a
+        // worker made by a thread of another class puts itself in that one,
+        // so that it is in the class its jobs take it to be in.
+        let own = Class::current();
+        if own != maker {
+            let _ = own.enter();
+        }
         while let Some(Runnable { job, class }) = self.next_job() {
             // The worker's class as it is, which the job before may have
             // changed. One the system refuses leaves the worker in its own,
@@ -881,7 +894,7 @@ mod tests {
             );
         }
         drop(pool);
-        inner.work();
+        inner.work(Class::current());
         assert!(jobs.iter().all(BlockingHandle::is_finished));
     }
 

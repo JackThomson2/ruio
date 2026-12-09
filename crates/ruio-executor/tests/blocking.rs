@@ -500,14 +500,33 @@ mod qos {
     }
 }
 
-/// Jobs and the quality-of-service classes they run in on Windows, which
-/// cannot say which class a thread is in: a thread's class is the one ruio
-/// last put it in.
+/// Spawns `f` on `pool` from a thread that ruio put in `qos`, on the
+/// systems that cannot say which class a thread is in, where a thread's
+/// class is the one ruio last put it in.
+#[cfg(any(windows, target_os = "linux"))]
+fn spawn_from_class<R: Send + 'static>(
+    pool: &Pool,
+    qos: ruio_executor::Qos,
+    f: impl FnOnce() -> R + Send + 'static,
+) -> BlockingHandle<R> {
+    thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let _runtime = ruio_executor::Builder::new().qos(qos).build().unwrap();
+                pool.spawn(f)
+            })
+            .join()
+            .unwrap()
+    })
+}
+
+/// Jobs and the quality-of-service classes they run in on Windows, by the
+/// priorities the classes give a thread.
 #[cfg(windows)]
 mod qos_windows {
     use std::ffi::c_void;
 
-    use ruio_executor::{Builder, Qos};
+    use ruio_executor::Qos;
 
     use super::*;
 
@@ -525,23 +544,6 @@ mod qos_windows {
         GetThreadPriority(GetCurrentThread())
     }
 
-    /// Spawns `f` on `pool` from a thread that ruio put in `qos`.
-    fn spawn_from<R: Send + 'static>(
-        pool: &Pool,
-        qos: Qos,
-        f: impl FnOnce() -> R + Send + 'static,
-    ) -> BlockingHandle<R> {
-        thread::scope(|scope| {
-            scope
-                .spawn(|| {
-                    let _runtime = Builder::new().qos(qos).build().unwrap();
-                    pool.spawn(f)
-                })
-                .join()
-                .unwrap()
-        })
-    }
-
     /// One worker, handed jobs by threads of one class after another, runs
     /// each at its submitter's priority, in and out of background mode.
     #[test]
@@ -553,7 +555,7 @@ mod qos_windows {
             Qos::UserInteractive,
             Qos::Default,
         ]
-        .map(|qos| run(spawn_from(&pool, qos, priority)).unwrap());
+        .map(|qos| run(spawn_from_class(&pool, qos, priority)).unwrap());
         let [initiated, background, interactive, default] = priorities;
         assert_eq!((initiated, interactive, default), (1, 2, 0));
         assert!(background < 0, "{background}");
@@ -565,7 +567,42 @@ mod qos_windows {
     fn a_pool_with_a_class_runs_every_job_in_it() {
         let pool = Pool::builder().threads(1).qos(Qos::UserInitiated).build();
         for qos in [Qos::Background, Qos::Default] {
-            assert_eq!(run(spawn_from(&pool, qos, priority)).unwrap(), 1);
+            assert_eq!(run(spawn_from_class(&pool, qos, priority)).unwrap(), 1);
         }
+    }
+}
+
+/// Jobs and the quality-of-service classes they run in on Linux, by the
+/// timer slack the classes give a thread.
+#[cfg(target_os = "linux")]
+mod qos_linux {
+    use ruio_executor::Qos;
+
+    use super::*;
+
+    /// The calling thread's timer slack, in nanoseconds.
+    fn slack() -> i32 {
+        // SAFETY: PR_GET_TIMERSLACK reads the calling thread's slack.
+        unsafe { libc::prctl(libc::PR_GET_TIMERSLACK) }
+    }
+
+    /// One worker, handed jobs by threads of one class after another, runs
+    /// each with its submitter's slack.
+    #[test]
+    fn a_job_runs_in_the_class_ruio_put_its_submitter_in() {
+        let pool = Pool::builder().threads(1).build();
+        let slacks = [Qos::Utility, Qos::Background, Qos::Default]
+            .map(|qos| run(spawn_from_class(&pool, qos, slack)).unwrap());
+        assert_eq!(slacks, [4_000_000, 30_000_000, 50_000]);
+    }
+
+    /// A thread starts with its maker's slack, so a worker that a thread in
+    /// the background makes for a pool of the default class puts itself in
+    /// the default class before its first job.
+    #[test]
+    fn a_worker_made_by_a_thread_of_another_class_puts_itself_in_its_own() {
+        let pool = Pool::builder().threads(1).qos(Qos::Default).build();
+        let job = spawn_from_class(&pool, Qos::Background, slack);
+        assert_eq!(run(job).unwrap(), 50_000);
     }
 }

@@ -223,6 +223,71 @@ fn runtime_threads_run_at_the_priority_of_the_requested_qos() -> std::io::Result
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn runtime_threads_take_the_settings_of_the_requested_qos() -> std::io::Result<()> {
+    use ruio_executor::{Builder, Qos};
+
+    /// `struct sched_attr` with the utilization clamps of Linux 5.3.
+    #[repr(C)]
+    #[derive(Default)]
+    struct SchedAttr {
+        size: u32,
+        policy: u32,
+        flags: u64,
+        nice: i32,
+        priority: u32,
+        runtime: u64,
+        deadline: u64,
+        period: u64,
+        util_min: u32,
+        util_max: u32,
+    }
+
+    /// The calling thread's timer slack, its I/O priority, and its
+    /// utilization clamps, which a kernel without them reports as none.
+    fn settings() -> (i32, i64, (u32, u32)) {
+        // SAFETY: PR_GET_TIMERSLACK reads the calling thread's slack.
+        let slack = unsafe { libc::prctl(libc::PR_GET_TIMERSLACK) };
+        // SAFETY: ioprio_get takes no pointer; it reads the priority of the
+        // calling thread, IOPRIO_WHO_PROCESS with no ID.
+        let io = unsafe { libc::syscall(libc::SYS_ioprio_get, 1, 0) };
+        let mut attr = SchedAttr::default();
+        let size = size_of::<SchedAttr>() as u32;
+        // SAFETY: the kernel writes at most `size` bytes of the calling
+        // thread's attributes to `attr`.
+        let read = unsafe { libc::syscall(libc::SYS_sched_getattr, 0, &raw mut attr, size, 0) };
+        assert_eq!(read, 0, "{}", std::io::Error::last_os_error());
+        (slack, io, (attr.util_min, attr.util_max))
+    }
+
+    let classes = [
+        Qos::UserInteractive,
+        Qos::Utility,
+        Qos::Background,
+        Qos::Default,
+    ];
+    let settings = std::thread::spawn(move || {
+        classes.map(|qos| Builder::new().qos(qos).build().map(|_runtime| settings()))
+    })
+    .join()
+    .unwrap();
+    let [interactive, utility, background, default] = settings;
+    let (interactive, utility, background, default) =
+        (interactive?, utility?, background?, default?);
+    assert_eq!((utility.0, utility.1), (4_000_000, 2 << 13 | 7));
+    assert_eq!((background.0, background.1), (30_000_000, 3 << 13));
+    assert_eq!((interactive.0, default.0), (50_000, 50_000));
+    // A kernel with the clamps leaves the most at the whole 1,024.
+    if default.2.1 != 0 {
+        assert_eq!(interactive.2, (512, 1024));
+        assert_eq!(utility.2, (0, 512));
+        assert_eq!(background.2, (0, 256));
+        assert_eq!(default.2, (0, 1024));
+    }
+    Ok(())
+}
+
 #[cfg(any(target_os = "linux", windows))]
 #[test]
 fn each_core_runs_main_pinned_to_its_cpu() {
