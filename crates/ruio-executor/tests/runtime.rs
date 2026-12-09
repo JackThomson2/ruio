@@ -12,7 +12,7 @@ use std::task::{Poll, Waker};
 use std::thread;
 use std::time::Duration;
 
-use ruio_executor::{Runtime, spawn, yield_now};
+use ruio_executor::{JoinHandle, Runtime, spawn, yield_now};
 
 // What the tests that run operations use besides.
 #[cfg(any(ruio_uring, ruio_iocp))]
@@ -395,6 +395,31 @@ fn outputs_are_dropped_by_the_handle_or_on_completion() {
         yield_now().await;
     });
     assert!(detached_dropped.get());
+}
+
+#[test]
+fn a_task_can_check_and_detach_its_own_join_handle() {
+    let runtime = Runtime::new().unwrap();
+    let join = Rc::new(RefCell::new(None::<JoinHandle<()>>));
+    let ran = Rc::new(Cell::new(false));
+    let task = runtime.spawn({
+        let join = Rc::clone(&join);
+        let ran = Rc::clone(&ran);
+        async move {
+            assert!(!join.borrow().as_ref().unwrap().is_finished());
+            let handle = join.borrow_mut().take().unwrap();
+            drop(handle);
+            ran.set(true);
+        }
+    });
+    let abort = task.abort_handle();
+    *join.borrow_mut() = Some(task);
+    runtime.block_on(async {
+        while !abort.is_finished() {
+            yield_now().await;
+        }
+    });
+    assert!(ran.get(), "detaching did not interrupt the task");
 }
 
 #[test]

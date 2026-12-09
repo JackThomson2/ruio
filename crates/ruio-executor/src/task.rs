@@ -54,12 +54,22 @@ pub(crate) struct Task<F: Future> {
     // The fields below are only used on the thread that spawned the task;
     // the small ones before the future, which can be large, so that a run
     // finds them beside the header.
-    /// Set by `JoinHandle::abort`.
-    aborted: Cell<bool>,
+    /// Kept apart from the stage so observation never borrows the pinned
+    /// future, which may hold mutable borrows into itself between polls.
+    status: Cell<Status>,
     /// Set when the `JoinHandle` is dropped: the output has no one to go to.
     detached: Cell<bool>,
     join_waker: Cell<HeldWaker>,
     stage: RefCell<Stage<F>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Status {
+    Running,
+    /// Cancellation was requested; the future has not been dropped.
+    Aborting,
+    /// The future has been dropped and any output stored.
+    Finished,
 }
 
 enum Stage<F: Future> {
@@ -853,7 +863,7 @@ where
             stage: RefCell::new(Stage::Running(future)),
             join_waker: Cell::new(HeldWaker::None),
             detached: Cell::new(false),
-            aborted: Cell::new(false),
+            status: Cell::new(Status::Running),
         };
         // SAFETY: the block has the task's layout, and nothing else uses it.
         unsafe { block.write(task) };
@@ -883,7 +893,20 @@ where
                 *stage = Stage::Finished(result);
             }
         }));
+        self.status.set(Status::Finished);
         self.join_waker.take().wake();
+    }
+
+    /// Takes the result, if still held, without touching a running future.
+    fn take_output(&self) -> Option<Result<F::Output, JoinError>> {
+        if self.status.get() != Status::Finished {
+            return None;
+        }
+        match self.stage.replace(Stage::Consumed) {
+            Stage::Finished(result) => Some(result),
+            Stage::Consumed => None,
+            Stage::Running(_) => unreachable!("a finished task has no future"),
+        }
     }
 
     unsafe fn run(header: *const Header, scheduler: &Scheduler) {
@@ -900,12 +923,14 @@ where
         if this.header.woken.load(Ordering::Relaxed) {
             this.header.woken.swap(false, Ordering::SeqCst);
         }
-        if this.aborted.get() {
-            if matches!(*this.stage.borrow(), Stage::Running(_)) {
+        match this.status.get() {
+            Status::Running => {}
+            Status::Aborting => {
                 this.complete(Err(JoinError::cancelled()));
                 scheduler.release(this.header.index.get());
+                return;
             }
-            return;
+            Status::Finished => return,
         }
         // A waker borrowing the run's reference, which outlives the poll: it
         // takes a reference of its own only if cloned.
@@ -919,7 +944,7 @@ where
         let poll = {
             let mut stage = this.stage.borrow_mut();
             let Stage::Running(future) = &mut *stage else {
-                return;
+                unreachable!("an unfinished task has a future");
             };
             // SAFETY: the future stays where it is, in the task's allocation,
             // until it is dropped in place when the stage is replaced.
@@ -938,7 +963,7 @@ where
     unsafe fn cancel(header: *const Header) {
         // SAFETY: the vtable's contract.
         let this = unsafe { Self::get(header) };
-        if matches!(*this.stage.borrow(), Stage::Running(_)) {
+        if this.status.get() != Status::Finished {
             this.complete(Err(JoinError::cancelled()));
         }
     }
@@ -946,14 +971,14 @@ where
     unsafe fn is_finished(header: *const Header) -> bool {
         // SAFETY: the vtable's contract.
         let this = unsafe { Self::get(header) };
-        !matches!(*this.stage.borrow(), Stage::Running(_))
+        this.status.get() == Status::Finished
     }
 
     unsafe fn abort(header: *const Header) {
         // SAFETY: the vtable's contract.
         let this = unsafe { Self::get(header) };
-        if matches!(*this.stage.borrow(), Stage::Running(_)) {
-            this.aborted.set(true);
+        if this.status.get() != Status::Finished {
+            this.status.set(Status::Aborting);
             // SAFETY: the task is alive.
             unsafe { wake_by_ref(header) };
         }
@@ -966,14 +991,7 @@ where
         drop(this.join_waker.take());
         // A finished task's output belongs to the handle, and is dropped
         // here, on the task's thread.
-        let output = {
-            let mut stage = this.stage.borrow_mut();
-            match *stage {
-                Stage::Finished(_) => Some(mem::replace(&mut *stage, Stage::Consumed)),
-                _ => None,
-            }
-        };
-        drop(output);
+        drop(this.take_output());
     }
 
     unsafe fn dealloc(header: NonNull<Header>) {
@@ -1014,27 +1032,24 @@ where
         // SAFETY: the vtable's contract.
         let this = unsafe { Self::get(header) };
         let proceed = ready!(coop::poll_proceed(cx));
-        let mut stage = this.stage.borrow_mut();
-        match &*stage {
-            Stage::Running(_) => {
-                let current = this.join_waker.take();
-                let waker = if current.will_wake(cx.waker()) {
-                    current
-                } else {
-                    HeldWaker::of(cx.waker())
-                };
+        if this.status.get() != Status::Finished {
+            let current = this.join_waker.take();
+            let waker = if current.will_wake(cx.waker()) {
+                current
+            } else {
+                HeldWaker::of(cx.waker())
+            };
+            // Cloning a foreign waker can run code that completes the task.
+            if this.status.get() != Status::Finished {
                 this.join_waker.set(waker);
-                Poll::Pending
+                return Poll::Pending;
             }
-            Stage::Finished(_) => match mem::replace(&mut *stage, Stage::Consumed) {
-                Stage::Finished(result) => {
-                    proceed.made_progress();
-                    Poll::Ready(result)
-                }
-                _ => unreachable!(),
-            },
-            Stage::Consumed => panic!("`JoinHandle` polled after it completed"),
         }
+        let result = this
+            .take_output()
+            .expect("`JoinHandle` polled after it completed");
+        proceed.made_progress();
+        Poll::Ready(result)
     }
 }
 
