@@ -8,31 +8,21 @@ use std::net::{SocketAddr, UdpSocket as StdUdp};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
 #[cfg(windows)]
 use std::os::windows::io::{AsRawSocket, AsSocket, BorrowedSocket, RawSocket};
-#[cfg(ruio_uring)]
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::task::{Context, Poll, Waker, ready};
 
-#[cfg(ruio_kqueue)]
-use crate::io::kqueue_portable::{Portable, Wait};
 use crate::io::portable::Interest;
-#[cfg(not(ruio_kqueue))]
-use crate::io::{Foreign, Subscription};
-#[cfg(ruio_iocp)]
-use ruio_iocp::portable::{ReadyWait, base_socket};
-#[cfg(ruio_uring)]
-use ruio_uring::{PortableOp, ops::PollAdd};
 
-#[cfg(not(ruio_kqueue))]
-#[derive(Default)]
-struct Wait {
-    #[cfg(ruio_iocp)]
-    native: ReadyWait,
-    #[cfg(ruio_uring)]
-    native: Option<PortableOp<'static, PollAdd<Arc<StdUdp>>>>,
-    foreign: Subscription,
-}
+// The engine's half: `Socket`, the standard library's socket with what the
+// engine keeps to wait on it, which it dereferences to; `Wait`, one wait
+// for the socket to be ready one way; and `UdpSocket::poll_level`, which
+// waits with one.
+#[cfg_attr(ruio_uring, path = "../../../uring/portable_udp/backend.rs")]
+#[cfg_attr(ruio_iocp, path = "../../../iocp/portable_udp/backend.rs")]
+#[cfg_attr(ruio_kqueue, path = "../../../kqueue/portable_udp/backend.rs")]
+mod backend;
+use backend::{Socket, Wait};
 
 struct Receiver(Mutex<ReceiveState>);
 
@@ -147,18 +137,7 @@ pub struct UdpSocket {
     read: Receiver,
     // Readiness hints only; the system call decides whether I/O can proceed.
     ready: AtomicU8,
-    #[cfg(not(ruio_kqueue))]
-    foreign: Foreign,
-    #[cfg(ruio_iocp)]
-    base: RawSocket,
-    #[cfg(ruio_iocp)]
-    socket: StdUdp,
-    // Each queued POLL_ADD retains this owner, even across cancellation
-    // on a different ring. Ring ordering alone covers only the last ring.
-    #[cfg(ruio_uring)]
-    socket: Arc<StdUdp>,
-    #[cfg(ruio_kqueue)]
-    socket: Portable<StdUdp>,
+    socket: Socket,
 }
 
 impl UdpSocket {
@@ -171,16 +150,7 @@ impl UdpSocket {
         Ok(Self {
             read: Receiver::default(),
             ready: AtomicU8::new(0),
-            #[cfg(not(ruio_kqueue))]
-            foreign: Foreign::new(),
-            #[cfg(ruio_iocp)]
-            base: base_socket(socket.as_socket()),
-            #[cfg(ruio_iocp)]
-            socket,
-            #[cfg(ruio_uring)]
-            socket: Arc::new(socket),
-            #[cfg(ruio_kqueue)]
-            socket: Portable::new(socket),
+            socket: Socket::new(socket),
         })
     }
 
@@ -255,75 +225,6 @@ impl UdpSocket {
         }
         budget.made_progress();
         Poll::Ready(Ok(()))
-    }
-
-    #[cfg(not(ruio_kqueue))]
-    fn poll_level(
-        &self,
-        cx: &mut Context<'_>,
-        direction: Direction,
-        wait: &mut Wait,
-    ) -> Poll<io::Result<()>> {
-        let events = match direction {
-            Direction::Read => crate::io::READABLE,
-            Direction::Write => crate::io::WRITABLE,
-        };
-        #[cfg(ruio_uring)]
-        let (borrowed, active) = (self.as_fd(), wait.native.is_some());
-        #[cfg(ruio_iocp)]
-        let (borrowed, active) = (self.as_socket(), wait.native.is_waiting());
-        let interest = match direction {
-            Direction::Read => Interest::READABLE,
-            Direction::Write => Interest::WRITABLE,
-        };
-        if !active
-            && let Some(poll) =
-                self.foreign
-                    .poll_level(borrowed, cx, &mut wait.foreign, interest, events)
-        {
-            return poll.map_ok(|_| ());
-        }
-        wait.foreign.clear();
-        #[cfg(ruio_uring)]
-        {
-            let op = wait.native.get_or_insert_with(|| {
-                PortableOp::new(PollAdd::owned(self.socket.clone(), events))
-            });
-            let result = ready!(std::pin::Pin::new(op).poll(cx));
-            wait.native = None;
-            if result? == 0 {
-                // A wake without matching events is not a readiness hint.
-                cx.waker().wake_by_ref();
-                Poll::Pending
-            } else {
-                Poll::Ready(Ok(()))
-            }
-        }
-        #[cfg(ruio_iocp)]
-        {
-            // SAFETY: base is the socket itself or its underlying provider
-            // handle. The retained owner cannot be replaced or closed here.
-            let base = unsafe { BorrowedSocket::borrow_raw(self.base) };
-            loop {
-                if ready!(wait.native.poll_ready(cx, base, events))? != 0 {
-                    return Poll::Ready(Ok(()));
-                }
-            }
-        }
-    }
-
-    #[cfg(ruio_kqueue)]
-    fn poll_level(
-        &self,
-        cx: &mut Context<'_>,
-        direction: Direction,
-        wait: &mut Wait,
-    ) -> Poll<io::Result<()>> {
-        let filter = match direction {
-            Direction::Read => ruio_kqueue::Interest::Readable,
-            Direction::Write => ruio_kqueue::Interest::Writable,
-        };
-        self.socket.poll_readiness(cx, wait, filter)
     }
 }
 
