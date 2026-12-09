@@ -1,5 +1,6 @@
 //! Socket operations against real sockets: TCP and UDP on the loopback
 //! interface, and Unix sockets.
+#![cfg(target_os = "linux")]
 
 mod support;
 

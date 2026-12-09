@@ -11,7 +11,7 @@ publish.workspace = true
 # requests, so that they compose with futures-util's combinators.
 futures = ["dep:futures-core"]
 
-[dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
 futures-core = { workspace = true, optional = true }
 libc.workspace = true
 ruio-buf.workspace = true
@@ -19,7 +19,7 @@ ruio-engine.workspace = true
 ruio-sys.workspace = true
 ruio-udp.workspace = true
 
-[dev-dependencies]
+[target.'cfg(target_os = "linux")'.dev-dependencies]
 futures-util = { version = "0.3.34", default-features = false }
 
 [lints]

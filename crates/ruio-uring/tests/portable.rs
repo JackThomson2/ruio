@@ -1,5 +1,6 @@
 //! Portable operations: queued on the ring of the thread's current driver,
 //! and handed back to that ring by futures that move to other threads.
+#![cfg(target_os = "linux")]
 
 mod support;
 

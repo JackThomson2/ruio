@@ -1,5 +1,6 @@
 //! Multishot `recvmsg` into a pool: datagrams with their senders' addresses,
 //! and the stream that keeps the request armed.
+#![cfg(target_os = "linux")]
 
 mod support;
 

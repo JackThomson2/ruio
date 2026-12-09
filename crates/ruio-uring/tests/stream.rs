@@ -1,6 +1,7 @@
 //! The streams of multishot requests through the `Stream` and `FusedStream`
 //! traits of futures-core, and the combinators of futures-util over them.
 
+#![cfg(target_os = "linux")]
 #![cfg(feature = "futures")]
 
 mod support;

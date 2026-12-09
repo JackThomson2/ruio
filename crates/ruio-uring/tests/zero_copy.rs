@@ -1,5 +1,6 @@
 //! Zero-copy sends, which report twice: the result, and a notification once
 //! the kernel is done with the buffer.
+#![cfg(target_os = "linux")]
 
 mod support;
 

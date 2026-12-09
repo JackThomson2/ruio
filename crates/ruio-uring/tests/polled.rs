@@ -1,5 +1,6 @@
 //! Polled operations, on the ring that polls its devices for completions,
 //! against the kernel's null block device when it has poll queues.
+#![cfg(target_os = "linux")]
 
 mod support;
 

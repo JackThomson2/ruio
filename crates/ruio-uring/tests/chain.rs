@@ -1,4 +1,5 @@
 //! Chains of linked operations.
+#![cfg(target_os = "linux")]
 
 mod support;
 

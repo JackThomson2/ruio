@@ -1,4 +1,5 @@
 //! Multishot accepts, and the stream that keeps them armed.
+#![cfg(target_os = "linux")]
 
 mod support;
 

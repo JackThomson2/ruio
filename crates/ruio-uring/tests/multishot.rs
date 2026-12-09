@@ -1,4 +1,5 @@
 //! Multishot requests and their streams, through a multishot poll.
+#![cfg(target_os = "linux")]
 
 mod support;
 

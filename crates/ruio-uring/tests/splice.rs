@@ -1,4 +1,5 @@
 //! Splice, tee and poll, against pipes and files.
+#![cfg(target_os = "linux")]
 
 mod support;
 

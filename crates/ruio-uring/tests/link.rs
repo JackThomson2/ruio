@@ -1,4 +1,5 @@
 //! Linked timeouts: operations the kernel cuts short.
+#![cfg(target_os = "linux")]
 
 mod support;
 

@@ -1,4 +1,5 @@
 //! The driver's submission and completion machinery, through its public API.
+#![cfg(target_os = "linux")]
 
 mod support;
 

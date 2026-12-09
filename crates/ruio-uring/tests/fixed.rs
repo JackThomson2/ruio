@@ -1,4 +1,5 @@
 //! Registered buffers and the fixed operations.
+#![cfg(target_os = "linux")]
 
 mod support;
 

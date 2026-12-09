@@ -1,4 +1,7 @@
-//! The io_uring driver of ruio.
+//! The io_uring driver of ruio, for Linux. Elsewhere this crate is empty.
+// A build the gate empties keeps the attributes above it and none below, so
+// the documentation that links to the crate's items comes after it.
+#![cfg(target_os = "linux")]
 //!
 //! A [`Driver`] owns one io_uring instance, the operations in flight on it,
 //! and the memory the kernel is using for them. [`Driver::op`] turns an

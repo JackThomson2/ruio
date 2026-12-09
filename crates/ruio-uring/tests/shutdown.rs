@@ -1,4 +1,5 @@
 //! Dropping a driver while the kernel still has operations.
+#![cfg(target_os = "linux")]
 
 mod support;
 

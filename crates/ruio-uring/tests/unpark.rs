@@ -1,4 +1,5 @@
 //! Waking a parked driver from other threads.
+#![cfg(target_os = "linux")]
 
 use std::thread;
 use std::time::{Duration, Instant};

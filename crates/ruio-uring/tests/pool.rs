@@ -1,4 +1,5 @@
 //! Provided-buffer pools and pooled reads.
+#![cfg(target_os = "linux")]
 
 mod support;
 

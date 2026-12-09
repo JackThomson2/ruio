@@ -4,6 +4,7 @@
 //! only, by process ID, pidfd or process group: a wait for any child could
 //! take another test's.
 
+#![cfg(target_os = "linux")]
 #![allow(
     clippy::zombie_processes,
     reason = "the tests reap their children through the ring, which the lint cannot see"

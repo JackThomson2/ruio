@@ -1,4 +1,5 @@
 //! Direct descriptors: files in a slot of a ring's registered file table.
+#![cfg(target_os = "linux")]
 
 mod support;
 

@@ -1,4 +1,5 @@
 //! File and file-system operations, against files in a scratch directory.
+#![cfg(target_os = "linux")]
 
 mod support;
 

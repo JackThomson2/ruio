@@ -1,5 +1,6 @@
 //! Socket options and queue sizes through the ring, on plain and direct
 //! descriptors, and installing a direct descriptor as a plain one.
+#![cfg(target_os = "linux")]
 
 mod support;
 

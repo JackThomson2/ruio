@@ -5,6 +5,7 @@
 //! with it, and each test checks that every payload is freed in the end. Run
 //! under AddressSanitizer by `ci/asan.sh`, the tests also catch the driver
 //! touching memory it has freed, or leaking memory it could free.
+#![cfg(target_os = "linux")]
 
 mod support;
 

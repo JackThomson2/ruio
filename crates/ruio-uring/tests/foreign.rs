@@ -3,6 +3,7 @@
 //! completions back, while the operations stay with their futures.
 //!
 //! The tests set the process's foreign ring, so they run one at a time.
+#![cfg(target_os = "linux")]
 
 mod support;
 

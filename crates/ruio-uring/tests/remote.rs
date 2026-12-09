@@ -1,4 +1,5 @@
 //! Direct descriptors sent from one ring's file table to another's.
+#![cfg(target_os = "linux")]
 
 mod support;
 

@@ -1,4 +1,5 @@
 //! Streams into pools whose buffers the kernel consumes incrementally.
+#![cfg(target_os = "linux")]
 
 mod support;
 

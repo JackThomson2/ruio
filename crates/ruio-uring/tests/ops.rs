@@ -1,4 +1,5 @@
 //! The operations in `ruio_uring::ops`, against real files and pipes.
+#![cfg(target_os = "linux")]
 
 mod support;
 
