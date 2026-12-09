@@ -86,6 +86,34 @@ fn fresh_batches(owner: &Runtime, handle: &Handle) {
     }
 }
 
+/// No runnable peer or I/O in the measured part: a ring entry here is a
+/// wait for the postponed sleep. An obsolete arm costs another wait.
+#[cfg(ruio_uring)]
+fn idle_after_reset() {
+    const NAPS: usize = 16;
+    let owner = Runtime::new().expect("create idle runtime");
+    let waits = owner.block_on(async {
+        let mut waits = 0;
+        for _ in 0..NAPS {
+            let mut nap = time::sleep(Duration::from_millis(10));
+            poll_fn(|cx| {
+                assert!(Pin::new(&mut nap).poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            // Let the engine see the first arm before the next event
+            // extends the connection's idle timeout.
+            yield_now().await;
+            nap.reset(Instant::now() + Duration::from_millis(25));
+            let before = owner.driver().stats().enters;
+            nap.await;
+            waits += owner.driver().stats().enters - before;
+        }
+        waits
+    });
+    println!("idle after reset: {waits} ring waits for {NAPS} sleeps");
+}
+
 fn main() {
     if !std::env::args().any(|arg| arg == "--bench") {
         return;
@@ -120,4 +148,6 @@ fn main() {
         });
         drop(stop);
     });
+    #[cfg(ruio_uring)]
+    idle_after_reset();
 }

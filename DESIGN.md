@@ -200,8 +200,8 @@ works with it.
   submits everything queued and, if no task is runnable, waits for a
   completion. The cost is one system call per pass whether one or a thousand
   operations were queued, unless more than 32 of them are reads and writes
-  (below). Timers wake the ring through its own timer
-  (`Driver::wake_at`), a timeout of the kernel's at the earliest deadline,
+  (below). The wheel wakes the ring through its own timer
+  (`Engine::set_wheel_wake`), a kernel timeout for the next deadline,
   so the wait passes no timeout (`EXT_ARG`), which the kernel would copy in
   on every wait. A turn borrows the driver's state once, for the entry,
   the reap and the overflow check; wakers other than the executor's,
@@ -213,7 +213,7 @@ works with it.
   in `io_uring/timeout.c`, a range of none for an `io_uring_enter` wait),
   which lets the kernel end them together with other timers. The driver
   reads the slack of the thread that makes it (`PR_GET_TIMERSLACK`),
-  widens each window the executor gives the timer (`Engine::wake_between`)
+  widens each window the executor gives the timer
   by it, and arms the timer for the window's roundest time. A thread whose
   slack is raised so wakes as seldom for its runtime's timers as for its
   own sleeps, and one at the default 50 µs, under a tick of the wheel,
@@ -880,9 +880,9 @@ baseline are used only when probed.
   times as often, for a third more instructions a sleep, and ten sleeping
   a millisecond at a time 3 times as often. The wheel reaches 49 days ahead;
   a timer further away fires at that edge and is armed again.
-  The kernel sees a single timeout, the ring's timer at the wheel's next
-  deadline, which moves only for an earlier one: a thousand concurrent
-  sleeps cost one. A pass reads the clock and fires timers only once that
+  The kernel sees a single wheel timeout, even for a thousand concurrent
+  sleeps. It follows the next deadline in either direction and is withdrawn
+  when the wheel is empty. A pass reads the clock and fires timers once that
   timer has fired; before the wheel's next deadline, firing does nothing,
   not even move the wheel's time on, and a timer queued meanwhile goes on a
   higher level and moves down as time comes to it. The wheel's next
@@ -909,7 +909,9 @@ baseline are used only when probed.
   begin before that tick, up to 64 more timers, and a slot it does not
   look through bounds the tick by its start; a wheel whose count of
   timers with slack is zero looks through none. The scheduler hands the
-  engine that window (`Engine::wake_between`), within which kqueue lets
+  engine a snapshot (`Engine::set_wheel_wake`): a reset can move the
+  window later and dropping the last sleep withdraws it. Neither changes
+  a caller's own `Engine::wake_at` request. Within the window kqueue lets
   the system choose when to wake the thread (see below), and the other
   engines wake at its roundest time, the multiple of the largest power of
   two nanoseconds within it (`ruio_engine::roundest`): of a window's times
@@ -959,7 +961,8 @@ baseline are used only when probed.
   distinct off-worker arms installed then retired, and repeated off-worker
   resets with batched or concurrent owner turns. Compare release builds
   on the same machine. These are management costs, not wakeup latency or
-  the wheel's resolution.
+  the wheel's resolution. On io_uring the benchmark also counts ring waits
+  when an otherwise idle worker postpones an already armed sleep.
 - A task's memory comes from its scheduler's cache of the tasks freed on
   its thread, kept by layout, the first four layouts and up to 64 blocks
   of each, and goes back there; a task's layout is its future's, so a

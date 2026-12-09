@@ -12,6 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
+use ruio_engine::Window;
+
 use crate::engine::{self, Engine, Native};
 use crate::task::{self, JoinHandle, LocalRef, Main, RemoteRef, Task};
 use crate::time::{RemoteClock, Timers};
@@ -398,6 +400,9 @@ pub(crate) struct Scheduler {
     /// task alive while nothing else refers to it.
     tasks: RefCell<Tasks>,
     timers: Timers,
+    /// The snapshot the engine has, including an empty wheel. After a
+    /// notification even an unchanged window needs to be published again.
+    published: Cell<WheelWake>,
     /// How long a wait for work polls the ring before it parks; see
     /// [`Builder::spin`](crate::Builder::spin). Zero parks at once, as on an
     /// engine that cannot be spun on.
@@ -414,6 +419,13 @@ pub(crate) struct Scheduler {
     /// reads.
     tasks_freed: Box<RefCell<TaskCache>>,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WheelWake {
+    Published(Option<Window>),
+    Consumed,
+}
+
 impl Scheduler {
     pub(crate) fn new(engine: Native, spin: Duration) -> Self {
         let id = Engine::id(&engine);
@@ -451,6 +463,7 @@ impl Scheduler {
             running: Cell::new(ptr::null()),
             tasks: RefCell::new(Tasks::default()),
             timers: Timers::new(),
+            published: Cell::new(WheelWake::Published(None)),
             spin: if <Native as Engine>::SPINS {
                 spin
             } else {
@@ -594,22 +607,13 @@ impl Scheduler {
         }
         self.take_remote();
         self.fire_timers();
-        // The engine's own timer wakes it for the earliest timer, within the
-        // window the timers due then leave it, so a park needs no timeout,
-        // and no turn needs the time until a timer is due.
-        let turned = self
-            .timers
-            .next_wake()
-            .map_or(Ok(()), |(earliest, latest)| {
-                Engine::wake_between(&self.engine, earliest, latest)
-            })
-            .and_then(|()| {
-                if !self.has_ready_tasks() && !main.is_woken() {
-                    self.wait(main)
-                } else {
-                    Engine::turn_while_busy(&self.engine)
-                }
-            });
+        let turned = self.publish_wake().and_then(|()| {
+            if !self.has_ready_tasks() && !main.is_woken() {
+                self.wait(main)
+            } else {
+                Engine::turn_while_busy(&self.engine)
+            }
+        });
         if let Err(err) = turned {
             panic!("the I/O engine failed: {err}");
         }
@@ -617,6 +621,19 @@ impl Scheduler {
         self.fire_timers();
         // The wait may have been long: the next pass reads the clock anew.
         self.now.set(None);
+    }
+
+    /// Publish the result of a batch of edits, not its intermediate arms.
+    /// A park takes no relative timeout and a busy turn reads no clock here.
+    #[inline]
+    fn publish_wake(&self) -> io::Result<()> {
+        let window = self.timers.next_wake().map(|(a, b)| Window::new(a, b));
+        let snapshot = WheelWake::Published(window);
+        if self.published.get() != snapshot {
+            Engine::set_wheel_wake(&self.engine, window)?;
+            self.published.set(snapshot);
+        }
+        Ok(())
     }
 
     /// Waits for work: a completion, the engine's timer, or a task woken or
@@ -651,9 +668,12 @@ impl Scheduler {
         // send it: what is waited for may be a reply to it. A completion
         // this delivers ends the wait before it begins.
         Engine::submit(&self.engine)?;
+        self.fire_timers();
         if self.has_ready_tasks() || main.is_woken() {
             return Ok(());
         }
+        // The submit and timer callbacks may have edited the wheel.
+        self.publish_wake()?;
         let started = Instant::now();
         loop {
             if Engine::has_work(&self.engine) {
@@ -675,7 +695,8 @@ impl Scheduler {
     /// Fires the timers due, once the engine's timer has said some may be.
     #[inline]
     fn fire_timers(&self) {
-        if Engine::timer_fired(&self.engine) {
+        if Engine::wheel_fired(&self.engine) {
+            self.published.set(WheelWake::Consumed);
             // Read anew, however stale the pass's reading, and kept for the
             // timers armed as the woken tasks run.
             let now = Instant::now();
@@ -797,6 +818,33 @@ impl Drop for Scheduler {
 mod tests {
     use super::*;
     use crate::Runtime;
+
+    #[cfg(not(ruio_io))]
+    #[test]
+    fn the_submit_before_spinning_cannot_consume_the_wheels_wake() {
+        use std::future::Future;
+        use std::pin::Pin;
+
+        use ruio_engine::Unpark;
+
+        let runtime = Runtime::new().unwrap();
+        runtime.block_on(async {
+            let scheduler = &runtime.scheduler;
+            let main = Main::new(scheduler);
+            assert!(main.take_wake());
+            let mut nap = crate::time::sleep_until(scheduler.now() + Duration::from_millis(1));
+            main.poll(|cx| assert!(Pin::new(&mut nap).poll(cx).is_pending()));
+            scheduler.publish_wake().unwrap();
+            let (due, _) = scheduler.timers.next_wake().unwrap();
+            std::thread::sleep(due.saturating_sub(<Native as Engine>::monotonic_now()));
+            assert!(Engine::has_work(scheduler.engine()));
+            // Bound the park even if the submit clears the alarm and the
+            // spin path forgets to deliver it.
+            Engine::unparker(scheduler.engine()).unpark();
+            scheduler.spin_then_park(&main).unwrap();
+            assert!(main.take_wake());
+        });
+    }
 
     #[test]
     fn a_remote_main_wake_needs_no_run_queue_entry() {
