@@ -4,9 +4,13 @@
 //!
 //! Locks and permits are borrowed, acquired and dropped in each step.
 //! `mutex handoff` queues a second acquisition before releasing the first.
-//! `notify permit` consumes a stored notification; `oneshot` includes creating
-//! the channel. `watch send` replaces the value with no waiter; `watch wake`
-//! first parks a receiver and polls it to completion after the send.
+//! `notify permit` consumes a permit stored before creating the future;
+//! `notify before poll` stores it between creation and first poll. `notify
+//! coalesced` publishes with a permit already stored and no consumer.
+//! `notify wake` parks the waiter before `notify_one`; `notify broadcast`
+//! observes a `notify_waiters` between creation and first poll.
+//! `oneshot` includes creating the channel. `watch send` replaces the value
+//! with no waiter; `watch wake` parks a receiver before the send.
 //! `cancel rearm` repeatedly registers and drops a wait on one token. The
 //! other cancellation rows include creating, cancelling and dropping a fresh
 //! token, either untouched, after withdrawing a waiter, or with one to wake.
@@ -92,6 +96,40 @@ pub(crate) const ALL: &[Micro] = &[
         measure(load, async || {
             notify.notify_one();
             notify.notified().await;
+        })
+    }),
+    pair!("notify before poll", |sync, load| {
+        let notify = sync::Notify::new();
+        let notify = black_box(&notify);
+        measure(load, async || {
+            let wait = notify.notified();
+            notify.notify_one();
+            wait.await;
+        })
+    }),
+    pair!("notify coalesced", |sync, load| {
+        let notify = sync::Notify::new();
+        let notify = black_box(&notify);
+        notify.notify_one();
+        measure(load, async || notify.notify_one())
+    }),
+    pair!("notify wake", |sync, load| {
+        let notify = sync::Notify::new();
+        let notify = black_box(&notify);
+        measure(load, async || {
+            let mut wait = pin!(notify.notified());
+            park(wait.as_mut());
+            notify.notify_one();
+            wait.await;
+        })
+    }),
+    pair!("notify broadcast", |sync, load| {
+        let notify = sync::Notify::new();
+        let notify = black_box(&notify);
+        measure(load, async || {
+            let wait = notify.notified();
+            notify.notify_waiters();
+            wait.await;
         })
     }),
     pair!("oneshot", |sync, load| {
