@@ -199,7 +199,8 @@ network through URLSession or the Network framework
 [`ruio-watch`](crates/ruio-watch) is a separate, opt-in app adapter. Its
 [`companion` feature](crates/ruio-watch/Companion.md) exchanges snapshots,
 ordered transfers, files and immediate messages with the paired device's app.
-It does not replace kqueue or keep a suspended app running.
+Its [`refresh` feature](crates/ruio-watch/README.md) runs one complication
+update per watchOS grant. Neither replaces kqueue or keeps a suspended app running.
 
 Local TCP and Unix streams offer `read_exact`, `write_all` and
 `write_all_vectored`. Accepts and owned-buffer transfers support `.timeout()`;

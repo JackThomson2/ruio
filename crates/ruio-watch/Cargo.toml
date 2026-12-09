@@ -8,12 +8,19 @@ publish.workspace = true
 
 [features]
 companion = ["dep:cc", "dep:ruio-sync"]
+refresh = ["dep:ruio-executor"]
 
 [dependencies]
+ruio-executor = { workspace = true, optional = true }
 ruio-sync = { workspace = true, optional = true }
 
 [build-dependencies]
 cc = { version = "1", optional = true }
+
+[[example]]
+name = "departures"
+crate-type = ["staticlib"]
+required-features = ["refresh"]
 
 [lints]
 workspace = true

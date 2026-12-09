@@ -6,3 +6,5 @@
 mod callback;
 #[cfg(feature = "companion")]
 pub mod companion;
+#[cfg(feature = "refresh")]
+pub mod refresh;

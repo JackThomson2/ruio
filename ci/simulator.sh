@@ -57,4 +57,7 @@ status=0
     status=$?
 "${test[@]}" --no-fail-fast -p ruio-compat --lib --tests || status=$?
 "${test[@]}" -p ruio-watch --lib --tests || status=$?
+if [[ $os == watchOS ]]; then
+    bash ci/watch-refresh.sh "$target" "$RUIO_SIMULATOR" || status=$?
+fi
 exit "$status"
