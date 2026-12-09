@@ -180,7 +180,9 @@ fn enable_registers_before_first_poll_and_updates_waker() {
 #[test]
 fn notify_waiters_wakes_unpolled_preserves_permit_and_overflows_inline_batch() {
     let n = Notify::new();
-    // Pre-existing permit is preserved across notify_waiters() with zero waiters.
+    // The increment wraps the generation without carrying into the queue
+    // bit or consuming the pre-existing permit.
+    n.state.store(!ST_MASK, Ordering::Relaxed);
     n.notify_one();
     let mut unpolled = pin!(n.notified());
     n.notify_waiters();
@@ -198,6 +200,7 @@ fn notify_waiters_wakes_unpolled_preserves_permit_and_overflows_inline_batch() {
 
     // Wake 48 waiters (> 32 inline WakeBatch capacity) + owned waiters.
     let arc_n = Arc::new(Notify::new());
+    arc_n.state.store(!ST_MASK, Ordering::Relaxed);
     let mut counters = Vec::new();
     let mut futs = Vec::new();
     for i in 0..48usize {
@@ -215,6 +218,7 @@ fn notify_waiters_wakes_unpolled_preserves_permit_and_overflows_inline_batch() {
         futs.push(f);
     }
     arc_n.notify_waiters();
+    assert_eq!(arc_n.state.load(Ordering::Relaxed), ST_EMPTY);
     for (i, (c, mut f)) in counters.into_iter().zip(futs).enumerate() {
         assert_eq!(c.0.load(Ordering::Relaxed), 1, "waiter {i} missed wake");
         if i.is_multiple_of(3) {

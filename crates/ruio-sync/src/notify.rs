@@ -4,6 +4,8 @@
 //! `OwnedNotified`) using a single `AtomicU64` state/generation word paired
 //! with a compact `WaitMutex` intrusive waiter list (`32` bytes total):
 //!
+//! - `notify_one()` and `notify_last()` use a single atomic OR to store
+//!   or republish a permit, taking the list lock only for a handoff.
 //! - `notify_waiters()` increments the generation lock-free when no waiters
 //!   are parked (no mutex acquisition).
 //! - `Notified::poll` checks for `ST_NOTIFIED` before attempting CAS (avoiding
@@ -22,18 +24,53 @@ use std::marker::PhantomPinned;
 use std::mem::MaybeUninit;
 use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::pin::Pin;
-use std::ptr::{NonNull, addr_of};
+use std::ptr::{NonNull, addr_of, null_mut};
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
-use crate::sync::atomic::{AtomicU8, AtomicU64, Ordering, fence};
-use crate::sync::lock::WaitMutex as Mutex;
+use crate::sync::atomic::{AtomicPtr, AtomicU8, AtomicU64, Ordering, fence};
+use crate::sync::lock::{WaitMutex as Mutex, WaitMutexGuard};
 
 const ST_EMPTY: u64 = 0;
-const ST_WAITING: u64 = 1;
-const ST_NOTIFIED: u64 = 2;
-const ST_MASK: u64 = 0b11;
-const GEN_STEP: u64 = 1 << 2;
+const ST_NOTIFIED: u64 = 1;
+const QUEUED: u64 = 1 << 63;
+// Setting the permit bit is a no-op on a waiting list. Only the owner of
+// the list lock may transition out of ST_WAITING.
+const ST_WAITING: u64 = QUEUED | ST_NOTIFIED;
+const ST_MASK: u64 = ST_WAITING;
+
+#[inline]
+fn next_generation(state: u64) -> u64 {
+    // The middle 62 bits wrap without setting QUEUED or consuming a permit.
+    state.wrapping_add(2) & !QUEUED
+}
+
+/// Set or republish the permit with SeqCst ordering. A false result leaves
+/// ST_WAITING unchanged: the caller owes a notification under the list lock.
+#[inline]
+fn store_permit(state: &AtomicU64) -> bool {
+    #[cfg(all(target_arch = "x86_64", not(any(miri, ruio_loom, ruio_no_asm))))]
+    {
+        // SAFETY: `state` supplies a live, aligned AtomicU64. LOCK OR is a
+        // full-width SeqCst RMW, with a compiler memory clobber. SF is the
+        // queue bit from that same RMW; setting bit 0 cannot change it.
+        unsafe {
+            std::arch::asm!(
+                "lock or qword ptr [{state}], {permit}",
+                "js {queued}",
+                state = in(reg) state.as_ptr(),
+                permit = const ST_NOTIFIED,
+                queued = label { return false },
+                options(nostack),
+            );
+        }
+        true
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(any(miri, ruio_loom, ruio_no_asm)))))]
+    {
+        state.fetch_or(ST_NOTIFIED, Ordering::SeqCst) & QUEUED == 0
+    }
+}
 
 const NOTIF_NONE: u8 = 0;
 const NOTIF_ONE_FIFO: u8 = 1;
@@ -147,26 +184,65 @@ impl Waiter {
     }
 }
 
-struct WaitList {
-    head: Option<NonNull<Waiter>>,
-    tail: Option<NonNull<Waiter>>,
+struct Waiters {
+    head: Mutex<Head>,
+    // Mutated only under the lock. A notifier can test for null without
+    // acquiring it, but must never dereference that sample.
+    tail: AtomicPtr<Waiter>,
 }
 
-// SAFETY: All pointers in `WaitList` refer to pinned `Notified` / `OwnedNotified`
-// futures that unlink themselves under the same mutex before dropping.
-unsafe impl Send for WaitList {}
+struct Head(Option<NonNull<Waiter>>);
 
-impl WaitList {
-    const fn new() -> Self {
-        Self {
-            head: None,
-            tail: None,
+// SAFETY: The head points to a pinned future that unlinks itself under
+// the same mutex before dropping.
+unsafe impl Send for Head {}
+
+impl Waiters {
+    crate::sync::const_fn! {
+        const fn new() -> Self {
+            Self {
+                head: Mutex::new(Head(None)),
+                tail: AtomicPtr::new(null_mut()),
+            }
         }
     }
 
     #[inline]
+    fn lock(&self) -> WaitList<'_> {
+        WaitList {
+            head: self.head.lock(),
+            tail: &self.tail,
+        }
+    }
+
+    #[inline]
+    fn may_have_waiters(&self) -> bool {
+        !self.tail.load(Ordering::Relaxed).is_null()
+    }
+}
+
+/// A locked list of pinned nodes. Only this guard follows links or changes
+/// either end; unlocked callers can only sample whether the tail is null.
+struct WaitList<'a> {
+    head: WaitMutexGuard<'a, Head>,
+    tail: &'a AtomicPtr<Waiter>,
+}
+
+impl WaitList<'_> {
+    #[inline]
     fn is_empty(&self) -> bool {
-        self.head.is_none()
+        self.head.0.is_none()
+    }
+
+    #[inline]
+    fn tail(&self) -> Option<NonNull<Waiter>> {
+        NonNull::new(self.tail.load(Ordering::Relaxed))
+    }
+
+    #[inline]
+    fn set_tail(&mut self, node: Option<NonNull<Waiter>>) {
+        self.tail
+            .store(node.map_or(null_mut(), NonNull::as_ptr), Ordering::Relaxed);
     }
 
     /// # Safety
@@ -174,30 +250,29 @@ impl WaitList {
     #[inline]
     unsafe fn push_back(&mut self, node: NonNull<Waiter>) {
         let ptr = node.as_ptr();
+        let tail = self.tail();
         // SAFETY: `node` is a live pinned `Waiter` owned by a waiting future.
         let prev = unsafe { (*ptr).prev.get() };
         // SAFETY: Exclusive access via `Notify::waiters`.
-        unsafe { *prev = self.tail };
+        unsafe { *prev = tail };
         // SAFETY: `node` is a live pinned `Waiter` owned by a waiting future.
         let next = unsafe { (*ptr).next.get() };
         // SAFETY: Exclusive access via `Notify::waiters`.
         unsafe { *next = None };
-        if let Some(tail) = self.tail {
+        if let Some(tail) = tail {
             // SAFETY: `tail` is linked in this list under `Notify::waiters`.
             let tail_next = unsafe { (*tail.as_ptr()).next.get() };
             // SAFETY: Exclusive access via `Notify::waiters`.
             unsafe { *tail_next = Some(node) };
         } else {
-            self.head = Some(node);
+            self.head.0 = Some(node);
         }
-        self.tail = Some(node);
+        self.set_tail(Some(node));
     }
 
-    /// # Safety
-    /// Caller holds `Notify::waiters`.
     #[inline]
-    unsafe fn pop_front(&mut self) -> Option<NonNull<Waiter>> {
-        let node = self.head?;
+    fn pop_front(&mut self) -> Option<NonNull<Waiter>> {
+        let node = self.head.0?;
         let ptr = node.as_ptr();
         // SAFETY: `node` is linked at `head` under `Notify::waiters`.
         let next_slot = unsafe { (*ptr).next.get() };
@@ -207,23 +282,21 @@ impl WaitList {
         let prev_slot = unsafe { (*ptr).prev.get() };
         // SAFETY: Exclusive access via `Notify::waiters`.
         unsafe { *prev_slot = None };
-        self.head = next;
+        self.head.0 = next;
         if let Some(n) = next {
             // SAFETY: `n` is linked in this list under `Notify::waiters`.
             let n_prev = unsafe { (*n.as_ptr()).prev.get() };
             // SAFETY: Exclusive access via `Notify::waiters`.
             unsafe { *n_prev = None };
         } else {
-            self.tail = None;
+            self.set_tail(None);
         }
         Some(node)
     }
 
-    /// # Safety
-    /// Caller holds `Notify::waiters`.
     #[inline]
-    unsafe fn pop_back(&mut self) -> Option<NonNull<Waiter>> {
-        let node = self.tail?;
+    fn pop_back(&mut self) -> Option<NonNull<Waiter>> {
+        let node = self.tail()?;
         let ptr = node.as_ptr();
         // SAFETY: `node` is linked at `tail` under `Notify::waiters`.
         let prev_slot = unsafe { (*ptr).prev.get() };
@@ -233,14 +306,14 @@ impl WaitList {
         let next_slot = unsafe { (*ptr).next.get() };
         // SAFETY: Exclusive access via `Notify::waiters`.
         unsafe { *next_slot = None };
-        self.tail = prev;
+        self.set_tail(prev);
         if let Some(p) = prev {
             // SAFETY: `p` is linked in this list under `Notify::waiters`.
             let p_next = unsafe { (*p.as_ptr()).next.get() };
             // SAFETY: Exclusive access via `Notify::waiters`.
             unsafe { *p_next = None };
         } else {
-            self.head = None;
+            self.head.0 = None;
         }
         Some(node)
     }
@@ -264,7 +337,7 @@ impl WaitList {
             // SAFETY: Exclusive access via `Notify::waiters`.
             unsafe { *p_next = next };
         } else {
-            self.head = next;
+            self.head.0 = next;
         }
         if let Some(n) = next {
             // SAFETY: `n` is linked in this list under `Notify::waiters`.
@@ -272,21 +345,21 @@ impl WaitList {
             // SAFETY: Exclusive access via `Notify::waiters`.
             unsafe { *n_prev = prev };
         } else {
-            self.tail = prev;
+            self.set_tail(prev);
         }
     }
 
     #[inline]
     fn take_head(&mut self) -> Option<NonNull<Waiter>> {
-        self.tail = None;
-        self.head.take()
+        self.set_tail(None);
+        self.head.0.take()
     }
 }
 
 /// Notify a single task or all waiting tasks of an event.
 pub struct Notify {
     state: AtomicU64,
-    waiters: Mutex<WaitList>,
+    waiters: Waiters,
 }
 
 impl Default for Notify {
@@ -320,7 +393,7 @@ impl Notify {
         pub const fn const_new() -> Self {
             Self {
                 state: AtomicU64::new(ST_EMPTY),
-                waiters: Mutex::new(WaitList::new()),
+                waiters: Waiters::new(),
             }
         }
     }
@@ -368,28 +441,18 @@ impl Notify {
 
     #[inline]
     fn notify_with_strategy(&self, lifo: bool) {
-        let mut curr = self.state.load(Ordering::Relaxed);
-        while (curr & ST_MASK) != ST_WAITING {
-            // Re-publishing `ST_NOTIFIED -> ST_NOTIFIED` with `SeqCst` preserves
-            // happens-before synchronization for subsequent callers of `notified()`.
-            let next = (curr & !ST_MASK) | ST_NOTIFIED;
-            match self
-                .state
-                .compare_exchange_weak(curr, next, Ordering::SeqCst, Ordering::Relaxed)
-            {
-                Ok(_) => return,
-                Err(actual) => curr = actual,
-            }
+        // Skip the permit RMW for an apparent handoff. A stale null is
+        // caught by the RMW's queue bit, a stale pointer by the locked pop.
+        if self.waiters.may_have_waiters() || !store_permit(&self.state) {
+            self.notify_one_locked(lifo);
         }
-        self.notify_one_locked(lifo);
     }
 
     #[inline]
     fn notify_one_locked(&self, lifo: bool) {
         let waker = {
             let mut list = self.waiters.lock();
-            let curr = self.state.load(Ordering::SeqCst);
-            notify_locked_inner(&mut list, &self.state, curr, lifo)
+            notify_locked_inner(&mut list, &self.state, lifo)
         };
         if let Some(w) = waker {
             w.wake();
@@ -403,7 +466,7 @@ impl Notify {
         let mut curr = self.state.load(Ordering::Relaxed);
         while (curr & ST_MASK) != ST_WAITING {
             // Preserve `ST_EMPTY` / `ST_NOTIFIED` while bumping the generation.
-            let next = curr.wrapping_add(GEN_STEP);
+            let next = next_generation(curr);
             match self
                 .state
                 .compare_exchange_weak(curr, next, Ordering::SeqCst, Ordering::Relaxed)
@@ -418,23 +481,20 @@ impl Notify {
     #[inline]
     fn notify_waiters_locked(&self) {
         let mut list = self.waiters.lock();
+        let queued = !list.is_empty();
         let mut curr = self.state.load(Ordering::SeqCst);
-        if (curr & ST_MASK) != ST_WAITING {
-            loop {
-                let next = curr.wrapping_add(GEN_STEP);
-                match self.state.compare_exchange_weak(
-                    curr,
-                    next,
-                    Ordering::SeqCst,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => return,
-                    Err(actual) => curr = actual,
-                }
+        loop {
+            // Preserve a stored permit, but remove both tag bits when
+            // draining the list. Single notifiers can OR the word meanwhile.
+            let next = next_generation(if queued { curr & !ST_MASK } else { curr });
+            match self
+                .state
+                .compare_exchange_weak(curr, next, Ordering::SeqCst, Ordering::Relaxed)
+            {
+                Ok(_) => break,
+                Err(actual) => curr = actual,
             }
         }
-        let next = (curr & !ST_MASK).wrapping_add(GEN_STEP) | ST_EMPTY;
-        self.state.store(next, Ordering::SeqCst);
 
         let Some(first) = list.take_head() else {
             return;
@@ -503,31 +563,18 @@ impl Notify {
     }
 }
 
-fn notify_locked_inner(
-    list: &mut WaitList,
-    state: &AtomicU64,
-    mut curr: u64,
-    lifo: bool,
-) -> Option<Waker> {
-    if (curr & ST_MASK) != ST_WAITING {
-        loop {
-            let next = (curr & !ST_MASK) | ST_NOTIFIED;
-            match state.compare_exchange_weak(curr, next, Ordering::SeqCst, Ordering::Relaxed) {
-                Ok(_) => return None,
-                Err(actual) => curr = actual,
-            }
-        }
-    }
+fn notify_locked_inner(list: &mut WaitList<'_>, state: &AtomicU64, lifo: bool) -> Option<Waker> {
     let popped = if lifo {
-        // SAFETY: Caller holds `waiters`.
-        unsafe { list.pop_back() }
+        list.pop_back()
     } else {
-        // SAFETY: Caller holds `waiters`.
-        unsafe { list.pop_front() }
+        list.pop_front()
     };
-    debug_assert!(popped.is_some());
-    // SAFETY: `ST_WAITING` under `waiters` lock guarantees the list was non-empty.
-    let node = unsafe { popped.unwrap_unchecked() };
+    let Some(node) = popped else {
+        // The last waiter left before we took the lock. No new waiter
+        // can link here, but another sender can concurrently republish.
+        state.fetch_or(ST_NOTIFIED, Ordering::SeqCst);
+        return None;
+    };
     let kind = if lifo { NOTIF_ONE_LIFO } else { NOTIF_ONE_FIFO };
     let ptr = node.as_ptr();
     // SAFETY: Caller holds `waiters`; `node` is alive until `notif.store` below.
@@ -545,9 +592,10 @@ fn notify_locked_inner(
     // SAFETY: Final access to `node` under `waiters`; `Release` publishes `kind`.
     unsafe { (*ptr).notif.store(kind, Ordering::Release) };
     if list.is_empty() {
-        // Transitioning out of `ST_WAITING` requires holding `waiters`, so a
-        // `SeqCst` store suffices (no other thread can alter `curr` while `WAITING`).
-        state.store((curr & !ST_MASK) | ST_EMPTY, Ordering::SeqCst);
+        // Order the clear with concurrent single-notification RMWs.
+        // One seeing the old marker must take the lock; one following
+        // this clear leaves its permit in the word.
+        state.fetch_and(!ST_MASK, Ordering::SeqCst);
     }
     waker
 }
@@ -739,12 +787,7 @@ unsafe fn drop_notified(notify: &Notify, stage: u8, node: NonNull<Waiter>) {
                 // SAFETY: Still linked in `list`.
                 unsafe { list.remove(node) };
                 if list.is_empty() {
-                    let curr = notify.state.load(Ordering::SeqCst);
-                    if (curr & ST_MASK) == ST_WAITING {
-                        notify
-                            .state
-                            .store((curr & !ST_MASK) | ST_EMPTY, Ordering::SeqCst);
-                    }
+                    notify.state.fetch_and(!ST_MASK, Ordering::SeqCst);
                 }
                 let ptr = node.as_ptr();
                 // SAFETY: `node` is alive inside its owner's `Drop` under `notify.waiters`.
@@ -764,9 +807,7 @@ unsafe fn drop_notified(notify: &Notify, stage: u8, node: NonNull<Waiter>) {
             NOTIF_ONE_FIFO | NOTIF_ONE_LIFO => {
                 // Forward the unconsumed single-task permit to the next waiter
                 // (or store it back in `state`) to preserve cancel safety.
-                let curr = notify.state.load(Ordering::SeqCst);
-                let nw =
-                    notify_locked_inner(&mut list, &notify.state, curr, notif == NOTIF_ONE_LIFO);
+                let nw = notify_locked_inner(&mut list, &notify.state, notif == NOTIF_ONE_LIFO);
                 (None, nw)
             }
             _ => (None, None),
