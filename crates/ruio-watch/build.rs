@@ -2,16 +2,19 @@
 
 fn main() {
     println!("cargo::rerun-if-changed=build.rs");
+    #[cfg(any(feature = "companion", feature = "motion"))]
+    let os = std::env::var("CARGO_CFG_TARGET_OS");
     #[cfg(feature = "companion")]
-    if matches!(
-        std::env::var("CARGO_CFG_TARGET_OS").as_deref(),
-        Ok("ios" | "watchos")
-    ) {
+    if matches!(os.as_deref(), Ok("ios" | "watchos")) {
         compile("companion", "native/companion.m");
+    }
+    #[cfg(feature = "motion")]
+    if matches!(os.as_deref(), Ok("watchos")) {
+        compile("motion", "native/motion.m");
     }
 }
 
-#[cfg(feature = "companion")]
+#[cfg(any(feature = "companion", feature = "motion"))]
 fn compile(adapter: &str, source: &str) {
     println!("cargo::rerun-if-changed={source}");
     cc::Build::new()

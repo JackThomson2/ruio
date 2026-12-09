@@ -8,6 +8,7 @@ publish.workspace = true
 
 [features]
 companion = ["dep:cc", "dep:ruio-sync"]
+motion = ["dep:cc", "dep:ruio-sync"]
 refresh = ["dep:ruio-executor"]
 
 [dependencies]
@@ -21,6 +22,10 @@ cc = { version = "1", optional = true }
 name = "departures"
 crate-type = ["staticlib"]
 required-features = ["refresh"]
+
+[[test]]
+name = "motion"
+required-features = ["motion"]
 
 [lints]
 workspace = true

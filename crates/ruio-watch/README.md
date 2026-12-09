@@ -7,6 +7,7 @@ the features you need; none are enabled by default:
 | Feature | Application integration |
 |---|---|
 | [`companion`](Companion.md) | Exchange replaceable state, queued transfers and immediate messages with the paired app. |
+| [`motion`](Motion.md) | Receive bounded accelerometer batches from a supported watch during an authorized workout. |
 | `refresh` | Run one cancellable job during a watchOS grant and publish a complication snapshot. |
 
 The host app, not the executor, owns the system's sessions, entitlements

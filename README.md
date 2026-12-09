@@ -200,7 +200,9 @@ network through URLSession or the Network framework
 [`companion` feature](crates/ruio-watch/Companion.md) exchanges snapshots,
 ordered transfers, files and immediate messages with the paired device's app.
 Its [`refresh` feature](crates/ruio-watch/README.md) runs one complication
-update per watchOS grant. Neither replaces kqueue or keeps a suspended app running.
+update per watchOS grant; [`motion`](crates/ruio-watch/Motion.md) delivers
+whole accelerometer batches during a workout. None of them replaces kqueue
+or keeps a suspended app running.
 
 Local TCP and Unix streams offer `read_exact`, `write_all` and
 `write_all_vectored`. Accepts and owned-buffer transfers support `.timeout()`;
