@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak as SyncWeak};
 use std::time::{Duration, Instant};
 
-use ruio_engine::{Build, Engine, Unpark, Window};
+use ruio_engine::{Build, Engine, Unpark, WakeTimers, Window};
 
 use crate::portable::{PORTABLE, PortableWaits};
 use crate::readiness::Waits;
@@ -34,8 +34,7 @@ pub(crate) struct Inner {
     pub(crate) waits: Waits,
     /// Undelivered events from a probe or a turn. Nested turns share this queue.
     ready: RefCell<VecDeque<io::Result<Event>>>,
-    armed: Cell<Option<Window>>,
-    fired: Cell<bool>,
+    timers: WakeTimers,
     deadline_wake: DeadlineWake,
 }
 
@@ -128,15 +127,16 @@ impl Inner {
     }
 
     fn timer_due(&self) -> bool {
-        self.armed
-            .get()
+        self.timers
+            .window()
             .is_some_and(|window| window.earliest() <= now())
     }
 
     fn has_ready_work(&self) -> bool {
+        // Fired notifications are for the caller to take, not work for the
+        // next park. In particular, the executor need never read timer_fired.
         !self.ready.borrow().is_empty()
             || self.shared.permit.load(Ordering::Acquire)
-            || self.fired.get()
             || self.timer_due()
     }
 
@@ -148,6 +148,7 @@ impl Inner {
                 for &event in events {
                     if event.filter == libc::EVFILT_TIMER {
                         // The queue's timer fired, which a one-shot leaves unset.
+                        // Only the clock can say which current alarms are due.
                         self.deadline_wake.set.set(None);
                     } else if event.udata & PORTABLE == 0 && event.flags & libc::EV_ERROR != 0 {
                         ready.push_back(Err(io::Error::from_raw_os_error(event.data as i32)));
@@ -174,7 +175,7 @@ impl Inner {
                     until.map(|d| d.saturating_sub(now()))
                 };
                 if left != Some(Duration::ZERO) {
-                    self.set_timer()?;
+                    self.reconcile_timer()?;
                 }
                 self.receive(left);
                 // A probe that did not wait leaves nothing to wait for.
@@ -184,7 +185,7 @@ impl Inner {
                 {
                     break;
                 }
-                // Interrupted, timed out early, or saw only a stale user event.
+                // Interrupted, timed out early, or saw only a stale event.
             }
         }
         if parking {
@@ -193,13 +194,11 @@ impl Inner {
         self.dispatch()
     }
 
-    /// Before a wait, sets the queue's timer for the window armed, if a park
-    /// waits for it by the timer, unless it is set for it; or stops the
-    /// timer once no such window is armed, so that it wakes no park for a
-    /// window already served.
-    fn set_timer(&self) -> io::Result<()> {
+    /// Before a blocking wait, replace or remove the native timer if it no
+    /// longer matches the window the park needs it for.
+    fn reconcile_timer(&self) -> io::Result<()> {
         let wake = &self.deadline_wake;
-        let window = self.armed.get().filter(|&window| wake.by_timer(window));
+        let window = self.timers.window().filter(|&window| wake.by_timer(window));
         if window == wake.set.get() {
             return Ok(());
         }
@@ -210,17 +209,14 @@ impl Inner {
                 window.room(),
                 !wake.coalesced,
             )?,
-            None => sys::stop_timer(self.queue()),
+            None => sys::stop_timer(self.queue())?,
         }
         wake.set.set(window);
         Ok(())
     }
 
     fn dispatch(&self) -> io::Result<()> {
-        if self.timer_due() {
-            self.armed.set(None);
-            self.fired.set(true);
-        }
+        self.timers.fire_due(now);
         // Take just one event out before calling user code. A waker can run
         // another turn, which must be able to deliver the rest of the batch.
         // Don't extend this turn indefinitely if wakers also probe new I/O.
@@ -298,8 +294,8 @@ impl Engine for Kqueue {
         let after = timeout.map(|d| now().saturating_add(d));
         // The queue's timer wakes the park for a window it waits for.
         let armed = inner
-            .armed
-            .get()
+            .timers
+            .window()
             .filter(|&window| !inner.deadline_wake.by_timer(window))
             .map(Window::earliest);
         let until = match (after, armed) {
@@ -316,19 +312,24 @@ impl Engine for Kqueue {
 
     #[inline]
     fn wake_between(&self, earliest: Duration, latest: Duration) -> io::Result<()> {
-        let window = Window::new(earliest, latest);
-        let armed = &self.inner.armed;
-        let window = armed.get().map_or(window, |armed| armed.and(window));
-        // Nearly every turn finds the timer armed for the window already.
-        if armed.get() != Some(window) {
-            armed.set(Some(window));
-        }
+        self.inner.timers.request(Window::new(earliest, latest));
         Ok(())
     }
 
     #[inline]
     fn timer_fired(&self) -> bool {
-        self.inner.fired.replace(false)
+        self.inner.timers.timer_fired()
+    }
+
+    #[inline]
+    fn set_wheel_wake(&self, window: Option<Window>) -> io::Result<()> {
+        self.inner.timers.set_wheel(window);
+        Ok(())
+    }
+
+    #[inline]
+    fn wheel_fired(&self) -> bool {
+        self.inner.timers.wheel_fired()
     }
 
     // Not inline: nothing that runs each turn calls it, and `Arc::downgrade`
@@ -384,8 +385,7 @@ impl Build for Builder {
                 }),
                 waits: Waits::default(),
                 ready: RefCell::default(),
-                armed: Cell::default(),
-                fired: Cell::default(),
+                timers: WakeTimers::default(),
                 deadline_wake: DeadlineWake::of_thread(),
             }),
         })
@@ -491,8 +491,10 @@ mod tests {
 
         engine.unparker().unpark();
         engine.wake_at(Duration::ZERO)?;
+        engine.set_wheel_wake(Some(Window::new(Duration::ZERO, Duration::ZERO)))?;
         engine.turn_while_busy()?;
         assert!(engine.timer_fired());
+        assert!(engine.wheel_fired());
 
         // A receive, even a zero-timeout probe, would take this EV_CLEAR
         // event. The sticky permit belongs to park independently of it.
@@ -503,6 +505,32 @@ mod tests {
         assert!(engine.has_work());
         engine.park(Some(Duration::ZERO))?;
         assert!(!engine.has_work());
+        Ok(())
+    }
+
+    #[test]
+    fn the_next_wait_replaces_and_removes_an_obsolete_native_wheel_timer() -> io::Result<()> {
+        let engine = Builder::new().build()?;
+        let first = now() + Duration::from_secs(60);
+        let wide_window = |earliest| Window::new(earliest, earliest + Duration::from_millis(20));
+        let wait = Some(Duration::from_millis(20));
+
+        for earliest in [first, first + Duration::from_secs(60)] {
+            let window = wide_window(earliest);
+            engine.set_wheel_wake(Some(window))?;
+            let changes = sys::CHANGE_CALLS.get();
+            engine.park(wait)?;
+            assert_eq!(sys::CHANGE_CALLS.get() - changes, 1);
+            assert_eq!(engine.inner.deadline_wake.set.get(), Some(window));
+            assert!(!engine.wheel_fired());
+        }
+
+        engine.set_wheel_wake(None)?;
+        let changes = sys::CHANGE_CALLS.get();
+        engine.park(wait)?;
+        assert_eq!(sys::CHANGE_CALLS.get() - changes, 1);
+        assert_eq!(engine.inner.deadline_wake.set.get(), None);
+        assert!(!engine.wheel_fired());
         Ok(())
     }
 

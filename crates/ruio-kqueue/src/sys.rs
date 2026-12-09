@@ -34,6 +34,7 @@ const TIMER: Event = Event {
 /// Sets the queue's timer to fire once, `after` from now. The kernel may
 /// put it off by `leeway`, and, unless the timer is `strict`, by as long
 /// as it puts off the calling thread's own timers, if that is longer.
+/// `EV_ADD` replaces the deadline of an existing timer with this identity.
 pub(crate) fn set_timer(
     queue: &OwnedFd,
     after: Duration,
@@ -56,15 +57,18 @@ pub(crate) fn set_timer(
 }
 
 /// Stops the queue's timer, if it is set.
-pub(crate) fn stop_timer(queue: &OwnedFd) {
+pub(crate) fn stop_timer(queue: &OwnedFd) -> io::Result<()> {
     // The timer may have fired since: then there is nothing to stop.
-    let _ = change(
+    match change(
         queue,
         Event {
             flags: libc::EV_DELETE,
             ..TIMER
         },
-    );
+    ) {
+        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(()),
+        result => result,
+    }
 }
 
 pub(crate) fn trigger(queue: &OwnedFd) -> io::Result<()> {

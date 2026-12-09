@@ -8,7 +8,7 @@ use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
-use ruio_engine::{Build, Engine, Unpark};
+use ruio_engine::{Build, Engine, Unpark, Window};
 use ruio_kqueue::{
     Builder, Handle, Interest, Kqueue, PortableReadiness, clear_foreign_kqueue, set_foreign_kqueue,
 };
@@ -107,13 +107,42 @@ fn timeout_does_not_fire_a_later_timer_and_submit_remembers_expiry() {
 
     engine.wake_at(Kqueue::monotonic_now()).unwrap();
     engine.submit().unwrap();
-    assert!(engine.has_work());
+    assert!(!engine.has_work());
     let start = Instant::now();
-    engine.park(Some(Duration::from_secs(5))).unwrap();
-    assert!(start.elapsed() < Duration::from_secs(5));
+    engine.park(Some(short)).unwrap();
+    assert!(
+        start.elapsed() >= short,
+        "an unread wake must not keep park ready"
+    );
     assert!(engine.timer_fired());
     assert!(!engine.timer_fired());
     assert!(!engine.has_work());
+}
+
+#[test]
+fn wheel_snapshots_leave_public_wakes_independent() -> io::Result<()> {
+    let engine = Builder::new().build()?;
+    let due = Window::new(Duration::ZERO, Duration::ZERO);
+    let later = Kqueue::monotonic_now() + Duration::from_secs(60);
+
+    engine.set_wheel_wake(Some(due))?;
+    engine.wake_at(Duration::ZERO)?;
+    engine.set_wheel_wake(Some(Window::new(later, later)))?;
+    engine.park(Some(Duration::ZERO))?;
+    assert!(engine.timer_fired());
+    assert!(!engine.wheel_fired());
+
+    engine.set_wheel_wake(Some(due))?;
+    engine.set_wheel_wake(None)?;
+    engine.submit()?;
+    assert!(!engine.wheel_fired());
+
+    engine.set_wheel_wake(Some(due))?;
+    engine.park(Some(Duration::ZERO))?;
+    assert!(engine.wheel_fired());
+    assert!(!engine.wheel_fired());
+    assert!(!engine.timer_fired());
+    Ok(())
 }
 
 #[test]
