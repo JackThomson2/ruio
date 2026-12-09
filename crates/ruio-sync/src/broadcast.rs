@@ -926,35 +926,27 @@ impl<T> Sender<T> {
             drop(tail);
             slot.wait_for_reader();
         };
-        if std::mem::needs_drop::<T>() && old_rem != 0 {
-            let val_ptr = slot.val.get().cast::<T>();
-            // SAFETY: Holding `SLOT_LOCKED` with `old_rem != 0` guarantees
-            // `slot.val` is initialized and exclusively owned.
-            let old_val = unsafe { ptr::read(val_ptr) };
-            // SAFETY: Holding `SLOT_LOCKED` grants exclusive access to `slot.pos`.
+        let val_ptr = slot.val.get().cast::<T>();
+        let publish = || {
+            // SAFETY: `try_lock_for_write` gave us exclusive access to the slot.
             unsafe { *slot.pos.get() = pos };
-            // SAFETY: Holding `SLOT_LOCKED` grants exclusive write access to `slot.val`.
+            // SAFETY: An overwritten value that needs dropping has been moved out.
             unsafe { ptr::write(val_ptr, value) };
             slot.state.store(rem as u32, Ordering::Release);
             let mask = tail.publish((pos + 1) << POS_SHIFT);
-            // Drop any overwritten value outside both `slot` and `B_SENDING`.
-            drop(old_val);
             if mask != 0 {
                 self.shared.wake_shards(mask);
             }
-            return Ok(rem);
-        }
-        // Fast path: either `old_rem == 0` (no reader can enter while
-        // `state == 0` and we hold `B_SENDING`) or `!needs_drop::<T>()` under
-        // `SLOT_LOCKED`, avoiding any `Option<T>` stack slot on large payloads.
-        // SAFETY: `try_lock_for_write` gave us exclusive access to the slot.
-        unsafe { *slot.pos.get() = pos };
-        // SAFETY: The same exclusive access covers `slot.val`.
-        unsafe { ptr::write(slot.val.get().cast::<T>(), value) };
-        slot.state.store(rem as u32, Ordering::Release);
-        let mask = tail.publish((pos + 1) << POS_SHIFT);
-        if mask != 0 {
-            self.shared.wake_shards(mask);
+        };
+        if std::mem::needs_drop::<T>() && old_rem != 0 {
+            // SAFETY: The nonzero remaining count identifies an initialized
+            // value in the exclusively held slot.
+            let overwritten = unsafe { ptr::read(val_ptr) };
+            publish();
+            // Dropping T may unwind. Complete the publication's wakes first.
+            drop(overwritten);
+        } else {
+            publish();
         }
         Ok(rem)
     }

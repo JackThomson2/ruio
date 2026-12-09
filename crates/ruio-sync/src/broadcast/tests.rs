@@ -309,11 +309,19 @@ fn panic_in_clone_or_drop_leaves_channel_unlocked() {
     let (tx, mut rx) = channel(2);
     tx.send(PanicDrop(true)).unwrap();
     tx.send(PanicDrop(false)).unwrap();
+    let mut caught_up = tx.subscribe();
+    let mut wait = pin!(caught_up.recv());
+    let counter = Arc::new(WakeCounter::default());
+    let waker = Waker::from(counter.clone());
+    let mut cx = Context::from_waker(&waker);
+    assert!(wait.as_mut().poll(&mut cx).is_pending());
     let res = catch_unwind(AssertUnwindSafe(|| {
         let _ = tx.send(PanicDrop(false));
     }));
     assert!(res.is_err());
-    // Channel remained unlocked and published the new slot cleanly!
+    // No later send or close is needed to deliver this wake.
+    assert_eq!(counter.0.load(Ordering::Relaxed), 1);
+    assert!(matches!(wait.poll(&mut cx), Poll::Ready(Ok(_))));
     assert_eq!(rx.try_recv().unwrap_err(), error::TryRecvError::Lagged(1));
     assert!(rx.try_recv().is_ok());
     assert!(rx.try_recv().is_ok());
