@@ -154,21 +154,6 @@ fn drop_flag() -> (DropFlag, Rc<Cell<bool>>) {
     (DropFlag(flag.clone()), flag)
 }
 
-/// Checks that it is dropped on the thread that created it.
-struct ThreadBound(thread::ThreadId);
-
-impl ThreadBound {
-    fn new() -> Self {
-        Self(thread::current().id())
-    }
-}
-
-impl Drop for ThreadBound {
-    fn drop(&mut self) {
-        assert_eq!(thread::current().id(), self.0, "dropped on another thread");
-    }
-}
-
 /// A one-shot channel whose sender may live on another thread.
 #[derive(Default)]
 struct Slot {
@@ -493,7 +478,7 @@ fn a_waker_polled_on_another_threads_ring_wakes_its_task() {
 fn wakes_from_another_thread_are_never_lost() {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    const ROUNDS: usize = 20_000;
+    const ROUNDS: usize = if cfg!(miri) { 16 } else { 20_000 };
     let signalled = Arc::new(AtomicUsize::new(0));
     let seen = Arc::new(AtomicUsize::new(0));
     let slot: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
@@ -640,16 +625,24 @@ fn dropping_the_runtime_cancels_unfinished_tasks() {
 /// task's own thread, at shutdown.
 #[test]
 fn wakes_after_the_runtime_is_gone_are_harmless() {
-    let slot = Arc::new(Slot::default());
     let runtime = Runtime::new().unwrap();
-    let receiver = slot.clone();
+    let slot = Rc::new(Cell::new(None));
+    let registration = slot.clone();
+    let (flag, dropped) = drop_flag();
     drop(runtime.spawn(async move {
-        let _bound = ThreadBound::new();
-        receiver.recv().await
+        let _flag = flag;
+        poll_fn(|cx| {
+            registration.set(Some(cx.waker().clone()));
+            Poll::<()>::Pending
+        })
+        .await
     }));
     runtime.block_on(yield_now());
+    let waker = slot.take().expect("the task registered its waker");
+    assert!(!dropped.get());
     drop(runtime);
-    thread::spawn(move || slot.send(1)).join().unwrap();
+    assert!(dropped.get(), "the future must not go with its last waker");
+    thread::spawn(move || waker.wake()).join().unwrap();
 }
 
 /// The closed queue refuses the borrowed wake's entry; the original

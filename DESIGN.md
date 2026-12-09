@@ -2878,7 +2878,13 @@ sketch's `send_all(chunk).timeout(d)` is `write_all(chunk).timeout(d)`;
   small queues. A tracked read's buffer asserts, when freed, that the kernel
   has finished with it. `ci/asan.sh` runs every test under AddressSanitizer
   with leak detection (nightly, `-Zbuild-std`). Miri cannot model io_uring,
-  so this is the main safety net.
+  so this is the main safety net for kernel-owned memory.
+- **Miri.** `bash ci/miri.sh` runs the runtime, join-handle and abort tests
+  on the park engine, the buffer tests including the local pool, and the
+  oneshot ownership and waker tests. It checks the actual task allocations
+  and raw wakers with strict provenance, without issuing native I/O.
+  Install `rustup toolchain install nightly --component miri --component rust-src`;
+  `RUIO_NIGHTLY` selects a different nightly.
 - **Fault injection.** `ENOBUFS`, `EAGAIN` and `ECANCELED` completions, and
   tiny rings to force a full submission queue and completion overflow, and
   to end multishot accepts with a burst of connections. Tiny file tables

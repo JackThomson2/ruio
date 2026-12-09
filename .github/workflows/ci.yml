@@ -65,6 +65,17 @@ jobs:
         shell: bash
         run: ci/annotate.sh failures "What failed under AddressSanitizer" asan.log
 
+  miri:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install nightly with Miri
+        run: rustup toolchain install nightly --profile minimal --component miri --component rust-src
+      - uses: Swatinem/rust-cache@v2
+      - name: Check portable async components under Miri
+        run: bash ci/miri.sh
+
   macos:
     runs-on: macos-latest
     timeout-minutes: 30

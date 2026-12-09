@@ -177,7 +177,7 @@ fn dropping_the_handle_detaches_the_task() {
 #[test]
 fn many_threads_spawn_onto_one_runtime() {
     const THREADS: usize = 4;
-    const TASKS: usize = 1000;
+    const TASKS: usize = if cfg!(miri) { 8 } else { 1000 };
     let runtime = Runtime::new().unwrap();
     let handle = runtime.handle();
     let (done, all_done) = oneshot::channel();
@@ -224,7 +224,7 @@ fn many_threads_spawn_onto_one_runtime() {
 /// output or cancelled, and none is lost.
 #[test]
 fn aborts_from_another_thread_race_the_runs() {
-    const TASKS: usize = 2000;
+    const TASKS: usize = if cfg!(miri) { 8 } else { 2000 };
     let runtime = Runtime::new().unwrap();
     let handle = runtime.handle();
     let (done, all_done) = oneshot::channel();
