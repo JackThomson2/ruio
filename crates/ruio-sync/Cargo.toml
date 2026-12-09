@@ -1,0 +1,30 @@
+[package]
+name = "ruio-sync"
+description = "Runtime-agnostic async synchronization primitives and channels for ruio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+# `Stream` and `FusedStream` of futures-core for the channels' receivers
+# and `watch::WatchStream`, so that they compose with futures-util's
+# combinators.
+futures = ["dep:futures-core"]
+# Participates in Tokio's cooperative scheduling budget alongside ruio's
+# own budget, and guards `blocking_*` methods against running inside a
+# Tokio runtime thread. Off by default; `ruio` itself does not enable it.
+tokio-coop = ["dep:tokio"]
+
+[dependencies]
+futures-core = { workspace = true, optional = true }
+tokio = { version = "1.53.1", default-features = false, features = ["rt"], optional = true }
+
+[dev-dependencies]
+futures-util = { version = "0.3.34", default-features = false }
+
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+tokio = { version = "1.53.1", default-features = false, features = ["rt", "rt-multi-thread", "time"] }
+
+[lints]
+workspace = true

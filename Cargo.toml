@@ -20,6 +20,7 @@ ruio-executor = { path = "crates/ruio-executor", version = "0.0.0" }
 ruio-iocp = { path = "crates/ruio-iocp", version = "0.0.0" }
 ruio-kqueue = { path = "crates/ruio-kqueue", version = "0.0.0" }
 ruio-macros = { path = "crates/ruio-macros", version = "0.0.0" }
+ruio-sync = { path = "crates/ruio-sync", version = "0.0.0" }
 ruio-sys = { path = "crates/ruio-sys", version = "0.0.0" }
 ruio-udp = { path = "crates/ruio-udp", version = "0.0.0" }
 

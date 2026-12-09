@@ -628,6 +628,15 @@ name = "ruio-macros"
 version = "0.0.0"
 
 [[package]]
+name = "ruio-sync"
+version = "0.0.0"
+dependencies = [
+ "futures-core",
+ "futures-util",
+ "tokio",
+]
+
+[[package]]
 name = "ruio-sys"
 version = "0.0.0"
 dependencies = [
