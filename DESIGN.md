@@ -2428,9 +2428,10 @@ another core.
   way. `try_read`, `try_write`, `readable` and `writable` are as tokio's.
   Writes go with `send(2)` and `sendmsg(2)` with `MSG_NOSIGNAL`, so a
   write to a peer that has gone fails with `EPIPE`.
-- Connecting is a `connect(2)` made at once, which over the loopback
-  connects at once and otherwise waits for the socket to be writable and
-  reads `SO_ERROR`; accepting is an `accept4(2)` made at once, waiting
+- An in-progress `connect(2)` checks writability once with `poll(2)` and
+  a zero timeout. If the connection has already finished, it needs no wait
+  target; otherwise it arms the usual wait. Both paths check `SO_ERROR`
+  after readiness. Accepting is an `accept4(2)` made at once, waiting
   while there is no connection to take. Options, addresses and `shutdown`
   are plain system calls, with no ring to go through and nothing to await.
   A socket closes after the polls queued for it, on the ring of the last.
@@ -4374,6 +4375,22 @@ still costs that trip on the foreign ring, with more run-to-run variation
 than on the worker or Tokio reactor. Probing occasionally has a cost on an
 empty stream: waiting p99 rose from 3.68 to 3.97 µs on the worker and
 from 3.96 to 4.20 µs on the Tokio reactor.
+
+The `connect literal` row also isolates the cost of parking for a handshake
+that has already finished. Below are medians of eight paired runs with the
+same command and CPU placement, before and after checking the socket once
+before parking. The reported first-poll pending rate went from 100.0% to
+0.0% on loopback.
+
+| Wait target | Connect p50, µs | Connect p99, µs |
+|---|---:|---:|
+| Worker ring | 12.35 → 7.90 | 20.36 → 13.91 |
+| Off-worker, foreign ring | 17.75 → 7.89 | 30.97 → 15.67 |
+| Off-worker, Tokio reactor | 9.32 → 7.88 | 18.12 → 15.45 |
+
+On Tokio this also defers registering the socket until it actually needs
+to wait. A remote handshake still in progress costs one extra nonblocking
+poll before the wait; this does not reduce network RTT or DNS time.
 
 ## Milestones
 

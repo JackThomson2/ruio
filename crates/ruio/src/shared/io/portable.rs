@@ -82,7 +82,7 @@ const fn event(event: libc::c_short) -> u32 {
 
 /// Checks one descriptor's level without waiting, returning its actual
 /// events (possibly none). The caller decides whether to retry on EINTR.
-pub(super) fn poll_level_once(fd: RawFd, events: u32) -> io::Result<u32> {
+pub(crate) fn poll_level_once(fd: RawFd, events: u32) -> io::Result<u32> {
     let mut poll = libc::pollfd {
         fd,
         events: events as libc::c_short,

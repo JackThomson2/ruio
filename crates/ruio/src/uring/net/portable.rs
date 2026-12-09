@@ -30,13 +30,13 @@
 //! The streams read into and write from owned buffers, as the thread's
 //! sockets do, and also, through their poll methods, into and from the
 //! caller's own, with no copy: what `ruio-compat`'s adapter gives hyper and
-//! the poll-based I/O traits. Connecting is a `connect(2)` made at once,
-//! which may connect at once, as over loopback, and otherwise waits for the
-//! socket to be writable, as it is once the connection is made or has
-//! failed; accepting is an `accept4(2)`, made at once, waiting while there
-//! is no connection to take. Socket options and addresses are plain system
-//! calls, made with no ring and no `.await`. A socket closes after the polls
-//! queued for it, on the ring that queued the last, as a
+//! the poll-based I/O traits. If `connect(2)` reports an attempt in progress,
+//! one check for writability can find it already finished, as on loopback.
+//! Otherwise the socket waits for writability; in either case `SO_ERROR`
+//! gives the result. Accepting is an `accept4(2)`, made at once, waiting
+//! while there is no connection to take. Socket options and addresses are
+//! plain system calls, made with no ring and no `.await`. A socket closes
+//! after the polls queued for it, on the ring that queued the last, as a
 //! [`PortableFd`](crate::uring::PortableFd) does.
 //!
 //! The sockets of [`net`](super), with direct descriptors, multishot
@@ -73,6 +73,7 @@
 //! # }).unwrap();
 //! ```
 
+use std::future::poll_fn;
 use std::io;
 use std::mem;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -81,6 +82,8 @@ use std::task::{Context, Poll};
 
 use ruio_uring::{ReadyWait, SockAddr};
 
+use crate::coop;
+use crate::io::portable::poll_level_once;
 use crate::io::{Kind, Nonblocking, READABLE, WRITABLE};
 use crate::net::socket::getsockopt;
 
@@ -336,11 +339,10 @@ fn socket(domain: libc::c_int, kind: libc::c_int) -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-/// Connects the nonblocking socket of `io` to `addr`: a `connect(2)` made at
-/// once, which connects at once or starts connecting, and then a wait for
-/// the socket to be writable, as it is once the connection is made or has
-/// failed, which `SO_ERROR` then says.
+/// Starts one nonblocking connect, and finishes it once the socket is writable.
 async fn connect(io: &Nonblocking, addr: &SockAddr) -> io::Result<()> {
+    // Count each attempt: local handshakes can all complete in one poll.
+    poll_fn(coop::poll_proceed).await.made_progress();
     let fd = io.fd().as_raw_fd();
     // A `sockaddr_storage` long at most.
     let len = addr.len() as libc::socklen_t;
@@ -352,10 +354,18 @@ async fn connect(io: &Nonblocking, addr: &SockAddr) -> io::Result<()> {
     let err = io::Error::last_os_error();
     match err.raw_os_error() {
         // Connecting, which a nonblocking connect interrupted goes on with.
-        Some(libc::EINPROGRESS | libc::EINTR) => {}
-        _ => return Err(err),
+        Some(libc::EINPROGRESS | libc::EINTR) => finish_connect(io).await,
+        _ => Err(err),
     }
-    io.ready(WRITABLE).await?;
+}
+
+/// `SO_ERROR` can still be zero during the handshake. Only inspect it
+/// once poll reports writability, error or hangup. A missed or interrupted
+/// level check leaves the wait to its usual backend.
+async fn finish_connect(io: &Nonblocking) -> io::Result<()> {
+    if !matches!(poll_level_once(io.fd().as_raw_fd(), WRITABLE), Ok(events) if events != 0) {
+        io.ready(WRITABLE).await?;
+    }
     match take_error(io)? {
         None => Ok(()),
         Some(err) => Err(err),
@@ -425,4 +435,47 @@ fn shutdown(io: &Nonblocking, how: std::net::Shutdown) -> io::Result<()> {
 fn take_error(io: &Nonblocking) -> io::Result<Option<io::Error>> {
     let errno: i32 = getsockopt(io.fd().as_raw_fd(), libc::SOL_SOCKET, libc::SO_ERROR)?;
     Ok((errno != 0).then(|| io::Error::from_raw_os_error(errno)))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read;
+    use std::pin::pin;
+    use std::time::Duration;
+
+    use futures_util::FutureExt;
+
+    use super::*;
+
+    #[test]
+    fn only_ready_connect_completions_need_no_wait_target() -> io::Result<()> {
+        // Control writability without racing a loopback handshake. SO_ERROR
+        // is zero both before and after filling the socket's send queue.
+        let (socket, peer) = std::os::unix::net::UnixStream::pair()?;
+        let io = Nonblocking::new(socket.into(), Kind::Socket)?;
+        let finish = || {
+            finish_connect(&io)
+                .now_or_never()
+                .expect("no driver on this thread")
+        };
+        finish()?;
+        let mut queued = 0;
+        loop {
+            match io.try_write(&[0; 4096]) {
+                Ok(n) => queued += n as u64,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                Err(err) => return Err(err),
+            }
+        }
+        assert_eq!(finish().unwrap_err().kind(), io::ErrorKind::Unsupported);
+
+        crate::Runtime::new()?.block_on(async {
+            let mut finish = pin!(finish_connect(&io));
+            assert!(finish.as_mut().now_or_never().is_none());
+            io::copy(&mut peer.take(queued), &mut io::sink())?;
+            crate::time::timeout(Duration::from_secs(5), finish)
+                .await
+                .expect("socket writable after the peer drained the queue")
+        })
+    }
 }
