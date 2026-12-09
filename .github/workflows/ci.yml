@@ -19,7 +19,7 @@ jobs:
       - name: Install the toolchain from rust-toolchain.toml
         run: rustup toolchain install
       - name: Install cross-check targets for ruio-sync and the executor
-        run: rustup target add wasm32-unknown-unknown aarch64-apple-darwin aarch64-apple-ios aarch64-apple-watchos x86_64-pc-windows-msvc
+        run: rustup target add $(ci/engines.sh cross-targets)
       - uses: Swatinem/rust-cache@v2
       - name: Show the kernel
         run: uname -a
@@ -97,18 +97,17 @@ jobs:
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - name: Lint the macOS engine and runtime
-        run: cargo clippy -p ruio-engine -p ruio-buf -p ruio-kqueue -p ruio-executor -p ruio --all-targets --all-features --locked -- -D warnings
+        run: cargo clippy -p ruio-engine -p ruio-buf -p "$(ci/engines.sh crate)" -p ruio-executor -p ruio --all-targets --all-features --locked -- -D warnings
       - name: Test kqueue conformance, readiness and the runtime facade
-        run: cargo test -p ruio-engine -p ruio-buf -p ruio-kqueue -p ruio-executor -p ruio --all-features --locked --no-fail-fast
+        run: cargo test -p ruio-engine -p ruio-buf -p "$(ci/engines.sh crate)" -p ruio-executor -p ruio --all-features --locked --no-fail-fast
       - name: Test the local and portable adapters and loopback HTTP
         run: |
           cargo clippy -p ruio-compat --lib --tests --all-features --locked -- -D warnings
           cargo test -p ruio-compat --lib --tests --all-features --locked --no-fail-fast
       - name: Test the runtime without kqueue
-        env:
-          RUSTFLAGS: '--cfg ruio_engine="park"'
-          CARGO_TARGET_DIR: target/park
-        run: cargo test -p ruio-executor -p ruio --all-features --locked --no-fail-fast
+        run: |
+          . ci/engines.sh
+          RUSTFLAGS=$park_cfg CARGO_TARGET_DIR=target/park cargo test -p ruio-executor -p ruio --all-features --locked --no-fail-fast
       - name: Time the kqueue engine
         if: ${{ !cancelled() }}
         shell: bash
@@ -205,17 +204,18 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       # As on Linux, what the steps print goes to a file too, for the last
       # step to say what failed.
-      # The other crates are Linux's, and do not build on Windows.
+      # Of the other crates, ruio-bench is Linux's, and does not build on
+      # Windows, and the io_uring engine's are empty there.
       - name: Lint the crates that build on Windows
         shell: bash
-        run: cargo clippy -p ruio-engine -p ruio-iocp -p ruio-executor -p ruio --all-targets --all-features --locked -- -D warnings 2>&1 | tee windows.log
+        run: cargo clippy -p ruio-engine -p "$(bash ci/engines.sh crate)" -p ruio-executor -p ruio --all-targets --all-features --locked -- -D warnings 2>&1 | tee windows.log
       - name: Lint the adapters of ruio-compat
         shell: bash
         run: cargo clippy -p ruio-compat --all-targets --all-features --locked -- -D warnings 2>&1 | tee -a windows.log
       # Every test binary runs, so that one run reports every failure.
       - name: Test them on the I/O completion port engine
         shell: bash
-        run: cargo test -p ruio-engine -p ruio-iocp -p ruio-executor -p ruio --all-features --locked --no-fail-fast 2>&1 | tee -a windows.log
+        run: cargo test -p ruio-engine -p "$(bash ci/engines.sh crate)" -p ruio-executor -p ruio --all-features --locked --no-fail-fast 2>&1 | tee -a windows.log
       - name: Test the adapters on the I/O completion port engine
         shell: bash
         run: cargo test -p ruio-compat --all-targets --all-features --locked --no-fail-fast 2>&1 | tee -a windows.log

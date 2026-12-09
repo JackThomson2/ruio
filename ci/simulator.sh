@@ -13,6 +13,7 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
+. ci/engines.sh
 case ${1-}-$(uname -m) in
     ios-arm64) os=iOS target=aarch64-apple-ios-sim ;;
     ios-*) os=iOS target=x86_64-apple-ios ;;
@@ -52,7 +53,7 @@ fi
 # Of ruio-compat, as in the macos job, the library and its tests: its
 # examples are written for the adapters of io_uring and the completion port.
 status=0
-"${test[@]}" --no-fail-fast -p ruio-engine -p ruio-buf -p ruio-kqueue -p ruio-executor -p ruio ||
+"${test[@]}" --no-fail-fast -p ruio-engine -p ruio-buf -p "$(engine_crate "$target")" -p ruio-executor -p ruio ||
     status=$?
 "${test[@]}" --no-fail-fast -p ruio-compat --lib --tests || status=$?
 exit "$status"

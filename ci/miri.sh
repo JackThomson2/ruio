@@ -4,8 +4,9 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
+. ci/engines.sh
 
-export RUSTFLAGS='--cfg ruio_engine="park"'
+export RUSTFLAGS=$park_cfg
 export MIRIFLAGS="${MIRIFLAGS:+$MIRIFLAGS }-Zmiri-strict-provenance"
 test=(cargo "+${RUIO_NIGHTLY:-nightly}" miri test --locked)
 

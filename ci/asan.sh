@@ -12,6 +12,7 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
+. ci/engines.sh
 
 toolchain="${RUIO_NIGHTLY:-nightly}"
 target="$(rustc +"$toolchain" -vV | sed -n 's/^host: //p')"
@@ -29,6 +30,6 @@ cargo +"$toolchain" test --workspace --lib --tests --locked \
 # request: it keeps a stream where its operations borrow it, the one place
 # the adapters go beyond what the compiler checks. The cfg changes every
 # unit's flags, so it builds in a target directory of its own.
-RUSTFLAGS="$RUSTFLAGS --cfg ruio_compat=\"generic\"" CARGO_TARGET_DIR=target/asan-generic \
+RUSTFLAGS="$RUSTFLAGS $generic_cfg" CARGO_TARGET_DIR=target/asan-generic \
   cargo +"$toolchain" test -p ruio-compat --lib --tests --all-features --locked \
   --ignore-rust-version -Zbuild-std --target "$target" "$@"

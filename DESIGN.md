@@ -2018,6 +2018,9 @@ Adding an engine takes:
    module's declaration in `lib.rs`, which is where a module's engine is
    chosen. What more than one engine compiles is in `src/shared/`, once,
    and each engine's module names it by `#[path]`.
+4. Its system in `ci/engines.sh`, which has the targets CI cross-checks
+   and the crate of the engine each system builds, for the scripts and
+   the workflow to read.
 
 The I/O API of `ruio` (`net`, `fs`, `io`, `process`, `signal`, `buf`)
 names no operation of the driver's in the signatures every engine is to
