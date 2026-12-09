@@ -79,7 +79,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::slice;
 use std::task::{Context, Poll};
 
-use ruio_driver::{ReadyWait, SockAddr};
+use ruio_uring::{ReadyWait, SockAddr};
 
 use crate::io::{Kind, Nonblocking, READABLE, WRITABLE};
 use crate::net::socket::getsockopt;

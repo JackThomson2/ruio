@@ -28,7 +28,7 @@ use {
 mod ops {
     use std::time::Duration;
 
-    use ruio_driver::ops::{Nop, Timeout};
+    use ruio_uring::ops::{Nop, Timeout};
 
     /// Completes as the ring next turns.
     pub(crate) async fn nop() {

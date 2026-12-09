@@ -3,8 +3,8 @@ use std::os::fd::RawFd;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use ruio_driver::PortableOp;
-use ruio_driver::ops::PollAdd;
+use ruio_uring::PortableOp;
+use ruio_uring::ops::PollAdd;
 
 pub(super) const POLLRDHUP: u32 = super::event(libc::POLLRDHUP);
 // POLLHUP is reported to both directions on Linux.

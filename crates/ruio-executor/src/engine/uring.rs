@@ -1,8 +1,8 @@
-//! The io_uring engine: the ring of `ruio-driver`, and what the executor
+//! The io_uring engine: the ring of `ruio-uring`, and what the executor
 //! makes public of it beyond the engine contract.
 
-use ruio_driver::{Driver, RemoteRing, Unparker};
 use ruio_engine::{Engine, Unpark};
+use ruio_uring::{Driver, RemoteRing, Unparker};
 
 use crate::handle::Handle;
 use crate::runtime::{Builder, Runtime};
@@ -34,15 +34,15 @@ impl Remote {
 
 /// The io_uring API the crate root re-exports.
 pub(crate) mod public {
-    pub use ruio_driver::Driver;
+    pub use ruio_uring::Driver;
 
     use crate::{OUTSIDE, context};
 
     /// The io_uring driver of the thread's runtime.
     ///
     /// ```
-    /// use ruio_driver::ops::Nop;
     /// use ruio_executor::Runtime;
+    /// use ruio_uring::ops::Nop;
     ///
     /// let runtime = Runtime::new()?;
     /// runtime.block_on(async { ruio_executor::driver().op(Nop).await })?;
@@ -69,14 +69,14 @@ pub(crate) mod public {
 
 impl Builder {
     /// Sets the size of the ring's submission queue; see
-    /// [`ruio_driver::Builder::entries`].
+    /// [`ruio_uring::Builder::entries`].
     pub fn entries(mut self, entries: u32) -> Self {
         self.engine = self.engine.entries(entries);
         self
     }
 
     /// Sets the number of slots in the ring's registered file table, which
-    /// holds direct descriptors; see [`ruio_driver::Builder::files`].
+    /// holds direct descriptors; see [`ruio_uring::Builder::files`].
     pub fn files(mut self, slots: u32) -> Self {
         self.engine = self.engine.files(slots);
         self
@@ -93,7 +93,7 @@ impl Runtime {
 impl Handle {
     /// The runtime's ring, as other threads see it: where to send direct
     /// descriptors for the runtime's tasks to use; see
-    /// [`DirectFd::send_to`](ruio_driver::DirectFd::send_to).
+    /// [`DirectFd::send_to`](ruio_uring::DirectFd::send_to).
     pub fn ring(&self) -> &RemoteRing {
         &self.shared.engine.ring
     }

@@ -15,11 +15,11 @@ use std::ptr;
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
-use ruio_driver::buf::{BufBundle, BufPool, BufResult, IoBuf, IoBufMut, IoBufs, Slice};
-use ruio_driver::ops::{
+use ruio_uring::buf::{BufBundle, BufPool, BufResult, IoBuf, IoBufMut, IoBufs, Slice};
+use ruio_uring::ops::{
     self, GetSockOpt, InstallFd, OptionValue, Recv, Send, SendVectored, SetSockOpt, Shutdown,
 };
-use ruio_driver::{Completion, Descriptor, DirectFd, Driver, Fd, Op, Operation, SentFd, SockAddr};
+use ruio_uring::{Completion, Descriptor, DirectFd, Driver, Fd, Op, Operation, SentFd, SockAddr};
 
 use super::behind::{Behind, WriteBehind};
 use super::vectored::Cursor;

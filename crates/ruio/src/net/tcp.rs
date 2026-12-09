@@ -10,9 +10,9 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
-use ruio_driver::buf::{BufPool, IoBuf, IoBufMut, IoBufs};
-use ruio_driver::ops::{self, AcceptMulti, AcceptStream, Connect, Socket};
-use ruio_driver::{Descriptor, Driver, Fd};
+use ruio_uring::buf::{BufPool, IoBuf, IoBufMut, IoBufs};
+use ruio_uring::ops::{self, AcceptMulti, AcceptStream, Connect, Socket};
+use ruio_uring::{Descriptor, Driver, Fd};
 
 use super::addr::ToSocketAddrs;
 use super::behind::{Flush, StreamSock, WriteBehind};
@@ -117,7 +117,7 @@ impl TcpListener {
     /// it its peer's.
     ///
     /// The ring's registered file table holds the direct descriptors; see
-    /// [`ruio_driver::Builder::files`]. When it is full, the kernel closes the
+    /// [`ruio_uring::Builder::files`]. When it is full, the kernel closes the
     /// connection it could not put there and the accept fails with `ENFILE`;
     /// [`Incoming`] then carries on with plain descriptors.
     pub fn set_direct(&self, direct: bool) {

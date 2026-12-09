@@ -13,11 +13,11 @@ use std::task::Poll;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ruio_driver::buf::{IoBuf, IoBufMut};
-use ruio_driver::ops::{Nop, Read};
-use ruio_driver::{Driver, PortableOp};
 use ruio_executor::time::sleep;
 use ruio_executor::{Cores, Runtime, spawn, spawn_on};
+use ruio_uring::buf::{IoBuf, IoBufMut};
+use ruio_uring::ops::{Nop, Read};
+use ruio_uring::{Driver, PortableOp};
 
 fn pipe() -> (PipeReader, PipeWriter) {
     std::io::pipe().unwrap()

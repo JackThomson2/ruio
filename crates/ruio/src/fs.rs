@@ -102,12 +102,12 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime};
 
-use ruio_driver::buf::{BufLease, BufPool, BufResult, FixedIoBuf, IoBuf, IoBufMut, Slice};
-use ruio_driver::ops::{
+use ruio_uring::buf::{BufLease, BufPool, BufResult, FixedIoBuf, IoBuf, IoBufMut, Slice};
+use ruio_uring::ops::{
     self, Fadvise, Fallocate, Fsync, Ftruncate, InstallFd, LinkAt, Map, MkdirAt, OpenAt, RenameAt,
     Statx, SymlinkAt, SyncFileRange, UnlinkAt,
 };
-use ruio_driver::{
+use ruio_uring::{
     Chain, Descriptor, Driver, Fd, Link, Op, Operation, PolledFd, PortableFd, PortableOp,
 };
 
@@ -1131,7 +1131,7 @@ impl OpenOptions {
         }
         let descriptor = driver.op(open).await?;
         let polled = match (&descriptor, self.polled) {
-            (ruio_driver::Descriptor::Plain(fd), true) => {
+            (ruio_uring::Descriptor::Plain(fd), true) => {
                 use std::os::fd::AsRawFd as _;
                 Some(driver.install_polled(fd.as_raw_fd()).await?)
             }

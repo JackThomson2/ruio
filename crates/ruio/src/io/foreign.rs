@@ -23,12 +23,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::task::{Context, Poll, Wake, Waker};
 
-#[cfg(ruio_uring)]
-use ruio_driver::Driver as Native;
 #[cfg(ruio_iocp)]
 use ruio_iocp::Iocp as Native;
 #[cfg(ruio_kqueue)]
 use ruio_kqueue::Handle as Native;
+#[cfg(ruio_uring)]
+use ruio_uring::Driver as Native;
 
 use super::portable::Interest;
 

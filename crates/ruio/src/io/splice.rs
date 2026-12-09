@@ -32,9 +32,9 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{Context, Poll, ready};
 
-use ruio_driver::ops::{self, PollAdd};
-use ruio_driver::{Completion, Driver, Fd, Link, Op, Operation};
 use ruio_sys as sys;
+use ruio_uring::ops::{self, PollAdd};
+use ruio_uring::{Completion, Driver, Fd, Link, Op, Operation};
 
 use crate::fs::File;
 use crate::net::{TcpStream, UnixStream};
@@ -202,7 +202,7 @@ impl<T: Spliceable + ?Sized> Spliceable for Box<T> {}
 mod sealed {
     use std::rc::Rc;
 
-    use ruio_driver::Fd;
+    use ruio_uring::Fd;
 
     use crate::fs::File;
     use crate::net::{TcpStream, UnixStream};

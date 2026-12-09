@@ -9,9 +9,9 @@ use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use ruio_driver::buf::{BufLease, BufPool, BufResult, IoBuf, IoBufMut};
-use ruio_driver::ops;
-use ruio_driver::{Fd, SockAddr};
+use ruio_uring::buf::{BufLease, BufPool, BufResult, IoBuf, IoBufMut};
+use ruio_uring::ops;
+use ruio_uring::{Fd, SockAddr};
 
 use super::socket::{
     Desc, Read, RecvFrom, RecvStream, SendTo, SendZc, Sock, ThreadBound, Write, bind_reuseport,

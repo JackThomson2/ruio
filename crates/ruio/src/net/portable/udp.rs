@@ -19,10 +19,10 @@ use crate::io::kqueue_portable::{Portable, Wait};
 use crate::io::portable::Interest;
 #[cfg(not(ruio_kqueue))]
 use crate::io::{Foreign, Subscription};
-#[cfg(ruio_uring)]
-use ruio_driver::{PortableOp, ops::PollAdd};
 #[cfg(ruio_iocp)]
 use ruio_iocp::portable::{ReadyWait, base_socket};
+#[cfg(ruio_uring)]
+use ruio_uring::{PortableOp, ops::PollAdd};
 
 #[cfg(not(ruio_kqueue))]
 #[derive(Default)]

@@ -12,9 +12,9 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 
-use ruio_driver::PortableFd;
-use ruio_driver::ops::Statx;
 use ruio_executor::blocking::BlockingHandle;
+use ruio_uring::PortableFd;
+use ruio_uring::ops::Statx;
 
 use super::{FileType, METADATA, Metadata};
 

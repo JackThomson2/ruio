@@ -53,7 +53,7 @@ crates/
   ruio-buf/       shared buffer traits, slices and aligned buffers; an optional thread-local pool
   ruio-iocp/      the I/O completion port engine of Windows; files, named pipes, TCP and UDP sockets, a pool of buffers; a proof of concept
   ruio-kqueue/    the kqueue engine of macOS, iOS and watchOS and descriptor readiness waits
-  ruio-driver/    one ring: setup, SQ/CQ, operation table, Op<T> futures, pools,
+  ruio-uring/     one ring: setup, SQ/CQ, operation table, Op<T> futures, pools,
                   registered buffers and files, capability probe; the io_uring engine
   ruio-executor/  per-thread scheduler, tasks, timer wheel, thread-per-core builder
   ruio-macros/    #[ruio::main], #[ruio::test]
@@ -63,7 +63,7 @@ crates/
 ```
 
 Each crate is added when its milestone starts; M0 has `ruio-sys` and
-`ruio-driver`.
+`ruio-uring`.
 
 The driver does not depend on the executor. It finishes an operation by
 calling the `Waker` it was polled with, so anything that polls futures can
@@ -157,7 +157,7 @@ cycle.
 
 ### Unsafe code policy
 
-- Only `ruio-sys` issues io_uring system calls; only `ruio-driver` touches
+- Only `ruio-sys` issues io_uring system calls; only `ruio-uring` touches
   ring memory.
 - Every `unsafe` block has a `// SAFETY:` comment, every `unsafe fn` documents
   its contract under `# Safety`, and each block holds one unsafe operation.
@@ -679,7 +679,7 @@ runs and as it shuts down.
 
 ### Capability probe
 
-`ruio_driver::Probe` uses throwaway rings to learn the kernel's feature bits,
+`ruio_uring::Probe` uses throwaway rings to learn the kernel's feature bits,
 which setup flags it accepts and which opcodes it supports
 (`IORING_REGISTER_PROBE`), and whether it consumes provided buffers
 incrementally, by registering such a buffer ring in memory the kernel
@@ -2732,7 +2732,7 @@ with nothing shared between cores (see [HTTP/2](#http2)). The examples of
 The other traits the ecosystem builds on are `Stream` and `FusedStream` of
 futures-core, which futures-util's combinators and everything else that
 takes a stream of items want. With the `futures` feature of `ruio`, which
-turns on the same feature of `ruio-executor` and `ruio-driver`, every
+turns on the same feature of `ruio-executor` and `ruio-uring`, every
 stream of the three crates implements them: `Incoming`, `RecvStream`,
 `RecvFromStream`, `ReadStream`, `ReadDir`, `Readiness` and `Signal`; the
 receivers of the bounded and unbounded channels, across cores and for one

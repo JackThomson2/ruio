@@ -317,12 +317,12 @@ pub mod signal;
 /// ```
 #[cfg(ruio_uring)]
 pub mod uring {
-    pub use ruio_driver::{
+    pub use ruio_sys as sys;
+    pub use ruio_uring::{
         BaselineError, Chain, Completion, Descriptor, DirectFd, Driver, Entered, Fd, Link, MultiOp,
         Multishot, Op, Operation, PortableFd, PortableOp, Probe, ReadyWait, RemoteRing, SentFd,
         SockAddr, Stats, Unparker, clear_foreign_ring, foreign_ring, ops, set_foreign_ring,
     };
-    pub use ruio_sys as sys;
 }
 
 /// What the expansions of `#[ruio::main]` and `#[ruio::test]` call.

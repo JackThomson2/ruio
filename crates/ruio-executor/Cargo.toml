@@ -23,7 +23,7 @@ ruio-sync.workspace = true
 # built with `--cfg ruio_engine="park"`. build.rs tells the code the same,
 # as `cfg(ruio_uring)`.
 [target.'cfg(all(target_os = "linux", not(ruio_engine = "park")))'.dependencies]
-ruio-driver.workspace = true
+ruio-uring.workspace = true
 
 # The I/O completion port engine, which the executor runs on on Windows
 # unless it is built with `--cfg ruio_engine="park"`. build.rs tells the

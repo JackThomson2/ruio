@@ -12,10 +12,10 @@ use std::rc::Rc;
 use std::task::{Context, Poll, Waker, ready};
 use std::time::Duration;
 
-use ruio_driver::buf::IoBufs;
-use ruio_driver::ops::SendVectored;
-use ruio_driver::{Completion, DetachedChain, Driver, Fd, Op, Operation, WeakDriver};
 use ruio_sys as sys;
+use ruio_uring::buf::IoBufs;
+use ruio_uring::ops::SendVectored;
+use ruio_uring::{Completion, DetachedChain, Driver, Fd, Op, Operation, WeakDriver};
 
 use super::socket::{Desc, Plain, Sent, Sock};
 use super::vectored::Cursor;

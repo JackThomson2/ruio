@@ -71,7 +71,7 @@ impl Nonblocking {
     doc = "
 It waits on the foreign reactor where the thread is one of its, and
 otherwise on the local or foreign ring where a
-[`PortableOp`](ruio_driver::PortableOp) first polled on the same thread
+[`PortableOp`](ruio_uring::PortableOp) first polled on the same thread
 would. If no backend takes the wait, it fails with `ENOSYS`, whose kind
 is [`io::ErrorKind::Unsupported`].
 "

@@ -12,9 +12,9 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use ruio_driver::buf::{IoBuf, IoBufMut};
-use ruio_driver::ops::{PollAdd, PollMulti, PollStream, Read, Write};
-use ruio_driver::{Driver, Fd, Op, Operation};
+use ruio_uring::buf::{IoBuf, IoBufMut};
+use ruio_uring::ops::{PollAdd, PollMulti, PollStream, Read, Write};
+use ruio_uring::{Driver, Fd, Op, Operation};
 
 use super::{AsyncRead, AsyncWrite};
 

@@ -16,7 +16,6 @@ ruio = { path = "crates/ruio", version = "0.0.0" }
 ruio-buf = { path = "crates/ruio-buf", version = "0.0.0" }
 ruio-build = { path = "crates/ruio-build", version = "0.0.0" }
 ruio-compat = { path = "crates/ruio-compat", version = "0.0.0" }
-ruio-driver = { path = "crates/ruio-driver", version = "0.0.0" }
 ruio-engine = { path = "crates/ruio-engine", version = "0.0.0" }
 ruio-executor = { path = "crates/ruio-executor", version = "0.0.0" }
 ruio-iocp = { path = "crates/ruio-iocp", version = "0.0.0" }
@@ -25,6 +24,7 @@ ruio-macros = { path = "crates/ruio-macros", version = "0.0.0" }
 ruio-sync = { path = "crates/ruio-sync", version = "0.0.0" }
 ruio-sys = { path = "crates/ruio-sys", version = "0.0.0" }
 ruio-udp = { path = "crates/ruio-udp", version = "0.0.0" }
+ruio-uring = { path = "crates/ruio-uring", version = "0.0.0" }
 
 [workspace.lints.rust]
 missing_debug_implementations = "warn"

@@ -8,8 +8,8 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, RawFd};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
-use ruio_driver::SockAddr;
-use ruio_driver::buf::{IoBuf, IoBufMut, IoBufs};
+use ruio_uring::SockAddr;
+use ruio_uring::buf::{IoBuf, IoBufMut, IoBufs};
 
 use super::{Listener, Stream, connect, poll_accept, socket};
 use crate::io::{
@@ -289,7 +289,7 @@ impl TcpListener {
     /// and neither the foreign reactor nor a foreign ring takes it, `ENOSYS`,
     /// whose kind is [`io::ErrorKind::Unsupported`].
     pub async fn accept(&self) -> io::Result<(TcpStream, SocketAddr)> {
-        let mut wait = ruio_driver::ReadyWait::new();
+        let mut wait = ruio_uring::ReadyWait::new();
         let (fd, addr) =
             std::future::poll_fn(|cx| poll_accept(&self.listener.io, cx, &mut wait)).await?;
         accepted(fd, &addr)

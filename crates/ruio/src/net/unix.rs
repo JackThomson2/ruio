@@ -9,9 +9,9 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::{self, SocketAddr};
 use std::path::Path;
 
-use ruio_driver::buf::{BufPool, IoBuf, IoBufMut, IoBufs};
-use ruio_driver::ops::{self, Connect, Socket};
-use ruio_driver::{Descriptor, Fd, SockAddr};
+use ruio_uring::buf::{BufPool, IoBuf, IoBufMut, IoBufs};
+use ruio_uring::ops::{self, Connect, Socket};
+use ruio_uring::{Descriptor, Fd, SockAddr};
 
 use super::behind::{Flush, StreamSock, WriteBehind};
 use super::socket::{

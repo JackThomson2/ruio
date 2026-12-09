@@ -14,7 +14,7 @@ ruio-build.workspace = true
 # data, directory entries, readiness and signals, and those of the executor
 # and the driver beneath, so that they compose with futures-util's
 # combinators.
-futures = ["dep:futures-core", "ruio-driver/futures", "ruio-executor/futures"]
+futures = ["dep:futures-core", "ruio-executor/futures", "ruio-uring/futures"]
 
 [dependencies]
 futures-core = { workspace = true, optional = true }
@@ -28,8 +28,8 @@ ruio-udp.workspace = true
 # unless built with `--cfg ruio_engine="park"`. build.rs tells the code the
 # same, as `cfg(ruio_uring)`.
 [target.'cfg(all(target_os = "linux", not(ruio_engine = "park")))'.dependencies]
-ruio-driver.workspace = true
 ruio-sys.workspace = true
+ruio-uring.workspace = true
 
 # The I/O completion port engine's files and sockets, which the I/O runs on
 # on Windows, unless built with `--cfg ruio_engine="park"`. build.rs tells

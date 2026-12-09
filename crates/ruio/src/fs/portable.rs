@@ -82,9 +82,9 @@ use std::path::Path;
 use std::ptr;
 use std::task::{Context, Poll, ready};
 
-use ruio_driver::buf::{BufResult, IoBuf, IoBufMut, Slice};
-use ruio_driver::ops::{self, Fallocate, Fsync, Ftruncate, Statx};
-use ruio_driver::{PortableFd, PortableOp};
+use ruio_uring::buf::{BufResult, IoBuf, IoBufMut, Slice};
+use ruio_uring::ops::{self, Fallocate, Fsync, Ftruncate, Statx};
+use ruio_uring::{PortableFd, PortableOp};
 
 use super::{METADATA, Metadata, OpenOptions};
 use crate::io::{AsyncRead, AsyncWrite};

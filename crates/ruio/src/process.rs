@@ -95,9 +95,9 @@ use std::process::ExitStatus;
 use std::ptr;
 use std::task::{Context, Poll};
 
-use ruio_driver::buf::{IoBuf, IoBufMut};
-use ruio_driver::ops::Waitid;
-use ruio_driver::{PortableFd, ReadyWait};
+use ruio_uring::buf::{IoBuf, IoBufMut};
+use ruio_uring::ops::Waitid;
+use ruio_uring::{PortableFd, ReadyWait};
 
 use crate::io::{AsyncRead, AsyncWrite, Kind, Nonblocking, PortableRead, PortableWrite};
 

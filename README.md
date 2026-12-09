@@ -398,7 +398,7 @@ for battery to the app:
 | [`ruio-engine`](crates/ruio-engine) | The contract between the executor and its I/O engine, a check that an engine keeps it, and the park engine |
 | [`ruio-iocp`](crates/ruio-iocp) | The I/O completion port engine of Windows, files, named pipes and TCP and UDP sockets that read and write through it with owned buffers, operations that time out, streams that move from one engine's port to another's, and a pool of buffers that streams, UDP sockets and files read into; and, in `portable`, waits for handles and sockets that any thread may hold and poll, and the sockets, pipes and file reads and writes that any thread makes: a proof of concept |
 | [`ruio-buf`](crates/ruio-buf) | The buffer traits, slices and aligned buffers shared by every engine; the optional thread-local pool used by kqueue and IOCP |
-| [`ruio-driver`](crates/ruio-driver) | One io_uring ring: operations, the futures that run them, pools and registered buffers, registered files, the capability probe |
+| [`ruio-uring`](crates/ruio-uring) | One io_uring ring: operations, the futures that run them, pools and registered buffers, registered files, the capability probe |
 | [`ruio-sys`](crates/ruio-sys) | The kernel's io_uring ABI and system calls |
 | [`ruio-macros`](crates/ruio-macros) | `#[ruio::main]` and `#[ruio::test]` |
 | [`ruio-bench`](crates/ruio-bench) | Benchmarks against tokio and fio |
@@ -615,7 +615,7 @@ ci/asan.sh      the tests under AddressSanitizer with leak detection (nightly)
 bash ci/miri.sh    the sync primitives, portable executor and buffers under Miri (nightly with miri and rust-src)
 bash ci/loom.sh    model cross-thread channel, lock, notification and runtime handoffs
 ci/simulator.sh ios|watchos    the macos job's tests on the iOS or watchOS simulator (a Mac with Xcode)
-cargo run -p ruio-driver --example probe    what the kernel supports
+cargo run -p ruio-uring --example probe    what the kernel supports
 cargo run --release -p ruio-bench -- echo   the echo benchmark; also http, randread, scale, micro, cold-read
 cargo run --release -p ruio-bench -- sync   ruio vs Tokio sync primitives on one CPU, without a scheduler
 ```

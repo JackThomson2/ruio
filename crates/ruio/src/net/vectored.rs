@@ -1,8 +1,8 @@
 //! Progress through a stream write, in buffers and bytes within a buffer.
 
-use ruio_driver::Fd;
-use ruio_driver::buf::IoBufs;
-use ruio_driver::ops::SendVectored;
+use ruio_uring::Fd;
+use ruio_uring::buf::IoBufs;
+use ruio_uring::ops::SendVectored;
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Cursor {

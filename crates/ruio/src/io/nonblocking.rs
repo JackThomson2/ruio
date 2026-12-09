@@ -40,7 +40,7 @@
 //! wait, or was made as its task woke from a wait, or moved less than it
 //! was to, as a request whose answer has yet to come does. Elsewhere a wait
 //! goes to the foreign ring the embedder set
-//! ([`set_foreign_ring`](ruio_driver::set_foreign_ring)), as any portable
+//! ([`set_foreign_ring`](ruio_uring::set_foreign_ring)), as any portable
 //! operation first polled there does; with neither, it fails with `ENOSYS`,
 //! whose kind is [`io::ErrorKind::Unsupported`].
 
@@ -53,8 +53,8 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, ready};
 
-use ruio_driver::buf::{BufResult, IoBufs};
-use ruio_driver::{PortableFd, ReadyWait};
+use ruio_uring::buf::{BufResult, IoBufs};
+use ruio_uring::{PortableFd, ReadyWait};
 
 use super::foreign::{Foreign, Subscription, Task, interest};
 use crate::coop;

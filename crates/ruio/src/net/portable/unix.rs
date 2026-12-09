@@ -9,8 +9,8 @@ use std::os::unix::net::{self, SocketAddr};
 use std::path::Path;
 use std::task::{Context, Poll, ready};
 
-use ruio_driver::SockAddr;
-use ruio_driver::buf::{IoBuf, IoBufMut, IoBufs};
+use ruio_uring::SockAddr;
+use ruio_uring::buf::{IoBuf, IoBufMut, IoBufs};
 
 use super::{Listener, Stream, connect, poll_accept, socket};
 use crate::io::{
@@ -204,7 +204,7 @@ impl UnixListener {
     /// and neither the foreign reactor nor a foreign ring takes it, `ENOSYS`,
     /// whose kind is [`io::ErrorKind::Unsupported`].
     pub async fn accept(&self) -> io::Result<(UnixStream, SocketAddr)> {
-        let mut wait = ruio_driver::ReadyWait::new();
+        let mut wait = ruio_uring::ReadyWait::new();
         let (fd, addr) =
             std::future::poll_fn(|cx| poll_accept(&self.listener.io, cx, &mut wait)).await?;
         accepted(fd, &addr)

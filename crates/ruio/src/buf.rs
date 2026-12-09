@@ -34,7 +34,7 @@ pub use ruio_buf::{AlignedBuf, BufResult, IoBuf, IoBufMut, IoBufs, Slice};
 
 // The ring's own buffers.
 #[cfg(ruio_uring)]
-pub use ruio_driver::buf::{BufBundle, BufLease, BufPool, FixedBuf, FixedBuffers, FixedIoBuf};
+pub use ruio_uring::buf::{BufBundle, BufLease, BufPool, FixedBuf, FixedBuffers, FixedIoBuf};
 
 // The completion port engine's own buffers.
 #[cfg(ruio_iocp)]

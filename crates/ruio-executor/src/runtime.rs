@@ -115,7 +115,7 @@ impl Builder {
     /// # Errors
     ///
     /// If the engine cannot be created: with io_uring, as for
-    /// `ruio_driver::Builder::build`; or if the thread cannot be put in the
+    /// `ruio_uring::Builder::build`; or if the thread cannot be put in the
     /// requested quality-of-service class.
     pub fn build(&self) -> io::Result<Runtime> {
         if let Some(qos) = self.qos {

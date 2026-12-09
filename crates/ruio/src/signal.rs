@@ -43,11 +43,11 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 use std::task::{Context, Poll};
 
 use libc::c_int;
-use ruio_driver::buf::BufResult;
-use ruio_driver::ops::Read;
-use ruio_driver::{Completion, Driver, Operation, PortableFd, ReadyWait};
 use ruio_executor::sync::watch;
 use ruio_sys as sys;
+use ruio_uring::buf::BufResult;
+use ruio_uring::ops::Read;
+use ruio_uring::{Completion, Driver, Operation, PortableFd, ReadyWait};
 
 mod unix;
 pub use unix::SignalKind;
@@ -378,7 +378,7 @@ fn take_count(globals: &Globals) -> io::Result<bool> {
 /// ```
 pub fn signal(kind: SignalKind) -> io::Result<Signal> {
     let in_runtime = ruio_executor::try_driver().is_some();
-    if !in_runtime && Driver::current().is_none() && ruio_driver::foreign_ring().is_none() {
+    if !in_runtime && Driver::current().is_none() && ruio_uring::foreign_ring().is_none() {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "no ruio runtime runs on this thread, and no foreign ring is set to wait on",

@@ -1,0 +1,26 @@
+[package]
+name = "ruio-uring"
+description = "The io_uring driver of ruio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+# `Stream` and `FusedStream` of futures-core for the streams of multishot
+# requests, so that they compose with futures-util's combinators.
+futures = ["dep:futures-core"]
+
+[dependencies]
+futures-core = { workspace = true, optional = true }
+libc.workspace = true
+ruio-buf.workspace = true
+ruio-engine.workspace = true
+ruio-sys.workspace = true
+ruio-udp.workspace = true
+
+[dev-dependencies]
+futures-util = { version = "0.3.34", default-features = false }
+
+[lints]
+workspace = true
