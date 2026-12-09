@@ -251,6 +251,40 @@ fn downgrade_maps_and_max_readers_cap() {
 }
 
 #[test]
+fn a_panicking_wake_on_downgrade_releases_the_downgraders_read_slot() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    struct Panics;
+    impl Wake for Panics {
+        fn wake(self: Arc<Self>) {
+            panic!("queued reader wake");
+        }
+    }
+
+    let rw = RwLock::new(7);
+    let writer = rw.try_write().unwrap();
+    let mut reader = Box::pin(rw.read());
+    let waker = Waker::from(Arc::new(Panics));
+    assert!(
+        reader
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    assert!(catch_unwind(AssertUnwindSafe(|| writer.downgrade())).is_err());
+    let Poll::Ready(guard) = reader
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+    else {
+        panic!("the queued reader lost its grant");
+    };
+    assert_eq!(*guard, 7);
+    assert!(rw.try_write().is_err());
+    drop(guard);
+    assert!(rw.try_write().is_ok(), "the downgraded read slot leaked");
+}
+
+#[test]
 fn blocking_read_and_write_across_threads() {
     let rw = Arc::new(RwLock::new(0u32));
     let wg = rw.try_write().unwrap();

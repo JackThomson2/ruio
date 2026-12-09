@@ -442,11 +442,17 @@ impl RwLockCore {
     }
 
     #[inline(always)]
-    fn downgrade(&self) {
+    fn check_downgrade(&self) {
         assert!(
             self.max_readers >= 1,
             "cannot downgrade RwLock with max_readers == 0"
         );
+    }
+
+    // The caller has installed the read guard's destructor. Commit the
+    // transition before invoking any reader's waker, which may unwind.
+    #[inline(always)]
+    fn downgrade(&self) {
         if self
             .state
             .compare_exchange(
@@ -1519,14 +1525,7 @@ impl<'a, T: ?Sized> RwLockWriteGuard<'a, T> {
         F: FnOnce(&T) -> &U,
     {
         let data = NonNull::from(f(&*this));
-        let core = &this.lock.core;
-        core.downgrade();
-        std::mem::forget(this);
-        RwLockReadGuard {
-            core,
-            data,
-            _marker: PhantomData,
-        }
+        this.downgrade_to(data)
     }
 
     /// Fallibly projects this write guard to a sub-component of the locked data.
@@ -1561,14 +1560,7 @@ impl<'a, T: ?Sized> RwLockWriteGuard<'a, T> {
             Some(d) => NonNull::from(d),
             None => return Err(this),
         };
-        let core = &this.lock.core;
-        core.downgrade();
-        std::mem::forget(this);
-        Ok(RwLockReadGuard {
-            core,
-            data,
-            _marker: PhantomData,
-        })
+        Ok(this.downgrade_to(data))
     }
 
     /// Converts this write guard into a [`RwLockMappedWriteGuard`] without
@@ -1592,14 +1584,21 @@ impl<'a, T: ?Sized> RwLockWriteGuard<'a, T> {
     pub fn downgrade(self) -> RwLockReadGuard<'a, T> {
         // SAFETY: `self.lock.value.get()` points to valid `RwLock` storage and is non-null.
         let data = unsafe { NonNull::new_unchecked(self.lock.value.get()) };
+        self.downgrade_to(data)
+    }
+
+    #[inline]
+    fn downgrade_to<U: ?Sized>(self, data: NonNull<U>) -> RwLockReadGuard<'a, U> {
         let core = &self.lock.core;
-        core.downgrade();
+        core.check_downgrade();
         std::mem::forget(self);
-        RwLockReadGuard {
+        let guard = RwLockReadGuard {
             core,
             data,
             _marker: PhantomData,
-        }
+        };
+        core.downgrade();
+        guard
     }
 }
 
@@ -1767,15 +1766,7 @@ impl<T: ?Sized> OwnedRwLockWriteGuard<T> {
         F: FnOnce(&T) -> &U,
     {
         let data = NonNull::from(f(&*this));
-        this.lock.core.downgrade();
-        let this = ManuallyDrop::new(this);
-        // SAFETY: `this` will not be dropped.
-        let lock = unsafe { std::ptr::read(&this.lock) };
-        OwnedRwLockReadGuard {
-            lock,
-            data,
-            _marker: PhantomData,
-        }
+        this.downgrade_to(data)
     }
 
     /// Fallibly projects this owned write guard to a sub-component.
@@ -1814,15 +1805,7 @@ impl<T: ?Sized> OwnedRwLockWriteGuard<T> {
             Some(d) => NonNull::from(d),
             None => return Err(this),
         };
-        this.lock.core.downgrade();
-        let this = ManuallyDrop::new(this);
-        // SAFETY: `this` will not be dropped.
-        let lock = unsafe { std::ptr::read(&this.lock) };
-        Ok(OwnedRwLockReadGuard {
-            lock,
-            data,
-            _marker: PhantomData,
-        })
+        Ok(this.downgrade_to(data))
     }
 
     /// Converts this owned write guard into an [`OwnedRwLockMappedWriteGuard`].
@@ -1845,15 +1828,22 @@ impl<T: ?Sized> OwnedRwLockWriteGuard<T> {
     pub fn downgrade(self) -> OwnedRwLockReadGuard<T> {
         // SAFETY: `self.lock.value.get()` points to valid `RwLock` storage and is non-null.
         let data = unsafe { NonNull::new_unchecked(self.lock.value.get()) };
-        self.lock.core.downgrade();
+        self.downgrade_to(data)
+    }
+
+    #[inline]
+    fn downgrade_to<U: ?Sized>(self, data: NonNull<U>) -> OwnedRwLockReadGuard<T, U> {
+        self.lock.core.check_downgrade();
         let this = ManuallyDrop::new(self);
         // SAFETY: `this` will not be dropped.
         let lock = unsafe { std::ptr::read(&this.lock) };
-        OwnedRwLockReadGuard {
+        let guard = OwnedRwLockReadGuard {
             lock,
             data,
             _marker: PhantomData,
-        }
+        };
+        guard.lock.core.downgrade();
+        guard
     }
 
     /// Returns a reference to the owning `Arc<RwLock<T>>`.
