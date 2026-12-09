@@ -1996,13 +1996,10 @@ Adding an engine takes:
 1. A crate of its own, depending on `ruio-engine` and on its system's
    API, whose engine implements `Engine`, `Build` and `Unpark`, and whose
    tests run `conformance::check`.
-2. A module beside `engine/uring.rs`, `engine/iocp.rs`, `engine/kqueue.rs`
-   and `engine/park.rs` in `ruio-executor`, which names the engine `Native`,
-   defines `Remote`, what a runtime's shared part keeps of the engine for
-   other threads,
-   and `public`, if the engine has API of its own for the crate root to
-   re-export; and the engine chosen for its systems in `engine.rs`,
-   `build.rs` and `Cargo.toml`.
+2. Select the engine for its systems in the build scripts and Cargo
+   manifests and name it `Native` in `ruio-executor/src/engine.rs`.
+   `Remote` holds its unparker. An engine that needs more can provide its
+   own remote handle and public API, as `engine/uring.rs` does.
 3. The I/O API on it: its part of `ruio`'s modules as files of its own,
    which `lib.rs` names `net`, `fs` and the rest on that engine, as
    `src/iocp/` holds the completion port's.

@@ -12,45 +12,43 @@
 //! no method of one engine's own is reached by accident. The engine is a
 //! type, not a trait object or a parameter, so these calls compile to the
 //! engine's own methods, as they would were it called directly, and the
-//! choice of engine costs nothing at run time. Another engine plugs in as
-//! a module beside `uring`, `iocp`, `kqueue` and `park`, selected here in their
-//! place.
+//! choice of engine costs nothing at run time.
 //!
-//! Each engine's module provides:
-//!
-//! - `Native`, the engine;
-//! - `Remote`, what a runtime's shared part keeps of the engine for other
-//!   threads, whose `unpark` wakes it;
-//! - `public`, if the engine has API of its own, which the crate root
-//!   re-exports;
-//!
-//! and may give the runtime's types methods of the engine's own, as the
-//! io_uring module gives a runtime its `driver`.
+//! `Remote` is what other threads keep of the engine. An unparker is
+//! enough except on io_uring, where `Handle::ring` also needs a remote
+//! ring. The `uring` module provides that handle and the ring-specific API.
 
 #[cfg(ruio_uring)]
 mod uring;
 #[cfg(ruio_uring)]
-use uring as selected;
-
-#[cfg(ruio_iocp)]
-mod iocp;
-#[cfg(ruio_iocp)]
-use iocp as selected;
-
-#[cfg(ruio_kqueue)]
-mod kqueue;
-#[cfg(ruio_kqueue)]
-use kqueue as selected;
+pub(crate) use uring::{Native, Remote, public};
 
 #[cfg(not(any(ruio_uring, ruio_iocp, ruio_kqueue)))]
-mod park;
-#[cfg(not(any(ruio_uring, ruio_iocp, ruio_kqueue)))]
-use park as selected;
-
+pub(crate) use ruio_engine::park::Parker as Native;
 pub(crate) use ruio_engine::{Build, Engine};
-pub(crate) use selected::{Native, Remote};
-#[cfg(ruio_uring)]
-pub(crate) use uring::public;
+#[cfg(ruio_iocp)]
+pub(crate) use ruio_iocp::Iocp as Native;
+#[cfg(ruio_kqueue)]
+pub(crate) use ruio_kqueue::Kqueue as Native;
+
+#[cfg(not(ruio_uring))]
+pub(crate) struct Remote {
+    unparker: <Native as Engine>::Unparker,
+}
+
+#[cfg(not(ruio_uring))]
+impl Remote {
+    pub(crate) fn new(engine: &Native) -> Self {
+        Self {
+            unparker: Engine::unparker(engine),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn unpark(&self) {
+        ruio_engine::Unpark::unpark(&self.unparker);
+    }
+}
 
 /// The builder of the engine.
 pub(crate) type NativeBuilder = <Native as Engine>::Builder;
