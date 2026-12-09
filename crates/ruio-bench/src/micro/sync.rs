@@ -3,7 +3,9 @@
 //! channel round trips, barrier and cancellation rows include real task wakers.
 //!
 //! Locks and permits are borrowed, acquired and dropped in each step.
-//! `mutex handoff` queues a second acquisition before releasing the first.
+//! `mutex handoff` queues a second acquisition before releasing the first;
+//! `mutex queue` queues two, which are served in turn, and `mutex cancel`
+//! drops the queued acquisition instead.
 //! `notify permit` consumes a permit stored before creating the future;
 //! `notify before poll` stores it between creation and first poll. `notify
 //! coalesced` publishes with a permit already stored and no consumer.
@@ -71,6 +73,29 @@ pub(crate) const ALL: &[Micro] = &[
             park(next.as_mut());
             drop(held);
             *next.await += 1;
+        })
+    }),
+    pair!("mutex queue", |sync, load| {
+        let lock = sync::Mutex::new(0_u64);
+        let lock = black_box(&lock);
+        measure(load, async || {
+            let held = lock.lock().await;
+            let mut first = pin!(lock.lock());
+            park(first.as_mut());
+            let mut second = pin!(lock.lock());
+            park(second.as_mut());
+            drop(held);
+            *first.await += 1;
+            *second.await += 1;
+        })
+    }),
+    pair!("mutex cancel", |sync, load| {
+        let lock = sync::Mutex::new(0_u64);
+        let lock = black_box(&lock);
+        measure(load, async || {
+            let held = lock.lock().await;
+            park(lock.lock());
+            drop(held);
         })
     }),
     pair!("rwlock read", |sync, load| {
