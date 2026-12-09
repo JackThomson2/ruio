@@ -24,13 +24,13 @@ use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
 use std::ptr::NonNull;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
 use std::task::{Context, Poll, Waker, ready};
 
 use crate::TryLockError;
 use crate::blocking::{assert_not_in_async_context, block_on_sync_future};
 use crate::notify::waker_eq;
-use crate::park::RawWaitLock;
+use crate::sync::atomic::{AtomicU8, Ordering};
+use crate::sync::lock::RawWaitLock;
 
 const UNLOCKED: u8 = 0;
 const LOCKED: u8 = 1;
@@ -206,12 +206,14 @@ impl Drop for WaitGuard<'_> {
 }
 
 impl MutexCore {
-    #[inline]
-    const fn new() -> Self {
-        Self {
-            state: AtomicU8::new(UNLOCKED),
-            wait_lock: RawWaitLock::new(),
-            waiters: UnsafeCell::new(WaitQueue::new()),
+    crate::sync::const_fn! {
+        #[inline]
+        const fn new() -> Self {
+            Self {
+                state: AtomicU8::new(UNLOCKED),
+                wait_lock: RawWaitLock::new(),
+                waiters: UnsafeCell::new(WaitQueue::new()),
+            }
         }
     }
 
@@ -493,18 +495,22 @@ unsafe impl<T: ?Sized + Send> Send for Mutex<T> {}
 unsafe impl<T: ?Sized + Send> Sync for Mutex<T> {}
 
 impl<T: Sized> Mutex<T> {
-    /// Creates a new unlocked mutex wrapping `t`.
-    #[inline]
-    pub const fn new(t: T) -> Self {
-        Self::const_new(t)
+    crate::sync::const_fn! {
+        /// Creates a new unlocked mutex wrapping `t`.
+        #[inline]
+        pub const fn new(t: T) -> Self {
+            Self::const_new(t)
+        }
     }
 
-    /// Creates a new unlocked mutex wrapping `t` in a `const` context.
-    #[inline]
-    pub const fn const_new(t: T) -> Self {
-        Self {
-            core: MutexCore::new(),
-            value: UnsafeCell::new(t),
+    crate::sync::const_fn! {
+        /// Creates a new unlocked mutex wrapping `t` in a `const` context.
+        #[inline]
+        pub const fn const_new(t: T) -> Self {
+            Self {
+                core: MutexCore::new(),
+                value: UnsafeCell::new(t),
+            }
         }
     }
 
@@ -1144,5 +1150,7 @@ impl<T: ?Sized, U: ?Sized + fmt::Display> fmt::Display for OwnedMappedMutexGuard
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, ruio_loom))]
+mod loom_tests;
+#[cfg(all(test, not(ruio_loom)))]
 mod tests;

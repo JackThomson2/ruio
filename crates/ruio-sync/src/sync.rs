@@ -13,6 +13,34 @@ pub(crate) mod lock {
     use std::sync::PoisonError;
 
     pub(crate) use loom::sync::MutexGuard as WaitMutexGuard;
+    use loom::sync::atomic::{AtomicBool, Ordering};
+
+    /// Some protocols pack the queue lock next to another state word and
+    /// provide their own guard. Model its acquire/release contract, not the
+    /// native parking strategy. A contender yields to the lock's holder.
+    pub(crate) struct RawWaitLock(AtomicBool);
+
+    impl RawWaitLock {
+        pub(crate) fn new() -> Self {
+            Self(AtomicBool::new(false))
+        }
+
+        pub(crate) fn lock(&self) {
+            while self
+                .0
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+            {
+                loom::thread::yield_now();
+            }
+        }
+
+        /// # Safety
+        /// The caller holds this lock and releases it once.
+        pub(crate) unsafe fn unlock(&self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
 
     pub(crate) struct WaitMutex<T>(loom::sync::Mutex<T>);
 
