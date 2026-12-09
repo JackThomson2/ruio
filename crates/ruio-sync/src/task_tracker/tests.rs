@@ -206,7 +206,7 @@ fn track_future_stays_tracked_until_dropped() {
 
 #[test]
 fn concurrent_tokens_close_reopen_and_handle_drops() {
-    for _ in 0..100 {
+    for _ in 0..crate::test_rt::repetitions(100, 2) {
         let tracker = TaskTracker::new();
         thread::scope(|s| {
             for t in 0..4 {

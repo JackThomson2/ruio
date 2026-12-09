@@ -314,7 +314,7 @@ fn concurrent_mixed_rw_downgrade_and_cancel_stress() {
             let writers = active_writers.clone();
             let exp = expected_writes.clone();
             handles.push(tokio::spawn(async move {
-                for round in 0..250usize {
+                for round in 0..crate::test_rt::repetitions(250usize, 12) {
                     if id.is_multiple_of(4) {
                         if round.is_multiple_of(9) {
                             if let Ok(mut w) =
@@ -390,6 +390,7 @@ fn concurrent_mixed_rw_downgrade_and_cancel_stress() {
 
 #[test]
 fn blocking_rwlock_multi_thread_mixed_spin_and_park_stress() {
+    const ROUNDS: usize = crate::test_rt::repetitions(1_500, 16);
     let rw = Arc::new(RwLock::new(0usize));
     let active_readers = Arc::new(AtomicUsize::new(0));
     let active_writers = Arc::new(AtomicUsize::new(0));
@@ -406,7 +407,7 @@ fn blocking_rwlock_multi_thread_mixed_spin_and_park_stress() {
             s.spawn(move || {
                 b.wait();
                 if id == 0 {
-                    for round in 0..1_500usize {
+                    for round in 0..ROUNDS {
                         let mut w = rw.blocking_write();
                         assert_eq!(readers.load(Ordering::Acquire), 0);
                         assert_eq!(writers.fetch_add(1, Ordering::AcqRel), 0);
@@ -417,7 +418,7 @@ fn blocking_rwlock_multi_thread_mixed_spin_and_park_stress() {
                         writers.fetch_sub(1, Ordering::AcqRel);
                     }
                 } else {
-                    for round in 0..1_500usize {
+                    for round in 0..ROUNDS {
                         let r = rw.blocking_read();
                         readers.fetch_add(1, Ordering::AcqRel);
                         assert_eq!(writers.load(Ordering::Acquire), 0);
@@ -434,6 +435,6 @@ fn blocking_rwlock_multi_thread_mixed_spin_and_park_stress() {
 
     assert_eq!(active_readers.load(Ordering::Acquire), 0);
     assert_eq!(active_writers.load(Ordering::Acquire), 0);
-    assert_eq!(*rw.try_read().unwrap(), 1_500);
+    assert_eq!(*rw.try_read().unwrap(), ROUNDS);
     assert_eq!(rw.core.state.load(Ordering::Acquire), 0);
 }

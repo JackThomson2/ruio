@@ -222,7 +222,7 @@ fn concurrent_mutex_stress_with_cancellations() {
             let m = m.clone();
             let exp = expected.clone();
             handles.push(tokio::spawn(async move {
-                for round in 0..300usize {
+                for round in 0..crate::test_rt::repetitions(300usize, 16) {
                     if id.is_multiple_of(3) && round.is_multiple_of(13) {
                         if let Ok(mut g) =
                             tokio::time::timeout(Duration::from_micros(5), m.lock()).await
@@ -263,6 +263,7 @@ fn concurrent_mutex_stress_with_cancellations() {
 
 #[test]
 fn blocking_lock_multi_thread_contention_and_tls_teardown() {
+    const ROUNDS: usize = crate::test_rt::repetitions(2_000, 16);
     let m = Arc::new(Mutex::new(0usize));
     let barrier = Arc::new(std::sync::Barrier::new(4));
     std::thread::scope(|s| {
@@ -270,7 +271,7 @@ fn blocking_lock_multi_thread_contention_and_tls_teardown() {
             let (m, b) = (m.clone(), barrier.clone());
             s.spawn(move || {
                 b.wait();
-                for round in 0..2_000usize {
+                for round in 0..ROUNDS {
                     let mut g = if round.is_multiple_of(3) {
                         drop(m.clone().blocking_lock_owned());
                         m.blocking_lock()
@@ -287,7 +288,7 @@ fn blocking_lock_multi_thread_contention_and_tls_teardown() {
             });
         }
     });
-    assert_eq!(*m.try_lock().unwrap(), 8_000);
+    assert_eq!(*m.try_lock().unwrap(), 4 * ROUNDS);
     assert_eq!(m.core.state.load(Ordering::Acquire), UNLOCKED);
 
     // Exercise `blocking_lock` inside a thread-local destructor when the TLS

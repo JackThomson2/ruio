@@ -358,7 +358,7 @@ fn run_until_cancelled_bias_and_drop() {
 
 #[test]
 fn concurrent_tree_mutations_and_cancel_deadlock_free() {
-    for round in 0..200 {
+    for round in 0..crate::test_rt::repetitions(200, 2) {
         let root = CancellationToken::new();
         let branches: Vec<CancellationToken> = (0..4).map(|_| root.child_token()).collect();
         let leaves: Vec<CancellationToken> = branches
@@ -435,7 +435,7 @@ fn concurrent_tree_mutations_and_cancel_deadlock_free() {
 #[test]
 fn async_multi_worker_fanout_and_cancel_safety() {
     crate::test_rt::block_on_mt(4, async {
-        for round in 0..100 {
+        for round in 0..crate::test_rt::repetitions(100, 3) {
             let root = CancellationToken::new();
             let woken = Arc::new(AtomicUsize::new(0));
             let mut handles = Vec::with_capacity(24);

@@ -455,7 +455,7 @@ fn ready_loops_yield_cooperatively() {
 #[test]
 fn concurrent_fanout_cancel_and_close_stress() {
     crate::test_rt::block_on_mt(4, async {
-        const TARGET: u64 = 4_000;
+        const TARGET: u64 = crate::test_rt::repetitions(4_000, 96);
         const RECEIVERS: usize = 16;
 
         let (tx, base_rx) = channel(0u64);

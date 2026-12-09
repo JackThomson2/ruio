@@ -99,7 +99,7 @@ fn trait_bounds_zero_one_repoll_and_cancel_unlink() {
 fn reusable_multi_generation_barrier_elects_one_leader_per_gen() {
     crate::test_rt::block_on_mt(4, async {
         const PARTIES: usize = 8;
-        const ROUNDS: usize = 200;
+        const ROUNDS: usize = crate::test_rt::repetitions(200, 4);
 
         let barrier = Arc::new(Barrier::new(PARTIES));
         let leaders_per_round: Arc<Vec<AtomicUsize>> =

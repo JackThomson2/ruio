@@ -209,7 +209,7 @@ fn concurrent_semaphore_stress_preserves_permits() {
             let s = sem.clone();
             let active = in_flight.clone();
             handles.push(tokio::spawn(async move {
-                for round in 0..250usize {
+                for round in 0..crate::test_rt::repetitions(250usize, 16) {
                     let need = if id.is_multiple_of(5) && round.is_multiple_of(4) {
                         2u32
                     } else {

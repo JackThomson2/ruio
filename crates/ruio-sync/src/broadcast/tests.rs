@@ -530,7 +530,7 @@ fn ready_recv_and_closed_loops_yield_cooperatively() {
 #[test]
 fn concurrent_mpmc_fanout_lag_cancel_and_drop_stress() {
     crate::test_rt::block_on_mt(4, async {
-        const PER_PRODUCER: u64 = 2_000;
+        const PER_PRODUCER: u64 = crate::test_rt::repetitions(2_000, 64);
         const RECEIVERS: usize = 16;
 
         let live = Arc::new(AtomicUsize::new(0));

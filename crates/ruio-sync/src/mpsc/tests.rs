@@ -155,13 +155,14 @@ fn racing_producers_resume_after_idle_or_cancelled_reads() {
         use tokio::task::JoinSet;
 
         const WRITERS: usize = 4;
+        const WAVES: usize = crate::test_rt::repetitions(64, 3);
         let (tx, mut rx) = unbounded_channel();
         let gate = Arc::new(Barrier::new(WRITERS + 1));
         let mut tasks = JoinSet::new();
         for id in 0..WRITERS {
             let (tx, gate) = (tx.clone(), gate.clone());
             tasks.spawn(async move {
-                for wave in 0..64 {
+                for wave in 0..WAVES {
                     gate.wait().await;
                     for i in 0..32 {
                         tx.send((wave, id, i)).unwrap();
@@ -171,7 +172,7 @@ fn racing_producers_resume_after_idle_or_cancelled_reads() {
         }
         drop(tx);
         tokio::time::timeout(Duration::from_secs(30), async {
-            for wave in 0..64 {
+            for wave in 0..WAVES {
                 if wave % 2 == 0 {
                     assert!(crate::poll_once!(std::pin::pin!(rx.recv())).is_pending());
                 }

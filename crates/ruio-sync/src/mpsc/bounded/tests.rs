@@ -626,7 +626,7 @@ fn blocking_send_and_blocking_recv_work_without_runtime() {
 fn concurrent_mixed_ops_stress_preserves_fifo_and_drops() {
     crate::test_rt::block_on_mt(4, async {
         const PRODUCERS: usize = 4;
-        const PER_PRODUCER: usize = 2000;
+        const PER_PRODUCER: usize = crate::test_rt::repetitions(2000, 16);
 
         for cap in [1usize, 2, 3, 8, 32, FLAT_MAX_CAP + 8] {
             let live = Arc::new(());

@@ -91,6 +91,12 @@ pub(crate) mod test_rt {
     use std::pin::pin;
     use std::task::Poll;
 
+    /// Keep the same participants and assertions while doing less work in
+    /// the interpreter.
+    pub(crate) const fn repetitions<T: Copy>(native: T, interpreted: T) -> T {
+        if cfg!(miri) { interpreted } else { native }
+    }
+
     pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
         tokio::runtime::Builder::new_current_thread()
             .enable_time()

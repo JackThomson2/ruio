@@ -231,7 +231,7 @@ fn concurrent_notify_stress_never_stalls_or_leaks() {
     crate::test_rt::block_on_mt(4, async {
         let n = Arc::new(Notify::new());
         let received = Arc::new(AtomicUsize::new(0));
-        let target = 2_000usize;
+        let target = crate::test_rt::repetitions(2_000usize, 32);
         let mut tasks = JoinSet::new();
 
         for _ in 0..4 {

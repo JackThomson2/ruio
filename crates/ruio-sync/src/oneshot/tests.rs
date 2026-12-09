@@ -504,13 +504,15 @@ fn select_drop_and_borrowed_lifetime_dropck() {
 
 #[test]
 fn pool_handles_burst_overflow_and_thread_exit() {
+    // A burst must still overflow the local freelist and the shared depot.
+    const BURST: usize = crate::test_rt::repetitions(1024, 640);
     let threads: Vec<_> = (0..4)
         .map(|_| {
             std::thread::spawn(|| {
-                let mut txs = Vec::with_capacity(1024);
-                let mut rxs = Vec::with_capacity(1024);
-                for _ in 0..4 {
-                    for _ in 0..1024 {
+                let mut txs = Vec::with_capacity(BURST);
+                let mut rxs = Vec::with_capacity(BURST);
+                for _ in 0..crate::test_rt::repetitions(4, 2) {
+                    for _ in 0..BURST {
                         let (t, r) = channel::<u64>();
                         txs.push(t);
                         rxs.push(r);
@@ -533,7 +535,7 @@ fn pool_handles_burst_overflow_and_thread_exit() {
 #[test]
 fn concurrent_race_stress_never_drops_or_leaks() {
     crate::test_rt::block_on_mt(4, async {
-        const ROUNDS: usize = 8_000;
+        const ROUNDS: usize = crate::test_rt::repetitions(8_000, 30);
         let live = Arc::new(());
         let gate = Arc::new(Barrier::new(2));
         let mut set = JoinSet::new();
