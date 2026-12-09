@@ -37,6 +37,10 @@
 //! implementations are polled on the same thread with the same no-op waker;
 //! ready operations and operations with a parked waiter have separate rows.
 //!
+//! `ruio-bench child-pipes` measures shell spawn to first output, small
+//! request/reply latency on a running child, and bulk two-pipe throughput.
+//! See [`child_pipes`] for the timing boundaries.
+//!
 //! `ruio-bench portable-tcp` times hostname lookup, fresh TCP connect and
 //! small reads on a reused connection. It compares the polling worker's ring,
 //! a foreign ring, and the polling Tokio thread's reactor.
@@ -79,11 +83,13 @@
 //! ruio-bench scale-run ruio|tokio [--cores N] [--connections N] [--size BYTES] [--seconds S]
 //!                                 [--warmup S]
 //! ruio-bench micro|sync [--only LIST] [--runs N] [--seconds S] [--cpu N]
+//! ruio-bench child-pipes [--runs N] [--cpu N]
 //! ruio-bench portable-tcp [--samples N] [--cpu N]
 //! ruio-bench cold-read DIR [--runs N] [--cpu N]
 //! ruio-bench tree-scan DIR [--runs N] [--cpu N]
 //! ```
 
+mod child_pipes;
 mod client;
 mod http;
 mod micro;
@@ -129,6 +135,7 @@ const USAGE: &str =
        ruio-bench scale-run ruio|tokio [--cores N] [--connections N] [--size BYTES] \
                      [--seconds S] [--warmup S]
        ruio-bench micro|sync [--only LIST] [--runs N] [--seconds S] [--cpu N]
+       ruio-bench child-pipes [--runs N] [--cpu N]
        ruio-bench portable-tcp [--samples N] [--cpu N]
        ruio-bench cold-read DIR [--runs N] [--cpu N]
        ruio-bench tree-scan DIR [--runs N] [--cpu N]";
@@ -152,6 +159,8 @@ fn main() {
         Some("scale-run") => scale_run(&options),
         Some("micro") => micro(&options, micro::ALL),
         Some("sync") => micro(&options, micro::sync::ALL),
+        Some("child-pipes") => child_pipes::run(&options),
+        Some(child_pipes::PRODUCER) => child_pipes::produce().map_err(|e| e.to_string()),
         Some("portable-tcp") => {
             micro::portable_tcp::run(options.get("cpu", 0)?, options.get("samples", 2000)?)
                 .map_err(|err| err.to_string())
