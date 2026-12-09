@@ -222,56 +222,40 @@ pub mod buf;
 #[cfg(ruio_uring)]
 pub use ruio_executor::driver;
 
-#[cfg(ruio_uring)]
-pub mod fs;
-// The completion port engine's part of `fs`, under io_uring's names.
-#[cfg(ruio_iocp)]
-#[path = "iocp/fs.rs"]
-pub mod fs;
-#[cfg(ruio_kqueue)]
-#[path = "fs/kqueue.rs"]
+// Each engine has its part of the I/O API in a directory of its own, where
+// a module is in the file that its path in the crate names, and `shared`
+// has what more than one engine compiles, which each names by `#[path]`.
+// A module's engine is chosen here and nowhere else.
+#[cfg(ruio_io)]
+#[cfg_attr(ruio_uring, path = "uring/fs/mod.rs")]
+#[cfg_attr(ruio_iocp, path = "iocp/fs/mod.rs")]
+#[cfg_attr(ruio_kqueue, path = "kqueue/fs/mod.rs")]
 pub mod fs;
 #[cfg(all(feature = "futures", any(ruio_uring, ruio_kqueue)))]
+#[path = "shared/futures_impls.rs"]
 mod futures_impls;
-#[cfg(ruio_uring)]
+#[cfg(ruio_io)]
+#[cfg_attr(ruio_uring, path = "uring/io/mod.rs")]
+#[cfg_attr(ruio_iocp, path = "iocp/io/mod.rs")]
+#[cfg_attr(ruio_kqueue, path = "kqueue/io/mod.rs")]
 pub mod io;
-// The completion port engine's part of `io`, under io_uring's names.
-#[cfg(ruio_iocp)]
-#[path = "iocp/io.rs"]
-pub mod io;
-#[cfg(ruio_kqueue)]
-#[path = "io/kqueue.rs"]
-pub mod io;
-#[cfg(ruio_uring)]
-pub mod net;
-// The completion port engine's part of `net`, under io_uring's names.
-#[cfg(ruio_iocp)]
-#[path = "iocp/net.rs"]
-pub mod net;
-#[cfg(ruio_kqueue)]
-#[path = "net/kqueue.rs"]
+#[cfg(ruio_io)]
+#[cfg_attr(ruio_uring, path = "uring/net/mod.rs")]
+#[cfg_attr(ruio_iocp, path = "iocp/net/mod.rs")]
+#[cfg_attr(ruio_kqueue, path = "kqueue/net/mod.rs")]
 pub mod net;
 #[cfg(ruio_io)]
-#[path = "net/portable/udp.rs"]
+#[path = "shared/net/portable/udp.rs"]
 mod portable_udp;
-#[cfg(ruio_kqueue)]
-#[path = "process/kqueue.rs"]
+#[cfg(ruio_io)]
+#[cfg_attr(ruio_uring, path = "uring/process/mod.rs")]
+#[cfg_attr(ruio_iocp, path = "iocp/process/mod.rs")]
+#[cfg_attr(ruio_kqueue, path = "kqueue/process/mod.rs")]
 pub mod process;
-#[cfg(ruio_uring)]
-pub mod process;
-// The completion port engine's `process`, under io_uring's names.
-#[cfg(ruio_iocp)]
-#[path = "iocp/process.rs"]
-pub mod process;
-#[cfg(ruio_uring)]
-pub mod signal;
-#[cfg(ruio_kqueue)]
-#[path = "signal/kqueue.rs"]
-pub mod signal;
-// The completion port engine's `signal`, the console's control events
-// under io_uring's names.
-#[cfg(ruio_iocp)]
-#[path = "iocp/signal.rs"]
+#[cfg(ruio_io)]
+#[cfg_attr(ruio_uring, path = "uring/signal/mod.rs")]
+#[cfg_attr(ruio_iocp, path = "iocp/signal/mod.rs")]
+#[cfg_attr(ruio_kqueue, path = "kqueue/signal/mod.rs")]
 pub mod signal;
 
 /// The io_uring driver: operations, the futures that run them, and the types

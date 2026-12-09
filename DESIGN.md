@@ -1740,8 +1740,8 @@ TCP, UDP, descriptor and file I/O described below. Park runs no I/O.
   and 64-byte round trips both with and without a runnable task against
   the preceding revision on the same runner.
 - **`net`, `fs`, `io` and `buf` on Windows.** `ruio::net`, `ruio::fs`
-  and `ruio::io` are there in part, in `src/iocp/net.rs`,
-  `src/iocp/fs.rs` and `src/iocp/io.rs`, which `lib.rs` names `net`,
+  and `ruio::io` are there in part, in `src/iocp/net/`,
+  `src/iocp/fs/` and `src/iocp/io/`, which `lib.rs` names `net`,
   `fs` and `io` on that engine, under the names and with the signatures
   of io_uring's, so that code written to them builds for both, and
   `ruio::buf` re-exports the port's `BufPool`, `BufLease` and
@@ -1783,7 +1783,8 @@ TCP, UDP, descriptor and file I/O described below. Park runs no I/O.
   `AsyncRead` and `AsyncWrite`, with the `read_exact`, `read_to_end` and
   `write_all` that come with them, and `copy`. They ask nothing of an
   engine but a stream's own read and write, and are one file,
-  `io/traits.rs`, which both builds compile, as they do `net/addr.rs`:
+  `shared/io/traits.rs`, which both builds compile, as they do
+  `shared/net/addr.rs`:
   the two that name no engine. An operation's `timeout` is the engine's:
   it keeps the operations that have one by their deadlines, the first of
   which ends a park, and cancels one that has not completed by its own,
@@ -2010,9 +2011,13 @@ Adding an engine takes:
    and name it `Native` in `ruio-executor/src/engine.rs`.
    `Remote` holds its unparker. An engine that needs more can provide its
    own remote handle and public API, as `engine/uring.rs` does.
-3. The I/O API on it: its part of `ruio`'s modules as files of its own,
-   which `lib.rs` names `net`, `fs` and the rest on that engine, as
-   `src/iocp/` holds the completion port's.
+3. The I/O API on it: its part of `ruio`'s modules in a directory of its
+   own under `src/`, as `src/iocp/` holds the completion port's, each
+   module in the file its path names, so that `src/iocp/net/mod.rs` is
+   the port's `net`; and its line beside the other engines' on each
+   module's declaration in `lib.rs`, which is where a module's engine is
+   chosen. What more than one engine compiles is in `src/shared/`, once,
+   and each engine's module names it by `#[path]`.
 
 The I/O API of `ruio` (`net`, `fs`, `io`, `process`, `signal`, `buf`)
 names no operation of the driver's in the signatures every engine is to
@@ -2040,14 +2045,15 @@ io_uring in full, and with the completion port in part. io_uring's
 modules compile
 with io_uring alone, and within them nothing more is gated: a gate on
 one of their methods would only repeat theirs. An engine that brings I/O
-offers the modules again, as files of its own that `lib.rs` names by the
-engine, with the API of the first column below, and shares with
-io_uring's only what names no engine. The tests that use one engine's
-API are kept to its build, and those that name only the first column
-run on every engine that has it. The second column is io_uring's own,
-and stays out of the other engines' builds, so that code using it fails
-to compile there rather than doing something else; the third depends on
-the system, not the engine.
+offers the modules again, in a directory of its own that `lib.rs` names
+by the engine, with the API of the first column below, and shares with
+the others, in `src/shared/`, what more than one of them compiles. A
+module has the same path in the crate on every engine. The tests that
+use one engine's API are kept to its build, and those that name only
+the first column run on every engine that has it. The second column is
+io_uring's own, and stays out of the other engines' builds, so that code
+using it fails to compile there rather than doing something else; the
+third depends on the system, not the engine.
 
 The first column is a roadmap for kqueue, not its current API. The macOS,
 iOS and watchOS subset described above includes buffer pools, streams,

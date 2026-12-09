@@ -70,7 +70,7 @@ use super::foreign::{Foreign, Subscription, Task, interest};
 use crate::buf::{BufResult, IoBufs};
 use crate::coop;
 
-#[path = "../../io/portable_scalar.rs"]
+#[path = "../../shared/io/portable_scalar.rs"]
 mod scalar;
 
 pub use scalar::{PortableRead, PortableReadExact, PortableWrite, PortableWriteAll};
