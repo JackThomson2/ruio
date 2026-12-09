@@ -3471,6 +3471,37 @@ default: even in the unchanged binary its median cold time with reused
 slots was 63.74 ms versus 46.78 ms for batches, reversing the earlier
 result. Both still read 6.34 MiB from the device at the median.
 
+The linked open/read pair no longer needs a heap allocation for its list
+of operations: typed links stage up to four member references inline on
+first poll. A successfully queued link also skips checking for completions
+before its SQEs have reached the kernel. This does not suppress either
+member's wake, CQE or error.
+
+`tree-scan DIR --reuse-paths` additionally keeps an `ops::OpenPath` in
+each lane. `names.open(path)` or `names.at(dirfd, path)` produces a normal
+`OpenAt`, with its usual flags and result. Only the pathname storage is
+reused: an overlapping open gets private storage rather than overwriting
+a name the kernel may still need. No file contents or lookups are cached.
+
+Linux 7.0, ext4, 472 files (5.39 MiB), CPU 4. Heaptrack counts are for the
+whole process with `tree-scan crates --runs 1 --cpu 4` (eight scans).
+Times are **untraced**, for fixed batches and reused slots: medians of
+24 scans in each cache state. The three configurations ran four rounds
+per invocation, in all six orders.
+
+| Configuration | Allocations | Warm ms | Cold ms | SQEs/file |
+|---|---:|---:|---:|---:|
+| Before | 8,256 | 1.966 | 48.35 | 2.025 |
+| Short links, private paths | 6,400 | 1.947 | 48.09 | 2.025 |
+| Short links, `--reuse-paths` | 2,835 | 1.958 | 48.74 | 2.025 |
+
+The 1,856 removed member lists correspond to four scans with a linked
+replacement for every file after the first eight. With a pathname buffer
+per lane, storage grows as needed instead of allocating on each of the
+3,776 opens. Together these removed 66% of process allocations, but did
+not materially speed up the fixed-batch scan: the same opens and reads
+still go to the kernel.
+
 ### Scaling across cores
 
 `ruio-bench scale` runs a load on more and more cores, every core loading

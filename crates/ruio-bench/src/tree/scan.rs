@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use futures_util::future::try_join_all;
-use ruio::uring::ops::{OpenAt, Read};
+use ruio::uring::ops::{OpenAt, OpenPath, Read};
 use ruio::uring::{Descriptor, DirectFd, Driver};
 
 use super::{Device, Load, MIB, SECTOR, Tree};
@@ -30,10 +30,11 @@ enum Window {
     Rolling,
 }
 
-/// One buffer per concurrent file, and at most one direct slot. Both
-/// readers reuse the buffers; only the lifetime of their slots differs.
+/// One read buffer per concurrent file, optionally also a pathname buffer.
+/// Both slot policies use the same buffers.
 struct Lane {
     buf: Vec<u8>,
+    names: Option<OpenPath>,
     slot: Option<DirectFd>,
 }
 
@@ -64,7 +65,10 @@ impl Lane {
     }
 
     async fn read(&mut self, driver: &Driver, slots: Slots, path: &Path) -> io::Result<u64> {
-        let open = OpenAt::new(path)?;
+        let open = match &mut self.names {
+            Some(names) => names.open(path),
+            None => OpenAt::new(path),
+        }?;
         let buf = mem::take(&mut self.buf);
         let (result, mut buf) = if let Some(slot) = self.slot.take() {
             open.replace_and_read(slot, buf).await
@@ -99,9 +103,11 @@ fn measure(
     device: &Device,
     slots: Slots,
     window: Window,
+    reuse_paths: bool,
 ) -> Result<Sample, String> {
     let mut lanes = [(); BATCH].map(|()| Lane {
         buf: Vec::with_capacity(CHUNK),
+        names: reuse_paths.then(OpenPath::new),
         slot: None,
     });
     let driver = runtime.driver();
@@ -172,15 +178,17 @@ impl Sample {
     }
 }
 
-pub(crate) fn run(load: &Load) -> Result<(), String> {
+pub(crate) fn run(load: &Load, reuse_paths: bool) -> Result<(), String> {
     let (tree, device) = load.prepare()?;
     let runtime = ruio::Runtime::builder()
         .files(BATCH as u32)
         .build()
         .map_err(|err| format!("starting the runtime: {err}"))?;
     let files = tree.files.len();
+    let names = if reuse_paths { "per lane" } else { "per file" };
     println!(
-        "{files} files under {}, {:.2} MiB on {}, CPU {}, up to {BATCH} concurrent files, {} KiB reads. \
+        "{files} files under {}, {:.2} MiB on {}, CPU {}, up to {BATCH} concurrent files, {} KiB reads, \
+         pathname storage {names}. \
          Cold evicts file data (not metadata); warm immediately repeats the scan. \
          Device MiB includes other traffic.",
         load.dir.display(),
@@ -206,7 +214,7 @@ pub(crate) fn run(load: &Load) -> Result<(), String> {
         for (slots, window, pair) in &mut readers {
             tree.evict()?;
             for (cache, runs) in caches.into_iter().zip(pair) {
-                let sample = measure(&runtime, &tree, &device, *slots, *window)?;
+                let sample = measure(&runtime, &tree, &device, *slots, *window, reuse_paths)?;
                 sample.print(&round, *slots, *window, cache, files);
                 runs.push(sample);
             }

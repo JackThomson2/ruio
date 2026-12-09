@@ -62,7 +62,8 @@
 //! [`tree`]).
 //!
 //! `ruio-bench tree-scan` measures batched opens and 64 KiB reads over the
-//! same files, with fresh and reused direct slots, cold and warm.
+//! same files, with fresh and reused direct slots, cold and warm. With
+//! `--reuse-paths`, each lane reuses its pathname storage across opens.
 //!
 //! The server and the load generator also run on their own:
 //!
@@ -86,7 +87,7 @@
 //! ruio-bench child-pipes [--runs N] [--cpu N]
 //! ruio-bench portable-tcp [--samples N] [--cpu N]
 //! ruio-bench cold-read DIR [--runs N] [--cpu N]
-//! ruio-bench tree-scan DIR [--runs N] [--cpu N]
+//! ruio-bench tree-scan DIR [--reuse-paths] [--runs N] [--cpu N]
 //! ```
 
 mod child_pipes;
@@ -138,7 +139,7 @@ const USAGE: &str =
        ruio-bench child-pipes [--runs N] [--cpu N]
        ruio-bench portable-tcp [--samples N] [--cpu N]
        ruio-bench cold-read DIR [--runs N] [--cpu N]
-       ruio-bench tree-scan DIR [--runs N] [--cpu N]";
+       ruio-bench tree-scan DIR [--reuse-paths] [--runs N] [--cpu N]";
 
 fn main() {
     let mut args = env::args().skip(1);
@@ -166,7 +167,7 @@ fn main() {
                 .map_err(|err| err.to_string())
         }
         Some("cold-read") => tree::cold_read(&tree_load(&options)?),
-        Some("tree-scan") => tree::scan::run(&tree_load(&options)?),
+        Some("tree-scan") => tree::scan::run(&tree_load(&options)?, options.flag("reuse-paths")),
         _ => Err(USAGE.to_owned()),
     });
     if let Err(err) = result {
@@ -184,7 +185,7 @@ struct Options {
 
 impl Options {
     /// Options that take no value.
-    const FLAGS: &[&str] = &["quick", "polled"];
+    const FLAGS: &[&str] = &["quick", "polled", "reuse-paths"];
 
     fn parse(args: impl Iterator<Item = String>) -> Result<Self, String> {
         let mut options = Self {
