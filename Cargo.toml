@@ -14,6 +14,7 @@ libc = "0.2.189"
 loom = "0.7.3"
 ruio = { path = "crates/ruio", version = "0.0.0" }
 ruio-buf = { path = "crates/ruio-buf", version = "0.0.0" }
+ruio-build = { path = "crates/ruio-build", version = "0.0.0" }
 ruio-compat = { path = "crates/ruio-compat", version = "0.0.0" }
 ruio-driver = { path = "crates/ruio-driver", version = "0.0.0" }
 ruio-engine = { path = "crates/ruio-engine", version = "0.0.0" }

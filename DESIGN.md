@@ -1250,11 +1250,11 @@ TCP, UDP, descriptor and file I/O described below. Park runs no I/O.
   `--cfg ruio_engine="park"`, in `RUSTFLAGS` or the binary's
   `.cargo/config.toml`. A Cargo feature would not do: features unify
   across the dependency graph, so a library that enabled one would move
-  every binary using it off io_uring. The `build.rs` of `ruio-executor`
-  turns the rule into `cfg(ruio_uring)`, `cfg(ruio_iocp)` or `cfg(ruio_kqueue)`,
-  `ruio`'s repeats it, and their `Cargo.toml`s select the matching engine
-  dependency by it, so a build for one engine does not
-  compile the others at all. Cargo evaluates a `--cfg` of `RUSTFLAGS` in
+  every binary using it off io_uring. The build scripts of `ruio-executor`,
+  `ruio` and `ruio-compat` use `ruio-build` to emit `cfg(ruio_uring)`,
+  `cfg(ruio_iocp)` or `cfg(ruio_kqueue)`. The Cargo manifests select the
+  matching engine dependency, so a build for one engine does not compile
+  the others at all. Cargo evaluates a `--cfg` of `RUSTFLAGS` in
   target-specific dependency tables, and a build with another gets a
   build-script output of its own, so switching never reuses a stale
   choice.

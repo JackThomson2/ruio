@@ -6,6 +6,9 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[build-dependencies]
+ruio-build.workspace = true
+
 [features]
 # `Stream` and `FusedStream` of futures-core for the streams of connections,
 # data, directory entries, readiness and signals, and those of the executor

@@ -599,6 +599,7 @@ dependencies = [
  "futures-util",
  "libc",
  "ruio-buf",
+ "ruio-build",
  "ruio-driver",
  "ruio-executor",
  "ruio-iocp",
@@ -631,6 +632,10 @@ name = "ruio-buf"
 version = "0.0.0"
 
 [[package]]
+name = "ruio-build"
+version = "0.0.0"
+
+[[package]]
 name = "ruio-compat"
 version = "0.0.0"
 dependencies = [
@@ -642,6 +647,7 @@ dependencies = [
  "libc",
  "rcgen",
  "ruio",
+ "ruio-build",
  "rustls",
  "socket2",
  "tokio",
@@ -677,6 +683,7 @@ dependencies = [
  "futures-util",
  "libc",
  "loom",
+ "ruio-build",
  "ruio-driver",
  "ruio-engine",
  "ruio-iocp",

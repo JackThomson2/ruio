@@ -1,0 +1,10 @@
+[package]
+name = "ruio-build"
+description = "Build-script support for selecting ruio's native engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
