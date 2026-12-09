@@ -167,7 +167,7 @@ async fn reads_and_writes_at_the_position_advance_it() -> io::Result<()> {
 
 /// An explicit offset leaves the cursor alone; a successful timed cursor
 /// operation advances it, and a failed one does not.
-#[cfg(any(ruio_uring, ruio_iocp))]
+#[cfg(not(ruio_kqueue))]
 #[ruio::test]
 async fn timed_file_transfers_preserve_the_cursor_and_buffer() -> io::Result<()> {
     let scratch = Scratch::new("timed-position");
@@ -274,7 +274,7 @@ async fn set_len_shows_in_the_metadata_and_syncs_succeed() -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(any(ruio_uring, ruio_iocp))]
+#[cfg(not(ruio_kqueue))]
 #[ruio::test]
 async fn files_convert_to_and_from_the_standard_library() -> io::Result<()> {
     let scratch = Scratch::new("std");
@@ -293,7 +293,7 @@ async fn files_convert_to_and_from_the_standard_library() -> io::Result<()> {
 /// Import an append-only handle off-runtime, with its cursor inside the
 /// file. Positioned writes leave that cursor alone; sequential writes
 /// leave it at the end. Export after flushing a buffered append.
-#[cfg(any(ruio_uring, ruio_iocp))]
+#[cfg(not(ruio_kqueue))]
 #[test]
 fn an_imported_append_file_keeps_its_cursor_through_export() -> io::Result<()> {
     use std::io::Seek as _;
@@ -329,7 +329,7 @@ fn an_imported_append_file_keeps_its_cursor_through_export() -> io::Result<()> {
 
 /// Writes to a file opened to append go to its end, at an offset too, and
 /// leave the position there, where a read at it then finds nothing.
-#[cfg(any(ruio_uring, ruio_iocp))]
+#[cfg(not(ruio_kqueue))]
 #[ruio::test]
 async fn writes_to_a_file_opened_to_append_go_to_its_end() -> io::Result<()> {
     let scratch = Scratch::new("append");
@@ -383,7 +383,7 @@ async fn open_portable_refuses_what_a_plain_descriptor_cannot_honour() -> io::Re
 
 /// Opening reports what the system finds: options that open the file
 /// neither to read nor to write, and a file that is not there.
-#[cfg(any(ruio_iocp, ruio_kqueue))]
+#[cfg(not(ruio_uring))]
 #[ruio::test]
 async fn open_portable_reports_what_opening_finds() -> io::Result<()> {
     let scratch = Scratch::new("refused");
@@ -398,7 +398,7 @@ async fn open_portable_reports_what_opening_finds() -> io::Result<()> {
 
 /// A file opens on the blocking pool, with no runtime needed for it, and is
 /// read where one runs.
-#[cfg(any(ruio_iocp, ruio_kqueue))]
+#[cfg(not(ruio_uring))]
 #[test]
 fn a_file_opened_where_no_runtime_runs_is_read_in_one() -> io::Result<()> {
     let scratch = Scratch::new("no-runtime");
@@ -709,7 +709,7 @@ async fn a_write_in_flight_finishes_as_the_file_is_dropped_or_closed() -> io::Re
 }
 
 /// A write gone behind that fails reports at the next call.
-#[cfg(any(ruio_uring, ruio_kqueue))]
+#[cfg(not(ruio_iocp))]
 #[ruio::test]
 async fn a_write_that_fails_behind_reports_at_the_next_call() -> io::Result<()> {
     let scratch = Scratch::new("failed");

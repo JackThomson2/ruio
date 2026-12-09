@@ -573,7 +573,7 @@ fn a_server_on_several_cores_shares_out_the_connections() {
     serving.dedup();
     // kqueue runtimes compete for one queue, with no minimum share.
     // tcp_kqueue also exercises each acceptor while its peer stays idle.
-    #[cfg(any(ruio_uring, ruio_iocp))]
+    #[cfg(not(ruio_kqueue))]
     assert!(serving.len() > 1, "{served:?}");
     assert!(serving.iter().all(|&index| index < count));
 }
@@ -620,7 +620,7 @@ async fn connecting_to_a_closed_port_is_refused() {
 /// Keep the clients connected and deliberately do not post an accept
 /// until the burst is queued. Serving concurrently would mask a small
 /// listen backlog.
-#[cfg(any(ruio_uring, ruio_iocp))]
+#[cfg(not(ruio_kqueue))]
 #[ruio::test]
 async fn a_listener_queues_a_burst_before_the_first_accept() -> io::Result<()> {
     const BURST: usize = 160;
@@ -641,7 +641,7 @@ async fn a_listener_queues_a_burst_before_the_first_accept() -> io::Result<()> {
 
 /// Sockets of the standard library's, taken with `from_std` and `From`,
 /// accept and carry data as the runtime's own do.
-#[cfg(any(ruio_uring, ruio_iocp))]
+#[cfg(not(ruio_kqueue))]
 #[ruio::test]
 async fn sockets_from_the_standard_library_carry_data() -> io::Result<()> {
     let listener = TcpListener::from_std(std::net::TcpListener::bind("127.0.0.1:0")?);

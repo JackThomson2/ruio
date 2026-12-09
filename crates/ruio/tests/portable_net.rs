@@ -289,7 +289,7 @@ async fn standard_sockets_come_in_and_go_out() -> io::Result<()> {
 
 /// Bind zero once and join the assigned address. Keep this test free of
 /// connections so that teardown is independent of TCP's TIME_WAIT.
-#[cfg(any(ruio_iocp, ruio_uring))]
+#[cfg(not(ruio_kqueue))]
 #[test]
 fn portable_reuseport_shares_the_address_until_the_last_listener_closes() -> io::Result<()> {
     let none: &[SocketAddr] = &[];

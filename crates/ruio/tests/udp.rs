@@ -49,7 +49,7 @@ async fn datagrams_go_to_and_come_from_addresses() -> io::Result<()> {
 /// Sockets of the standard library's, taken with `from_std` and `From`,
 /// send and receive as the runtime's own do: a datagram that found nobody
 /// at its port fails no receive after it.
-#[cfg(any(ruio_uring, ruio_iocp))]
+#[cfg(not(ruio_kqueue))]
 #[ruio::test]
 async fn sockets_from_the_standard_library_send_and_receive() -> io::Result<()> {
     let a = UdpSocket::from_std(std::net::UdpSocket::bind("127.0.0.1:0")?);

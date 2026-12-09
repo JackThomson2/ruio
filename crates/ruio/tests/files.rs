@@ -195,7 +195,7 @@ async fn room_is_made_for_a_range_of_a_file() -> io::Result<()> {
     let reserve: fs::Allocate<'_> = file.allocate(CHUNK as u64 - 2, CHUNK as u64 + 2);
     let grown = within(reserve.timeout(support::PATIENCE)).await;
     // Not every storage provider supports reservation or backing queries.
-    if cfg!(any(ruio_kqueue, ruio_iocp))
+    if cfg!(not(ruio_uring))
         && grown
             .as_ref()
             .is_err_and(|e| e.kind() == ErrorKind::Unsupported)
