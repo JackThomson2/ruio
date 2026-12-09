@@ -1,4 +1,5 @@
-//! Resolving addresses: literals at once, host names on the blocking pool.
+//! Resolving addresses: literals at once, host names by a lookup, on the
+//! blocking pool or, on macOS, iOS and watchOS, on the runtime's kqueue.
 //! Shared by the io_uring, kqueue and I/O completion port builds.
 
 #![cfg(any(ruio_uring, ruio_iocp, ruio_kqueue))]
@@ -96,7 +97,7 @@ fn a_literal_resolves_at_once_with_no_runtime() {
 }
 
 #[ruio::test]
-async fn a_host_name_resolves_on_the_blocking_pool() -> io::Result<()> {
+async fn a_host_name_resolves_inside_a_runtime() -> io::Result<()> {
     let addrs: Vec<_> = within(lookup_host("localhost:80")).await?.collect();
     assert!(is_localhost(&addrs, 80), "{addrs:?}");
     let addrs: Vec<_> = within(lookup_host(("localhost", 80))).await?.collect();

@@ -40,6 +40,8 @@ pub use behind::{Flush, WriteBehind};
 #[path = "kqueue/datagram.rs"]
 mod datagram;
 pub use datagram::{RecvFrom, SendTo};
+#[path = "kqueue/dns.rs"]
+mod dns;
 #[path = "eyeballs.rs"]
 mod eyeballs;
 use eyeballs::connect_tcp;
@@ -381,7 +383,8 @@ impl TcpStream {
     /// as Happy Eyeballs does (RFC 8305): IPv6 and IPv4 take turns, and the
     /// next address is tried beside the others once the latest attempt has
     /// gone unanswered for 250 ms, or at once when it fails. Host names
-    /// resolve on the blocking pool; numeric addresses resolve immediately.
+    /// resolve as [`ToSocketAddrs`] describes, with no thread inside a
+    /// runtime; numeric addresses resolve immediately.
     ///
     /// Returns the resolution error, the error of the last attempt to fail,
     /// or `InvalidInput` for an empty list.

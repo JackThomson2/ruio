@@ -113,8 +113,9 @@ next address starts once the latest has gone unanswered for 250 ms, so an
 address that never answers holds a connect up a quarter of a second
 rather than over a minute.
 
-On macOS, iOS and watchOS the default engine is kqueue. Local TCP connects
-resolve hostnames on the blocking pool; listener binds resolve synchronously and
+On macOS, iOS and watchOS the default engine is kqueue. TCP connects
+resolve hostnames through mDNSResponder, waited on by the runtime's kqueue
+with no thread; listener binds resolve synchronously and
 try addresses in order. `TcpListener::bind_reuseport` lets runtime threads
 in one process accept from a single listening socket. An idle runtime does
 not strand connections in a private queue.

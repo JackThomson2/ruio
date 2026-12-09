@@ -120,9 +120,10 @@ channels' receivers and intervals implement the `Stream` and
 #![cfg_attr(
     ruio_kqueue,
     doc = r#"On macOS, iOS and watchOS, [`net::TcpListener`] resolves addresses on
-the calling thread; [`net::TcpStream::connect`] resolves hostnames on the blocking
-pool. [`net::TcpListener::bind_reuseport`] shares an accept queue across runtimes
-in the same process. [`net::UdpSocket::bind_reuseport`] routes unicast packets
+the calling thread; [`net::TcpStream::connect`] resolves hostnames through
+mDNSResponder on the runtime's kqueue. [`net::TcpListener::bind_reuseport`]
+shares an accept queue across runtimes in the same process.
+[`net::UdpSocket::bind_reuseport`] routes unicast packets
 from a sender to one member while group membership and peers are unchanged.
 Each member sends from its own socket. Local sockets use kqueue to retry
 nonblocking operations. To hand a local TCP connection to another core,

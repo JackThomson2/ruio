@@ -81,7 +81,7 @@ impl TcpStream {
     /// Connects to the first of `addr`'s addresses to accept, trying them
     /// as Happy Eyeballs does (RFC 8305), as
     /// [`ruio::net::TcpStream::connect`](super::super::TcpStream::connect) does.
-    /// Host names resolve on the blocking pool.
+    /// Host names resolve as [`ToSocketAddrs`] describes.
     pub async fn connect(addr: impl ToSocketAddrs) -> io::Result<Self> {
         connect_tcp(addr, |addr| connect_socket(addr.into(), tcp_pending))
             .await

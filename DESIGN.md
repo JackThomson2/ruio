@@ -1310,10 +1310,11 @@ TCP, UDP, descriptor and file I/O described below. Park runs no I/O.
   interface and reaps its child; ruio does neither on its behalf. Named FIFOs
   lack the anonymous pipe's EOF semantics, and priority and error-only
   filters cannot be represented reliably; these requests are unsupported.
-  TCP bind resolves on the calling thread; connect resolves hostnames on
-  the blocking pool and races the addresses as Happy Eyeballs does, local
-  and portable streams alike, as on every engine (see
-  [Networking](#networking)). Local sockets do I/O on their owning runtime.
+  TCP bind resolves on the calling thread; connect resolves hostnames
+  through mDNSResponder, waited on by the runtime's kqueue, and races the
+  addresses as Happy Eyeballs does, local and portable streams alike, as on
+  every engine (see [Networking](#networking)). Local sockets do I/O on
+  their owning runtime.
   `TcpListener::bind_reuseport` shares
   one accept queue per address within the process, not a set of independent
   sockets bound with Darwin's `SO_REUSEPORT`. Each runtime registers a
@@ -1330,7 +1331,7 @@ TCP, UDP, descriptor and file I/O described below. Park runs no I/O.
   the source runtime need not stay alive or drive any subsequent I/O.
   The TCP and Unix streams and listeners in `net::portable` instead own
   nonblocking sockets independent of a runtime. TCP connect resolves
-  hostnames on the blocking pool; Unix streams use pathnames or connected
+  hostnames as the local stream does; Unix streams use pathnames or connected
   pairs, not Linux's abstract namespace. A transfer attempts the syscall
   first. Inside ruio, a wait owns a one-shot kqueue filter on a private
   descriptor. Moving or cancelling it cannot remove a sibling wait, and
@@ -2099,7 +2100,25 @@ performance or efficiency core.
   does not parse is a host name, and that goes to the blocking pool, where
   `getaddrinfo(3)` runs on a thread of its own and the task's thread runs
   its other tasks meanwhile; the lookup costs the string's copy, the job's
-  allocation and the addresses it comes back with. The binds and
+  allocation and the addresses it comes back with. On macOS, iOS and
+  watchOS a host name goes to the system's resolver instead, as Apple's
+  TN3151 recommends with BSD sockets: `DNSServiceGetAddrInfo` asks
+  mDNSResponder for both
+  families, the runtime's kqueue waits for the query's socket through a
+  portable one-shot wait, so that the future stays `Send`, and
+  `DNSServiceProcessResult` takes the replies on the polling thread. With
+  `kDNSServiceFlagsReturnIntermediates` each family is answered, with
+  records or with `NoSuchRecord`, so the lookup is complete once both have
+  been and no reply is queued; the addresses come IPv6 first, each family
+  in the resolver's order, and dropping the future ends the query. Hosts
+  such as `127.1` and `fe80::1%lo0`, which mDNSResponder answers as names
+  with no records, resolve at once through `getaddrinfo` with
+  `AI_NUMERICHOST`, which never touches the network, and a thread with no
+  runtime falls back to the pool. On an M2 Pro a `localhost` lookup takes
+  0.09 ms and no thread, against 0.14 ms on the pool's warm thread and
+  1.5 ms when the lookup starts it; starting a query is a round trip to the
+  daemon on the polling thread, 0.06 ms for `localhost` and 0.38 ms for a
+  cached remote name. The binds and
   `UdpSocket::connect` keep the standard library's trait and resolve on
   the thread, as a program binds its listeners as it starts, and
   `lookup_host` is there for a bind that must not block. A Unix datagram
@@ -2109,7 +2128,7 @@ performance or efficiency core.
 - `TcpStream::connect`, the local stream's and the portable one's, races
   the addresses a host resolves to as Happy Eyeballs does (RFC 8305), on
   every engine, with one driver: the families take turns in the order
-  `getaddrinfo` sorted them, and the next address is tried beside the
+  the lookup gave them, and the next address is tried beside the
   others once the latest attempt has gone unanswered for 250 ms, or at
   once when every attempt has failed; the first to connect wins, and
   dropping the others closes their sockets. Tried in turn, an address that
