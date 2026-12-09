@@ -1,3 +1,7 @@
+use std::future::Future;
+use std::pin::pin;
+use std::task::{Context, Waker};
+
 use loom::future::block_on;
 use loom::sync::Arc;
 use loom::sync::atomic::{AtomicBool, Ordering};
@@ -19,6 +23,32 @@ fn first_waiter_registration_races_cancel() {
 
         // If first poll parks, only cancellation can wake the waiter.
         block_on(token.cancelled_owned());
+        assert!(payload.load(Ordering::Relaxed));
+        worker.join().unwrap();
+    });
+}
+
+#[test]
+fn waiter_drop_and_reregistration_race_cancel() {
+    let mut model = loom::model::Builder::new();
+    model.preemption_bound = Some(2);
+    model.check(|| {
+        let token = CancellationToken::new();
+        let cancel = token.clone();
+        let payload = Arc::new(AtomicBool::new(false));
+        let publish = payload.clone();
+        let worker = {
+            let mut first = pin!(token.cancelled());
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(first.as_mut().poll(&mut cx).is_pending());
+            thread::spawn(move || {
+                publish.store(true, Ordering::Relaxed);
+                cancel.cancel();
+            })
+        }; // Drop the initial waiter, possibly concurrently with cancellation.
+
+        // Cancellation may already have happened or may race this registration.
+        block_on(token.cancelled());
         assert!(payload.load(Ordering::Relaxed));
         worker.join().unwrap();
     });

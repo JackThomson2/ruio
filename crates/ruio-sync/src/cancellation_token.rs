@@ -11,8 +11,10 @@
 //!   `fetch_add`, non-last and standalone `drop()` are a single release
 //!   `fetch_sub`, and standalone drops skip locking without an extra flag read.
 //! - Lock-free `is_cancelled()` via a single `Acquire` bit test on `flags`.
-//! - Lock-free `cancel()` for standalone or leaf tokens with no parked waiters
-//!   via an atomic `compare_exchange` on `flags`.
+//! - Lock-free `cancel()` via an atomic `compare_exchange` on `flags` until
+//!   a waiter or child first registers. The first cancellation then takes
+//!   the node lock even if no registrations remain. In exchange, repeated
+//!   registrations and removals need no flag updates.
 //! - Embedded intrusive waiter list under the node's 1-byte `RawWaitLock`:
 //!   `WaitForCancellationFuture` and `WaitForCancellationFutureOwned` are 56
 //!   bytes, leave link pointers uninitialized until actually parking, take
@@ -41,12 +43,9 @@ use crate::sync::lock::RawWaitLock;
 
 /// Bit 0: set monotonically once this node is cancelled.
 const FLAG_CANCELLED: u8 = 1 << 0;
-/// Bit 1: set monotonically once this node has ever had a child attached.
-const FLAG_HAS_CHILDREN: u8 = 1 << 1;
-/// Bit 2: set while one or more waiters are parked in `inner.waiters_head`.
-const FLAG_HAS_WAITERS: u8 = 1 << 2;
-
-const FLAG_CANCEL_SLOW_MASK: u8 = FLAG_HAS_CHILDREN | FLAG_HAS_WAITERS;
+/// Bit 1: set under the node lock before linking the first waiter or child.
+/// Never cleared: once set, only a canceller holding the lock may set bit 0.
+const FLAG_SERIALIZED: u8 = 1 << 1;
 
 /// Packed `TreeNode::counts` layout:
 /// - Bits 0..32: number of live `CancellationToken` handles (`HANDLE_ONE`).
@@ -253,6 +252,8 @@ impl Inner {
 ///    preventing deadlocks.
 /// 3. Whenever both nodes are unlocked and A is B's parent, B is at
 ///    `A.children[B.parent_idx]`.
+/// 4. Nodes with linked children or waiters have `FLAG_SERIALIZED` set.
+///    Reparenting only moves children to a node that was already a parent.
 struct TreeNode {
     flags: AtomicU8,
     lock: RawWaitLock,
@@ -271,6 +272,25 @@ unsafe impl Send for TreeNode {}
 unsafe impl Sync for TreeNode {}
 
 struct NodeGuard<'a>(&'a TreeNode);
+
+impl NodeGuard<'_> {
+    /// Prepare to link a waiter or child under this guard. Returns false if
+    /// cancellation already won.
+    #[inline]
+    fn prepare_registration(&self) -> bool {
+        let flags = &self.0.flags;
+        let cur = flags.load(Ordering::Acquire);
+        if cur != 0 {
+            return cur & FLAG_CANCELLED == 0;
+        }
+
+        // Only pristine fast cancellation can race this update. The lock
+        // publishes the links, but if we lose, acquire the cancellation.
+        flags
+            .compare_exchange(0, FLAG_SERIALIZED, Ordering::Relaxed, Ordering::Acquire)
+            .is_ok()
+    }
+}
 
 impl Deref for NodeGuard<'_> {
     type Target = Inner;
@@ -369,19 +389,10 @@ fn child_node(parent_ptr: NonNull<TreeNode>) -> NonNull<TreeNode> {
     // Allocate outside `parent.lock` to keep the critical section minimal.
     let mut child = Box::new(TreeNode::new(0));
     let mut locked_parent = parent.lock();
-    let cur_flags = parent.flags.load(Ordering::Relaxed);
-    if (cur_flags & FLAG_CANCELLED) != 0 {
+    if !locked_parent.prepare_registration() {
         drop(locked_parent);
         child.flags.store(FLAG_CANCELLED, Ordering::Relaxed);
         return NonNull::from(Box::leak(child));
-    }
-    if (cur_flags & FLAG_HAS_CHILDREN) == 0 {
-        let prev = parent.flags.fetch_or(FLAG_HAS_CHILDREN, Ordering::AcqRel);
-        if (prev & FLAG_CANCELLED) != 0 {
-            drop(locked_parent);
-            child.flags.store(FLAG_CANCELLED, Ordering::Relaxed);
-            return NonNull::from(Box::leak(child));
-        }
     }
 
     // Child starts with 2 refs (handle group + `parent.children`) and 1 handle,
@@ -508,8 +519,9 @@ fn drop_last_linked(ptr: NonNull<TreeNode>) {
     }
 }
 
-/// Slow path of [`CancellationToken::cancel`] when `node` may have children or
-/// parked waiters.
+/// Slow path of [`CancellationToken::cancel`] for a node known to have
+/// `FLAG_SERIALIZED` set. Descendants may still race pristine fast cancels,
+/// but this node only needs a Release store under the lock.
 #[inline(never)]
 fn cancel_slow(node_ptr: NonNull<TreeNode>) {
     // SAFETY: Caller holds `&CancellationToken`, keeping `node_ptr` alive.
@@ -519,13 +531,10 @@ fn cancel_slow(node_ptr: NonNull<TreeNode>) {
         return;
     }
 
-    // Fast path for a leaf/standalone node with waiters (no children): avoid
-    // touching `WakeBatch` when there are 0 or 1 waiters.
+    // No children: avoid touching `WakeBatch` when there are 0 or 1 waiters.
     if locked_node.children.is_empty() {
-        let prev = node.flags.fetch_or(FLAG_CANCELLED, Ordering::AcqRel);
-        if (prev & FLAG_CANCELLED) != 0 {
-            return;
-        }
+        node.flags
+            .store(FLAG_SERIALIZED | FLAG_CANCELLED, Ordering::Release);
         let Some(head) = locked_node.waiters_head.take() else {
             return;
         };
@@ -626,7 +635,8 @@ fn cancel_slow(node_ptr: NonNull<TreeNode>) {
     // Mark `node` itself cancelled only after all descendants are cancelled so
     // any reader observing `parent.is_cancelled() == true` also sees every
     // descendant cancelled.
-    node.flags.fetch_or(FLAG_CANCELLED, Ordering::AcqRel);
+    node.flags
+        .store(FLAG_SERIALIZED | FLAG_CANCELLED, Ordering::Release);
     if let Some(head) = locked_node.waiters_head.take() {
         // SAFETY: Holding `node.lock`, sole owner of detached chain.
         unsafe { drain_waiters_into_batch(Some(head), &mut batch) };
@@ -666,15 +676,7 @@ unsafe fn poll_wait(
         // executes while holding the lock.
         let cloned = cx.waker().clone();
         let mut locked = node.lock();
-        if locked.waiters_head.is_none() {
-            let prev = node.flags.fetch_or(FLAG_HAS_WAITERS, Ordering::AcqRel);
-            if (prev & FLAG_CANCELLED) != 0 {
-                drop(locked);
-                drop(cloned);
-                *stage = STAGE_DONE;
-                return Poll::Ready(());
-            }
-        } else if (node.flags.load(Ordering::Relaxed) & FLAG_CANCELLED) != 0 {
+        if !locked.prepare_registration() {
             drop(locked);
             drop(cloned);
             *stage = STAGE_DONE;
@@ -749,9 +751,6 @@ unsafe fn drop_wait(node: &TreeNode, stage: u8, waiter: NonNull<Waiter>) {
         } else {
             // SAFETY: Holding `node.lock` with `woken == 0`; `waiter` is still linked.
             unsafe { locked.remove_waiter(waiter) };
-            if locked.waiters_head.is_none() {
-                node.flags.fetch_and(!FLAG_HAS_WAITERS, Ordering::Release);
-            }
             // SAFETY: Holding `node.lock` with `woken == 0`; `waiter` is unlinked
             // and owns its initialized `waker`.
             Some(unsafe { waiter_ref.waker.get().cast::<Waker>().read() })
@@ -892,13 +891,13 @@ impl CancellationToken {
             if (cur & FLAG_CANCELLED) != 0 {
                 return;
             }
-            if (cur & FLAG_CANCEL_SLOW_MASK) != 0 {
+            if (cur & FLAG_SERIALIZED) != 0 {
                 cancel_slow(self.inner);
                 return;
             }
             match flags.compare_exchange_weak(
-                cur,
-                cur | FLAG_CANCELLED,
+                0,
+                FLAG_CANCELLED,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {

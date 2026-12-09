@@ -260,7 +260,7 @@ fn manual_poll_ready_repoll_waker_swap_and_drop_cleanup() {
     assert_eq!(cw2.0.load(Ordering::Relaxed), 1);
     assert_eq!(fut.as_mut().poll(&mut cx2), Poll::Ready(()));
 
-    // Drop parked future before cancel (clears `FLAG_HAS_WAITERS`), then cancel lock-free.
+    // Drop the last parked future before cancel; there is no waker left to call.
     let token2 = CancellationToken::new();
     let (cw3, waker3) = counting_waker();
     let mut cx3 = Context::from_waker(&waker3);
