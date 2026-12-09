@@ -34,18 +34,11 @@ mod sockopt;
 mod splice;
 mod udp;
 
-pub(crate) use fs::CloseSlot;
-pub use fs::{
-    Close, Fadvise, Fallocate, Fsync, Ftruncate, InstallPolled, LinkAt, MkdirAt, OpenAt, OpenPath,
-    RenameAt, Statx, SymlinkAt, SyncFileRange, UnlinkAt,
-};
-pub use net::{
-    Accept, AcceptMulti, AcceptStream, Connect, Datagram, Recv, RecvFrom, RecvFromMulti,
-    RecvFromStream, Send, SendTo, SendVectored, SendZc, Shutdown, Socket,
-};
+pub use fs::*;
+pub use net::*;
 pub use process::{ChildState, Waitid};
-pub use sockopt::{GetSockOpt, InstallFd, OptionValue, SetSockOpt, UnreadBytes, UnsentBytes};
-pub use splice::{PollAdd, PollMulti, PollStream, Splice, Tee};
+pub use sockopt::*;
+pub use splice::*;
 pub use udp::SendMsg;
 
 /// Where an operation that makes a file puts it.
