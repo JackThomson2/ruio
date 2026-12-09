@@ -251,6 +251,19 @@ fn downgrade_maps_and_max_readers_cap() {
 }
 
 #[test]
+fn cancelling_a_reader_at_a_zero_cap_exposes_the_writer() {
+    let lock = RwLock::with_max_readers((), 0);
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut read = Box::pin(lock.read());
+    let mut write = std::pin::pin!(lock.write());
+    assert!(read.as_mut().poll(&mut cx).is_pending());
+    assert!(write.as_mut().poll(&mut cx).is_pending());
+    drop(read);
+    assert!(write.poll(&mut cx).is_ready());
+    assert!(lock.try_write().is_ok());
+}
+
+#[test]
 fn a_panicking_wake_on_downgrade_releases_the_downgraders_read_slot() {
     use std::panic::{AssertUnwindSafe, catch_unwind};
 

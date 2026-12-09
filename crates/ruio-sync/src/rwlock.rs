@@ -5,19 +5,13 @@
 //! [`OwnedRwLockReadGuard`], [`OwnedRwLockWriteGuard`],
 //! [`OwnedRwLockMappedWriteGuard`]):
 //!
-//! - Uses a dedicated 32-byte header packing `WRITE_LOCKED` (bit `0`),
-//!   `HAS_WAITERS` (bit `1`), and active reader count (bits `2..`) into a
-//!   single `AtomicU64` alongside `max_readers` and a 1-byte spinlock FIFO
-//!   waitlist (zero heap allocations, `const fn const_new`).
-//! - Concurrent readers acquire via a single lock-free `fetch_add(READER_ONE,
-//!   Acquire)` and **drop via a single lock-free `fetch_sub(READER_ONE,
-//!   Release)`** without CAS retry loops or touching the waitlist lock unless
-//!   a queued writer or `max_readers` cap awaits.
-//! - Uncontended `write`, write-guard `Drop`, and `downgrade` each complete
-//!   with a single atomic CAS and zero waitlist lock acquisitions.
-//! - Queued writers block new readers via `HAS_WAITERS` (writer fairness),
-//!   while write releases and downgrades wake consecutive front readers in one
-//!   batched lock acquisition outside the spinlock.
+//! - The reader count, writer bit and FIFO queue tag share one atomic word.
+//!   Readers count themselves in and out without a CAS loop. Uncontended
+//!   writes, releases and downgrades do not touch the queue either.
+//! - An unlocked queue advertises what its first waiter needs. A releaser
+//!   can reserve that access and lock the queue in the same compare-exchange.
+//!   Readers at the front are granted as a group, up to `max_readers`.
+//!   Later arrivals cannot pass a queued writer; wakes run outside the lock.
 
 use std::cell::UnsafeCell;
 use std::fmt;
@@ -35,17 +29,22 @@ use crate::TryLockError;
 use crate::blocking::{assert_not_in_async_context, block_on_sync_future};
 use crate::notify::{WakeBatch, waker_eq};
 use crate::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use crate::sync::lock::RawWaitLock;
+use crate::sync::spin_wait;
 
 const DEFAULT_MAX_READERS: u32 = u32::MAX >> 3;
 
 const WRITE_LOCKED: u64 = 1 << 0;
-const HAS_WAITERS: u64 = 1 << 1;
-const READER_SHIFT: u32 = 2;
+// Zero: no waiter. One tag bit: the kind at the head. Both: exclusive
+// access to the list. Only its owner publishes a new head tag.
+const HEAD_READ: u64 = 1 << 1;
+const HEAD_WRITE: u64 = 1 << 2;
+const QUEUE_MASK: u64 = HEAD_READ | HEAD_WRITE;
+const QUEUE_LOCKED: u64 = QUEUE_MASK;
+const READER_SHIFT: u32 = 3;
 const READER_ONE: u64 = 1 << READER_SHIFT;
 
-const KIND_READ: u8 = 0;
-const KIND_WRITE: u8 = 1;
+const KIND_READ: u8 = HEAD_READ as u8;
+const KIND_WRITE: u8 = HEAD_WRITE as u8;
 
 const STAGE_INIT: u8 = 0;
 // Only a parked future owns an initialized waiter; a granted future owns just the reservation.
@@ -57,18 +56,18 @@ struct Waiter {
     kind: u8,
     /// `0` while queued, `1` once access has been granted and unlinked.
     granted: AtomicU8,
-    has_waker: UnsafeCell<bool>,
+    /// Initialized while linked; taken exactly once by the thread unlinking us.
     waker: UnsafeCell<MaybeUninit<Waker>>,
     prev: UnsafeCell<Option<NonNull<Waiter>>>,
     next: UnsafeCell<Option<NonNull<Waiter>>>,
     _pin: PhantomPinned,
 }
 
-// SAFETY: `granted` is atomic; `kind` is immutable while linked; `has_waker`,
-// `waker`, `prev`, and `next` are mutated exclusively under `wait_lock`.
+// SAFETY: `granted` is atomic; `kind` is immutable while linked; `waker`,
+// `prev` and `next` are mutated exclusively under the queue lock.
 unsafe impl Send for Waiter {}
 // SAFETY: `granted` is atomic; `kind` is immutable while linked; all other fields
-// are synchronized by `wait_lock` (and read-only `waker_eq` while parked).
+// are synchronized by the queue lock (and read-only `waker_eq` while parked).
 unsafe impl Sync for Waiter {}
 
 struct WaitQueue {
@@ -76,7 +75,7 @@ struct WaitQueue {
     tail: Option<NonNull<Waiter>>,
 }
 
-// SAFETY: Access to `WaitQueue` and its linked nodes is synchronized by `wait_lock`.
+// SAFETY: Access to `WaitQueue` and its linked nodes is synchronized by the queue lock.
 unsafe impl Send for WaitQueue {}
 
 impl WaitQueue {
@@ -93,22 +92,30 @@ impl WaitQueue {
         self.head.is_none()
     }
 
+    #[inline]
+    fn head_tag(&self) -> u64 {
+        self.head.map_or(0, |head| {
+            // SAFETY: The queue is locked and the linked head is pinned.
+            u64::from(unsafe { head.as_ref() }.kind)
+        })
+    }
+
     /// Push `node` onto the back of the FIFO queue.
     ///
     /// # Safety
-    /// Caller holds `wait_lock` and `node` is pinned and unlinked.
+    /// Caller holds the queue lock and `node` is pinned and unlinked.
     #[inline]
     unsafe fn push_back(&mut self, node: NonNull<Waiter>) {
-        // SAFETY: Caller holds `wait_lock` and `node` is an initialized, pinned `Waiter`.
+        // SAFETY: Caller holds the queue lock and `node` is an initialized, pinned `Waiter`.
         let waiter = unsafe { node.as_ref() };
-        // SAFETY: Caller holds `wait_lock`, granting exclusive access to `waiter.prev`.
+        // SAFETY: Caller holds the queue lock, granting exclusive access to `waiter.prev`.
         unsafe { *waiter.prev.get() = self.tail };
-        // SAFETY: Caller holds `wait_lock`, granting exclusive access to `waiter.next`.
+        // SAFETY: Caller holds the queue lock, granting exclusive access to `waiter.next`.
         unsafe { *waiter.next.get() = None };
         if let Some(tail) = self.tail {
-            // SAFETY: Caller holds `wait_lock` and `tail` is a linked, initialized `Waiter`.
+            // SAFETY: Caller holds the queue lock and `tail` is a linked, initialized `Waiter`.
             let tail_waiter = unsafe { tail.as_ref() };
-            // SAFETY: Caller holds `wait_lock`, granting exclusive access to `tail_waiter.next`.
+            // SAFETY: Caller holds the queue lock, granting exclusive access to `tail_waiter.next`.
             unsafe { *tail_waiter.next.get() = Some(node) };
         } else {
             self.head = Some(node);
@@ -119,22 +126,22 @@ impl WaitQueue {
     /// Pop the front waiter from the FIFO queue.
     ///
     /// # Safety
-    /// Caller holds `wait_lock`.
+    /// Caller holds the queue lock.
     #[inline]
     unsafe fn pop_front(&mut self) -> Option<NonNull<Waiter>> {
         let head = self.head?;
-        // SAFETY: Caller holds `wait_lock` and `head` is a linked, initialized `Waiter`.
+        // SAFETY: Caller holds the queue lock and `head` is a linked, initialized `Waiter`.
         let head_waiter = unsafe { head.as_ref() };
-        // SAFETY: Caller holds `wait_lock`, granting exclusive access to `head_waiter.next`.
+        // SAFETY: Caller holds the queue lock, granting exclusive access to `head_waiter.next`.
         let next = unsafe { (*head_waiter.next.get()).take() };
-        // SAFETY: Caller holds `wait_lock`, granting exclusive access to `head_waiter.prev`.
+        // SAFETY: Caller holds the queue lock, granting exclusive access to `head_waiter.prev`.
         unsafe { *head_waiter.prev.get() = None };
         self.head = next;
         match next {
             Some(n) => {
-                // SAFETY: Caller holds `wait_lock` and `n` is a linked, initialized `Waiter`.
+                // SAFETY: Caller holds the queue lock and `n` is a linked, initialized `Waiter`.
                 let next_waiter = unsafe { n.as_ref() };
-                // SAFETY: Caller holds `wait_lock`, granting exclusive access to `next_waiter.prev`.
+                // SAFETY: Caller holds the queue lock, granting exclusive access to `next_waiter.prev`.
                 unsafe { *next_waiter.prev.get() = None };
             }
             None => self.tail = None,
@@ -145,29 +152,29 @@ impl WaitQueue {
     /// Unlink `node` from anywhere in the queue.
     ///
     /// # Safety
-    /// Caller holds `wait_lock` and `node` is linked in `self`.
+    /// Caller holds the queue lock and `node` is linked in `self`.
     #[inline]
     unsafe fn remove(&mut self, node: NonNull<Waiter>) {
-        // SAFETY: Caller holds `wait_lock` and `node` is a linked, initialized `Waiter`.
+        // SAFETY: Caller holds the queue lock and `node` is a linked, initialized `Waiter`.
         let waiter = unsafe { node.as_ref() };
-        // SAFETY: Caller holds `wait_lock`, granting exclusive access to `waiter.prev`.
+        // SAFETY: Caller holds the queue lock, granting exclusive access to `waiter.prev`.
         let prev = unsafe { (*waiter.prev.get()).take() };
-        // SAFETY: Caller holds `wait_lock`, granting exclusive access to `waiter.next`.
+        // SAFETY: Caller holds the queue lock, granting exclusive access to `waiter.next`.
         let next = unsafe { (*waiter.next.get()).take() };
         match prev {
             Some(pr) => {
-                // SAFETY: Caller holds `wait_lock` and `pr` is a linked, initialized `Waiter`.
+                // SAFETY: Caller holds the queue lock and `pr` is a linked, initialized `Waiter`.
                 let prev_waiter = unsafe { pr.as_ref() };
-                // SAFETY: Caller holds `wait_lock`, granting exclusive access to `prev_waiter.next`.
+                // SAFETY: Caller holds the queue lock, granting exclusive access to `prev_waiter.next`.
                 unsafe { *prev_waiter.next.get() = next };
             }
             None => self.head = next,
         }
         match next {
             Some(nx) => {
-                // SAFETY: Caller holds `wait_lock` and `nx` is a linked, initialized `Waiter`.
+                // SAFETY: Caller holds the queue lock and `nx` is a linked, initialized `Waiter`.
                 let next_waiter = unsafe { nx.as_ref() };
-                // SAFETY: Caller holds `wait_lock`, granting exclusive access to `next_waiter.prev`.
+                // SAFETY: Caller holds the queue lock, granting exclusive access to `next_waiter.prev`.
                 unsafe { *next_waiter.prev.get() = prev };
             }
             None => self.tail = prev,
@@ -180,121 +187,87 @@ impl WaitQueue {
 struct RwLockCore {
     state: AtomicU64,
     max_readers: u32,
-    wait_lock: RawWaitLock,
     waiters: UnsafeCell<WaitQueue>,
 }
 
-// SAFETY: `state` and `wait_lock` are atomic; `max_readers` is immutable;
-// `waiters` is guarded by `wait_lock`.
+// SAFETY: `state` is atomic; `max_readers` is immutable; `waiters` is guarded
+// by `QUEUE_LOCKED`.
 unsafe impl Send for RwLockCore {}
-// SAFETY: `state` and `wait_lock` are atomic; `max_readers` is immutable;
-// `waiters` is synchronized by `wait_lock`.
+// SAFETY: `state` is atomic; `max_readers` is immutable; `waiters` is
+// synchronized by `QUEUE_LOCKED`.
 unsafe impl Sync for RwLockCore {}
 impl std::panic::UnwindSafe for RwLockCore {}
 impl std::panic::RefUnwindSafe for RwLockCore {}
 
-struct WaitGuard<'a>(&'a RwLockCore);
+/// Dropping the guard publishes the new front (or the empty queue).
+struct QueueGuard<'a>(&'a RwLockCore);
 
-impl Deref for WaitGuard<'_> {
+impl Deref for QueueGuard<'_> {
     type Target = WaitQueue;
 
     #[inline(always)]
     fn deref(&self) -> &WaitQueue {
-        // SAFETY: Holding `WaitGuard` grants exclusive access to `waiters`.
+        // SAFETY: Holding `QueueGuard` grants exclusive access to `waiters`.
         unsafe { &*self.0.waiters.get() }
     }
 }
 
-impl DerefMut for WaitGuard<'_> {
+impl DerefMut for QueueGuard<'_> {
     #[inline(always)]
     fn deref_mut(&mut self) -> &mut WaitQueue {
-        // SAFETY: Holding `WaitGuard` grants exclusive access to `waiters`.
+        // SAFETY: Holding `QueueGuard` grants exclusive access to `waiters`.
         unsafe { &mut *self.0.waiters.get() }
     }
 }
 
-impl Drop for WaitGuard<'_> {
+impl Drop for QueueGuard<'_> {
     #[inline(always)]
     fn drop(&mut self) {
-        // SAFETY: `WaitGuard` currently holds `wait_lock`.
-        unsafe { self.0.wait_lock.unlock() };
+        // Only the tag is ours. Reader increments and releases can still
+        // modify the rest of the word while we're holding the queue lock.
+        self.0
+            .state
+            .fetch_sub(QUEUE_LOCKED - self.head_tag(), Ordering::Release);
     }
 }
 
-#[inline]
-fn push_waker(single: &mut Option<Waker>, batch: &mut Option<WakeBatch>, waker: Waker) {
-    if let Some(b) = batch.as_mut() {
-        b.push(waker);
-    } else if let Some(first) = single.take() {
-        let mut b = WakeBatch::new();
-        b.push(first);
-        b.push(waker);
-        *batch = Some(b);
-    } else {
-        *single = Some(waker);
+impl QueueGuard<'_> {
+    /// Deliver an already reserved slot to the head.
+    #[inline]
+    fn grant_front(&mut self) -> Waker {
+        // SAFETY: We hold the queue lock.
+        let node = unsafe { self.pop_front() }.expect("reserved a slot for the head");
+        // SAFETY: The pinned waiter stays alive until we publish the grant.
+        let waiter = unsafe { node.as_ref() };
+        // SAFETY: The node we unlinked owns one initialized waker. A racing
+        // same-waker poll only reads these bytes; leave them unchanged.
+        let waker = unsafe { waiter.waker.get().cast::<Waker>().read() };
+        waiter.granted.store(1, Ordering::Release);
+        waker
     }
 }
 
-#[inline]
-fn wake_collected(single: Option<Waker>, batch: Option<WakeBatch>) {
-    if let Some(b) = batch {
-        b.wake_all();
-    } else if let Some(w) = single {
-        w.wake();
-    }
-}
-
-/// Extract the stored waker from a popped `node` and mark `granted = 1` with
-/// `Release` as the final access to `node`.
+/// Count up to `limit` consecutive `KIND_READ` nodes starting from `head`.
 ///
 /// # Safety
-/// Caller holds `wait_lock` and has already unlinked `node`.
+/// Caller holds the queue lock.
 #[inline]
-unsafe fn finish_waiter(node: NonNull<Waiter>) -> Option<Waker> {
-    // SAFETY: Caller holds `wait_lock` and `node` is an initialized, pinned `Waiter`
-    // that remains alive until the final `Release` store to `granted`.
-    let waiter = unsafe { node.as_ref() };
-    // SAFETY: Exclusive access to unlinked `node` under `wait_lock`.
-    unsafe { *waiter.prev.get() = None };
-    // SAFETY: Exclusive access to unlinked `node` under `wait_lock`.
-    unsafe { *waiter.next.get() = None };
-    // SAFETY: Exclusive access to unlinked `node` under `wait_lock`.
-    let has_waker = unsafe { *waiter.has_waker.get() };
-    let w = if has_waker {
-        // SAFETY: Exclusive access to unlinked `node` under `wait_lock`.
-        unsafe { *waiter.has_waker.get() = false };
-        // SAFETY: `has_waker` was `true`, so `waker` holds an initialized `Waker`
-        // and we have cleared `has_waker` under `wait_lock`.
-        Some(unsafe { waiter.waker.get().cast::<Waker>().read() })
-    } else {
-        None
-    };
-    waiter.granted.store(1, Ordering::Release);
-    w
-}
-
-/// Count up to `limit` consecutive `KIND_READ` nodes starting from `head`,
-/// returning `(count, has_more_waiters_after_count)`.
-///
-/// # Safety
-/// Caller holds `wait_lock`.
-#[inline]
-unsafe fn count_front_readers(mut cur: Option<NonNull<Waiter>>, limit: u64) -> (u64, bool) {
+unsafe fn count_front_readers(mut cur: Option<NonNull<Waiter>>, limit: u64) -> u64 {
     let mut count = 0u64;
     while count < limit {
         let Some(node) = cur else {
-            return (count, false);
+            break;
         };
-        // SAFETY: Caller holds `wait_lock`; linked nodes are initialized and valid.
+        // SAFETY: Caller holds the queue lock; linked nodes are initialized and valid.
         let waiter = unsafe { node.as_ref() };
         if waiter.kind != KIND_READ {
-            return (count, true);
+            break;
         }
         count += 1;
-        // SAFETY: Caller holds `wait_lock`, granting exclusive access to `waiter.next`.
+        // SAFETY: Caller holds the queue lock, granting exclusive access to `waiter.next`.
         cur = unsafe { *waiter.next.get() };
     }
-    (count, cur.is_some())
+    count
 }
 
 impl RwLockCore {
@@ -304,40 +277,52 @@ impl RwLockCore {
             Self {
                 state: AtomicU64::new(0),
                 max_readers,
-                wait_lock: RawWaitLock::new(),
                 waiters: UnsafeCell::new(WaitQueue::new()),
             }
         }
     }
 
-    #[inline(always)]
-    fn lock_waiters(&self) -> WaitGuard<'_> {
-        self.wait_lock.lock();
-        WaitGuard(self)
+    /// Lock the queue even if it just emptied: a cancelling or repolling
+    /// waiter needs to synchronize with the last thread that unlinked it.
+    #[inline]
+    fn lock_queue(&self) -> QueueGuard<'_> {
+        let mut spins = 0;
+        let mut cur = self.state.load(Ordering::Relaxed);
+        loop {
+            if cur & QUEUE_MASK == QUEUE_LOCKED {
+                spin_wait(&mut spins);
+                cur = self.state.load(Ordering::Relaxed);
+                continue;
+            }
+            match self.state.compare_exchange_weak(
+                cur,
+                cur | QUEUE_LOCKED,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return QueueGuard(self),
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
     #[inline(always)]
     fn try_read(&self) -> bool {
         let prev = self.state.fetch_add(READER_ONE, Ordering::Acquire);
-        if (prev & (WRITE_LOCKED | HAS_WAITERS)) == 0
+        if (prev & (WRITE_LOCKED | QUEUE_MASK)) == 0
             && (prev >> READER_SHIFT) < self.max_readers as u64
         {
             return true;
         }
-        self.unlock_read_rollback();
+        // Withdraw before calling any user code, including Waker::clone.
+        self.withdraw_reader();
         false
     }
 
     #[cold]
     #[inline(never)]
-    fn unlock_read_rollback(&self) {
-        let prev = self.state.fetch_sub(READER_ONE, Ordering::Release);
-        if (prev & WRITE_LOCKED) == 0 && (prev & HAS_WAITERS) != 0 {
-            let remaining = (prev >> READER_SHIFT) - 1;
-            if remaining == 0 || remaining == (self.max_readers as u64).saturating_sub(1) {
-                self.unlock_read_slow();
-            }
-        }
+    fn withdraw_reader(&self) {
+        self.unlock_read();
     }
 
     #[inline(always)]
@@ -351,94 +336,14 @@ impl RwLockCore {
     fn unlock_read(&self) {
         let prev = self.state.fetch_sub(READER_ONE, Ordering::Release);
         debug_assert!((prev >> READER_SHIFT) > 0);
-        if (prev & HAS_WAITERS) != 0 {
-            let remaining = (prev >> READER_SHIFT) - 1;
-            if remaining == 0 || remaining == (self.max_readers as u64).saturating_sub(1) {
-                self.unlock_read_slow();
-            }
+        if (prev & QUEUE_MASK) != 0 {
+            self.advance(prev - READER_ONE, None);
         }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn unlock_read_slow(&self) {
-        let q = self.lock_waiters();
-        self.wake_waiters_locked(q);
     }
 
     #[inline(always)]
     fn unlock_write(&self) {
-        if self
-            .state
-            .compare_exchange(WRITE_LOCKED, 0, Ordering::Release, Ordering::Relaxed)
-            .is_ok()
-        {
-            return;
-        }
-        self.unlock_write_slow();
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn unlock_write_slow(&self) {
-        let mut q = self.lock_waiters();
-        let Some(head) = q.head else {
-            // Preserve any transient speculative reader increment currently rolling back.
-            self.state
-                .fetch_and(!(WRITE_LOCKED | HAS_WAITERS), Ordering::Release);
-            return;
-        };
-
-        // SAFETY: We hold `wait_lock`; `head` is valid.
-        let head_kind = unsafe { (*head.as_ptr()).kind };
-        if head_kind == KIND_WRITE {
-            // Direct writer-to-writer handoff.
-            // SAFETY: We hold `wait_lock`.
-            let popped = unsafe { q.pop_front() };
-            // SAFETY: `q.head` was `Some(head)` above while holding `wait_lock`.
-            let node = unsafe { popped.unwrap_unchecked() };
-            if q.is_empty() {
-                self.state.fetch_and(!HAS_WAITERS, Ordering::Relaxed);
-            }
-            // SAFETY: We hold `wait_lock` and `node` was just unlinked from `q`.
-            let waker = unsafe { finish_waiter(node) };
-            drop(q);
-            if let Some(w) = waker {
-                w.wake();
-            }
-            return;
-        }
-
-        // Front waiter is a reader: wake up to `max_readers` consecutive front readers.
-        // SAFETY: We hold `wait_lock`.
-        let (count, more_waiters) = unsafe { count_front_readers(q.head, self.max_readers as u64) };
-        let clear_mask = WRITE_LOCKED | if more_waiters { 0 } else { HAS_WAITERS };
-        let mut cur = self.state.load(Ordering::Relaxed);
-        loop {
-            let next = (cur & !clear_mask) + (count << READER_SHIFT);
-            match self
-                .state
-                .compare_exchange_weak(cur, next, Ordering::Release, Ordering::Relaxed)
-            {
-                Ok(_) => break,
-                Err(actual) => cur = actual,
-            }
-        }
-
-        let mut single_waker = None;
-        let mut batch = None;
-        for _ in 0..count {
-            // SAFETY: We hold `wait_lock`.
-            let popped = unsafe { q.pop_front() };
-            // SAFETY: `count` consecutive front readers exist in `q`.
-            let node = unsafe { popped.unwrap_unchecked() };
-            // SAFETY: We hold `wait_lock` and `node` was just unlinked from `q`.
-            if let Some(w) = unsafe { finish_waiter(node) } {
-                push_waker(&mut single_waker, &mut batch, w);
-            }
-        }
-        drop(q);
-        wake_collected(single_waker, batch);
+        self.finish_write(0);
     }
 
     #[inline(always)]
@@ -453,136 +358,88 @@ impl RwLockCore {
     // transition before invoking any reader's waker, which may unwind.
     #[inline(always)]
     fn downgrade(&self) {
-        if self
-            .state
-            .compare_exchange(
-                WRITE_LOCKED,
-                READER_ONE,
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            )
-            .is_ok()
-        {
-            return;
-        }
-        self.downgrade_slow();
+        self.finish_write(READER_ONE);
     }
 
+    #[inline(always)]
+    fn finish_write(&self, keep: u64) {
+        if let Err(cur) =
+            self.state
+                .compare_exchange(WRITE_LOCKED, keep, Ordering::Release, Ordering::Relaxed)
+        {
+            self.advance(cur, Some(keep));
+        }
+    }
+
+    /// Reserve the front waiter's slot and claim its node in the same CAS.
+    /// An outgoing writer transfers ownership without an intermediate free
+    /// state; `keep` is its retained read slot on downgrade. The head tag is
+    /// authoritative only in the word that the CAS actually replaces.
     #[cold]
     #[inline(never)]
-    fn downgrade_slow(&self) {
-        let mut q = self.lock_waiters();
-        let avail = (self.max_readers as u64) - 1;
-        // SAFETY: We hold `wait_lock`.
-        let (count, more_waiters) = unsafe { count_front_readers(q.head, avail) };
-        let total_readers = 1 + count;
-        let clear_mask = WRITE_LOCKED | if more_waiters { 0 } else { HAS_WAITERS };
-        let mut cur = self.state.load(Ordering::Relaxed);
+    fn advance(&self, mut cur: u64, keep: Option<u64>) {
+        let mut spins = 0;
         loop {
-            let next = (cur & !clear_mask) + (total_readers << READER_SHIFT);
-            match self
-                .state
-                .compare_exchange_weak(cur, next, Ordering::Release, Ordering::Relaxed)
-            {
-                Ok(_) => break,
-                Err(actual) => cur = actual,
-            }
-        }
-
-        let mut single_waker = None;
-        let mut batch = None;
-        for _ in 0..count {
-            // SAFETY: We hold `wait_lock`.
-            let popped = unsafe { q.pop_front() };
-            // SAFETY: `count` consecutive front readers exist in `q`.
-            let node = unsafe { popped.unwrap_unchecked() };
-            // SAFETY: We hold `wait_lock` and `node` was just unlinked from `q`.
-            if let Some(w) = unsafe { finish_waiter(node) } {
-                push_waker(&mut single_waker, &mut batch, w);
-            }
-        }
-        drop(q);
-        wake_collected(single_waker, batch);
-    }
-
-    fn wake_waiters_locked(&self, mut q: WaitGuard<'_>) {
-        let mut single_waker = None;
-        let mut batch = None;
-
-        loop {
-            let Some(head) = q.head else {
-                self.state.fetch_and(!HAS_WAITERS, Ordering::Release);
-                break;
+            let (released, readers) = match keep {
+                // All counts beside an exclusive owner are speculative.
+                Some(keep) => (cur - WRITE_LOCKED + keep, keep >> READER_SHIFT),
+                None if cur & WRITE_LOCKED == 0 => (cur, cur >> READER_SHIFT),
+                None => return,
             };
-            // SAFETY: We hold `wait_lock`; `head` is a linked, initialized `Waiter`.
-            let head_waiter = unsafe { head.as_ref() };
-            if head_waiter.kind == KIND_WRITE {
-                let cur = self.state.load(Ordering::Acquire);
-                if (cur & !HAS_WAITERS) != 0 {
-                    break;
-                }
-                // SAFETY: We hold `wait_lock`, granting exclusive access to `head_waiter.next`.
-                let more_waiters = unsafe { (*head_waiter.next.get()).is_some() };
-                let next_state = WRITE_LOCKED | if more_waiters { HAS_WAITERS } else { 0 };
-                if self
-                    .state
-                    .compare_exchange(cur, next_state, Ordering::AcqRel, Ordering::Acquire)
-                    .is_err()
-                {
+            let slot = match cur & QUEUE_MASK {
+                HEAD_WRITE if readers == 0 => WRITE_LOCKED,
+                HEAD_READ if readers < u64::from(self.max_readers) => READER_ONE,
+                QUEUE_LOCKED => {
+                    spin_wait(&mut spins);
+                    cur = self.state.load(Ordering::Relaxed);
                     continue;
                 }
-                // SAFETY: We hold `wait_lock`.
-                let popped = unsafe { q.pop_front() };
-                // SAFETY: `q.head` was `Some(head)` above while holding `wait_lock`.
-                let node = unsafe { popped.unwrap_unchecked() };
-                // SAFETY: We hold `wait_lock` and `node` was just unlinked from `q`.
-                if let Some(w) = unsafe { finish_waiter(node) } {
-                    push_waker(&mut single_waker, &mut batch, w);
-                }
-                break;
-            }
-
-            // Front waiter is `KIND_READ`.
-            let cur = self.state.load(Ordering::Acquire);
-            if (cur & WRITE_LOCKED) != 0 {
-                break;
-            }
-            let active = cur >> READER_SHIFT;
-            let avail = (self.max_readers as u64).saturating_sub(active);
-            if avail == 0 {
-                break;
-            }
-            // SAFETY: We hold `wait_lock`.
-            let (count, more_waiters) = unsafe { count_front_readers(q.head, avail) };
-            debug_assert!(count > 0);
-            let mut next_state = cur + (count << READER_SHIFT);
-            if !more_waiters {
-                next_state &= !HAS_WAITERS;
-            }
-            if self
-                .state
-                .compare_exchange(cur, next_state, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
+                _ if keep.is_some() => 0,
+                _ => return,
+            };
+            let next = if slot == 0 {
+                released
+            } else {
+                (released | QUEUE_LOCKED) + slot
+            };
+            if let Err(actual) =
+                self.state
+                    .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed)
             {
+                cur = actual;
                 continue;
             }
-            for _ in 0..count {
-                // SAFETY: We hold `wait_lock`.
-                let popped = unsafe { q.pop_front() };
-                // SAFETY: `count` consecutive front readers exist in `q`.
-                let node = unsafe { popped.unwrap_unchecked() };
-                // SAFETY: We hold `wait_lock` and `node` was just unlinked from `q`.
-                if let Some(w) = unsafe { finish_waiter(node) } {
-                    push_waker(&mut single_waker, &mut batch, w);
+            if slot == 0 {
+                return;
+            }
+            let mut queue = QueueGuard(self);
+            let first = queue.grant_front();
+            if slot == READER_ONE && queue.head_tag() == HEAD_READ {
+                let room = u64::from(self.max_readers) - readers - 1;
+                if room != 0 {
+                    self.grant_readers(queue, room, first);
+                    return;
                 }
             }
-            if !more_waiters {
-                break;
-            }
+            drop(queue);
+            first.wake();
+            return;
         }
+    }
 
-        drop(q);
-        wake_collected(single_waker, batch);
+    fn grant_readers(&self, mut queue: QueueGuard<'_>, room: u64, first: Waker) {
+        // SAFETY: We hold the queue lock. Since we took it the number of
+        // real holders can only have fallen: speculative adds cannot succeed.
+        let count = unsafe { count_front_readers(queue.head, room) };
+        self.state
+            .fetch_add(count << READER_SHIFT, Ordering::Relaxed);
+        let mut batch = WakeBatch::new();
+        batch.push(first);
+        for _ in 0..count {
+            batch.push(queue.grant_front());
+        }
+        drop(queue);
+        batch.wake_all();
     }
 }
 
@@ -595,23 +452,21 @@ unsafe fn poll_wait_common(
     cx: &mut Context<'_>,
 ) -> Poll<()> {
     if *stage == STAGE_INIT {
-        if kind == KIND_READ {
+        {
             let coop = ready!(crate::coop::poll_proceed(cx));
-            if core.try_read() {
-                coop.made_progress();
-                *stage = STAGE_DONE;
-                return Poll::Ready(());
-            }
-        } else if core.state.load(Ordering::Relaxed) == 0 {
-            let coop = ready!(crate::coop::poll_proceed(cx));
-            if core.try_write() {
+            let acquired = if kind == KIND_READ {
+                core.try_read()
+            } else {
+                core.try_write()
+            };
+            if acquired {
                 coop.made_progress();
                 *stage = STAGE_DONE;
                 return Poll::Ready(());
             }
         }
         // SAFETY: Caller guarantees `node` points to pinned waiter storage for this future.
-        return unsafe { poll_wait_slow(core, kind, stage, node, cx) };
+        return unsafe { acquire_or_queue(core, kind, stage, node, cx) };
     }
 
     if *stage >= STAGE_GRANTED {
@@ -640,142 +495,111 @@ unsafe fn poll_wait_common(
     }
     // Zero-lock same-waker re-poll.
     // SAFETY: While parked (`granted == 0`), `waker` is initialized and
-    // releasers only perform read-only `ptr::read` under `wait_lock`.
+    // releasers only perform read-only `ptr::read` under the queue lock.
     if unsafe { waker_eq(waiter.waker.get().cast::<Waker>().cast_const(), cx.waker()) } {
         return Poll::Pending;
     }
     // SAFETY: Caller guarantees `node` points to pinned, initialized waiter storage.
-    unsafe { poll_wait_slow(core, kind, stage, node, cx) }
+    unsafe { replace_waker(core, stage, node, cx) }
 }
 
+/// Takes the lock for a future whose first try found it busy, or queues it.
 #[cold]
 #[inline(never)]
-unsafe fn poll_wait_slow(
+unsafe fn acquire_or_queue(
     core: &RwLockCore,
     kind: u8,
     stage: &mut u8,
     node: NonNull<Waiter>,
     cx: &mut Context<'_>,
 ) -> Poll<()> {
-    let p = node.as_ptr();
-    if *stage == STAGE_PARKED {
-        let cloned = cx.waker().clone();
-        let guard = core.lock_waiters();
-        // SAFETY: `node` is pinned, initialized while parked, and alive while polled.
-        let waiter = unsafe { node.as_ref() };
-        if waiter.granted.load(Ordering::Relaxed) != 0 {
-            drop(guard);
-            // SAFETY: The queue lock synchronizes with the releaser's last node access.
-            // The waker has been taken and the initialized waiter is now ours to drop.
-            unsafe { node.as_ptr().drop_in_place() };
-            *stage = STAGE_GRANTED;
-            drop(cloned);
-            let coop = ready!(crate::coop::poll_proceed(cx));
-            coop.made_progress();
-            *stage = STAGE_DONE;
-            return Poll::Ready(());
+    // Cloning can re-enter the lock: we own neither a reader slot nor
+    // the queue lock here.
+    let waker = cx.waker().clone();
+    let mut spins = 0;
+    let mut cur = core.state.load(Ordering::Relaxed);
+    let mut queue = loop {
+        if cur & QUEUE_MASK == QUEUE_LOCKED {
+            spin_wait(&mut spins);
+            cur = core.state.load(Ordering::Relaxed);
+            continue;
         }
-        let waker_ptr = waiter.waker.get().cast::<Waker>();
-        // SAFETY: Still queued under `wait_lock`; `waker` is initialized and exclusively accessed.
-        let old = unsafe { waker_ptr.read() };
-        // SAFETY: Still queued under `wait_lock`; write replacement waker into the vacated slot.
-        unsafe { waker_ptr.write(cloned) };
-        drop(guard);
-        drop(old);
-        return Poll::Pending;
-    }
-
-    // Park from `STAGE_INIT`: clone waker outside `wait_lock`.
-    let cloned = cx.waker().clone();
-    let mut q = core.lock_waiters();
-
-    if q.is_empty() {
-        let max = core.max_readers as u64;
-        let mut cur = core.state.load(Ordering::Acquire);
-        loop {
-            if kind == KIND_READ {
-                if (cur & WRITE_LOCKED) == 0 && (cur >> READER_SHIFT) < max {
-                    let next = (cur + READER_ONE) & !HAS_WAITERS;
-                    match core.state.compare_exchange_weak(
-                        cur,
-                        next,
-                        Ordering::Acquire,
-                        Ordering::Acquire,
-                    ) {
-                        Ok(_) => {
-                            drop(q);
-                            drop(cloned);
-                            *stage = STAGE_GRANTED;
-                            let coop = ready!(crate::coop::poll_proceed(cx));
-                            coop.made_progress();
-                            *stage = STAGE_DONE;
-                            return Poll::Ready(());
-                        }
-                        Err(actual) => cur = actual,
-                    }
-                } else if (cur & HAS_WAITERS) != 0 {
-                    break;
-                } else {
-                    match core.state.compare_exchange_weak(
-                        cur,
-                        cur | HAS_WAITERS,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    ) {
-                        Ok(_) => break,
-                        Err(actual) => cur = actual,
-                    }
-                }
-            } else if (cur & !HAS_WAITERS) == 0 {
-                match core.state.compare_exchange_weak(
-                    cur,
-                    WRITE_LOCKED,
-                    Ordering::Acquire,
-                    Ordering::Acquire,
-                ) {
-                    Ok(_) => {
-                        drop(q);
-                        drop(cloned);
-                        *stage = STAGE_GRANTED;
-                        let coop = ready!(crate::coop::poll_proceed(cx));
-                        coop.made_progress();
-                        *stage = STAGE_DONE;
-                        return Poll::Ready(());
-                    }
-                    Err(actual) => cur = actual,
-                }
-            } else if (cur & HAS_WAITERS) != 0 {
-                break;
-            } else {
-                match core.state.compare_exchange_weak(
-                    cur,
-                    cur | HAS_WAITERS,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                ) {
-                    Ok(_) => break,
-                    Err(actual) => cur = actual,
-                }
+        let next = match kind {
+            KIND_WRITE if cur == 0 => WRITE_LOCKED,
+            KIND_READ
+                if cur & (WRITE_LOCKED | QUEUE_MASK) == 0
+                    && (cur >> READER_SHIFT) < u64::from(core.max_readers) =>
+            {
+                cur + READER_ONE
             }
+            _ => cur | QUEUE_LOCKED,
+        };
+        match core
+            .state
+            .compare_exchange_weak(cur, next, Ordering::Acquire, Ordering::Relaxed)
+        {
+            Ok(_) if next & QUEUE_MASK == QUEUE_LOCKED => break QueueGuard(core),
+            Ok(_) => {
+                *stage = STAGE_GRANTED;
+                drop(waker);
+                let coop = ready!(crate::coop::poll_proceed(cx));
+                coop.made_progress();
+                *stage = STAGE_DONE;
+                return Poll::Ready(());
+            }
+            Err(actual) => cur = actual,
         }
-    }
+    };
 
-    // SAFETY: `p` points to pinned, unlinked waiter storage owned by this future.
+    // SAFETY: `node` points to pinned, unlinked waiter storage owned by this future.
     unsafe {
-        p.write(Waiter {
+        node.as_ptr().write(Waiter {
             kind,
             granted: AtomicU8::new(0),
-            has_waker: UnsafeCell::new(true),
-            waker: UnsafeCell::new(MaybeUninit::new(cloned)),
+            waker: UnsafeCell::new(MaybeUninit::new(waker)),
             prev: UnsafeCell::new(None),
             next: UnsafeCell::new(None),
             _pin: PhantomPinned,
         });
     }
-    // SAFETY: We hold `wait_lock` and `node` is initialized, pinned, and unlinked.
-    unsafe { q.push_back(node) };
+    // SAFETY: The queue is locked and `node` is initialized, pinned, and unlinked.
+    unsafe { queue.push_back(node) };
+    drop(queue);
     *stage = STAGE_PARKED;
     Poll::Pending
+}
+
+/// Stores the waker of the task that now polls a parked future.
+#[cold]
+#[inline(never)]
+unsafe fn replace_waker(
+    core: &RwLockCore,
+    stage: &mut u8,
+    node: NonNull<Waiter>,
+    cx: &mut Context<'_>,
+) -> Poll<()> {
+    let waker = cx.waker().clone();
+    // SAFETY: `node` is pinned, initialized while parked, and alive while polled.
+    let waiter = unsafe { node.as_ref() };
+    let queue = core.lock_queue();
+    if waiter.granted.load(Ordering::Relaxed) == 0 {
+        // SAFETY: Still queued under the queue lock; `waker` is initialized and
+        // exclusively accessed.
+        let old = unsafe { waiter.waker.get().cast::<Waker>().replace(waker) };
+        drop(queue);
+        drop(old);
+        return Poll::Pending;
+    }
+    drop(queue);
+    // The queue lock synchronizes with the granter's last node access.
+    // SAFETY: The waker has been taken and the initialized waiter is now ours to drop.
+    unsafe { node.as_ptr().drop_in_place() };
+    *stage = STAGE_GRANTED;
+    drop(waker);
+    let coop = ready!(crate::coop::poll_proceed(cx));
+    coop.made_progress();
+    *stage = STAGE_DONE;
+    Poll::Ready(())
 }
 
 #[cold]
@@ -809,30 +633,22 @@ unsafe fn cancel_parked_waiter(core: &RwLockCore, node: NonNull<Waiter>) -> bool
         return false;
     }
 
-    let mut q = core.lock_waiters();
+    let mut queue = core.lock_queue();
     if waiter.granted.load(Ordering::Relaxed) != 0 {
         return false;
     }
 
-    let was_head = q.head == Some(node);
-    // SAFETY: We hold `wait_lock` and `node` is still linked in `q` while `granted == 0`.
-    unsafe { q.remove(node) };
-    // SAFETY: Exclusive access to unlinked `node` under `wait_lock`.
-    let has_waker = unsafe { *waiter.has_waker.get() };
-    let waker = if has_waker {
-        // SAFETY: Exclusive access to unlinked `node` under `wait_lock`.
-        unsafe { *waiter.has_waker.get() = false };
-        // SAFETY: `has_waker` was `true`, so `waker` holds an initialized `Waker`.
-        Some(unsafe { waiter.waker.get().cast::<Waker>().read() })
-    } else {
-        None
-    };
-    // SAFETY: We unlinked the node and took its waker while holding `wait_lock`.
+    let was_head = queue.head == Some(node);
+    // SAFETY: The queue is locked and `node` is still linked in it while `granted == 0`.
+    unsafe { queue.remove(node) };
+    // SAFETY: The node we unlinked owns one initialized waker.
+    let waker = unsafe { waiter.waker.get().cast::<Waker>().read() };
+    // SAFETY: We unlinked the node and took its waker while holding the queue lock.
     unsafe { node.as_ptr().drop_in_place() };
-    if was_head || q.is_empty() {
-        core.wake_waiters_locked(q);
-    } else {
-        drop(q);
+    let new_head = was_head && !queue.is_empty();
+    drop(queue);
+    if new_head {
+        core.advance(core.state.load(Ordering::Relaxed), None);
     }
     drop(waker);
     true
@@ -941,7 +757,7 @@ impl<T: ?Sized> RwLock<T> {
         let mut backoff = 1u32;
         for _ in 0..32 {
             let s = self.core.state.load(Ordering::Relaxed);
-            if (s & HAS_WAITERS) != 0 {
+            if (s & QUEUE_MASK) != 0 {
                 break;
             }
             if (s & WRITE_LOCKED) == 0
@@ -1037,7 +853,7 @@ impl<T: ?Sized> RwLock<T> {
         let mut backoff = 1u32;
         for _ in 0..32 {
             let s = self.core.state.load(Ordering::Relaxed);
-            if (s & HAS_WAITERS) != 0 {
+            if (s & QUEUE_MASK) != 0 {
                 break;
             }
             if s == 0

@@ -134,3 +134,54 @@ fn cancelling_a_queued_writer_passes_the_handoff_to_the_reader() {
         assert!(lock.try_write().is_ok());
     });
 }
+
+#[test]
+fn replacing_the_last_waiters_waker_races_its_grant() {
+    loom::model(|| {
+        let lock = Arc::new(RwLock::new(Value(Cell::new(0))));
+        let mut owner = lock.clone().try_write_owned().unwrap();
+        let mut read = Box::pin(lock.read());
+        assert!(
+            read.as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+
+        let worker = thread::spawn(move || owner.set(1));
+        let (signal, wakes) = mpsc::channel();
+        let waker = Waker::from(Arc::new(Signal(signal)));
+        let mut cx = Context::from_waker(&waker);
+        let guard = match read.as_mut().poll(&mut cx) {
+            // No receive or join: the grant itself must publish the payload.
+            Poll::Ready(guard) => guard,
+            Poll::Pending => {
+                wakes.recv().unwrap();
+                let Poll::Ready(guard) = read.as_mut().poll(&mut cx) else {
+                    panic!("replacement waker fired without a grant");
+                };
+                guard
+            }
+        };
+        assert_eq!(guard.get(), 1);
+        worker.join().unwrap();
+    });
+}
+
+#[test]
+fn a_racing_reader_cannot_steal_a_capped_grant() {
+    loom::model(|| {
+        let lock = Arc::new(RwLock::with_max_readers((), 1));
+        let owner = lock.clone().try_write_owned().unwrap();
+        let first = Queued::new(lock.read());
+        let mut second = Queued::new(lock.read());
+        let worker = thread::spawn(move || drop(owner));
+
+        // Its speculative increment can overlap both the writer's release
+        // and reservation of the single free slot for the head reader.
+        assert!(lock.try_read().is_err());
+        first.finish(|_guard| assert!(second.poll().is_pending()));
+        second.finish(drop);
+        worker.join().unwrap();
+        assert!(lock.try_write().is_ok());
+    });
+}
