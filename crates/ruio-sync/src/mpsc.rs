@@ -279,6 +279,7 @@ impl<T> UnboundedSender<T> {
     }
 }
 
+#[inline]
 fn wake(reader: Option<Waker>) {
     if let Some(reader) = reader {
         reader.wake();
@@ -339,25 +340,35 @@ impl<T> Writers<T> {
         {
             return tx.publish(ticket, item);
         }
-        let (prefix, promote) = match self.shared.prefix.try_lock() {
-            Some(prefix) => (prefix, false),
-            None => {
-                // One writer waiting for the reader is still a single writer.
-                // Only overlapping slow-path writers warrant more lanes.
-                let waiting = self.waiting_writer.try_lock();
-                (self.shared.prefix.lock(), waiting.is_none())
-            }
+        if let Some(prefix) = self.shared.prefix.try_lock() {
+            return self.send_locked(prefix, false, item);
+        }
+        self.send_contended(item)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn send_contended(&self, item: T) -> Result<(), T> {
+        // One writer waiting for the reader is still a single writer.
+        // Only overlapping slow-path writers warrant more lanes.
+        let (prefix, promote) = {
+            let waiting = self.waiting_writer.try_lock();
+            (self.shared.prefix.lock(), waiting.is_none())
         };
         self.send_locked(prefix, promote, item)
     }
 
+    #[inline]
     fn send_locked(
         &self,
         mut prefix: MutexGuard<'_, Prefix<T>>,
         promote: bool,
         item: T,
     ) -> Result<(), T> {
-        if promote && !prefix.closed {
+        if prefix.closed {
+            return Err(item);
+        }
+        if promote {
             // The promoter owns the parked prefix reader's wakeup. No other
             // writer can reserve ahead of its activating reservation.
             self.install_stripes(&mut prefix, false);
@@ -365,16 +376,13 @@ impl<T> Writers<T> {
         // A writer which raced publication must not append to the frozen
         // prefix, even if it entered send before the switch.
         if let Some(tx) = self.striped.get()
-            && let Some(ticket) = tx.reserve(promote && !prefix.closed)
+            && let Some(ticket) = tx.reserve(promote)
         {
             let reader = prefix.reader.take();
             drop(prefix);
             let sent = tx.publish(ticket, item);
             wake(reader);
             return sent;
-        }
-        if prefix.closed {
-            return Err(item);
         }
         prefix.queue.push_back(item);
         let reader = prefix.reader.take();
