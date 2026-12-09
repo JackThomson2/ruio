@@ -108,6 +108,15 @@ struct Slot {
     change: Option<usize>,
 }
 
+impl Slot {
+    fn disarm(&mut self, timers: &Timers) {
+        if let Some(key) = self.key.take() {
+            // A remote key holds only our slot index, never a user waker.
+            drop(timers.remove(key));
+        }
+    }
+}
+
 #[derive(Default)]
 enum Intent {
     #[default]
@@ -165,35 +174,40 @@ impl Inbox {
 
     /// The queued message names a slot, not an arm. Read the latest
     /// intent under the same gate that the caller uses to replace it.
-    fn reconcile(&mut self, id: usize, timers: &Timers, now: Instant) -> Option<Waker> {
+    fn reconcile(
+        &mut self,
+        id: usize,
+        timers: &Timers,
+        now: impl FnOnce() -> Instant,
+    ) -> Option<Waker> {
         let slot = &mut self.slots[id];
-        if slot.change.is_none()
-            && let Intent::Waiting(deadline, _) = slot.intent
-            && now < deadline
-            && let Some(key) = slot.key
-            && timers.retime(key, deadline, now)
-        {
-            return None;
-        }
-        if let Some(key) = slot.key.take() {
-            // A remote key holds only our slot index, never a user waker.
-            drop(timers.remove(key));
-        }
         if slot.change.is_some() {
             // The wheel selected a superseded entry. The queued change
             // still owns this index and will act on the replacement.
+            slot.disarm(timers);
             return None;
         }
         match slot.intent {
-            Intent::Waiting(deadline, _) if now < deadline => {
-                // Includes early notifications at the wheel's horizon.
+            Intent::Waiting(deadline, _) => {
+                let now = now();
+                if now >= deadline {
+                    slot.disarm(timers);
+                    return mem::replace(&mut slot.intent, Intent::Delivered).into_waker();
+                }
+                if let Some(key) = slot.key {
+                    if timers.retime(key, deadline, now) {
+                        return None;
+                    }
+                    // It fired at the wheel's horizon; install a fresh key.
+                    slot.disarm(timers);
+                }
                 slot.key = Some(timers.insert_alarm(deadline, 0, now, Alarm::Remote(id)));
             }
-            Intent::Waiting(..) => {
-                return mem::replace(&mut slot.intent, Intent::Delivered).into_waker();
+            Intent::Released => {
+                slot.disarm(timers);
+                self.free.push(id);
             }
-            Intent::Released => self.free.push(id),
-            Intent::Idle | Intent::Delivered => {}
+            Intent::Idle | Intent::Delivered => slot.disarm(timers),
         }
         None
     }
@@ -237,6 +251,10 @@ impl RemoteClock {
     /// Take one snapshot per turn. Bound the work done while excluding
     /// producers; a changed slot not yet processed still absorbs resets.
     pub(crate) fn apply(&self, timers: &Timers) {
+        self.apply_with(timers, Instant::now);
+    }
+
+    fn apply_with(&self, timers: &Timers, clock: impl Fn() -> Instant) {
         let mut changed = {
             let mut state = self.lock();
             let State::Open(inbox) = &mut *state else {
@@ -248,7 +266,10 @@ impl RemoteClock {
             }
             mem::take(&mut inbox.changed)
         };
-        let now = Instant::now();
+        // Release-only snapshots need no time. All deadlines in the
+        // snapshot share the first reading, even across drain chunks.
+        let mut now = None;
+        let mut snapshot_time = || *now.get_or_insert_with(&clock);
         let mut wakes = Vec::new();
         for group in changed.chunks(UPDATE_BATCH) {
             let mut state = self.lock();
@@ -257,7 +278,7 @@ impl RemoteClock {
             };
             for &id in group {
                 inbox.slots[id].change = None;
-                wakes.extend(inbox.reconcile(id, timers, now));
+                wakes.extend(inbox.reconcile(id, timers, &mut snapshot_time));
             }
             drop(state);
             for waker in wakes.drain(..) {
@@ -274,7 +295,7 @@ impl RemoteClock {
 
     pub(crate) fn fire(&self, id: usize, timers: &Timers, now: Instant) {
         let notify = match &mut *self.lock() {
-            State::Open(inbox) => inbox.reconcile(id, timers, now),
+            State::Open(inbox) => inbox.reconcile(id, timers, || now),
             State::Closed(_) => None,
         };
         if let Some(waker) = notify {
@@ -442,6 +463,38 @@ mod tests {
             }
         }
         Waker::from(Arc::new(Call(f)))
+    }
+
+    #[test]
+    fn one_clock_read_for_an_arm_snapshot_and_none_for_its_retirement() {
+        use std::cell::Cell;
+
+        let timers = Timers::new();
+        let clock = RemoteClock::new(Weak::new(), false);
+        let deadline = timers.start + Duration::from_secs(1);
+        let ids: Vec<_> = (0..=UPDATE_BATCH)
+            .map(|_| {
+                clock
+                    .change(None, Intent::Waiting(deadline, Waker::noop().clone()))
+                    .unwrap()
+            })
+            .collect();
+
+        let reads = Cell::new(0);
+        let now = || {
+            reads.set(reads.get() + 1);
+            timers.start
+        };
+        clock.apply_with(&timers, now);
+        assert_eq!(reads.get(), 1, "both chunks share the same reading");
+        assert!(timers.next_wake().is_some());
+
+        for id in ids {
+            clock.change(Some(id), Intent::Released);
+        }
+        clock.apply_with(&timers, now);
+        assert_eq!(reads.get(), 1, "removing installed keys needs no clock");
+        assert!(timers.next_wake().is_none());
     }
 
     #[test]
