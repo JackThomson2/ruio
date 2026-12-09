@@ -777,6 +777,20 @@ mod tests {
     use super::*;
     use crate::Runtime;
 
+    #[test]
+    fn a_remote_main_wake_needs_no_run_queue_entry() {
+        let runtime = Runtime::new().unwrap();
+        let scheduler = &runtime.scheduler;
+        let main = Main::new(scheduler);
+        assert!(main.take_wake());
+        // No runtime is entered, so the wake goes through the remote queue.
+        main.poll(|cx| cx.waker().wake_by_ref());
+        scheduler.take_remote();
+        assert!(main.take_wake());
+        assert!(!scheduler.has_ready_tasks());
+        assert!(main.into_idle().is_some());
+    }
+
     /// Freed blocks come back for the next task of their layout, each
     /// layout apart, up to the kept count; the rest go to the allocator.
     #[test]

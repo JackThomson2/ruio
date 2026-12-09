@@ -94,8 +94,8 @@ pub(crate) struct Header {
     /// queue since it last ran, so that waking it again from elsewhere does
     /// not queue it twice.
     woken: AtomicBool,
-    /// Whether the task is in its scheduler's run queue, so that waking it
-    /// again does not queue it twice.
+    /// The owner's wake flag. For an adopted task it records a run-queue
+    /// entry; for the main future it tells `block_on` to poll.
     queued: Cell<bool>,
     /// The task's place in its scheduler's list of tasks.
     index: Cell<usize>,
@@ -132,11 +132,12 @@ const MAIN: usize = usize::MAX;
 const UNADOPTED: usize = usize::MAX - 1;
 
 impl Header {
-    /// Marks the task queued to run, unless it is already: whether the caller
-    /// is to queue it. Only on the task's thread.
+    /// Marks the task woken and returns whether it needs a run-queue entry.
+    /// `block_on` polls its main future from the flag alone; a remote spawn
+    /// gets its first entry when adopted. Only on the task's thread.
     #[inline]
     fn claim(&self) -> bool {
-        !self.queued.replace(true)
+        !self.queued.replace(true) && self.index.get() < UNADOPTED
     }
 
     /// Claims an entry in the remote queue. Even a wake that finds the
@@ -144,16 +145,6 @@ impl Header {
     #[inline]
     fn claim_remote(&self) -> bool {
         !self.woken.swap(true, Ordering::SeqCst)
-    }
-
-    /// Whether the scheduler runs the task from its queue once it is marked
-    /// queued: neither the future given to `block_on`, which its loop polls
-    /// then, nor a task spawned from another thread that the scheduler has
-    /// yet to take in, which it queues as it does. Only on the task's
-    /// thread.
-    #[inline]
-    fn is_runnable(&self) -> bool {
-        self.index.get() < UNADOPTED
     }
 
     /// The shared part of the scheduler that owns the task, which stays
@@ -264,7 +255,7 @@ impl LocalRef {
         let mut task = Some(self);
         context::with_owner(owner, |scheduler| {
             let task = task.take().expect("the reference is still held");
-            if task.header().claim() && task.header().is_runnable() {
+            if task.header().claim() {
                 scheduler.schedule(task);
             }
         });
@@ -391,9 +382,7 @@ impl RemoteRef {
         self.header.as_ptr()
     }
 
-    /// Marks the task queued to run, unless it is already: whether the caller
-    /// is to queue it. Only on the task's thread, as the scheduler takes its
-    /// remote queue.
+    /// Marks the task woken on its own thread, returning whether to enqueue it.
     #[inline]
     pub(crate) fn claim(&self) -> bool {
         self.header().claim()
@@ -410,7 +399,7 @@ impl RemoteRef {
         let mut remote = Some(self);
         let on_owner = context::with_owner(owner, |scheduler| {
             let remote = remote.take().expect("the reference is still held");
-            if remote.claim() && remote.header().is_runnable() {
+            if remote.claim() {
                 scheduler.schedule(LocalRef::adopt(remote));
             }
         });
@@ -574,7 +563,7 @@ unsafe fn wake_by_ref(header: *const Header) {
     // SAFETY: the task is alive.
     let task = unsafe { &*header };
     let on_owner = context::with_owner(task.owner(), |scheduler| {
-        if task.claim() && task.is_runnable() {
+        if task.claim() {
             // SAFETY: the task is alive, and this is its thread.
             scheduler.schedule(unsafe { LocalRef::retain(header) });
         }
@@ -731,8 +720,6 @@ static MAIN_VTABLE: Vtable = Vtable {
     dealloc: dealloc_main,
 };
 
-/// A run of the main header, which the remote queue can hand the scheduler:
-/// claiming it marked the future to poll already.
 fn run_main(_: *const Header, _: &Scheduler) {}
 
 fn ignore_main(_: *const Header) {}
