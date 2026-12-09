@@ -1,4 +1,10 @@
 //! The I/O completion port engine of ruio, for Windows: a proof of concept.
+//! Elsewhere this crate is empty, but for the tests of what needs nothing of
+//! Windows', such as the bookkeeping of a stream's writes.
+// A build the gate empties keeps the attributes above it and none below, so
+// what the crate documents of its items comes after it. `test` is for the
+// modules any system can test: those that need Windows say so themselves.
+#![cfg(any(windows, test))]
 //!
 //! `Iocp` keeps the contract of `ruio-engine` on an I/O completion port,
 //! the queue to which Windows posts the completions of the operations on
@@ -57,11 +63,7 @@
 //! (`Socket`); reads and writes of a handle that no port has (`read_at`,
 //! `write_at`), with an event of their own; and a pipe's end that no port
 //! has (`Pipe`), which keeps a read and a write of its own in flight.
-//!
-//! Off Windows the crate is empty, but for the tests of what needs nothing
-//! of Windows', such as the bookkeeping of a stream's writes.
 
-#[cfg(any(windows, test))]
 mod behind;
 #[cfg(windows)]
 /// Thread-local pools for the completion port's readers.
@@ -73,11 +75,9 @@ pub mod buf {
 mod engine;
 #[cfg(windows)]
 pub mod fs;
-#[cfg(any(windows, test))]
 mod gather;
 #[cfg(windows)]
 mod handle;
-#[cfg(any(windows, test))]
 mod interests;
 #[cfg(windows)]
 pub mod net;

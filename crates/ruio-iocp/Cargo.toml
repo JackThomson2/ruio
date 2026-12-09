@@ -6,11 +6,9 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
-[dependencies]
-ruio-engine.workspace = true
-
 [target.'cfg(windows)'.dependencies]
 ruio-buf = { workspace = true, features = ["local-pool"] }
+ruio-engine.workspace = true
 ruio-udp.workspace = true
 
 [dev-dependencies]

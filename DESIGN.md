@@ -1995,7 +1995,13 @@ Adding an engine takes:
 
 1. A crate of its own, depending on `ruio-engine` and on its system's
    API, whose engine implements `Engine`, `Build` and `Unpark`, and whose
-   tests run `conformance::check`.
+   tests run `conformance::check`. The crate is empty off its systems,
+   as `ruio-uring`, `ruio-iocp` and `ruio-kqueue` are: a cfg at its
+   root, its dependencies in the matching target table, and the same cfg
+   on each integration test. The root's cfg follows the summary of the
+   crate's documentation and comes before the rest, as an empty build
+   keeps the crate attributes above the cfg alone, and so none of the
+   links to items it does not have.
 2. Select the engine for its systems in the build scripts and Cargo
    manifests and name it `Native` in `ruio-executor/src/engine.rs`.
    `Remote` holds its unparker. An engine that needs more can provide its
