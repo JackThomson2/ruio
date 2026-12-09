@@ -71,6 +71,8 @@ pub(crate) struct Ring {
     wait_flags: u32,
     /// How many times the ring has entered the kernel.
     enters: u64,
+    /// The cumulative advance of the submission queue's head.
+    submitted: u64,
     // Declared after the queues, which point into them, and before the
     // descriptor, so they are unmapped before it is closed.
     _rings: Mapping,
@@ -209,6 +211,7 @@ impl Ring {
             enter_flags,
             wait_flags,
             enters: 0,
+            submitted: 0,
             _rings: rings,
             _sqes: sqes,
             fd,
@@ -472,7 +475,9 @@ impl Ring {
         // Read whether or not the call failed: it may have consumed entries
         // before failing.
         // SAFETY: `sq.head` points to the head field in the live mapping.
-        self.sq.local_head = unsafe { atomic(self.sq.head) }.load(Ordering::Acquire);
+        let head = unsafe { atomic(self.sq.head) }.load(Ordering::Acquire);
+        self.submitted += u64::from(head.wrapping_sub(self.sq.local_head));
+        self.sq.local_head = head;
         entered
     }
 
@@ -490,6 +495,11 @@ impl Ring {
     #[inline]
     pub(crate) fn enters(&self) -> u64 {
         self.enters
+    }
+
+    /// How many submission entries the kernel has taken.
+    pub(crate) fn submitted(&self) -> u64 {
+        self.submitted
     }
 
     /// Whether the kernel has posted completions that have not been popped.

@@ -32,12 +32,14 @@ fn queued_operations_share_one_system_call() {
     }
     // Nothing reaches the kernel until the driver is entered.
     assert_eq!(driver.stats().enters, 0);
+    assert_eq!(driver.stats().submitted, 0);
     assert_eq!(driver.in_flight(), 100);
 
     driver.park(None).unwrap();
     let stats = driver.stats();
     assert_eq!(stats.enters, 1);
     assert_eq!(stats.operations, 100);
+    assert_eq!(stats.submitted, 101); // The operations and the unpark poll.
     assert_eq!(stats.completions, 100);
     assert_eq!(driver.completions_last_turn(), 100);
     for op in &mut ops {

@@ -299,6 +299,8 @@ pub struct Stats {
     pub operations: u64,
     /// Operations queued on the polled ring, counted in `operations` too.
     pub polled: u64,
+    /// Submission entries consumed by the kernel, including internal requests.
+    pub submitted: u64,
     /// Calls to `io_uring_enter(2)`, on either ring.
     pub enters: u64,
     /// Completions processed, including those of internal requests.
@@ -817,14 +819,12 @@ impl Driver {
     #[inline]
     pub fn stats(&self) -> Stats {
         let inner = self.inner.state.borrow();
-        let polled = inner
-            .polled
-            .as_ref()
-            .map_or(0, |polled| polled.ring.enters());
-        Stats {
-            enters: inner.ring.enters() + polled,
-            ..inner.stats
+        let mut stats = inner.stats;
+        for ring in std::iter::once(&inner.ring).chain(inner.polled.iter().map(|p| &p.ring)) {
+            stats.enters += ring.enters();
+            stats.submitted += ring.submitted();
         }
+        stats
     }
 
     /// Creates the ring that [polled](Operation::polled) operations run on,
