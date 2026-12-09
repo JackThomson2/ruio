@@ -62,6 +62,19 @@ fn pattern(len: usize, seed: usize) -> Vec<u8> {
     (0..len).map(|index| ((index + seed) % 251) as u8).collect()
 }
 
+#[cfg(ruio_uring)]
+#[ruio::test]
+async fn switching_to_nic_receive_drains_the_previous_write() -> io::Result<()> {
+    let (sender, peer) = pair().await?;
+    within(sender.write_behind(vec![b"ready".to_vec()])).await?;
+    let error = within(sender.into_recv_zc()).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported);
+    let (n, data) = within(peer.read_exact(Vec::with_capacity(5))).await;
+    n?;
+    assert_eq!(data, b"ready");
+    Ok(())
+}
+
 #[ruio::test]
 async fn a_server_echoes_what_its_clients_send() -> io::Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0")?;

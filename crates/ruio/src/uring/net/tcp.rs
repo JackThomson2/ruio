@@ -12,14 +12,14 @@ use std::time::Duration;
 
 use ruio_uring::buf::{BufPool, IoBuf, IoBufMut, IoBufs};
 use ruio_uring::ops::{self, AcceptMulti, AcceptStream, Connect, Socket};
-use ruio_uring::{Descriptor, Driver, Fd, SockAddr};
+use ruio_uring::{Descriptor, Driver, Fd, RecvZcStream, SockAddr};
 
 use super::addr::ToSocketAddrs;
 use super::behind::{Flush, StreamSock, WriteBehind};
 use super::eyeballs::connect_tcp;
 use super::socket::{
-    Accept, Plain, Read, ReadExact, RecvStream, SendZc, Sent, Sock, SocketOp, ThreadBound, Write,
-    WriteAll, WriteAllVectored, bind_reuseport,
+    Accept, Desc, Plain, Read, ReadExact, RecvStream, SendZc, Sent, Sock, SocketOp, ThreadBound,
+    Write, WriteAll, WriteAllVectored, bind_reuseport,
 };
 
 /// How many connections a listener's backlog holds, as in tokio. The
@@ -555,6 +555,30 @@ impl TcpStream {
     /// [`BufPool::new`](crate::buf::BufPool::new).
     pub fn recv_stream_incremental(&self, count: u16, size: u32) -> io::Result<RecvStream<'_>> {
         self.sock.recv_stream_incremental(count, size)
+    }
+
+    /// Turns this connection into a stream of TCP payloads received in the
+    /// ring's registered NIC area. Finishes outstanding writes behind first.
+    /// The receive stream owns the connection; a direct socket stays direct.
+    ///
+    /// # Errors
+    ///
+    /// The error from an outstanding write, submission of previously queued
+    /// I/O, or [`Driver::recv_zc`], including `Unsupported` on a runtime not
+    /// built with [`zc_rx`](crate::Builder::zc_rx).
+    pub async fn into_recv_zc(self) -> io::Result<RecvZcStream> {
+        let socket = self.sock.into_socket().await?;
+        let (driver, _) = socket.target();
+        let descriptor = match socket.into_desc() {
+            Desc::Direct(slot) => Descriptor::Direct(slot),
+            Desc::Plain(socket) => {
+                // Once taken out of Plain, an unpolled receive could close
+                // the descriptor at once. Submit earlier uses of it first.
+                driver.submit()?;
+                Descriptor::Plain(socket.into_inner().into())
+            }
+        };
+        driver.recv_zc(descriptor)
     }
 
     /// Shuts down the reading or writing half of the connection, or both,

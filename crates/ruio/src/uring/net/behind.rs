@@ -158,6 +158,12 @@ impl<S: Into<OwnedFd>> StreamSock<S> {
         self.sock.take().expect("a stream owns its socket")
     }
 
+    /// Takes the socket out only once no write behind still needs it.
+    pub(super) async fn into_socket(mut self) -> io::Result<Sock<S>> {
+        poll_fn(|cx| self.behind.poll_done(cx)).await?;
+        Ok(self.take())
+    }
+
     pub(super) async fn send_to(mut self, core: usize) -> Result<Sent<S>, (io::Error, Self)> {
         if let Err(err) = poll_fn(|cx| self.behind.poll_done(cx)).await {
             return Err((err, self));
