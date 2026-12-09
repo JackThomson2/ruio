@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use ruio_engine::{Engine, Window};
 use ruio_uring::ops::{Nop, Read};
-use ruio_uring::{Driver, Op, monotonic_now};
+use ruio_uring::{Driver, NapiConfig, Op, monotonic_now};
 
 use support::{Counter, block_on, poll_once, settle};
 
@@ -21,6 +21,20 @@ fn a_nop_completes() {
     let driver = Driver::new().unwrap();
     block_on(&driver, driver.op(Nop)).unwrap();
     assert_eq!(driver.in_flight(), 0);
+}
+
+#[test]
+fn unregistering_napi_returns_the_registered_settings() {
+    let driver = Driver::new().unwrap();
+    let config = NapiConfig {
+        busy_poll_us: 17,
+        prefer_busy_poll: true,
+    };
+    match driver.set_napi(Some(config)) {
+        Err(err) if err.raw_os_error() == Some(libc::EOPNOTSUPP) => return,
+        result => result.unwrap(),
+    };
+    assert_eq!(driver.set_napi(None).unwrap(), config);
 }
 
 #[test]

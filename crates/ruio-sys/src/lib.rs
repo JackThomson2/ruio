@@ -17,7 +17,9 @@
 //! otherwise return what the kernel does.
 
 mod abi;
+mod net;
 mod syscall;
 
 pub use abi::*;
+pub use net::*;
 pub use syscall::*;

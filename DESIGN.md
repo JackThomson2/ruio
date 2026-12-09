@@ -181,11 +181,11 @@ kernel refuses larger tables. `Builder::files` sets the size, 0 for none; a
 ring whose default table is refused goes without. A ring has at least two
 submission queue entries, room for an operation and its linked timeout.
 
-`SQPOLL` and NAPI busy polling (6.9) were to be opt-in. Neither is: the
-ring refuses `IORING_SETUP_SQPOLL`, whose kernel thread submits on the
-ring's behalf and so cannot be used with `DEFER_TASKRUN`, which the design
-rests on, and nothing registers NAPI, which wants measurement on a real
-NIC before a default is chosen. Both stay possible additions.
+The ring refuses `SQPOLL`, whose kernel thread submits on the ring's
+behalf and so cannot be used with `DEFER_TASKRUN`. NAPI busy polling
+(6.9) is opt-in: `Driver::set_napi` sets a polling budget in microseconds
+for network queues the main ring discovers, or unregisters it. Measure
+tail latency and CPU on the intended NIC before choosing a budget.
 
 A driver gets a second ring, with the same flags plus `IOPOLL`, once an
 operation asks to be polled, or at once with `Builder::polled`; see
