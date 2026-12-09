@@ -11,8 +11,9 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::future::{Future, poll_fn};
 use std::sync::{Arc, OnceLock};
-use std::task::{Context, Poll, Wake, Waker, ready};
+use std::task::{Context, Poll, Waker, ready};
 
+use crate::blocking::park_thread;
 use crate::coop::{cooperative, poll_proceed};
 use crate::notify::Notify;
 use crate::sync::lock::{WaitMutex as Mutex, WaitMutexGuard as MutexGuard};
@@ -561,20 +562,7 @@ impl<T> UnboundedReceiver<T> {
 }
 
 fn park_until<R>(mut poll: impl FnMut(&mut Waiter<'_>) -> Poll<R>) -> R {
-    struct Unpark(std::thread::Thread);
-    impl Wake for Unpark {
-        fn wake(self: Arc<Self>) {
-            self.0.unpark();
-        }
-    }
-    let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
-    let cx = Context::from_waker(&waker);
-    loop {
-        if let Poll::Ready(value) = Waiter::poll(&cx, false, &mut poll) {
-            return value;
-        }
-        std::thread::park();
-    }
+    park_thread(|cx| Waiter::poll(cx, false, &mut poll))
 }
 
 impl<T> Drop for UnboundedReceiver<T> {

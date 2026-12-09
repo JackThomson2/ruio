@@ -12,13 +12,14 @@ use std::task::{Context, Poll, Waker, ready};
 use loom::cell::UnsafeCell;
 
 use super::super::error;
+use crate::blocking::park_thread;
 use crate::notify::Notify;
 use crate::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering, fence};
 use crate::sync::lock::WaitMutex as Mutex;
 
 use super::super::wake;
 use super::waiter::{
-    NODE_CLOSED, NODE_GRANTED, NODE_IDLE, NODE_WAITING, WaitList, WaitNode, WakeBatch, park_thread,
+    NODE_CLOSED, NODE_GRANTED, NODE_IDLE, NODE_WAITING, WaitList, WaitNode, WakeBatch,
 };
 
 /// Maximum exponential backoff exponent (`2^4 = 16` pause hints) on contended

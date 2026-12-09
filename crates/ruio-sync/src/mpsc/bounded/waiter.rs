@@ -1,11 +1,9 @@
-//! Pinned intrusive FIFO waitlist for blocked senders, waker batching, and
-//! synchronous thread parking (zero heap allocation per blocked waiter).
+//! Pinned intrusive FIFO waitlist for blocked senders and waker batching.
 
 use std::cell::UnsafeCell;
 use std::marker::PhantomPinned;
 use std::ptr::NonNull;
-use std::sync::Arc;
-use std::task::{Context, Poll, Wake, Waker};
+use std::task::Waker;
 
 use crate::sync::atomic::{AtomicU8, Ordering};
 
@@ -259,25 +257,5 @@ impl WakeBatch {
         for waker in self.overflow {
             waker.wake();
         }
-    }
-}
-
-pub(super) fn park_thread<R>(mut poll: impl FnMut(&mut Context<'_>) -> Poll<R>) -> R {
-    struct Unpark(std::thread::Thread);
-    impl Wake for Unpark {
-        fn wake(self: Arc<Self>) {
-            self.0.unpark();
-        }
-        fn wake_by_ref(self: &Arc<Self>) {
-            self.0.unpark();
-        }
-    }
-    let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
-    let mut cx = Context::from_waker(&waker);
-    loop {
-        if let Poll::Ready(value) = poll(&mut cx) {
-            return value;
-        }
-        std::thread::park();
     }
 }

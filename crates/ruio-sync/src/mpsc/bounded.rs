@@ -21,13 +21,14 @@ use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 
 use super::error;
+use crate::blocking::park_thread;
 use crate::coop::poll_proceed;
 use crate::notify::Notify;
 use crate::sync::atomic::{Ordering, fence};
 
 use self::compact::Compact;
 use self::ring::{Ring, Slot, T_SHIFT, s_ready, seq_diff};
-use self::waiter::{WaitNode, park_thread};
+use self::waiter::WaitNode;
 
 mod compact;
 mod ring;

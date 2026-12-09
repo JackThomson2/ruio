@@ -2,7 +2,7 @@
 
 use std::future::Future;
 use std::hint::spin_loop;
-use std::pin::{Pin, pin};
+use std::pin::pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
 
@@ -19,10 +19,11 @@ impl Wake for ThreadUnpark {
 }
 
 thread_local! {
-    /// Cached per-thread unpark waker so contended `blocking_*` calls avoid
-    /// allocating an `Arc<ThreadUnpark>` and cloning `Thread` on every wait.
-    static THREAD_UNPARK_WAKER: Waker =
-        Waker::from(Arc::new(ThreadUnpark(std::thread::current())));
+    static THREAD_UNPARK_WAKER: Waker = current_thread_waker();
+}
+
+fn current_thread_waker() -> Waker {
+    Waker::from(Arc::new(ThreadUnpark(std::thread::current())))
 }
 
 /// Polls a blocking acquisition future to completion on the current OS thread.
@@ -56,27 +57,24 @@ pub(crate) fn block_on_sync_future<F: Future>(fut: F) -> F::Output {
             return out;
         }
     }
-    let mut fut_slot = Some(fut);
-    if let Ok(out) = THREAD_UNPARK_WAKER
-        .try_with(|waker| park_blocking_with_waker(fut_slot.take().expect("future present"), waker))
-    {
-        return out;
-    }
-    // Fallback during thread-local destruction.
-    let waker = Waker::from(Arc::new(ThreadUnpark(std::thread::current())));
-    park_blocking_with_waker(fut_slot.expect("future present"), &waker)
+    park_thread(|cx| fut.as_mut().poll(cx))
 }
 
-#[cold]
-#[inline(never)]
-fn park_blocking_with_waker<F: Future>(mut fut: Pin<&mut F>, waker: &Waker) -> F::Output {
-    let mut cx = Context::from_waker(waker);
-    loop {
-        if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
-            return out;
+/// Polls with this thread's cached waker and parks only after a pending poll.
+pub(crate) fn park_thread<R>(mut poll: impl FnMut(&mut Context<'_>) -> Poll<R>) -> R {
+    let mut wait = |waker: &Waker| {
+        let mut cx = Context::from_waker(waker);
+        loop {
+            if let Poll::Ready(out) = poll(&mut cx) {
+                return out;
+            }
+            std::thread::park();
         }
-        std::thread::park();
-    }
+    };
+    // Blocking operations can also run from another thread-local's destructor.
+    THREAD_UNPARK_WAKER
+        .try_with(&mut wait)
+        .unwrap_or_else(|_| wait(&current_thread_waker()))
 }
 
 #[inline]
