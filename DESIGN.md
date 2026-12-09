@@ -3953,6 +3953,27 @@ not by shrinking the whole pool or waiting for a permit on a pool thread.
 If a permit limits outstanding scans, hold it in the closure: dropping the
 awaiting handle does not stop a running scan.
 
+The `memchr` cases change only the 8 MiB scan body. Rather than summing the
+matches with a slice iterator, `memchr::memchr_iter(b'\n', bytes).count()`
+uses a specialized byte counter. The benchmark checks that both return the
+same count. The 1 KiB probe keeps its original body in every case.
+
+Five more runs with the same command and CPU set, measuring both counters in
+each invocation (median p50 / p99). The last column counts probes submitted
+before any shard finished, out of 5,120 attempts per row:
+
+| Scan workers | Counter | Whole scan (ms) | Probe submit → start (µs) | Probes retained |
+|---|---|---:|---:|---:|
+| Both | Iterator | 1.558 / 3.416 | 1,549 / 1,710 | 4,735 |
+| Both | memchr | 0.148 / 0.157 | 142.65 / 150.26 | 4,786 |
+| One | Iterator | 3.093 / 3.396 | 4.17 / 7.48 | 5,004 |
+| One | memchr | 0.261 / 0.282 | 4.89 / 9.80 | 5,039 |
+
+With a worker left free, the same scan finished 11.9× faster at p50.
+With both workers occupied, finishing sooner also shortened the probe's wait.
+The gain is in counting bytes in warm memory, not in the blocking pool;
+it does not imply shorter file reads, parsing or SQLite queries.
+
 `read dir`, added as the directory reads moved to the pool, lists a
 directory of a thousand empty files: opened through the ring, its entries
 read in batches on the blocking pool and every entry taken, against
