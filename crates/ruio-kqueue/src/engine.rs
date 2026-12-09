@@ -254,18 +254,23 @@ impl Engine for Kqueue {
     // kevent call.
     const SPINS: bool = false;
 
+    #[inline]
     fn id(&self) -> u64 {
         self.inner.id
     }
 
+    #[inline]
     fn monotonic_now() -> Duration {
         now()
     }
 
+    #[inline]
     fn submit(&self) -> io::Result<()> {
         self.inner.turn(false, Some(Duration::ZERO))
     }
 
+    // Not inline, short as it is: the two checks for pending waits are
+    // inlined into it here, and would be calls from the caller's crate.
     fn turn_while_busy(&self) -> io::Result<()> {
         let inner = &self.inner;
         if inner.waits.has_pending() || inner.shared.portable.has_pending() {
@@ -304,10 +309,12 @@ impl Engine for Kqueue {
         inner.turn(true, until)
     }
 
+    #[inline]
     fn wake_at(&self, deadline: Duration) -> io::Result<()> {
         self.wake_between(deadline, deadline)
     }
 
+    #[inline]
     fn wake_between(&self, earliest: Duration, latest: Duration) -> io::Result<()> {
         let window = Window::new(earliest, latest);
         let armed = &self.inner.armed;
@@ -319,10 +326,13 @@ impl Engine for Kqueue {
         Ok(())
     }
 
+    #[inline]
     fn timer_fired(&self) -> bool {
         self.inner.fired.replace(false)
     }
 
+    // Not inline: nothing that runs each turn calls it, and `Arc::downgrade`
+    // is a loop that each caller would carry a copy of.
     fn unparker(&self) -> Unparker {
         Unparker(Arc::downgrade(&self.inner.shared))
     }
@@ -358,6 +368,7 @@ impl Build for Builder {
     type Engine = Kqueue;
 
     /// Nothing to drain: kqueue never owns a pointer into an I/O buffer.
+    #[inline]
     fn shutdown_timeout(self, _timeout: Duration) -> Self {
         self
     }
