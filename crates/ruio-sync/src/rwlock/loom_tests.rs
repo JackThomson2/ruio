@@ -185,3 +185,70 @@ fn a_racing_reader_cannot_steal_a_capped_grant() {
         assert!(lock.try_write().is_ok());
     });
 }
+
+#[test]
+fn an_offered_writer_can_claim_before_receiving_its_wake() {
+    loom::model(|| {
+        let lock = Arc::new(RwLock::new(Value(Cell::new(0))).with_adaptive_handoff());
+        let mut owner = lock.clone().try_write_owned().unwrap();
+        let writer = Queued::new(lock.write());
+        let worker = thread::spawn(move || owner.set(1));
+        writer.finish(|guard| assert_eq!(guard.get(), 1));
+        worker.join().unwrap();
+    });
+}
+
+#[test]
+fn an_offered_writer_claims_or_rearms_against_a_barger() {
+    loom::model(|| {
+        let lock = Arc::new(RwLock::new(Value(Cell::new(0))).with_adaptive_handoff());
+        let mut owner = lock.try_write().unwrap();
+        let mut writer = Queued::new(lock.write());
+        owner.set(1);
+        drop(owner);
+        writer.wakes.recv().unwrap();
+
+        let other = lock.clone();
+        let worker = thread::spawn(move || {
+            let Ok(mut guard) = other.try_write() else {
+                return 0;
+            };
+            let value = guard.get();
+            thread::yield_now();
+            guard.set(value + 1);
+            1
+        });
+        let mut guard = match writer.poll() {
+            Poll::Ready(guard) => guard,
+            Poll::Pending => {
+                writer.wakes.recv().unwrap();
+                let Poll::Ready(guard) = writer.poll() else {
+                    panic!("rearmed writer was not granted the lock");
+                };
+                guard
+            }
+        };
+        let value = guard.get();
+        guard.set(value + 1);
+        drop(guard);
+        let barged = worker.join().unwrap();
+        assert_eq!(lock.try_read().unwrap().get(), 2 + barged);
+    });
+}
+
+#[test]
+fn cancelling_an_offered_writer_does_not_release_the_bargers_slot() {
+    loom::model(|| {
+        let lock = Arc::new(RwLock::new(Value(Cell::new(0))).with_adaptive_handoff());
+        let owner = lock.try_write().unwrap();
+        let writer = Queued::new(lock.write());
+        let reader = Queued::new(lock.read());
+        drop(owner);
+        let mut barger = lock.clone().try_write_owned().unwrap();
+        let worker = thread::spawn(move || barger.set(1));
+        drop(writer);
+        reader.finish(|guard| assert_eq!(guard.get(), 1));
+        worker.join().unwrap();
+        assert!(lock.try_write().is_ok());
+    });
+}

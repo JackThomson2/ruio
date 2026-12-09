@@ -1157,21 +1157,22 @@ baseline are used only when probed.
   the tail, so that every claim falls before the close, and is taken, or
   after it, and hands its value back. `sync::local` has the unbounded
   channel for one thread too, on a deque.
-- `sync` also has a `Semaphore`, and on it a `Mutex` and an `RwLock` whose
-  guards may be held across awaits, and `Notify`. They keep their waiters
-  behind a standard mutex, wake outside it, and work across cores, as the
-  channels do. The semaphore's free permits are an atomic count beside
-  its queue, with a flag that is set while waiters are queued and changes
-  only with the queue locked: an acquire that finds enough permits and
-  nobody waiting takes them with one compare-and-exchange, and a release
-  with nobody waiting gives them back with one, so an uncontended `Mutex`
-  locks and unlocks without the lock. The semaphore serves its waiters in
-  the order they came, each with all the permits it asked for at once, so
-  one that needs many is not passed by later ones that need fewer, and a
-  writer, which takes every permit a reader takes one of, cannot be
-  starved by readers. A waiter dropped after its permits were set aside
+- `sync` also has a `Semaphore`, a `Mutex` and an `RwLock` whose guards
+  may be held across awaits, and `Notify`. They wake outside their queue
+  locks and work across cores. The semaphore serves its waiters in order:
+  one that needs many permits is not passed by later ones that need fewer.
+  A waiter dropped after its permits were set aside
   gives them back, and a `Notified` dropped after `notify_one` chose it
   passes the notification on, so cancelling a wait loses nothing.
+- The `RwLock` records the access wanted by the head of its queue in the
+  same word as the active readers and writer. A release can both lock
+  the queue and reserve that access in one step. By default a queued
+  writer cannot be passed. Opting in with `RwLock::with_adaptive_handoff`
+  lets arrivals take the lock while the head writer's wake is in flight.
+  The writer stays linked: its next poll either claims the free lock or
+  closes admission until it gets a direct handoff. This trades ordering
+  and wait latency for throughput on short critical sections; neither
+  policy makes a polling task spin waiting for the application guard.
 - `sync::broadcast` carries every value to every receiver, keeping the
   last `capacity` of them, rounded up to a power of two, in a ring of
   slots. Each receiver keeps its own position and reads the slot at it,

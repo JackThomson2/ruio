@@ -251,6 +251,51 @@ fn downgrade_maps_and_max_readers_cap() {
 }
 
 #[test]
+fn adaptive_writer_that_loses_the_offer_gets_the_next_grant() {
+    static LOCK: RwLock<u32> = RwLock::const_new(7).with_adaptive_handoff();
+    let owner = LOCK.try_write().unwrap();
+    let first = Arc::new(WakeCounter::default());
+    let retry = Arc::new(WakeCounter::default());
+    let (w1, w2) = (Waker::from(first.clone()), Waker::from(retry.clone()));
+    let mut writer = std::pin::pin!(LOCK.write());
+    let mut reader = std::pin::pin!(LOCK.read());
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(
+        writer
+            .as_mut()
+            .poll(&mut Context::from_waker(&w1))
+            .is_pending()
+    );
+    assert!(reader.as_mut().poll(&mut cx).is_pending());
+
+    drop(owner);
+    assert_eq!(first.0.load(Ordering::Relaxed), 1);
+    let barger = LOCK.try_read().expect("admission opens during the wake");
+    assert!(
+        writer
+            .as_mut()
+            .poll(&mut Context::from_waker(&w2))
+            .is_pending()
+    );
+    assert!(
+        LOCK.try_read().is_err(),
+        "the rearmed writer cannot be passed"
+    );
+    drop(barger);
+    assert_eq!(retry.0.load(Ordering::Relaxed), 1);
+    assert!(LOCK.try_write().is_err(), "the writer owns this handoff");
+    let Poll::Ready(mut guard) = writer.poll(&mut cx) else {
+        panic!("writer lost its direct grant");
+    };
+    *guard += 1;
+    drop(guard);
+    let Poll::Ready(guard) = reader.poll(&mut cx) else {
+        panic!("writer did not pass the lock to the queued reader");
+    };
+    assert_eq!(*guard, 8);
+}
+
+#[test]
 fn cancelling_a_reader_at_a_zero_cap_exposes_the_writer() {
     let lock = RwLock::with_max_readers((), 0);
     let mut cx = Context::from_waker(Waker::noop());
@@ -358,8 +403,17 @@ fn blocking_ops_panic_in_async_and_ready_loops_yield() {
 
 #[test]
 fn concurrent_mixed_rw_downgrade_and_cancel_stress() {
+    mixed_rw_stress(RwLock::with_max_readers(0, 8));
+}
+
+#[test]
+fn adaptive_mixed_rw_downgrade_and_cancel_stress() {
+    mixed_rw_stress(RwLock::with_max_readers(0, 8).with_adaptive_handoff());
+}
+
+fn mixed_rw_stress(lock: RwLock<usize>) {
     crate::test_rt::block_on_mt(4, async {
-        let rw = Arc::new(RwLock::with_max_readers(0usize, 8));
+        let rw = Arc::new(lock);
         let active_readers = Arc::new(AtomicUsize::new(0));
         let active_writers = Arc::new(AtomicUsize::new(0));
         let expected_writes = Arc::new(AtomicUsize::new(0));
