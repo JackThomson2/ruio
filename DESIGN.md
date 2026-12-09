@@ -3918,6 +3918,43 @@ the runtime's driver, where ruio's job is one allocation handed over
 through one word, and the completion wakes the task through the remote
 queue and the eventfd, as any wake from another thread.
 
+`cargo bench -p ruio-executor --bench blocking_queue` times a short job
+on a warm pool capped at two threads, with spinning off. The probe counts
+newlines in 1 KiB. The competing scan counts them in the same 8 MiB of
+memory whether it uses one worker or two workers scanning disjoint halves.
+The probe is submitted as the scan workers leave a barrier: an arrival
+at the start of a scan, not a random arrival during one. The task awaiting
+the probe records its resume time before joining any scan shards.
+
+Submit → start includes submission and thread scheduling up to closure
+entry. The body is timed on the worker; finish → resume runs from just
+before the closure returns until the awaiting task next runs with its
+result. At a `read_file`, code search or SQLite call site, time spent
+reading, parsing or waiting on a database lock **inside** the closure
+belongs in the body, not in the pool wait. This benchmark does no file
+or database I/O.
+
+Linux 7.0, io_uring, Xeon Platinum 8488C, Rust 1.97.1, with
+`taskset -c 32,34,36`: median of five runs' p50 / p99. Each case has 32
+warmups and 1,024 attempts per run. If any scan shard finished
+before submission, the probe missed the intended load and is excluded
+(79 two-worker and 106 one-worker misses out of 5,120 arrivals each).
+Whole scan is wall time from the first shard's entry to the last exit.
+
+| Scan workers | Submit → start (µs) | Probe body (µs) | Finish → resume (µs) | Whole scan (ms) |
+|---|---:|---:|---:|---:|
+| None | 2.72 / 2.97 | 0.46 / 0.48 | 3.17 / 3.41 | — |
+| Both | 1,428 / 1,688 | 0.40 / 0.53 | 7.39 / 24.29 | 1.44 / 1.99 |
+| One | 3.99 / 6.54 | 0.51 / 0.59 | 3.54 / 5.43 | 2.86 / 3.10 |
+
+Leaving a worker free traded scan completion time for short-job latency.
+It did not guarantee a deadline: in one of the five runs with a worker
+free, submit-to-start p99 was still 3.23 ms. Where interactive jobs share
+the pool with scans, limit scan concurrency before submitting the scans,
+not by shrinking the whole pool or waiting for a permit on a pool thread.
+If a permit limits outstanding scans, hold it in the closure: dropping the
+awaiting handle does not stop a running scan.
+
 `read dir`, added as the directory reads moved to the pool, lists a
 directory of a thousand empty files: opened through the ring, its entries
 read in batches on the blocking pool and every entry taken, against
