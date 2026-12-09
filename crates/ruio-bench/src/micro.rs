@@ -16,6 +16,8 @@
 //! - `spawn`: spawn a task that does nothing, and await it.
 //! - `join set`: spawn a task that does nothing into a join set, and take
 //!   its output from the set.
+//! - `join set 64`: spawn 64 such tasks before joining any. As for
+//!   `join set`, the rate counts tasks spawned and joined, not batches.
 //! - `yield`: the future passed to `block_on` yields and is polled again.
 //! - `task yield 1`, `task yield 64`: one or 64 spawned tasks yield
 //!   continuously while the main future sleeps. The rate counts completed
@@ -312,8 +314,13 @@ pub(crate) const ALL: &[Micro] = &[
     },
     Micro {
         name: "join set",
-        ruio: ruio_join_set,
-        tokio: Some(tokio_join_set),
+        ruio: ruio_join_set::<1>,
+        tokio: Some(tokio_join_set::<1>),
+    },
+    Micro {
+        name: "join set 64",
+        ruio: ruio_join_set::<64>,
+        tokio: Some(tokio_join_set::<64>),
     },
     Micro {
         name: "yield",
@@ -917,34 +924,44 @@ fn tokio_spawn(load: &Load) -> io::Result<f64> {
     })
 }
 
-/// A task that does nothing, spawned into a join set and taken out of it.
-fn ruio_join_set(load: &Load) -> io::Result<f64> {
+/// Tasks spawned into a set and joined per second, in batches of `TASKS`.
+fn ruio_join_set<const TASKS: usize>(load: &Load) -> io::Result<f64> {
     let measure = load.measure;
     ruio_runtime()?.block_on(async move {
         let mut set = ruio::JoinSet::new();
-        Ok(rate(measure, async || {
-            set.spawn(async {});
-            set.join_next()
-                .await
-                .expect("a task is in the set")
-                .expect("the task ran");
+        let batches = rate(measure, async || {
+            for _ in 0..TASKS {
+                set.spawn(async {});
+            }
+            for _ in 0..TASKS {
+                set.join_next()
+                    .await
+                    .expect("a task is in the set")
+                    .expect("the task ran");
+            }
         })
-        .await)
+        .await;
+        Ok(batches * TASKS as f64)
     })
 }
 
-fn tokio_join_set(load: &Load) -> io::Result<f64> {
+fn tokio_join_set<const TASKS: usize>(load: &Load) -> io::Result<f64> {
     let measure = load.measure;
     tokio_runtime()?.block_on(async move {
         let mut set = tokio::task::JoinSet::new();
-        Ok(rate(measure, async || {
-            set.spawn(async {});
-            set.join_next()
-                .await
-                .expect("a task is in the set")
-                .expect("the task ran");
+        let batches = rate(measure, async || {
+            for _ in 0..TASKS {
+                set.spawn(async {});
+            }
+            for _ in 0..TASKS {
+                set.join_next()
+                    .await
+                    .expect("a task is in the set")
+                    .expect("the task ran");
+            }
         })
-        .await)
+        .await;
+        Ok(batches * TASKS as f64)
     })
 }
 
