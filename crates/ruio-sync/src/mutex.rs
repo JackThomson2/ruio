@@ -3,12 +3,11 @@
 //! Drop-in replacement for `tokio::sync::Mutex` ([`Mutex`], [`MutexGuard`],
 //! [`OwnedMutexGuard`], [`MappedMutexGuard`], [`OwnedMappedMutexGuard`]):
 //!
-//! - Uses a dedicated 3-state `AtomicU8` (`UNLOCKED`, `LOCKED`,
-//!   `LOCKED_CONTENDED`) packed with a compact 1-byte spinlock and FIFO
-//!   intrusive waiter list (`24` bytes total header, zero heap allocations,
-//!   `const fn const_new`).
+//! - Uses a 3-state `AtomicU16` (`UNLOCKED`, `LOCKED`, `LOCKED_CONTENDED`),
+//!   a 1-byte queue lock and an intrusive FIFO (`24` bytes total header on
+//!   64-bit targets, zero heap allocations, `const fn const_new`).
 //! - Uncontended `try_lock`, `lock`, and **guard `Drop`** complete with a
-//!   single atomic CAS and **zero** waitlist lock acquisitions.
+//!   single atomic read-modify-write and **zero** waitlist lock acquisitions.
 //! - Contended unlocks perform direct FIFO handoff without releasing to
 //!   bargers, downgrade `LOCKED_CONTENDED` back to `LOCKED` when the queue
 //!   empties so the next unlock takes the lock-free fast path, and keep
@@ -29,12 +28,14 @@ use std::task::{Context, Poll, Waker, ready};
 use crate::TryLockError;
 use crate::blocking::{assert_not_in_async_context, block_on_sync_future};
 use crate::notify::waker_eq;
-use crate::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
+use crate::sync::atomic::{AtomicPtr, AtomicU8, AtomicU16, Ordering};
 use crate::sync::lock::RawWaitLock;
 
-const UNLOCKED: u8 = 0;
-const LOCKED: u8 = 1;
-const LOCKED_CONTENDED: u8 = 2;
+// Clearing bit zero releases LOCKED and leaves LOCKED_CONTENDED alone.
+// 16 bits is the smallest operand for x86's bit test and reset.
+const UNLOCKED: u16 = 0;
+const LOCKED: u16 = 1;
+const LOCKED_CONTENDED: u16 = 2;
 
 const STAGE_INIT: u8 = 0;
 const STAGE_PARKED: u8 = 1;
@@ -167,10 +168,9 @@ impl WaitGuard<'_> {
     }
 }
 
-/// Type-erased 24-byte mutex synchronization header shared by [`Mutex`] and
-/// [`MappedMutexGuard`].
+/// Type-erased synchronization header shared by [`Mutex`] and [`MappedMutexGuard`].
 struct MutexCore {
-    state: AtomicU8,
+    state: AtomicU16,
     wait_lock: RawWaitLock,
     head: UnsafeCell<Option<NonNull<Waiter>>>,
     tail: AtomicPtr<Waiter>,
@@ -197,7 +197,7 @@ impl MutexCore {
         #[inline]
         const fn new() -> Self {
             Self {
-                state: AtomicU8::new(UNLOCKED),
+                state: AtomicU16::new(UNLOCKED),
                 wait_lock: RawWaitLock::new(),
                 head: UnsafeCell::new(None),
                 tail: AtomicPtr::new(null_mut()),
@@ -211,8 +211,8 @@ impl MutexCore {
         WaitGuard(self)
     }
 
-    /// This is a routing hint. A null tail still requires a successful state
-    /// CAS, and a non-null tail still requires checking the locked queue.
+    /// This is a routing hint. A null tail still requires an atomic state
+    /// transition, and a non-null tail still requires checking the locked queue.
     #[inline]
     fn may_have_waiters(&self) -> bool {
         !self.tail.load(Ordering::Relaxed).is_null()
@@ -227,11 +227,7 @@ impl MutexCore {
 
     #[inline(always)]
     fn unlock(&self) {
-        if self.may_have_waiters()
-            || self
-                .state
-                .compare_exchange(LOCKED, UNLOCKED, Ordering::Release, Ordering::Relaxed)
-                .is_err()
+        if self.may_have_waiters() || self.state.fetch_and(!LOCKED, Ordering::Release) & LOCKED == 0
         {
             self.unlock_slow();
         }
