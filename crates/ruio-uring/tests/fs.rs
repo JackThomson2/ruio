@@ -3,16 +3,18 @@
 
 mod support;
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io::Read as _;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::PathBuf;
 
 use ruio_uring::buf::{AlignedBuf, IoBuf};
 use ruio_uring::ops::{
-    Close, Fadvise, Fallocate, Fsync, Ftruncate, LinkAt, MkdirAt, OpenAt, Read, RenameAt, Statx,
-    SymlinkAt, SyncFileRange, UnlinkAt, Write,
+    Close, Fadvise, Fallocate, Fsync, Ftruncate, LinkAt, MkdirAt, OpenAt, OpenPath, Read, RenameAt,
+    Statx, SymlinkAt, SyncFileRange, UnlinkAt, Write,
 };
 use ruio_uring::{Descriptor, Driver, Fd};
 
@@ -95,6 +97,48 @@ fn files_open_write_and_read_back() {
         OpenAt::new("nul\0byte").unwrap_err().kind(),
         std::io::ErrorKind::InvalidInput
     );
+}
+
+#[test]
+fn overlapping_opens_keep_their_pathnames() {
+    let driver = Driver::builder().files(2).build().unwrap();
+    let scratch = Scratch::new("open-path");
+    let dir = fs::File::open(&scratch.0).unwrap();
+    let long = OsStr::from_bytes(b"file-\xff-long");
+    let short = OsStr::from_bytes(b"file-\xff");
+    let long_path = scratch.0.join(long);
+    fs::write(&long_path, b"old file").unwrap();
+    fs::write(scratch.0.join(short), b"new file").unwrap();
+
+    let mut paths = OpenPath::new();
+    assert_eq!(
+        paths.open("nul\0byte").unwrap_err().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+    let open = paths.at(dir.as_raw_fd(), long).unwrap().direct(&driver);
+    let Descriptor::Direct(slot) = block_on(&driver, driver.op(open)).unwrap() else {
+        panic!("expected a direct descriptor");
+    };
+
+    // Reuse the storage for a shorter name, then queue the linked open
+    // without submitting it. Another open must not change that name.
+    let open = paths.at(dir.as_raw_fd(), short).unwrap();
+    let mut replacement = Box::pin(open.replace_and_read(slot, Vec::with_capacity(8)));
+    assert!(poll_once(&mut replacement).is_pending());
+    assert_eq!(
+        paths.open("nul\0byte").unwrap_err().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+    let independent = paths.open(&long_path).unwrap();
+    drop(paths);
+
+    let file = plain(block_on(&driver, driver.op(independent)).unwrap());
+    let mut contents = Vec::new();
+    fs::File::from(file).read_to_end(&mut contents).unwrap();
+    assert_eq!(contents, b"old file");
+    let (result, buf) = block_on(&driver, replacement);
+    let (_slot, n) = result.unwrap();
+    assert_eq!((n, buf.as_slice()), (8, &b"new file"[..]));
 }
 
 /// A direct descriptor of a file reads as a plain one does, and closes with

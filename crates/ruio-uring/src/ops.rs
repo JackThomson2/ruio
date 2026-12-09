@@ -36,8 +36,8 @@ mod udp;
 
 pub(crate) use fs::CloseSlot;
 pub use fs::{
-    Close, Fadvise, Fallocate, Fsync, Ftruncate, InstallPolled, LinkAt, MkdirAt, OpenAt, RenameAt,
-    Statx, SymlinkAt, SyncFileRange, UnlinkAt,
+    Close, Fadvise, Fallocate, Fsync, Ftruncate, InstallPolled, LinkAt, MkdirAt, OpenAt, OpenPath,
+    RenameAt, Statx, SymlinkAt, SyncFileRange, UnlinkAt,
 };
 pub use net::{
     Accept, AcceptMulti, AcceptStream, Connect, Datagram, Recv, RecvFrom, RecvFromMulti,

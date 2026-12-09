@@ -14,6 +14,7 @@ use std::mem;
 use std::os::fd::{IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
+use std::sync::Arc;
 
 use ruio_sys as sys;
 
@@ -23,12 +24,14 @@ use crate::{Completion, Descriptor, DirectFd, Driver, Fd, Operation, PolledFd};
 
 /// A path as the kernel reads it, ending in a nul byte.
 fn c_path(path: &Path) -> io::Result<CString> {
-    CString::new(path.as_os_str().as_bytes()).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "a path cannot contain a nul byte",
-        )
-    })
+    CString::new(path.as_os_str().as_bytes()).map_err(|_| path_nul_error())
+}
+
+fn path_nul_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "a path cannot contain a nul byte",
+    )
 }
 
 /// Where the kernel reads a path from.
@@ -44,6 +47,66 @@ static READ_CLOEXEC: libc::open_how = {
     how
 };
 
+/// Reusable pathname storage for [`OpenAt`] requests.
+///
+/// A request keeps its pathname alive even if this storage is reused or
+/// dropped. An overlapping request, or a name too long for the kernel,
+/// gets private storage rather than growing or overwriting the lent buffer.
+#[derive(Debug, Default)]
+pub struct OpenPath {
+    buf: Arc<Vec<u8>>,
+}
+
+impl OpenPath {
+    /// Creates empty pathname storage that grows as needed.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Makes a read-only open as in [`OpenAt::new`], reusing storage if free.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` if the path contains a nul byte, or `OutOfMemory` if
+    /// the reusable buffer cannot grow.
+    pub fn open(&mut self, path: impl AsRef<Path>) -> io::Result<OpenAt> {
+        self.at(libc::AT_FDCWD, path)
+    }
+
+    /// Makes a read-only open as in [`OpenAt::at`], reusing storage if free.
+    ///
+    /// # Errors
+    ///
+    /// As for [`OpenPath::open`].
+    pub fn at(&mut self, dir: RawFd, path: impl AsRef<Path>) -> io::Result<OpenAt> {
+        let path = path.as_ref();
+        let bytes = path.as_os_str().as_bytes();
+        if bytes.len() < libc::PATH_MAX as usize
+            && let Some(buf) = Arc::get_mut(&mut self.buf)
+        {
+            if bytes.contains(&0) {
+                return Err(path_nul_error());
+            }
+            buf.clear();
+            buf.try_reserve(bytes.len() + 1)
+                .map_err(|_| io::ErrorKind::OutOfMemory)?;
+            buf.extend_from_slice(bytes);
+            buf.push(0);
+            let name = OpenName::Shared(Arc::clone(&self.buf));
+            return Ok(OpenAt::with_path(dir, name));
+        }
+        OpenAt::at(dir, path)
+    }
+}
+
+#[derive(Debug)]
+enum OpenName {
+    Owned(CString),
+    // Terminated once, with no interior nul. Only OpenPath can write it,
+    // and only while no request holds it.
+    Shared(Arc<Vec<u8>>),
+}
+
 /// Opens a file, like `openat2(2)`.
 ///
 /// The file is a plain descriptor, closed on `exec`, unless
@@ -53,7 +116,7 @@ pub struct OpenAt {
     dir: RawFd,
     // Kept until the final flags say whether the open can create a file.
     mode: u32,
-    path: CString,
+    path: OpenName,
     // None uses the static read-only arguments. Custom arguments are boxed:
     // the SQE must not point into the movable operation.
     how: Option<Box<libc::open_how>>,
@@ -78,13 +141,18 @@ impl OpenAt {
     ///
     /// As for [`OpenAt::new`].
     pub fn at(dir: RawFd, path: impl AsRef<Path>) -> io::Result<Self> {
-        Ok(Self {
+        let path = c_path(path.as_ref())?;
+        Ok(Self::with_path(dir, OpenName::Owned(path)))
+    }
+
+    fn with_path(dir: RawFd, path: OpenName) -> Self {
+        Self {
             dir,
             mode: 0,
-            path: c_path(path.as_ref())?,
+            path,
             how: None,
             install: Install::Plain,
-        })
+        }
     }
 
     fn custom_how(&mut self) -> &mut libc::open_how {
@@ -179,15 +247,19 @@ impl OpenAt {
     fn prepare_open(&mut self, sqe: &mut sys::io_uring_sqe, file_index: u32) {
         sqe.opcode = sys::IORING_OP_OPENAT2;
         sqe.fd = self.dir;
-        sqe.addr = path_addr(&self.path);
+        sqe.addr = match &self.path {
+            OpenName::Owned(path) => path_addr(path),
+            OpenName::Shared(path) => path.as_ptr().expose_provenance() as u64,
+        };
         sqe.off = std::ptr::from_ref(self.arguments(file_index == 0)).expose_provenance() as u64;
         sqe.len = mem::size_of::<libc::open_how>() as u32;
         sqe.file_index = file_index;
     }
 }
 
-// SAFETY: the path and custom open_how are owned allocations; a shared
-// open_how is static. All stay put until the open's one completion.
+// SAFETY: this operation keeps the pathname and any custom open_how alive
+// and in place until the open's one completion. A lent pathname cannot be
+// changed while held by the operation, and a shared open_how is static.
 unsafe impl Operation for OpenAt {
     type Output = io::Result<Descriptor>;
 
