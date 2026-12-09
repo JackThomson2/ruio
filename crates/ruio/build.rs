@@ -14,7 +14,7 @@ fn main() {
     match os.as_str() {
         "linux" => println!("cargo::rustc-cfg=ruio_uring"),
         "windows" => println!("cargo::rustc-cfg=ruio_iocp"),
-        "macos" | "ios" => println!("cargo::rustc-cfg=ruio_kqueue"),
+        "macos" | "ios" | "watchos" => println!("cargo::rustc-cfg=ruio_kqueue"),
         _ => {}
     }
 }

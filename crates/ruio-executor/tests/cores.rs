@@ -141,7 +141,7 @@ fn macos_workers_request_the_selected_affinity_tag() -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "watchos"))]
 #[test]
 fn runtime_threads_run_at_the_requested_qos() -> std::io::Result<()> {
     use ruio_executor::{Builder, Qos};

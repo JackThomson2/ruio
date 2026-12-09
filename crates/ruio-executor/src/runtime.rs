@@ -21,7 +21,7 @@ use crate::{context, coop};
 pub struct Builder {
     pub(crate) engine: NativeBuilder,
     spin: Duration,
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "watchos"))]
     qos: Option<crate::Qos>,
 }
 
@@ -55,11 +55,11 @@ impl Builder {
     /// them, and for work whose turns come within the budget: a single
     /// connection's round trip, say.
     ///
-    /// On macOS and iOS the budget is ignored. kqueue keeps its events in
-    /// the kernel, so each look for work is a system call, and a server on
-    /// one loopback connection, its client on another thread, made a fifth
-    /// fewer round trips with a budget of 20 µs than without, at twice the
-    /// CPU.
+    /// On macOS, iOS and watchOS the budget is ignored. kqueue keeps its
+    /// events in the kernel, so each look for work is a system call, and a
+    /// server on one loopback connection, its client on another thread, made
+    /// a fifth fewer round trips with a budget of 20 µs than without, at
+    /// twice the CPU.
     ///
     /// Off unless set; `Duration::ZERO` turns it off.
     ///
@@ -72,10 +72,10 @@ impl Builder {
     /// Puts the thread that builds the runtime, the thread it runs on, in
     /// quality-of-service class `qos`, as it does each core's thread when
     /// [`Cores`](crate::Cores) builds with it, after any affinity hint,
-    /// which could clear the class. On macOS and iOS a class above
+    /// which could clear the class. On macOS, iOS and watchOS a class above
     /// [`Qos::Default`](crate::Qos::Default) keeps the thread on the
     /// faster cores under load and runs it sooner when it wakes, at a cost
-    /// in energy that matters most on a phone. At
+    /// in energy that matters most on a phone or a watch. At
     /// [`Qos::Utility`](crate::Qos::Utility) and
     /// [`Qos::Background`](crate::Qos::Background) the runtime's timers fire
     /// as late as the system lets those classes' own, so that the thread
@@ -85,7 +85,7 @@ impl Builder {
     /// classes when it is built, however it came by it.
     ///
     /// The thread keeps its class unless set.
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "watchos"))]
     pub fn qos(mut self, qos: crate::Qos) -> Self {
         self.qos = Some(qos);
         self
@@ -99,7 +99,7 @@ impl Builder {
     /// `ruio_driver::Builder::build`; or if the thread cannot be put in the
     /// requested quality-of-service class.
     pub fn build(&self) -> io::Result<Runtime> {
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "watchos"))]
         if let Some(qos) = self.qos {
             qos.apply()?;
         }

@@ -452,6 +452,9 @@ async fn a_dropped_child_is_reaped_as_it_exits() -> io::Result<()> {
     Ok(())
 }
 
+// watchOS forbids fork, which pre_exec needs, so the standard library
+// fails such a spawn there as Unsupported.
+#[cfg(not(target_os = "watchos"))]
 #[ruio::test]
 async fn pre_exec_runs_in_the_child() -> io::Result<()> {
     let mut command = shell("exec /bin/sleep 30");

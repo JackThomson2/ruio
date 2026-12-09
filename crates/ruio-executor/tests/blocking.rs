@@ -401,7 +401,7 @@ fn a_spinning_pool_runs_jobs_as_any_other() {
 }
 
 /// Jobs and the quality-of-service classes they run in.
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "watchos"))]
 mod qos {
     use libc::qos_class_t::{self, *};
 

@@ -27,15 +27,15 @@ ruio-driver.workspace = true
 [target.'cfg(all(windows, not(ruio_engine = "park")))'.dependencies]
 ruio-iocp.workspace = true
 
-# The kqueue engine on macOS and iOS, selected as `cfg(ruio_kqueue)` by
-# build.rs.
-[target.'cfg(all(any(target_os = "macos", target_os = "ios"), not(ruio_engine = "park")))'.dependencies]
+# The kqueue engine on macOS, iOS and watchOS, selected as `cfg(ruio_kqueue)`
+# by build.rs.
+[target.'cfg(all(any(target_os = "macos", target_os = "ios", target_os = "watchos"), not(ruio_engine = "park")))'.dependencies]
 ruio-kqueue.workspace = true
 
 # CPU pinning on Linux, advisory Mach affinity on macOS and quality-of-service
-# classes on macOS and iOS, regardless of the I/O engine. On Windows the
-# executor declares its affinity calls.
-[target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))'.dependencies]
+# classes on macOS, iOS and watchOS, regardless of the I/O engine. On Windows
+# the executor declares its affinity calls.
+[target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "ios", target_os = "watchos"))'.dependencies]
 libc.workspace = true
 
 [dev-dependencies]

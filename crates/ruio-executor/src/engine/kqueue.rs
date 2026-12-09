@@ -1,4 +1,4 @@
-//! The kqueue engine on macOS and iOS unless built with
+//! The kqueue engine on macOS, iOS and watchOS unless built with
 //! `--cfg ruio_engine="park"`.
 
 use ruio_engine::{Engine, Unpark};

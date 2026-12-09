@@ -1,5 +1,5 @@
 //! Nonblocking socketpair I/O, without depending on the executor or facade.
-#![cfg(any(target_os = "macos", target_os = "ios"))]
+#![cfg(any(target_os = "macos", target_os = "ios", target_os = "watchos"))]
 
 use std::cell::RefCell;
 use std::io::{self, Read, Write};

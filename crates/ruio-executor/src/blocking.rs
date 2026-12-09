@@ -23,11 +23,12 @@
 //! is not coming. A pool may let one worker spin before sleeping, so that
 //! a job that comes soon after the last is taken without a system call.
 //! Spinning is off unless set, as it takes a core from a runtime pinned there.
-//! On macOS and iOS a job runs in the quality-of-service class of the thread
-//! that submitted it, as the system's own dispatch queues pass a class on
-//! with their work, or in the pool's, if it was built with one: a worker
-//! reads its own class before each job, which the job before may have
-//! changed, and takes on the job's with a system call when the two differ.
+//! On macOS, iOS and watchOS a job runs in the quality-of-service class of
+//! the thread that submitted it, as the system's own dispatch queues pass a
+//! class on with their work, or in the pool's, if it was built with one: a
+//! worker reads its own class before each job, which the job before may
+//! have changed, and takes on the job's with a system call when the two
+//! differ.
 
 use std::cell::UnsafeCell;
 use std::collections::VecDeque;
@@ -42,7 +43,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::coop;
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "watchos"))]
 use crate::qos::Class;
 use crate::sync::lock;
 use crate::task::JoinError;
@@ -60,11 +61,11 @@ const RX_TASK: usize = 4;
 const SUBMIT_CHUNK: usize = 128;
 
 /// Where the system has no quality-of-service classes, a job takes none on.
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "watchos")))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Class;
 
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "watchos")))]
 impl Class {
     fn current() -> Self {
         Self
@@ -119,8 +120,8 @@ pub struct Builder {
 impl Builder {
     /// A builder with the default configuration: up to 512 threads, each
     /// let go after ten seconds idle, no spinning, the standard library's
-    /// stack size, and on macOS and iOS each job in the class of the thread
-    /// that spawned it.
+    /// stack size, and on macOS, iOS and watchOS each job in the class of
+    /// the thread that spawned it.
     pub fn new() -> Self {
         Self {
             threads: 512,
@@ -181,7 +182,7 @@ impl Builder {
     /// nothing urgent waits for.
     ///
     /// Unless set, each job runs in the class of the thread that spawned it.
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "watchos"))]
     pub fn qos(mut self, qos: crate::Qos) -> Self {
         self.class = Some(qos.class());
         self
@@ -471,8 +472,8 @@ impl Pool {
     /// [`JoinError`] if it panicked or the job was aborted before it ran.
     /// The handle can be awaited from any thread, inside a runtime or not,
     /// and dropping it leaves the job to run, its output dropped as it is
-    /// made. On macOS and iOS the job runs in the quality-of-service class
-    /// of the calling thread, or in the pool's if it was built with one
+    /// made. On macOS, iOS and watchOS the job runs in the quality-of-service
+    /// class of the calling thread, or in the pool's if it was built with one
     /// (`Builder::qos`).
     pub fn spawn<F, R>(&self, f: F) -> BlockingHandle<R>
     where

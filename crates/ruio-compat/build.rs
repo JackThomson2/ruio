@@ -2,8 +2,8 @@
 //! build.rs, and with it which adapter the crate builds for the engine's
 //! streams and files. The engine is io_uring on Linux, as `cfg(ruio_uring)`,
 //! an I/O completion port on Windows, as `cfg(ruio_iocp)`, and kqueue on
-//! macOS and iOS, as `cfg(ruio_kqueue)`, unless the build asks for the park
-//! engine with `--cfg ruio_engine="park"`, which runs no I/O.
+//! macOS, iOS and watchOS, as `cfg(ruio_kqueue)`, unless the build asks for
+//! the park engine with `--cfg ruio_engine="park"`, which runs no I/O.
 //!
 //! The adapter is the ring's, as `cfg(ruio_compat_ring)`, where the engine
 //! is io_uring, and the one built on the traits of `ruio::io`, as
@@ -40,7 +40,7 @@ fn main() {
             println!("cargo::rustc-cfg=ruio_iocp");
             println!("cargo::rustc-cfg=ruio_compat_generic");
         }
-        "macos" | "ios" => println!("cargo::rustc-cfg=ruio_kqueue"),
+        "macos" | "ios" | "watchos" => println!("cargo::rustc-cfg=ruio_kqueue"),
         _ => {}
     }
 }

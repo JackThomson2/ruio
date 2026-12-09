@@ -1,12 +1,13 @@
-//! Quality-of-service classes, by which macOS and iOS place a thread.
+//! Quality-of-service classes, by which macOS, iOS and watchOS place a
+//! thread.
 
 use std::io;
 
-/// A thread's quality-of-service class on macOS and iOS, most urgent first.
-/// The system takes it into account in choosing the cores the thread runs
-/// on, what it yields to under load, and how long it may put off the
-/// thread's timers to save energy. A thread that asks for none runs as
-/// [`Qos::Default`].
+/// A thread's quality-of-service class on macOS, iOS and watchOS, most
+/// urgent first. The system takes it into account in choosing the cores the
+/// thread runs on, what it yields to under load, and how long it may put
+/// off the thread's timers to save energy. A thread that asks for none runs
+/// as [`Qos::Default`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Qos {
     /// Work the user is interacting with, as an app's main thread does.

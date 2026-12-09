@@ -1,8 +1,8 @@
 //! Chooses the engine the executor runs on, and tells the code: io_uring on
 //! Linux (`ruio_uring`), an I/O completion port on Windows (`ruio_iocp`),
-//! or kqueue on macOS and iOS (`ruio_kqueue`), unless the build asks for
-//! park with `--cfg ruio_engine="park"`; and the park engine everywhere
-//! else, until ruio has an engine there. Cargo.toml chooses the
+//! or kqueue on macOS, iOS and watchOS (`ruio_kqueue`), unless the build
+//! asks for park with `--cfg ruio_engine="park"`; and the park engine
+//! everywhere else, until ruio has an engine there. Cargo.toml chooses the
 //! dependencies by the same rule.
 
 use std::env;
@@ -19,7 +19,7 @@ fn main() {
     match os.as_str() {
         "linux" => println!("cargo::rustc-cfg=ruio_uring"),
         "windows" => println!("cargo::rustc-cfg=ruio_iocp"),
-        "macos" | "ios" => println!("cargo::rustc-cfg=ruio_kqueue"),
+        "macos" | "ios" | "watchos" => println!("cargo::rustc-cfg=ruio_kqueue"),
         _ => {}
     }
 }
