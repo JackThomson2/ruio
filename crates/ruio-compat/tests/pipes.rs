@@ -2,12 +2,7 @@
 //! traits over the pipes of a child that copies its input to its output,
 //! `cat`, or a Windows copying filter, each pipe with its own direction.
 
-#![cfg(all(
-    feature = "tokio",
-    feature = "futures-io",
-    feature = "hyper",
-    any(ruio_uring, ruio_iocp, ruio_kqueue)
-))]
+#![cfg(all(feature = "tokio", feature = "futures-io", feature = "hyper", ruio_io))]
 
 mod support;
 #[cfg(ruio_iocp)]

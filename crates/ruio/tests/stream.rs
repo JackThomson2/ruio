@@ -2,7 +2,7 @@
 //! readiness and signals through the `Stream` and `FusedStream` traits of
 //! futures-core, and futures-util's combinators over them.
 
-#![cfg(any(ruio_uring, ruio_iocp, ruio_kqueue))]
+#![cfg(ruio_io)]
 #![cfg(feature = "futures")]
 
 mod support;

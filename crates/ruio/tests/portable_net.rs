@@ -1,7 +1,7 @@
 //! The portable sockets: `Send` and `Sync` streams and listeners, read and
 //! written with system calls made at once on whichever thread polls them.
 
-#![cfg(any(ruio_uring, ruio_iocp, ruio_kqueue))]
+#![cfg(ruio_io)]
 
 mod support;
 

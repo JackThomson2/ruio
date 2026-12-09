@@ -5,11 +5,7 @@
 //! ruio runtime, and from Tokio workers on Linux (with a foreign ring),
 //! Windows (with a foreign handle port) or macOS (with the blocking pool).
 
-#![cfg(all(
-    feature = "tokio",
-    feature = "futures-io",
-    any(ruio_uring, ruio_iocp, ruio_kqueue)
-))]
+#![cfg(all(feature = "tokio", feature = "futures-io", ruio_io))]
 
 mod support;
 

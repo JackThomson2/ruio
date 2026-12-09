@@ -1252,7 +1252,10 @@ TCP, UDP, descriptor and file I/O described below. Park runs no I/O.
   across the dependency graph, so a library that enabled one would move
   every binary using it off io_uring. The build scripts of `ruio-executor`,
   `ruio` and `ruio-compat` use `ruio-build` to emit `cfg(ruio_uring)`,
-  `cfg(ruio_iocp)` or `cfg(ruio_kqueue)`. The Cargo manifests select the
+  `cfg(ruio_iocp)` or `cfg(ruio_kqueue)`, and with any of them
+  `cfg(ruio_io)`: what every engine with I/O offers is gated on that,
+  and an engine is named only where it differs from the others, so that
+  a new one is a row of `ruio-build`'s. The Cargo manifests select the
   matching engine dependency, so a build for one engine does not compile
   the others at all. Cargo evaluates a `--cfg` of `RUSTFLAGS` in
   target-specific dependency tables, and a build with another gets a
@@ -2002,8 +2005,9 @@ Adding an engine takes:
    crate's documentation and comes before the rest, as an empty build
    keeps the crate attributes above the cfg alone, and so none of the
    links to items it does not have.
-2. Select the engine for its systems in the build scripts and Cargo
-   manifests and name it `Native` in `ruio-executor/src/engine.rs`.
+2. Select the engine for its systems in `ruio-build`, which gives the
+   code its cfg and `cfg(ruio_io)` with it, and in the Cargo manifests,
+   and name it `Native` in `ruio-executor/src/engine.rs`.
    `Remote` holds its unparker. An engine that needs more can provide its
    own remote handle and public API, as `engine/uring.rs` does.
 3. The I/O API on it: its part of `ruio`'s modules as files of its own,

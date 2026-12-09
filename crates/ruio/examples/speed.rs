@@ -25,7 +25,7 @@ mod portable;
 #[path = "speed/watchdog.rs"]
 mod watchdog;
 
-#[cfg(any(ruio_uring, ruio_iocp, ruio_kqueue))]
+#[cfg(ruio_io)]
 mod timed {
     use std::cell::Cell;
     use std::future::Future;
@@ -293,7 +293,7 @@ mod timed {
     }
 }
 
-#[cfg(any(ruio_uring, ruio_iocp, ruio_kqueue))]
+#[cfg(ruio_io)]
 #[ruio::main]
 async fn main() -> std::io::Result<()> {
     #[cfg(ruio_kqueue)]
@@ -313,7 +313,7 @@ async fn main() -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(not(any(ruio_uring, ruio_iocp, ruio_kqueue)))]
+#[cfg(not(ruio_io))]
 fn main() {
     println!("ruio has no I/O to time on this engine");
 }

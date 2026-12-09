@@ -194,7 +194,7 @@ Building with `--cfg ruio_engine="park"` disables
 the kqueue I/O modules."#
 )]
 #![cfg_attr(
-    not(any(ruio_uring, ruio_iocp, ruio_kqueue)),
+    not(ruio_io),
     doc = r#"
 Built for a system whose engine ruio offers no I/O on yet, ruio has the
 executor's API alone. This also holds wherever it is built with
@@ -251,7 +251,7 @@ pub mod net;
 #[cfg(ruio_kqueue)]
 #[path = "net/kqueue.rs"]
 pub mod net;
-#[cfg(any(ruio_uring, ruio_kqueue, ruio_iocp))]
+#[cfg(ruio_io)]
 #[path = "net/portable/udp.rs"]
 mod portable_udp;
 #[cfg(ruio_kqueue)]

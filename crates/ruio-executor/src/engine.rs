@@ -23,7 +23,7 @@ mod uring;
 #[cfg(ruio_uring)]
 pub(crate) use uring::{Native, Remote, public};
 
-#[cfg(not(any(ruio_uring, ruio_iocp, ruio_kqueue)))]
+#[cfg(not(ruio_io))]
 pub(crate) use ruio_engine::park::Parker as Native;
 pub(crate) use ruio_engine::{Build, Engine};
 #[cfg(ruio_iocp)]

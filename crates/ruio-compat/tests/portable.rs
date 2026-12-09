@@ -3,12 +3,7 @@
 //! writing from them; hyper over HTTP/1.1 and HTTP/2 and over TLS through it,
 //! and a connection that moves between cores.
 
-#![cfg(all(
-    feature = "hyper",
-    feature = "tokio",
-    feature = "futures-io",
-    any(ruio_uring, ruio_iocp, ruio_kqueue)
-))]
+#![cfg(all(feature = "hyper", feature = "tokio", feature = "futures-io", ruio_io))]
 
 mod support;
 

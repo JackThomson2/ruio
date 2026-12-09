@@ -2,7 +2,7 @@
 //! to hyper's client over tokio-rustls on ruio too, and to a blocking
 //! client of rustls's own.
 
-#![cfg(all(feature = "tokio", any(ruio_uring, ruio_iocp, ruio_kqueue)))]
+#![cfg(all(feature = "tokio", ruio_io))]
 
 mod support;
 

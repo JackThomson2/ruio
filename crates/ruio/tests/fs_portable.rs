@@ -1,6 +1,6 @@
 //! File operations that can move between threads and runtimes.
 
-#![cfg(any(ruio_uring, ruio_iocp, ruio_kqueue))]
+#![cfg(ruio_io)]
 
 mod support;
 

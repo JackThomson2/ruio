@@ -1,6 +1,6 @@
 //! UDP sockets inside the runtime.
 
-#![cfg(any(ruio_uring, ruio_iocp, ruio_kqueue))]
+#![cfg(ruio_io)]
 
 mod support;
 

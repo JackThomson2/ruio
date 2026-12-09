@@ -4,7 +4,7 @@
 //! binary, so a wait that went to one would fail with `Unsupported` instead;
 //! kqueue and IOCP also return `Unsupported` with nowhere to wait.
 
-#![cfg(all(feature = "tokio-reactor", any(ruio_uring, ruio_iocp, ruio_kqueue)))]
+#![cfg(all(feature = "tokio-reactor", ruio_io))]
 
 use std::future::{Future, poll_fn};
 use std::io;

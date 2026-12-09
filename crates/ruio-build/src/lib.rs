@@ -20,11 +20,13 @@ pub fn cfg_contains(var: &str, value: &str) -> bool {
     env::var(var).is_ok_and(|values| values.split(',').any(|given| given == value))
 }
 
-/// Emits the engine cfg for the calling crate's build script. Park, whether
-/// requested explicitly or selected for a target without I/O, emits none.
+/// Emits the engine cfg for the calling crate's build script, and with it
+/// `cfg(ruio_io)`, which every engine that runs I/O has, so that code gates
+/// what they all offer without naming them. Park, whether requested
+/// explicitly or selected for a target without I/O, emits neither.
 pub fn configure_engine() -> Engine {
     println!("cargo::rerun-if-changed=build.rs");
-    println!("cargo::rustc-check-cfg=cfg(ruio_uring, ruio_iocp, ruio_kqueue)");
+    println!("cargo::rustc-check-cfg=cfg(ruio_uring, ruio_iocp, ruio_kqueue, ruio_io)");
     if cfg_contains("CARGO_CFG_RUIO_ENGINE", "park") {
         return Engine::Park;
     }
@@ -36,5 +38,6 @@ pub fn configure_engine() -> Engine {
         _ => return Engine::Park,
     };
     println!("cargo::rustc-cfg={cfg}");
+    println!("cargo::rustc-cfg=ruio_io");
     engine
 }
