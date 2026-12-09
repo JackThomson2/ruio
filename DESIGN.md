@@ -967,7 +967,9 @@ baseline are used only when probed.
   a batch of edits rather than after each insert and removal.
   `cargo bench -p ruio-executor --bench timers` measures local resets,
   distinct off-worker arms installed then retired, and repeated off-worker
-  resets with batched or concurrent owner turns. Compare release builds
+  resets with batched or concurrent owner turns. Fresh arm and retirement
+  are timed separately for batches of one and 128 sleeps; each phase
+  includes the owner turn that processes its changes. Compare release builds
   on the same machine. These are management costs, not wakeup latency or
   the wheel's resolution. On io_uring the benchmark also counts ring waits
   when an otherwise idle worker postpones an already armed sleep.

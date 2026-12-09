@@ -14,18 +14,22 @@ use ruio_executor::{Handle, Runtime, time, yield_now};
 
 const BATCH: usize = 128;
 const BATCHES: usize = 1024;
+const SAMPLES: usize = 7;
+
+fn report(label: &str, mut samples: [Duration; SAMPLES], operations: usize) {
+    samples.sort_unstable();
+    let ns = samples[SAMPLES / 2].as_secs_f64() * 1e9;
+    println!("{label}: {:.1} ns/op", ns / operations as f64);
+}
 
 fn measure(label: &str, mut run: impl FnMut()) {
     run();
-    let mut samples = [Duration::ZERO; 7];
-    for sample in &mut samples {
+    let samples = std::array::from_fn(|_| {
         let start = Instant::now();
         run();
-        *sample = start.elapsed();
-    }
-    samples.sort_unstable();
-    let ns = samples[samples.len() / 2].as_secs_f64() * 1e9;
-    println!("{label}: {:.1} ns/op", ns / (BATCH * BATCHES) as f64);
+        start.elapsed()
+    });
+    report(label, samples, BATCH * BATCHES);
 }
 
 fn deadlines() -> [Instant; 2] {
@@ -69,20 +73,51 @@ fn reset_batches(handle: &Handle, mut fence: impl FnMut()) {
 }
 
 /// Distinct sleeps, all installed before cancellation. Reusing one sleep's
-/// registration must not hide regressions for one-shot callers.
-fn fresh_batches(owner: &Runtime, handle: &Handle) {
+/// registration must not hide regressions for one-shot callers. Each phase
+/// includes the fence at which the owner has processed those changes.
+fn fresh_batches(owner: &Runtime, handle: &Handle, batch_size: usize) -> (Duration, Duration) {
     let due = deadlines();
-    let mut timers = Vec::with_capacity(BATCH);
+    let mut timers = Vec::with_capacity(batch_size);
     let mut cx = Context::from_waker(Waker::noop());
+    let mut arm = Duration::ZERO;
+    let mut retire = Duration::ZERO;
     for batch in 0..BATCHES {
-        for _ in 0..BATCH {
+        let start = Instant::now();
+        for _ in 0..batch_size {
             let mut sleep = handle.sleep_until(due[batch % 2]);
             assert!(black_box(Pin::new(&mut sleep).poll(&mut cx)).is_pending());
             timers.push(sleep);
         }
         owner.block_on(handle.spawn(async {})).unwrap();
+        let installed = Instant::now();
         timers.clear();
         owner.block_on(handle.spawn(async {})).unwrap();
+        retire += installed.elapsed();
+        arm += installed - start;
+    }
+    (arm, retire)
+}
+
+fn measure_fresh(owner: &Runtime, handle: &Handle, batch: usize) {
+    fresh_batches(owner, handle, batch);
+    let samples = std::array::from_fn(|_| fresh_batches(owner, handle, batch));
+    let ops = batch * BATCHES;
+    report(
+        &format!("remote fresh arm, batch {batch}"),
+        samples.map(|s| s.0),
+        ops,
+    );
+    report(
+        &format!("remote fresh retire, batch {batch}"),
+        samples.map(|s| s.1),
+        ops,
+    );
+    if batch == BATCH {
+        report(
+            "remote fresh arm + retire",
+            samples.map(|(a, r)| a + r),
+            ops,
+        );
     }
 }
 
@@ -120,11 +155,13 @@ fn main() {
     }
     let owner = Runtime::new().expect("create timer runtime");
     let handle = owner.handle();
-    println!("Median of 7 runs, {BATCH} operations per batch; lower is better.");
+    println!(
+        "Median of {SAMPLES} runs, {BATCH} operations per batch unless noted; lower is better."
+    );
     measure("local reset + poll", || local(&owner));
-    measure("remote fresh arm + retire", || {
-        fresh_batches(&owner, &handle)
-    });
+    for batch in [1, BATCH] {
+        measure_fresh(&owner, &handle, batch);
+    }
     measure("remote reset + poll, batched owner", || {
         reset_batches(&handle, || owner.block_on(handle.spawn(async {})).unwrap())
     });
