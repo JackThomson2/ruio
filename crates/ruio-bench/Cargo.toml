@@ -27,8 +27,12 @@ tokio-stream = { version = "0.1.17", default-features = false }
 tokio-util = { version = "0.7.19", default-features = false }
 
 [dev-dependencies]
-# Both locks in the contention benchmark spend the host runtime's budget.
+# The contention benchmarks spend the host runtime's budget on both implementations.
 ruio-sync = { workspace = true, features = ["tokio-coop"] }
+
+[[bench]]
+name = "mpsc"
+harness = false
 
 [[bench]]
 name = "rwlock"

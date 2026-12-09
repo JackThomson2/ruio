@@ -19,6 +19,12 @@
 //! Each `broadcast` step publishes one value. `ready` reads it back on one
 //! subscription, `fanout` on four, and `wake` parks the reader before the
 //! send. `overwrite` keeps a subscriber alive but never drains the ring.
+//! MPSC `ready` steps send and receive one message; `wake` parks the receiver
+//! first. `bounded full` parks a sender behind 64 buffered messages, then
+//! receives one and completes the send. Each MPSC `batch` step enqueues
+//! 64 messages and takes them with `recv_many` into a reused buffer;
+//! `unbounded backlog` receives that batch one message at a time.
+//! `blocking` pairs an immediate send with an already-ready `blocking_recv`.
 //! `oneshot` includes creating the channel. `watch send` replaces the value
 //! with no waiter; `watch wake` parks a receiver before the send.
 //! `cancel rearm` repeatedly registers and drops a wait on one token. The
@@ -35,7 +41,9 @@ use futures_util::FutureExt;
 use super::{Load, Micro, rate};
 
 mod tokio_sync {
-    pub(super) use tokio::sync::{Mutex, Notify, RwLock, Semaphore, broadcast, oneshot, watch};
+    pub(super) use tokio::sync::{
+        Mutex, Notify, RwLock, Semaphore, broadcast, mpsc, oneshot, watch,
+    };
     pub(super) use tokio_util::sync::CancellationToken;
 }
 
@@ -64,6 +72,39 @@ fn measure(load: &Load, step: impl AsyncFnMut()) -> io::Result<f64> {
 
 fn park(wait: impl Future) {
     assert!(wait.now_or_never().is_none(), "waiter did not park");
+}
+
+macro_rules! bounded_ready {
+    ($name:literal, $capacity:literal) => {
+        pair!($name, |sync, load| {
+            let (tx, mut rx) = sync::mpsc::channel($capacity);
+            measure(load, async || {
+                tx.send(1_u64).await.unwrap();
+                black_box(rx.recv().await.unwrap());
+            })
+        })
+    };
+}
+
+const MPSC_BATCH: usize = 64;
+
+fn batch_rate(
+    load: &Load,
+    send: impl Fn(u64),
+    mut receive: impl AsyncFnMut(&mut Vec<u64>, usize) -> usize,
+) -> io::Result<f64> {
+    let mut buffer = Vec::with_capacity(MPSC_BATCH);
+    measure(load, async || {
+        for i in 0..MPSC_BATCH {
+            send(i as u64);
+        }
+        while buffer.len() < MPSC_BATCH {
+            let left = MPSC_BATCH - buffer.len();
+            assert_ne!(receive(&mut buffer, left).await, 0, "channel closed early");
+        }
+        black_box(buffer.as_slice());
+        buffer.clear();
+    })
 }
 
 // This row belongs to `micro`, not the single-threaded `sync` suite.
@@ -246,6 +287,93 @@ pub(crate) const ALL: &[Micro] = &[
             let (tx, rx) = sync::oneshot::channel();
             tx.send(1_u64).unwrap();
             black_box(rx.await.unwrap());
+        })
+    }),
+    bounded_ready!("bounded ready 1", 1),
+    bounded_ready!("bounded ready 64", 64),
+    pair!("bounded try", |sync, load| {
+        let (tx, mut rx) = sync::mpsc::channel(64);
+        super::entry_rate(load, || {
+            tx.try_send(1_u64).unwrap();
+            rx.try_recv().unwrap()
+        })
+    }),
+    pair!("bounded blocking 1", |sync, load| {
+        let (tx, mut rx) = sync::mpsc::channel(1);
+        super::entry_rate(load, || {
+            tx.try_send(1_u64).unwrap();
+            rx.blocking_recv().unwrap()
+        })
+    }),
+    pair!("bounded wake", |sync, load| {
+        let (tx, mut rx) = sync::mpsc::channel(64);
+        measure(load, async || {
+            let mut wait = pin!(rx.recv());
+            park(wait.as_mut());
+            tx.try_send(1_u64).unwrap();
+            black_box(wait.await.unwrap());
+        })
+    }),
+    pair!("bounded full", |sync, load| {
+        let (tx, mut rx) = sync::mpsc::channel(64);
+        for _ in 0..64 {
+            tx.try_send(1_u64).unwrap();
+        }
+        measure(load, async || {
+            let mut send = pin!(tx.send(1_u64));
+            park(send.as_mut());
+            black_box(rx.recv().await.unwrap());
+            send.await.unwrap();
+        })
+    }),
+    pair!("bounded batch", |sync, load| {
+        let (tx, mut rx) = sync::mpsc::channel(MPSC_BATCH);
+        batch_rate(
+            load,
+            |i| tx.try_send(i).unwrap(),
+            async |buf, n| rx.recv_many(buf, n).await,
+        )
+    }),
+    pair!("unbounded ready", |sync, load| {
+        let (tx, mut rx) = sync::mpsc::unbounded_channel();
+        measure(load, async || {
+            tx.send(1_u64).unwrap();
+            black_box(rx.recv().await.unwrap());
+        })
+    }),
+    pair!("unbounded blocking", |sync, load| {
+        let (tx, mut rx) = sync::mpsc::unbounded_channel();
+        super::entry_rate(load, || {
+            tx.send(1_u64).unwrap();
+            rx.blocking_recv().unwrap()
+        })
+    }),
+    pair!("unbounded wake", |sync, load| {
+        let (tx, mut rx) = sync::mpsc::unbounded_channel();
+        measure(load, async || {
+            let mut wait = pin!(rx.recv());
+            park(wait.as_mut());
+            tx.send(1_u64).unwrap();
+            black_box(wait.await.unwrap());
+        })
+    }),
+    pair!("unbounded batch", |sync, load| {
+        let (tx, mut rx) = sync::mpsc::unbounded_channel();
+        batch_rate(
+            load,
+            |i| tx.send(i).unwrap(),
+            async |buf, n| rx.recv_many(buf, n).await,
+        )
+    }),
+    pair!("unbounded backlog", |sync, load| {
+        let (tx, mut rx) = sync::mpsc::unbounded_channel();
+        measure(load, async || {
+            for i in 0..MPSC_BATCH {
+                tx.send(i as u64).unwrap();
+            }
+            for _ in 0..MPSC_BATCH {
+                black_box(rx.recv().await.unwrap());
+            }
         })
     }),
     pair!("broadcast ready", |sync, load| {
