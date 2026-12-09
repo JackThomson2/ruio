@@ -205,17 +205,19 @@ impl<T> fmt::Debug for Permit<'_, T> {
 }
 
 struct SendFuture<'a, T, const COOP: bool> {
-    inner: &'a Inner<T>,
+    sender: &'a Sender<T>,
     value: Option<T>,
-    node: WaitNode,
+    /// Once installed on a full channel the node stays in place through drop.
+    node: Option<WaitNode>,
 }
 
 impl<T, const COOP: bool> Drop for SendFuture<'_, T, COOP> {
     #[inline]
     fn drop(&mut self) {
-        let node = NonNull::from(&self.node);
-        // SAFETY: `self` was pinned whenever `node` was linked into a waitlist.
-        unsafe { self.inner.cancel_waiter(node) };
+        if let Some(node) = &self.node {
+            // SAFETY: A linked node stays pinned until cancelled here.
+            unsafe { self.sender.inner.cancel_waiter(NonNull::from(node)) };
+        }
     }
 }
 
@@ -229,51 +231,60 @@ impl<T, const COOP: bool> Future for SendFuture<'_, T, COOP> {
         } else {
             None
         };
-        // SAFETY: `self` is `!Unpin` and pinned; we only take a raw pointer to
-        // `node` (never `&mut WaitNode`) so waitlist aliases remain valid.
-        let this = unsafe { Pin::into_inner_unchecked(self) as *mut Self };
-        // SAFETY: `this` is valid for the duration of `poll`.
-        let inner = unsafe { (*this).inner };
-        // SAFETY: `this` is valid for the duration of `poll`.
-        let node_ptr = unsafe { addr_of!((*this).node) }.cast_mut();
-        // SAFETY: `node_ptr` points to a field of live `this`.
-        let node = unsafe { NonNull::new_unchecked(node_ptr) };
-        let res = match inner {
-            Inner::Ring(r) => match ready!(r.poll_send_inner(node, cx)) {
-                Ok(seq) => {
-                    // SAFETY: `value` is only accessed on the polling task thread.
-                    let val = unsafe { &mut (*this).value }
-                        .take()
-                        .expect("SendFuture polled after ready");
-                    // SAFETY: `poll_send_inner` claimed `seq` exclusively and
-                    // synchronized after any prior read of `seq - cap`.
-                    unsafe { r.write_slot(seq, val) };
-                    Ok(())
-                }
-                Err(()) => {
-                    // SAFETY: `value` is only accessed on the polling task thread.
-                    let val = unsafe { &mut (*this).value }
-                        .take()
-                        .expect("SendFuture polled after ready");
-                    Err(error::SendError(val))
-                }
-            },
-            Inner::Compact(c) => {
-                // SAFETY: `value` is only accessed on the polling task thread.
-                let slot = unsafe { &mut (*this).value };
-                // SAFETY: `node` is pinned and cancelled on drop.
-                match ready!(unsafe { c.poll_send::<false>(node, slot, cx) }) {
-                    Ok(()) => Ok(()),
-                    Err(()) => Err(error::SendError(
-                        slot.take().expect("SendFuture polled after ready"),
-                    )),
-                }
-            }
-        };
+        let result = ready!(self.poll_send(cx));
         if let Some(budget) = budget {
             budget.made_progress();
         }
-        Poll::Ready(res)
+        Poll::Ready(result)
+    }
+}
+
+impl<T, const COOP: bool> SendFuture<'_, T, COOP> {
+    #[inline]
+    fn poll_send(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(), error::SendError<T>>> {
+        let sender = self.sender;
+        // SAFETY: Project the fields separately. Never mutably borrow a node
+        // whose address may already have been published.
+        let this = unsafe { Pin::into_inner_unchecked(self) as *mut Self };
+        // SAFETY: Only the poller accesses the unpinned value.
+        let value = unsafe { &mut (*this).value };
+        // SAFETY: `this` is live and the node field stays pinned.
+        let field = unsafe { &raw mut (*this).node };
+        // SAFETY: Only the poller initializes the option. A published node
+        // is shared and its mutable fields use interior mutability.
+        let node = if let Some(node) = unsafe { &*field }.as_ref() {
+            NonNull::from(node)
+        } else {
+            match sender.try_send(value.take().expect("SendFuture polled after ready")) {
+                Ok(()) => return Poll::Ready(Ok(())),
+                Err(error::TrySendError::Closed(v)) => {
+                    return Poll::Ready(Err(error::SendError(v)));
+                }
+                Err(error::TrySendError::Full(v)) => *value = Some(v),
+            }
+            // SAFETY: The option was None, so no node is linked or borrowed.
+            let node = unsafe { (&mut *field).insert(WaitNode::new()) };
+            NonNull::from(&*node)
+        };
+        let result = match &sender.inner {
+            Inner::Ring(r) => {
+                // SAFETY: The initialized node is pinned and cancelled on drop.
+                ready!(unsafe { r.poll_send_inner(node, cx) }).map(|seq| {
+                    let val = value.take().expect("SendFuture polled after ready");
+                    // SAFETY: `poll_send_inner` claimed `seq` exclusively and
+                    // synchronized after any prior read of `seq - cap`.
+                    unsafe { r.write_slot(seq, val) };
+                })
+            }
+            Inner::Compact(c) => {
+                // SAFETY: `node` is pinned and cancelled on drop.
+                ready!(unsafe { c.poll_send::<false>(node, value, cx) })
+            }
+        };
+        Poll::Ready(result.map_err(|()| error::SendError(value.take().expect("unsent value"))))
     }
 }
 
@@ -328,9 +339,9 @@ impl<T> Sender<T> {
     #[inline]
     pub async fn send(&self, value: T) -> Result<(), error::SendError<T>> {
         SendFuture::<T, true> {
-            inner: &self.inner,
+            sender: self,
             value: Some(value),
-            node: WaitNode::new(),
+            node: None,
         }
         .await
     }
@@ -352,9 +363,9 @@ impl<T> Sender<T> {
             Err(error::TrySendError::Closed(v)) => Err(error::SendError(v)),
             Err(error::TrySendError::Full(v)) => {
                 let mut fut = std::pin::pin!(SendFuture::<T, false> {
-                    inner: &self.inner,
+                    sender: self,
                     value: Some(v),
-                    node: WaitNode::new(),
+                    node: Some(WaitNode::new()),
                 });
                 park_thread(|cx| fut.as_mut().poll(cx))
             }

@@ -961,24 +961,21 @@ impl<T> Ring<T> {
         Ok(self.read_ready_slot(head, slot))
     }
 
+    /// The immediate send was full. Recheck capacity under the waiter lock
+    /// when registering, so a dequeue between attempts is not missed.
+    ///
+    /// # Safety
+    /// `node` is this send's initialized, pinned waiter. The caller must
+    /// cancel it before its storage is freed.
     #[inline]
-    pub(super) fn poll_send_inner(
+    pub(super) unsafe fn poll_send_inner(
         &self,
         node: NonNull<WaitNode>,
         cx: &Context<'_>,
     ) -> Poll<Result<u64, ()>> {
         // SAFETY: `node` is pinned for the lifetime of the future.
         let st = unsafe { (*node.as_ptr()).state.load(Ordering::Acquire) };
-        if st == NODE_IDLE {
-            match self.try_claim_fast() {
-                Ok(seq) => Poll::Ready(Ok(seq)),
-                Err(ClaimErr::Closed) => Poll::Ready(Err(())),
-                Err(ClaimErr::Full | ClaimErr::RetryFast) => {
-                    // SAFETY: Caller guarantees `node` is pinned and cancelled on drop.
-                    unsafe { self.poll_wait_slow::<false>(node, cx, st) }
-                }
-            }
-        } else if st == NODE_GRANTED {
+        if st == NODE_GRANTED {
             // SAFETY: Already unlinked by `rx`.
             unsafe { (*node.as_ptr()).state.store(NODE_IDLE, Ordering::Relaxed) };
             Poll::Ready(self.claim_granted_send())

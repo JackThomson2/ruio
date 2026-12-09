@@ -39,6 +39,21 @@ fn block_on_with_race<F: Future>(future: F, race: impl FnOnce()) -> F::Output {
 }
 
 #[test]
+fn first_full_sender_races_one_free_slot() {
+    loom::model(|| {
+        let (tx, mut rx) = channel(2);
+        tx.try_send(1).unwrap();
+        tx.try_send(2).unwrap();
+        let writer = thread::spawn(move || block_on(tx.send(3)).unwrap());
+        assert_eq!(block_on(rx.recv()), Some(1));
+        // There will be no second dequeue to rescue a missed registration.
+        writer.join().unwrap();
+        assert_eq!(rx.try_recv(), Ok(2));
+        assert_eq!(rx.try_recv(), Ok(3));
+    });
+}
+
+#[test]
 fn cancel_reserve_races_dequeue() {
     for cap in [1, 2] {
         loom::model(move || {
