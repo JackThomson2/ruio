@@ -1,6 +1,6 @@
 //! The runtime the current thread is running, if any.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::ptr;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -8,14 +8,8 @@ use std::sync::Arc;
 use crate::scheduler::{Scheduler, Shared};
 
 thread_local! {
-    /// The thread's current scheduler, which the thread's `block_on` keeps
-    /// alive.
-    static CURRENT: RefCell<Option<Rc<Scheduler>>> = const { RefCell::new(None) };
-
-    /// The same scheduler, as the hot paths reach it: a plain pointer, null
-    /// outside a runtime, read without the cell's bookkeeping. Set after
-    /// `CURRENT` and cleared before it, so that it never names a scheduler
-    /// `CURRENT` does not keep alive.
+    /// Null outside a runtime. The entry guard owns the scheduler while
+    /// its address is installed, including during runtime shutdown.
     static ACTIVE: Cell<*const Scheduler> = const { Cell::new(ptr::null()) };
 }
 
@@ -24,38 +18,39 @@ thread_local! {
 /// # Panics
 ///
 /// If the thread is already running a runtime.
+#[inline]
 pub(crate) fn enter(scheduler: Rc<Scheduler>) -> Enter {
-    let active = Rc::as_ptr(&scheduler);
-    CURRENT.with(|current| {
-        let mut current = current.borrow_mut();
-        assert!(
-            current.is_none(),
-            "cannot run a ruio runtime from inside another one on the same thread"
-        );
-        *current = Some(scheduler);
-    });
-    ACTIVE.with(|slot| slot.set(active));
-    Enter(())
+    enter_if_idle(scheduler)
+        .expect("cannot run a ruio runtime from inside another one on the same thread")
 }
 
 /// Like [`enter`], but does nothing if the thread is running a runtime.
+#[inline]
 pub(crate) fn enter_if_idle(scheduler: Rc<Scheduler>) -> Option<Enter> {
-    let idle = CURRENT
-        .try_with(|current| current.borrow().is_none())
-        .unwrap_or(false);
-    idle.then(|| enter(scheduler))
+    ACTIVE
+        .try_with(|slot| {
+            if !slot.get().is_null() {
+                return None;
+            }
+            slot.set(Rc::as_ptr(&scheduler));
+            Some(Enter {
+                _scheduler: scheduler,
+            })
+        })
+        .ok()
+        .flatten()
 }
 
 /// Restores the thread to running no runtime when dropped.
-pub(crate) struct Enter(());
+pub(crate) struct Enter {
+    _scheduler: Rc<Scheduler>,
+}
 
 impl Drop for Enter {
+    #[inline]
     fn drop(&mut self) {
+        // Clear the pointer before the guard releases its reference.
         let _ = ACTIVE.try_with(|slot| slot.set(ptr::null()));
-        // Dropped outside the borrow, since dropping a scheduler runs code
-        // that may look at the current runtime.
-        let previous = CURRENT.try_with(|current| current.borrow_mut().take());
-        drop(previous);
     }
 }
 
@@ -67,9 +62,8 @@ pub(crate) fn with_current<R>(f: impl FnOnce(&Scheduler) -> R) -> Option<R> {
     if scheduler.is_null() {
         return None;
     }
-    // SAFETY: `ACTIVE` names a scheduler only while `CURRENT` keeps it
-    // alive, and the thread's `block_on` holds `CURRENT` for as long as it
-    // runs, so the scheduler outlives this call.
+    // SAFETY: the thread's block_on or shutdown holds the entry guard
+    // around its callbacks. Its `Rc` keeps the scheduler alive throughout.
     Some(f(unsafe { &*scheduler }))
 }
 

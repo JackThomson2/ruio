@@ -731,6 +731,18 @@ fn block_on_inside_block_on_panics() {
 }
 
 #[test]
+fn shutting_down_another_runtime_leaves_the_current_one_entered() {
+    let outer = Runtime::new().unwrap();
+    let other = Runtime::new().unwrap();
+    outer.block_on(async {
+        drop(other);
+        let task = spawn(async {});
+        yield_now().await;
+        assert!(task.is_finished(), "the outer runtime must own the task");
+    });
+}
+
+#[test]
 #[should_panic(expected = "inside a ruio runtime")]
 fn spawn_outside_a_runtime_panics() {
     drop(spawn(async {}));
