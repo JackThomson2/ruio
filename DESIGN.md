@@ -3406,7 +3406,7 @@ their buffers, read on after a full chunk and check every file's length.
 The walk, regex matching, runtime setup and page eviction are not timed.
 Use an immutable tree on one block device. Each reader gets a data-page-cold
 pass as for `cold-read`, followed immediately by a warm pass; metadata
-stays warm. The readers alternate which pair goes first.
+stays warm. The readers rotate which pair goes first.
 
 With fresh direct slots, each file needs an open, its reads and a close.
 A scanner can instead keep the `DirectFd` from each lane and use
@@ -3433,6 +3433,26 @@ wall time was essentially unchanged; cold time fell 5.4% despite more
 enters. The device read counter advanced by 6.34 MiB per cold pass and
 zero per warm pass at the median. These are scan I/O times, not
 end-to-end search times.
+
+A batch cannot start its ninth file until all of its first eight finish.
+The `Rolling` rows instead let each lane take the next path as soon as it
+finishes its file. Both policies have at most eight buffers and eight
+direct slots on the same ring. On the same tree and CPU, medians of
+20 runs with each slot and window policy in the same binary:
+
+| Slots | Window | SQEs/file | Warm ms | Cold ms | Cold enters/file |
+|---|---|---:|---:|---:|---:|
+| Fresh | Batch | 3.009 | 1.876 | 52.026 | 0.543 |
+| Fresh | Rolling | 3.009 | 2.029 | 37.523 | 1.504 |
+| Reused | Batch | 2.026 | 1.890 | 47.538 | 0.860 |
+| Reused | Rolling | 2.026 | 1.931 | 36.604 | 1.554 |
+
+With reused slots, refilling lanes cut cold scan time by 23% without
+removing any requests. It did not improve warm time, and the cold scan
+entered the kernel more often. This scheduling choice belongs to the
+reader: it needs another path available when a lane finishes. A consumer
+that must publish results in path order also needs to bound how far it
+reads ahead of its oldest unfinished file.
 
 ### Scaling across cores
 
