@@ -9,8 +9,8 @@ publish.workspace = true
 # The only crate that depends on another runtime: it is what ruio is
 # measured against.
 [dependencies]
-# For `StreamExt`, over ruio's streams and tokio-stream's wrappers.
-futures-util = { version = "0.3.34", default-features = false }
+# For `StreamExt` and for joining a batch of file reads.
+futures-util = { version = "0.3.34", default-features = false, features = ["alloc"] }
 http-body-util = "0.1.5"
 hyper = { version = "1.11.1", features = ["client", "http1", "http2", "server"] }
 # The legacy client, on both runtimes, and tokio's executor, timer and

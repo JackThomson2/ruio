@@ -1,9 +1,9 @@
-//! Cold-cache reads of a directory tree: how many reads the block device is
-//! asked for when every file of the tree is read whole, with
+//! Whole-tree file I/O. [`scan`] measures small batches of opens and reads;
+//! [`cold_read`] counts the reads the block device is asked for with
 //! `std::fs::read` and with `ruio::fs::read`, from a page cache that holds
 //! none of the tree.
 //!
-//! Each run first drops the tree's pages from the page cache, file by file,
+//! Each cold run first drops the tree's pages from the page cache, file by file,
 //! with `posix_fadvise(POSIX_FADV_DONTNEED)`, which needs no privilege and
 //! leaves the rest of the host's cache alone; dirty pages, such as a fresh
 //! copy leaves, are written back first, since the kernel drops only clean
@@ -32,6 +32,8 @@ use std::time::Instant;
 
 use crate::{median, sys};
 
+pub(crate) mod scan;
+
 /// What to read, and how.
 #[derive(Debug)]
 pub(crate) struct Load {
@@ -50,16 +52,23 @@ const SECTOR: f64 = 512.0;
 /// A mebibyte, in bytes.
 const MIB: f64 = (1 << 20) as f64;
 
+impl Load {
+    /// Pins the reader and collects the files before any timed scan.
+    fn prepare(&self) -> Result<(Tree, Device), String> {
+        sys::pin(&[self.cpu]).map_err(|err| format!("pinning to CPU {}: {err}", self.cpu))?;
+        let tree = Tree::walk(&self.dir)?;
+        if tree.files.is_empty() {
+            return Err(format!("{} holds no regular file", self.dir.display()));
+        }
+        Ok((tree, Device::of(&self.dir)?))
+    }
+}
+
 /// Reads every file under the load's directory cold, with each reader in
 /// turns, and reports what the device was asked for, run by run, and the
 /// medians.
-pub(crate) fn run(load: &Load) -> Result<(), String> {
-    sys::pin(&[load.cpu]).map_err(|err| format!("pinning to CPU {}: {err}", load.cpu))?;
-    let tree = Tree::walk(&load.dir)?;
-    if tree.files.is_empty() {
-        return Err(format!("{} holds no regular file", load.dir.display()));
-    }
-    let device = Device::of(&load.dir)?;
+pub(crate) fn cold_read(load: &Load) -> Result<(), String> {
+    let (tree, device) = load.prepare()?;
     let readahead = device
         .read_ahead_kb()
         .map_or_else(String::new, |kb| format!(", readahead {kb} KiB"));

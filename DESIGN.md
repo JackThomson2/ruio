@@ -3396,6 +3396,43 @@ at 128, medians of three runs:
 Sized from the file, as [Files](#files) describes, ruio's read makes the
 reads std's does, of the same size, in the same time.
 
+### Batched small-file scans
+
+`ruio-bench tree-scan DIR` measures the I/O part of a Linux `regex_search`
+workload: one pinned reading thread and ring, up to eight files per batch,
+and 64 KiB buffered reads. Both readers scan the same sorted paths, reuse
+their buffers, read on after a full chunk and check every file's length.
+The walk, regex matching, runtime setup and page eviction are not timed.
+Use an immutable tree on one block device. Each reader gets a data-page-cold
+pass as for `cold-read`, followed immediately by a warm pass; metadata
+stays warm. The readers alternate which pair goes first.
+
+With fresh direct slots, each file needs an open, its reads and a close.
+A scanner can instead keep the `DirectFd` from each lane and use
+`OpenAt::new(next)?.replace_and_read(slot, buf)` for the next file. The
+open replaces the previous file; the linked read looks up the slot **after**
+the open (`IORING_FEAT_LINKED_FILE`, part of ruio's baseline). Only the
+last file in each lane needs a separate close. Neither reader uses `O_DIRECT`.
+
+`cargo run --release -p ruio-bench -- tree-scan crates --runs 21 --cpu 4`
+on Linux 7.0, ext4 on NVMe, 470 files (5.36 MiB; 466 shorter than 64 KiB),
+gave these medians:
+
+| Data cache | Direct slots | Open + read ops/file | All SQEs/file | Enters/file | ms | Files/s |
+|---|---|---:|---:|---:|---:|---:|
+| Warm | Fresh | 2.009 | 3.009 | 0.262 | 1.864 | 252,084 |
+| Warm | Reused | 2.009 | 2.026 | 0.138 | 1.878 | 250,207 |
+| Cold | Fresh | 2.009 | 3.009 | 0.577 | 51.127 | 9,193 |
+| Cold | Reused | 2.009 | 2.026 | 0.940 | 48.368 | 9,717 |
+
+SQEs count entries the kernel took, including the final closes. Enters
+count `io_uring_enter` calls, including waits that submit nothing. Slot
+reuse removed 33% of SQEs without changing the open/read count. Warm
+wall time was essentially unchanged; cold time fell 5.4% despite more
+enters. The device read counter advanced by 6.34 MiB per cold pass and
+zero per warm pass at the median. These are scan I/O times, not
+end-to-end search times.
+
 ### Scaling across cores
 
 `ruio-bench scale` runs a load on more and more cores, every core loading

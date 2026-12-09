@@ -55,7 +55,10 @@
 //! `ruio::fs::read`, which take turns, and reads the device's statistics
 //! before and after; the report gives reads completed and merged, data
 //! read, and the average size of a read, for each reader (see
-//! [`cold`](mod@cold)).
+//! [`tree`]).
+//!
+//! `ruio-bench tree-scan` measures batched opens and 64 KiB reads over the
+//! same files, with fresh and reused direct slots, cold and warm.
 //!
 //! The server and the load generator also run on their own:
 //!
@@ -78,16 +81,17 @@
 //! ruio-bench micro|sync [--only LIST] [--runs N] [--seconds S] [--cpu N]
 //! ruio-bench portable-tcp [--samples N] [--cpu N]
 //! ruio-bench cold-read DIR [--runs N] [--cpu N]
+//! ruio-bench tree-scan DIR [--runs N] [--cpu N]
 //! ```
 
 mod client;
-mod cold;
 mod http;
 mod micro;
 mod randread;
 mod scale;
 mod server;
 mod sys;
+mod tree;
 
 use std::env;
 use std::fmt::Display;
@@ -126,7 +130,8 @@ const USAGE: &str =
                      [--seconds S] [--warmup S]
        ruio-bench micro|sync [--only LIST] [--runs N] [--seconds S] [--cpu N]
        ruio-bench portable-tcp [--samples N] [--cpu N]
-       ruio-bench cold-read DIR [--runs N] [--cpu N]";
+       ruio-bench cold-read DIR [--runs N] [--cpu N]
+       ruio-bench tree-scan DIR [--runs N] [--cpu N]";
 
 fn main() {
     let mut args = env::args().skip(1);
@@ -151,7 +156,8 @@ fn main() {
             micro::portable_tcp::run(options.get("cpu", 0)?, options.get("samples", 2000)?)
                 .map_err(|err| err.to_string())
         }
-        Some("cold-read") => cold_read(&options),
+        Some("cold-read") => tree::cold_read(&tree_load(&options)?),
+        Some("tree-scan") => tree::scan::run(&tree_load(&options)?),
         _ => Err(USAGE.to_owned()),
     });
     if let Err(err) = result {
@@ -505,10 +511,9 @@ fn micro(options: &Options, cases: &[micro::Micro]) -> Result<(), String> {
     Ok(())
 }
 
-/// Counts the block-device reads of a cold read of a directory tree, with
-/// std's reader and ruio's, in turns; see [`cold`](mod@cold).
-fn cold_read(options: &Options) -> Result<(), String> {
-    let load = cold::Load {
+/// The tree and measurement settings shared by the whole-tree benchmarks.
+fn tree_load(options: &Options) -> Result<tree::Load, String> {
+    let load = tree::Load {
         dir: options.positional::<String>(0, "directory")?.into(),
         runs: options.get("runs", 5)?,
         cpu: options.get("cpu", 0)?,
@@ -516,7 +521,7 @@ fn cold_read(options: &Options) -> Result<(), String> {
     if load.runs == 0 {
         return Err("--runs must be at least 1".to_owned());
     }
-    cold::run(&load)
+    Ok(load)
 }
 
 fn echo_server(options: &Options) -> Result<(), String> {
