@@ -42,7 +42,7 @@ ports, and macOS, iOS and watchOS use kqueue for descriptor readiness (see
 | Interop | `futures-io` and `tokio::io` adapters in `ruio-compat`, which hyper and rustls run over, and a connector of portable streams for hyper-util's client. | Ecosystem access matters, but must not shape the core API. |
 | Toolchain | Newest stable Rust (1.97.1), edition 2024, pinned in `rust-toolchain.toml`. Nightly only for sanitizers. | No minimum supported Rust version is required. |
 | Dependencies | `libc` only, in the core crates. | Small audit surface. |
-| Direct descriptors | Supported throughout the driver; `ruio::net` accepts them on request (`set_direct`), plain descriptors by default. | A direct socket's options go through `URING_CMD` requests (6.7), its addresses through a descriptor installed for the call (`FIXED_FD_INSTALL`, 6.8), and a full file table makes the kernel close the connection it accepted. The echo benchmark measures the file lookups they save at about 1%. |
+| Direct descriptors | Supported throughout the driver; `ruio::net` accepts them on request (`set_direct`), plain descriptors by default. | A direct socket's options and uncached addresses can go through `URING_CMD`. An unavailable address command falls back to installing an fd for the call. A full file table makes the kernel close the connection it accepted. The echo benchmark measures the file lookups direct slots save at about 1%. |
 
 ## Architecture
 
@@ -563,14 +563,19 @@ runs and as it shuts down.
   [benchmark across two machines](#comparing-copied-and-zero-copy-tcp-sends).
 - TCP zero-copy receive (6.15) is opt-in. `Builder::zc_rx` registers a
   dedicated NIC queue and pinned payload area on the main ring; this ring
-  alone uses 32-byte completions. `Driver::recv_zc` takes ownership of the
-  socket, and each positive receive completion lends its byte range until
+  alone uses 32-byte completions. `TcpStream::into_recv_zc` finishes any
+  write behind and gives `Driver::recv_zc` ownership of the socket.
+  Each positive receive completion lends its byte range until
   the last use of the returned chunk. Each chunk keeps the ring alive and
   returns one refill entry on drop, even if other chunks share the page.
   This requires a suitable NIC, queue steering and `CAP_NET_ADMIN`;
   ordinary multishot receives need none of these. Loopback data can be
   copied into the area and is not evidence of NIC zero-copy.
-- Registered buffers for file I/O (`READ_FIXED`, `WRITE_FIXED`).
+- File I/O can scatter or gather with `READV` and `WRITEV`, including on
+  the polled ring. In addition to `READ_FIXED` and `WRITE_FIXED`, the fixed
+  vectored operations (6.15) take ranges of one registered buffer. A read
+  checks the writable ranges are disjoint; only the bytes actually received
+  count toward extending the buffer's initialized length.
 - Polled I/O (`IORING_SETUP_IOPOLL`), on a second ring: a read or a write
   of a file opened for direct I/O on a block device with poll queues can
   ask for it (`Operation::polled`, `Read::polled` and the three others),
@@ -2213,12 +2218,12 @@ performance or efficiency core.
   for the call, so its options go through the ring: set at any level with
   `SetSockOpt`, a `URING_CMD` the kernel completes as it is submitted, and
   read through the ring for an option of `SOL_SOCKET`, which is all the
-  kernel reads there; an option of another level, `TCP_NODELAY` or
-  `IP_TTL`, and the addresses, which only `getsockname(2)` gives, are read
-  on a descriptor installed for the call with `InstallFd`
-  (`FIXED_FD_INSTALL`) and closed after it, which leaves the slot's file
-  open, as both refer to the one file; `peer_addr` answers from the address
-  `connect` or `accept` learnt where it can. `into_plain` gives a direct
+  kernel reads there. An option of another level, such as `IP_TTL`, uses a
+  descriptor installed for the call with `InstallFd` and closed after it.
+  An uncached address uses `SOCKET_URING_OP_GETSOCKNAME` (6.19) directly
+  on the slot. Only an unsupported command falls back to installing an fd;
+  `peer_addr` still answers from the address `connect` or `accept` learnt
+  where it can. `into_plain` gives a direct
   stream asked often, or handed to a library, a plain descriptor for good,
   the file installed and the slot freed, once the writes behind the stream
   have finished: a chain of them is issued one send after another on the

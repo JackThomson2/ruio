@@ -331,6 +331,44 @@ async fn main() -> std::io::Result<()> {
 }
 ```
 
+## Optional Linux I/O paths
+
+These are native io_uring APIs. The ordinary file, socket and splice paths
+still work on the Linux 6.10 baseline.
+
+- `File::read_vectored_at` scatters one read into owned buffers;
+  `write_vectored_at` gathers one write from them. Both return the buffers
+  and actual byte count, which can be short. `read_vectored_fixed_at` and
+  `write_vectored_fixed_at` operate on ranges of **one** registered buffer
+  and return `Unsupported` without the corresponding opcode (Linux 6.15).
+- `TcpListener::bind_ring(addr, backlog).await` creates a listener through
+  the ring (6.11). `io::pipe_ring(flags, direct).await` creates both pipe
+  ends, optionally as registered file slots (6.16). These explicit calls
+  return `Unsupported` if unavailable; synchronous listener setup and the
+  per-thread pipe cache used by `splice` are unchanged.
+- On a direct TCP or Unix stream, `local_addr` and an uncached `peer_addr`
+  use the socket-name ring command when available (6.19). Older kernels
+  use a temporary process fd. Plain sockets still use their syscalls.
+- To busy-poll for packets, call `ruio::driver().set_napi(Some(config))`
+  with a `ruio::uring::NapiConfig`; pass `None` to turn it off. This trades
+  CPU for potential wake-up latency and does not require zero-copy receive.
+
+For TCP zero-copy **receive** (6.15), start a runtime with
+`Runtime::builder().zc_rx(config).build()?`, passing a `ruio::uring::ZcRxConfig`
+for a dedicated RX queue. Registration requires `CAP_NET_ADMIN`, pinned
+memory, and [NIC setup and flow steering](https://docs.kernel.org/networking/iou-zcrx.html);
+an unsupported or misconfigured queue makes runtime construction fail rather
+than silently selecting a different mode. Call `stream.into_recv_zc().await?` to consume a
+connection, then `next().await` for immutable chunks. Drop each chunk when
+finished to return its memory. Other connections can still receive normally.
+
+On a machine with a prepared, reserved RX queue, set `RUIO_ZCRX_IFINDEX`
+and `RUIO_ZCRX_QUEUE`, then run
+`cargo test -p ruio-uring --test zcrx -- --ignored`. This exercises
+registration and payload lifetime using loopback. To establish NIC
+zero-copy performance, send traffic from another machine to the steered
+queue; loopback can copy data into the same registered area.
+
 ## Timers outside a ruio worker
 
 Use `ruio::time::sleep` on a ruio worker. For a future polled on a plain
