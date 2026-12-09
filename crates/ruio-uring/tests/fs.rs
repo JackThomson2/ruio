@@ -59,11 +59,8 @@ fn files_open_write_and_read_back() {
     let scratch = Scratch::new("open");
     let path = scratch.path("file");
     let flags = libc::O_RDWR | libc::O_CREAT | libc::O_EXCL;
-    let open = OpenAt::new(&path).unwrap().flags(flags).mode(0o640);
+    let open = OpenAt::new(&path).unwrap().mode(0o640).flags(flags);
     let file = plain(block_on(&driver, driver.op(open)).unwrap());
-    // SAFETY: F_GETFD reads the descriptor's flags and changes nothing.
-    let fd_flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFD) };
-    assert_eq!(fd_flags & libc::FD_CLOEXEC, libc::FD_CLOEXEC);
     let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode & !0o640, 0, "{mode:o} is 0o640 less the umask");
 
@@ -80,7 +77,17 @@ fn files_open_write_and_read_back() {
     // An open that creates nothing ignores the mode, which `openat2(2)`
     // would refuse.
     let reopen = OpenAt::new(&path).unwrap().mode(0o600);
-    plain(block_on(&driver, driver.op(reopen)).unwrap());
+    let reopened = plain(block_on(&driver, driver.op(reopen)).unwrap());
+    for fd in [file, reopened] {
+        // SAFETY: F_GETFD reads the live descriptor's flags and changes nothing.
+        let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
+        assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0, "{flags}");
+    }
+    // Even a read-only open must pass explicitly requested lookup flags
+    // to openat2, not use the shared default arguments.
+    let invalid = OpenAt::new(&path).unwrap().resolve(u64::MAX);
+    let err = block_on(&driver, driver.op(invalid)).unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
     let missing = OpenAt::new(scratch.path("missing")).unwrap();
     let err = block_on(&driver, driver.op(missing)).unwrap_err();
     assert_eq!(err.raw_os_error(), Some(libc::ENOENT));

@@ -3454,6 +3454,23 @@ reader: it needs another path available when a lane finishes. A consumer
 that must publish results in path order also needs to bound how far it
 reads ahead of its oldest unfinished file.
 
+`OpenAt` shares two immutable `open_how` arguments for ordinary read-only
+opens: one with `O_CLOEXEC` for a plain descriptor, one without for a
+direct slot. Custom flags and lookup constraints still go through
+`OPENAT2` with an owned argument. In a separate Heaptrack run of
+`tree-scan crates --runs 1 --cpu 4`, process allocations fell from
+11,986 to 8,226: one allocation saved on each of 470 opens in each of
+eight passes. The pathname still needs its own storage.
+
+For timings without the profiler, the two release binaries took turns
+running four rounds each, six times, reversing build order each time.
+Warm medians changed by at most 1.4% and cold results went in both
+directions; the repeatable benefit is the allocation count. This run
+also shows why the rolling window is a comparison, not a recommended
+default: even in the unchanged binary its median cold time with reused
+slots was 63.74 ms versus 46.78 ms for batches, reversing the earlier
+result. Both still read 6.34 MiB from the device at the median.
+
 ### Scaling across cores
 
 `ruio-bench scale` runs a load on more and more cores, every core loading

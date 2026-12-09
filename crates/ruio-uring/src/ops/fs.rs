@@ -36,6 +36,14 @@ fn path_addr(path: &CString) -> u64 {
     path.as_ptr().expose_provenance() as u64
 }
 
+// SAFETY: an all-zero open_how asks for a read-only open with normal lookup.
+static READ_ONLY: libc::open_how = unsafe { mem::zeroed() };
+static READ_CLOEXEC: libc::open_how = {
+    let mut how = READ_ONLY;
+    how.flags = libc::O_CLOEXEC as u64;
+    how
+};
+
 /// Opens a file, like `openat2(2)`.
 ///
 /// The file is a plain descriptor, closed on `exec`, unless
@@ -43,9 +51,12 @@ fn path_addr(path: &CString) -> u64 {
 #[derive(Debug)]
 pub struct OpenAt {
     dir: RawFd,
+    // Kept until the final flags say whether the open can create a file.
+    mode: u32,
     path: CString,
-    // Boxed, as for `Connect`: the entry points to it.
-    how: Box<libc::open_how>,
+    // None uses the static read-only arguments. Custom arguments are boxed:
+    // the SQE must not point into the movable operation.
+    how: Option<Box<libc::open_how>>,
     install: Install,
 }
 
@@ -67,21 +78,26 @@ impl OpenAt {
     ///
     /// As for [`OpenAt::new`].
     pub fn at(dir: RawFd, path: impl AsRef<Path>) -> io::Result<Self> {
-        // SAFETY: all zeroes is a valid `open_how`: read-only, resolving as
-        // `openat(2)` does.
-        let how: libc::open_how = unsafe { mem::zeroed() };
         Ok(Self {
             dir,
+            mode: 0,
             path: c_path(path.as_ref())?,
-            how: Box::new(how),
+            how: None,
             install: Install::Plain,
         })
     }
 
+    fn custom_how(&mut self) -> &mut libc::open_how {
+        self.how.get_or_insert_with(|| Box::new(READ_ONLY))
+    }
+
     /// Sets the `open(2)` flags, such as `O_RDWR | O_CREAT` or `O_DIRECT`.
-    /// `O_CLOEXEC` is added for a plain descriptor.
+    /// `O_CLOEXEC` is added for a plain descriptor and ignored for a direct one.
     pub fn flags(mut self, flags: i32) -> Self {
-        self.how.flags = u64::from(flags.cast_unsigned());
+        let flags = flags & !libc::O_CLOEXEC;
+        if flags != libc::O_RDONLY || self.how.is_some() {
+            self.custom_how().flags = u64::from(flags.cast_unsigned());
+        }
         self
     }
 
@@ -89,14 +105,16 @@ impl OpenAt {
     /// An open that cannot create a file, without `O_CREAT` or `O_TMPFILE`,
     /// ignores them, as `openat(2)` does; `openat2(2)` would refuse them.
     pub fn mode(mut self, mode: u32) -> Self {
-        self.how.mode = u64::from(mode);
+        self.mode = mode;
         self
     }
 
     /// Sets how the path resolves, with `RESOLVE_*` flags such as
     /// `RESOLVE_BENEATH`.
     pub fn resolve(mut self, resolve: u64) -> Self {
-        self.how.resolve = resolve;
+        if resolve != 0 || self.how.is_some() {
+            self.custom_how().resolve = resolve;
+        }
         self
     }
 
@@ -143,33 +161,33 @@ impl OpenAt {
         (opened.and(read).map(|n| (slot, n)), buf)
     }
 
-    fn prepare_open(&mut self, sqe: &mut sys::io_uring_sqe, file_index: u32) {
-        // The kernel refuses close-on-exec for a direct descriptor, which has
-        // nothing to close.
-        let cloexec = libc::O_CLOEXEC as u64;
-        if file_index == 0 {
-            self.how.flags |= cloexec;
+    fn arguments(&mut self, plain: bool) -> &libc::open_how {
+        let Some(how) = self.how.as_deref_mut() else {
+            return if plain { &READ_CLOEXEC } else { &READ_ONLY };
+        };
+        if plain {
+            how.flags |= libc::O_CLOEXEC as u64;
         } else {
-            self.how.flags &= !cloexec;
+            how.flags &= !(libc::O_CLOEXEC as u64);
         }
         let tmpfile = libc::O_TMPFILE as u64;
-        let creates =
-            self.how.flags & libc::O_CREAT as u64 != 0 || self.how.flags & tmpfile == tmpfile;
-        if !creates {
-            self.how.mode = 0;
-        }
+        let creates = how.flags & libc::O_CREAT as u64 != 0 || how.flags & tmpfile == tmpfile;
+        how.mode = if creates { u64::from(self.mode) } else { 0 };
+        how
+    }
+
+    fn prepare_open(&mut self, sqe: &mut sys::io_uring_sqe, file_index: u32) {
         sqe.opcode = sys::IORING_OP_OPENAT2;
         sqe.fd = self.dir;
         sqe.addr = path_addr(&self.path);
-        sqe.off = (&raw const *self.how).expose_provenance() as u64;
+        sqe.off = std::ptr::from_ref(self.arguments(file_index == 0)).expose_provenance() as u64;
         sqe.len = mem::size_of::<libc::open_how>() as u32;
         sqe.file_index = file_index;
     }
 }
 
-// SAFETY: the entry points to the path and to the boxed `open_how`, which the
-// operation owns and which stay put when it moves. An open posts one
-// completion.
+// SAFETY: the path and custom open_how are owned allocations; a shared
+// open_how is static. All stay put until the open's one completion.
 unsafe impl Operation for OpenAt {
     type Output = io::Result<Descriptor>;
 
