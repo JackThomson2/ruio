@@ -34,7 +34,7 @@ pub(crate) struct Inner {
     pub(crate) waits: Waits,
     /// Undelivered events from a probe or a turn. Nested turns share this queue.
     ready: RefCell<VecDeque<io::Result<Event>>>,
-    armed: Cell<Option<Duration>>,
+    armed: Cell<Option<Window>>,
     fired: Cell<bool>,
     deadline_wake: DeadlineWake,
 }
@@ -48,22 +48,39 @@ pub(crate) struct Shared {
     permit: AtomicBool,
 }
 
-/// How a park wakes for the engine's deadline.
-enum DeadlineWake {
-    /// By the wait's timeout, which the kernel puts off by at most an
-    /// eighth of the wait, and a millisecond, whatever the thread's class.
-    Timeout,
-    /// By the queue's own timer, set for the deadline held here while it is
-    /// set, which the kernel puts off as it does the timers of the thread's
-    /// quality-of-service class.
-    Timer(Cell<Option<Duration>>),
+/// When the engine's timer is to end a park: not before `earliest`, and
+/// by `latest`, which is not before it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Window {
+    earliest: Duration,
+    latest: Duration,
+}
+
+impl Window {
+    /// How long after its start the window lets the wake come.
+    fn leeway(self) -> Duration {
+        self.latest - self.earliest
+    }
+}
+
+/// How late the kernel lets a wait's timeout fire: by an eighth of the
+/// wait, and a millisecond at most, whatever the thread's class.
+const TIMEOUT_LEEWAY: Duration = Duration::from_millis(1);
+
+/// How a park wakes for the engine's timer: by the wait's timeout, or by
+/// the queue's own timer, which the kernel puts off as the window and the
+/// thread's quality-of-service class let it.
+struct DeadlineWake {
+    /// Whether the thread's class is utility or background, whose timers
+    /// the kernel gathers into fewer wake-ups at the cost of firing late:
+    /// the queue's timer then waits for every window.
+    coalesced: bool,
+    /// The window the queue's timer is set for, while it is set.
+    set: Cell<Option<Window>>,
 }
 
 impl DeadlineWake {
-    /// The calling thread's: by the queue's timer for a thread whose class
-    /// is utility or background, the classes whose timers the kernel gathers
-    /// into fewer wake-ups, at the cost of firing late, and by the timeout
-    /// otherwise.
+    /// The calling thread's.
     fn of_thread() -> Self {
         use libc::qos_class_t::{QOS_CLASS_BACKGROUND, QOS_CLASS_UNSPECIFIED, QOS_CLASS_UTILITY};
 
@@ -73,11 +90,18 @@ impl DeadlineWake {
         let thread = unsafe { libc::pthread_self() };
         // SAFETY: the thread is the caller, live, and both outputs are writable.
         let read = unsafe { libc::pthread_get_qos_class_np(thread, &mut class, &mut priority) };
-        if read == 0 && matches!(class, QOS_CLASS_UTILITY | QOS_CLASS_BACKGROUND) {
-            Self::Timer(Cell::new(None))
-        } else {
-            Self::Timeout
+        Self {
+            coalesced: read == 0 && matches!(class, QOS_CLASS_UTILITY | QOS_CLASS_BACKGROUND),
+            set: Cell::new(None),
         }
+    }
+
+    /// Whether a park waits for `window` by the queue's timer: at a class
+    /// whose timers the kernel coalesces, or when the window leaves more
+    /// room than the kernel gives a wait's timeout, which is the tighter
+    /// wake and takes no change to the queue.
+    fn by_timer(&self, window: Window) -> bool {
+        self.coalesced || window.leeway() > TIMEOUT_LEEWAY
     }
 }
 
@@ -119,7 +143,9 @@ impl Inner {
     }
 
     fn timer_due(&self) -> bool {
-        self.armed.get().is_some_and(|deadline| deadline <= now())
+        self.armed
+            .get()
+            .is_some_and(|window| window.earliest <= now())
     }
 
     fn has_ready_work(&self) -> bool {
@@ -137,9 +163,7 @@ impl Inner {
                 for &event in events {
                     if event.filter == libc::EVFILT_TIMER {
                         // The queue's timer fired, which a one-shot leaves unset.
-                        if let DeadlineWake::Timer(set) = &self.deadline_wake {
-                            set.set(None);
-                        }
+                        self.deadline_wake.set.set(None);
                     } else if event.udata & PORTABLE == 0 && event.flags & libc::EV_ERROR != 0 {
                         ready.push_back(Err(io::Error::from_raw_os_error(event.data as i32)));
                     } else if event.filter != libc::EVFILT_USER {
@@ -184,22 +208,26 @@ impl Inner {
         self.dispatch()
     }
 
-    /// Before a wait, sets the queue's timer, if the engine wakes by it, for
-    /// the deadline armed, unless it is set for it, or stops it once none is
-    /// armed, so that it wakes no park for a deadline already served.
+    /// Before a wait, sets the queue's timer for the window armed, if a park
+    /// waits for it by the timer, unless it is set for it; or stops the
+    /// timer once no such window is armed, so that it wakes no park for a
+    /// window already served.
     fn set_timer(&self) -> io::Result<()> {
-        let DeadlineWake::Timer(set) = &self.deadline_wake else {
-            return Ok(());
-        };
-        let armed = self.armed.get();
-        if armed == set.get() {
+        let wake = &self.deadline_wake;
+        let window = self.armed.get().filter(|&window| wake.by_timer(window));
+        if window == wake.set.get() {
             return Ok(());
         }
-        match armed {
-            Some(deadline) => sys::set_timer(self.queue(), deadline.saturating_sub(now()))?,
+        match window {
+            Some(window) => sys::set_timer(
+                self.queue(),
+                window.earliest.saturating_sub(now()),
+                window.leeway(),
+                !wake.coalesced,
+            )?,
             None => sys::stop_timer(self.queue()),
         }
-        set.set(armed);
+        wake.set.set(window);
         Ok(())
     }
 
@@ -276,20 +304,38 @@ impl Engine for Kqueue {
     }
 
     fn park(&self, timeout: Option<Duration>) -> io::Result<()> {
+        let inner = &self.inner;
         let after = timeout.map(|d| now().saturating_add(d));
-        let until = match (&self.inner.deadline_wake, after, self.inner.armed.get()) {
-            // The queue's timer wakes the park for the deadline.
-            (DeadlineWake::Timer(_), after, _) => after,
-            (DeadlineWake::Timeout, Some(a), Some(b)) => Some(a.min(b)),
-            (DeadlineWake::Timeout, a, b) => a.or(b),
+        // The queue's timer wakes the park for a window it waits for.
+        let armed = inner
+            .armed
+            .get()
+            .filter(|&window| !inner.deadline_wake.by_timer(window))
+            .map(|window| window.earliest);
+        let until = match (after, armed) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
         };
-        self.inner.turn(true, until)
+        inner.turn(true, until)
     }
 
     fn wake_at(&self, deadline: Duration) -> io::Result<()> {
-        if self.inner.armed.get().is_none_or(|d| deadline < d) {
-            self.inner.armed.set(Some(deadline));
-        }
+        self.wake_between(deadline, deadline)
+    }
+
+    fn wake_between(&self, earliest: Duration, latest: Duration) -> io::Result<()> {
+        let latest = latest.max(earliest);
+        let armed = &self.inner.armed;
+        let window = match armed.get() {
+            // Nearly every turn finds the timer armed for the window already.
+            Some(armed) if armed.earliest <= earliest && armed.latest <= latest => return Ok(()),
+            Some(armed) => Window {
+                earliest: armed.earliest.min(earliest),
+                latest: armed.latest.min(latest),
+            },
+            None => Window { earliest, latest },
+        };
+        armed.set(Some(window));
         Ok(())
     }
 
@@ -472,22 +518,29 @@ mod tests {
         Ok(())
     }
 
-    /// Parks an engine built on a thread of `class` until a deadline 5 ms
-    /// away, and gives how many changes the queue took for the wait, and
-    /// whether the park ended past the deadline and with the timer fired.
-    fn park_until_a_deadline_at(class: libc::qos_class_t) -> (usize, bool) {
+    /// Parks an engine built on a thread of `class` until its timer fires
+    /// for a window that starts 5 ms away and lets the wake come `leeway`
+    /// later, and gives how many changes the queue took for the wait, and
+    /// whether the park ended with the timer fired, in the window or within
+    /// a second of its end, which a timer set in the wrong unit is not.
+    fn park_through_a_window_at(class: libc::qos_class_t, leeway: Duration) -> (usize, bool) {
         let (done, parked) = mpsc::channel();
         let worker = thread::spawn(move || {
             // SAFETY: the call changes the calling thread alone.
             assert_eq!(unsafe { libc::pthread_set_qos_class_self_np(class, 0) }, 0);
             let engine = Builder::new().build().unwrap();
-            let deadline = now() + Duration::from_millis(5);
-            engine.wake_at(deadline).unwrap();
+            let earliest = now() + Duration::from_millis(5);
+            let latest = earliest + leeway;
+            engine.wake_between(earliest, latest).unwrap();
             let changes = sys::CHANGE_CALLS.get();
             engine.park(None).unwrap();
-            let ended = now() >= deadline && engine.timer_fired();
-            done.send((sys::CHANGE_CALLS.get() - changes, ended))
-                .unwrap();
+            let ended = now();
+            let in_window = (earliest..latest + Duration::from_secs(1)).contains(&ended);
+            done.send((
+                sys::CHANGE_CALLS.get() - changes,
+                in_window && engine.timer_fired(),
+            ))
+            .unwrap();
         });
         let result = parked
             .recv_timeout(Duration::from_secs(5))
@@ -497,14 +550,18 @@ mod tests {
     }
 
     #[test]
-    fn utility_and_background_threads_wait_for_the_deadline_by_the_queue_timer() {
+    fn the_queue_timer_waits_at_coalescing_classes_and_for_windows_wider_than_a_timeout() {
         use libc::qos_class_t::*;
 
         for class in [QOS_CLASS_UTILITY, QOS_CLASS_BACKGROUND] {
-            assert_eq!(park_until_a_deadline_at(class), (1, true), "{class:?}");
+            let parked = park_through_a_window_at(class, Duration::ZERO);
+            assert_eq!(parked, (1, true), "{class:?}");
         }
         for class in [QOS_CLASS_USER_INTERACTIVE, QOS_CLASS_DEFAULT] {
-            assert_eq!(park_until_a_deadline_at(class), (0, true), "{class:?}");
+            let parked = park_through_a_window_at(class, TIMEOUT_LEEWAY);
+            assert_eq!(parked, (0, true), "{class:?}");
+            let parked = park_through_a_window_at(class, Duration::from_millis(20));
+            assert_eq!(parked, (1, true), "{class:?}, a wide window");
         }
     }
 }

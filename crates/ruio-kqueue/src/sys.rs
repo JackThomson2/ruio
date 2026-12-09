@@ -31,15 +31,25 @@ const TIMER: Event = Event {
     ..EMPTY
 };
 
-/// Sets the queue's timer to fire once, `after` from now, with the leeway
-/// the kernel gives the calling thread's own timers.
-pub(crate) fn set_timer(queue: &OwnedFd, after: Duration) -> io::Result<()> {
+/// Sets the queue's timer to fire once, `after` from now. The kernel may
+/// put it off by `leeway`, and, unless the timer is `strict`, by as long
+/// as it puts off the calling thread's own timers, if that is longer.
+pub(crate) fn set_timer(
+    queue: &OwnedFd,
+    after: Duration,
+    leeway: Duration,
+    strict: bool,
+) -> io::Result<()> {
+    let nanos = |duration: Duration| i64::try_from(duration.as_nanos()).unwrap_or(i64::MAX);
+    // A critical timer is put off by next to nothing of the kernel's own.
+    let urgency = if strict { libc::NOTE_CRITICAL } else { 0 };
     change(
         queue,
         Event {
             flags: libc::EV_ADD | libc::EV_ONESHOT,
-            fflags: libc::NOTE_NSECONDS,
-            data: i64::try_from(after.as_nanos()).unwrap_or(i64::MAX),
+            fflags: libc::NOTE_NSECONDS | libc::NOTE_LEEWAY | urgency,
+            data: nanos(after),
+            ext: [0, nanos(leeway) as u64],
             ..TIMER
         },
     )

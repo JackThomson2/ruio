@@ -993,7 +993,17 @@ baseline are used only when probed.
   thread at utility or background class so waits for its deadline by a
   one-shot `EVFILT_TIMER` of its queue, set before a wait for the deadline
   armed and stopped once none is, and at the other classes by the wait's
-  timeout, the tighter. With a thousand tasks sleeping 1 to 50 ms at a
+  timeout, the tighter, unless the window the deadline may be put off
+  within (`Engine::wake_between`) leaves more room than a timeout gets:
+  then by the queue's timer too, with the window's room as its
+  `NOTE_LEEWAY`, and, at the classes the kernel does not coalesce, as
+  `NOTE_CRITICAL`, which takes the kernel's own slop down to next to
+  nothing. XNU puts a timer off by the larger of its slop and the leeway
+  it is given, so the wake comes within the window: at the default class
+  a critical 1 s timer with 125 ms of leeway ended 124.9 ms late on
+  average, and a 10 ms one with 1.25 ms of leeway 0.8 ms late, where
+  without `NOTE_CRITICAL` it ended 3.6 ms late, and a plain timer of
+  100 ms or 1 s 8 ms late. With a thousand tasks sleeping 1 to 50 ms at a
   time for 2 s, the runtime parked 5,860 times at either class with the
   timeout, and with the timer 2,310 times at utility and 164 in the
   background, its sleeps ending 1.1 and 10 ms late on average where they
