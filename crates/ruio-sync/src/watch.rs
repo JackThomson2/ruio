@@ -29,14 +29,16 @@ use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::pin::Pin;
 use std::ptr::{NonNull, addr_of};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering, fence};
 use std::task::{Context, Poll, Waker, ready};
 
-use crate::park::{
-    WaitMutex as Mutex, WaitRwLock as RwLock, WaitRwLockReadGuard as RwLockReadGuard,
-};
-
 use crate::notify::{Notify, WakeBatch, waker_eq};
+#[cfg(not(all(test, ruio_loom)))]
+use crate::park::{WaitRwLock as RwLock, WaitRwLockReadGuard as RwLockReadGuard};
+use crate::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering, fence};
+use crate::sync::lock::WaitMutex as Mutex;
+
+#[cfg(all(test, ruio_loom))]
+use self::model_lock::{RwLock, RwLockReadGuard};
 
 const NUM_SHARDS: usize = 4;
 
@@ -1134,5 +1136,9 @@ async fn consume_coop() {
     .await;
 }
 
-#[cfg(test)]
+#[cfg(all(test, ruio_loom))]
+mod loom_tests;
+#[cfg(all(test, ruio_loom))]
+mod model_lock;
+#[cfg(all(test, not(ruio_loom)))]
 mod tests;
