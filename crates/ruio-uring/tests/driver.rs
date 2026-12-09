@@ -10,8 +10,9 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use ruio_engine::{Engine, Window};
 use ruio_uring::ops::{Nop, Read};
-use ruio_uring::{Driver, Op};
+use ruio_uring::{Driver, Op, monotonic_now};
 
 use support::{Counter, block_on, poll_once, settle};
 
@@ -187,6 +188,71 @@ fn the_wake_timer_ends_a_park_at_its_deadline() {
         0,
         "the timer is not an operation"
     );
+}
+
+#[test]
+fn resetting_or_clearing_the_wheel_preserves_the_public_deadline() {
+    for reset in [true, false] {
+        let driver = Driver::new().unwrap();
+        let start = monotonic_now();
+        let obsolete = start + Duration::from_millis(20);
+        let public = start + Duration::from_millis(60);
+        let replacement = start + Duration::from_millis(120);
+        let window = |at| Window::new(at, at);
+
+        driver.set_wheel_wake(Some(window(obsolete))).unwrap();
+        driver.wake_at(public).unwrap();
+        driver.submit().unwrap();
+        // An expiry already delivered before the reset is not stale.
+        driver.wheel_fired();
+        driver
+            .set_wheel_wake(reset.then(|| window(replacement)))
+            .unwrap();
+
+        // A cancellation CQE can end a park, but cannot signal the wheel.
+        // A finite park timeout makes a missing alarm fail, not hang.
+        let mut public_fired = false;
+        let mut wheel_fired = false;
+        for _ in 0..4 {
+            driver.park(Some(Duration::from_secs(1))).unwrap();
+            if driver.timer_fired() {
+                assert!(monotonic_now() >= public);
+                public_fired = true;
+            }
+            if driver.wheel_fired() {
+                assert!(reset && public_fired && monotonic_now() >= replacement);
+                wheel_fired = true;
+            }
+            if public_fired && wheel_fired == reset {
+                break;
+            }
+        }
+        assert!(public_fired);
+        assert_eq!(wheel_fired, reset);
+    }
+}
+
+#[test]
+fn a_cancelled_timeout_cannot_consume_its_replacement() {
+    let driver = Driver::new().unwrap();
+    let later = monotonic_now() + Duration::from_secs(3600);
+    driver
+        .set_wheel_wake(Some(Window::new(later, later)))
+        .unwrap();
+    driver.submit().unwrap();
+    driver.set_wheel_wake(None).unwrap();
+    let next = monotonic_now() + Duration::from_millis(20);
+    driver
+        .set_wheel_wake(Some(Window::new(next, next)))
+        .unwrap();
+    // Submit the new arm before the old timeout's CQE can be reaped.
+    let limit = Instant::now() + Duration::from_secs(2);
+    while !driver.wheel_fired() {
+        let remaining = limit.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "the replacement never fired");
+        driver.park(Some(remaining)).unwrap();
+    }
+    assert!(monotonic_now() >= next);
 }
 
 #[test]

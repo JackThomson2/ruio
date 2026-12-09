@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::Waker;
 use std::time::{Duration, Instant};
 
-use ruio_engine::LocalWaker;
+use ruio_engine::{LocalWaker, Window};
 use ruio_sys as sys;
 
 use crate::Probe;
@@ -400,9 +400,39 @@ struct Timer {
     /// Whether the timer has fired since [`Driver::timer_fired`] last said
     /// so.
     fired: Cell<bool>,
+    /// The executor's alarm is not a public wake request.
+    wheel: WheelTimer,
     /// The timer slack of the thread that made the driver, which widens
     /// each window [`Driver::wake_between`] is given.
     slack: Duration,
+}
+
+#[derive(Default)]
+struct WheelTimer {
+    /// Retained across ordinary expiries. Withdrawal invalidates the tag
+    /// before a new timeout can reuse the wheel's timespec. These tags
+    /// occupy generation zero, which the operation table never uses.
+    tag: Cell<u32>,
+    armed: Cell<Option<Duration>>,
+    fired: Cell<bool>,
+}
+
+impl WheelTimer {
+    /// An update may have lost to expiry even though both SQEs named the
+    /// right timeout. If its replacement is not due, arm it afresh.
+    fn complete(&self, result: i32) -> io::Result<Option<Duration>> {
+        let Some(at) = self.armed.take() else {
+            return Ok(None); // withdrawn after submission
+        };
+        if result != -libc::ETIME {
+            return Err(io::Error::from_raw_os_error(-result));
+        }
+        if monotonic_now() < at {
+            return Ok(Some(at));
+        }
+        self.fired.set(true);
+        Ok(None)
+    }
 }
 
 struct Inner {
@@ -426,9 +456,9 @@ struct Inner {
     remote: Arc<Remote>,
     /// Whether the multishot poll on the unparkers' eventfd is in flight.
     wake_armed: bool,
-    /// Where the kernel reads the wake timer's deadline from as it takes an
-    /// entry that arms or moves it: always the latest deadline.
-    timer_at: Box<sys::__kernel_timespec>,
+    /// Stable until submission, one timespec for each alarm: the public
+    /// timeout and the wheel timeout never overwrite each other's deadline.
+    timer_at: Box<[sys::__kernel_timespec; 2]>,
     /// The provided-buffer group ID the next pool gets.
     next_group: u16,
     /// Dropped operations to cancel, by `user_data`.
@@ -665,7 +695,8 @@ impl Driver {
         let entered = inner.arm_wake(notify.eventfd()).and_then(|()| {
             let park = Park {
                 notify,
-                timer_armed: self.inner.timer.armed.get().is_some(),
+                timer_armed: self.inner.timer.armed.get().is_some()
+                    || self.inner.timer.wheel.armed.get().is_some(),
             };
             inner.enter(1, timeout, Some(&park))
         });
@@ -696,7 +727,13 @@ impl Driver {
         if armed.get().is_some_and(|armed| armed <= deadline) {
             return Ok(());
         }
-        self.inner.state.borrow_mut().arm_timer(deadline, armed)
+        self.inner.state.borrow_mut().queue_timeout(
+            TIMER,
+            armed.get().is_some(),
+            Some(deadline),
+        )?;
+        armed.set(Some(deadline));
+        Ok(())
     }
 
     /// Makes sure the ring wakes between `earliest` and `latest`, times on
@@ -713,14 +750,32 @@ impl Driver {
     /// As for [`Driver::wake_at`].
     #[inline]
     pub fn wake_between(&self, earliest: Duration, latest: Duration) -> io::Result<()> {
-        let latest = latest.max(earliest.saturating_add(self.inner.timer.slack));
-        self.wake_at(ruio_engine::roundest(earliest, latest))
+        self.wake_at(self.window_deadline(earliest, latest))
     }
+
+    fn window_deadline(&self, earliest: Duration, latest: Duration) -> Duration {
+        let latest = latest.max(earliest.saturating_add(self.inner.timer.slack));
+        ruio_engine::roundest(earliest, latest)
+    }
+
     /// Whether the timer [`wake_at`](Driver::wake_at) armed has fired since
     /// this was last asked. Asking clears it.
     #[inline]
     pub fn timer_fired(&self) -> bool {
         self.inner.timer.fired.take()
+    }
+
+    pub(crate) fn set_wheel_wake(&self, window: Option<Window>) -> io::Result<()> {
+        let target = window.map(|window| self.window_deadline(window.earliest(), window.latest()));
+        self.inner
+            .state
+            .borrow_mut()
+            .set_wheel(&self.inner.timer.wheel, target)
+    }
+
+    #[inline]
+    pub(crate) fn wheel_fired(&self) -> bool {
+        self.inner.timer.wheel.fired.take()
     }
 
     /// Holds the wakers `local` describes, those of the executor on this
@@ -1023,7 +1078,7 @@ impl Driver {
         let shared = &*self.inner;
         let before = inner.stats.completions;
         loop {
-            inner.reap(&shared.timer);
+            inner.reap(&shared.timer)?;
             if inner.has_deliveries() {
                 drop(inner);
                 self.deliver();
@@ -1735,9 +1790,9 @@ impl Inner {
         // exists, and the table keeps the operation until its completion; or
         // it is an internal cancellation or no-op, which points to no memory;
         // or a linked timeout, whose duration the kernel copies as it
-        // consumes the entry and the ring keeps until then; or the wake
-        // timer's, whose deadline the kernel copies likewise, from memory the
-        // driver keeps.
+        // consumes the entry and the ring keeps until then; or an alarm's
+        // timeout, whose deadline the kernel copies likewise, from memory
+        // the driver keeps.
         let entered = unsafe { self.ring.enter(min_complete, timeout.as_ref()) };
         match entered {
             Ok(_) => Ok(()),
@@ -1807,38 +1862,59 @@ impl Inner {
         Ok(())
     }
 
-    /// Queues the entry that arms the wake timer for `deadline`, or moves it
-    /// there from the deadline `armed` holds, which then holds `deadline`;
-    /// see [`Driver::wake_at`].
-    fn arm_timer(&mut self, deadline: Duration, armed: &Cell<Option<Duration>>) -> io::Result<()> {
-        // An entry queued for an earlier deadline, and not yet submitted,
-        // reads this one instead, which is as well.
-        *self.timer_at = timespec(deadline);
-        let at = (&raw const *self.timer_at).expose_provenance() as u64;
-        let moving = armed.get().is_some();
+    /// Arm, move in either direction, or remove one alarm. Each unsubmitted
+    /// arm or update for the same alarm reads its latest timespec.
+    fn queue_timeout(
+        &mut self,
+        tag: u64,
+        armed: bool,
+        deadline: Option<Duration>,
+    ) -> io::Result<()> {
         let sqe = loop {
             match self.ring.next_sqe() {
                 Some(sqe) => break sqe,
                 None => self.submit_queued(1, false)?,
             }
         };
-        if moving {
-            // Should the timer fire first, the update finds nothing to
-            // move, and fails into the ignored `user_data`.
+        if armed {
             sqe.opcode = sys::IORING_OP_TIMEOUT_REMOVE;
-            sqe.addr = TIMER;
-            sqe.off = at;
-            sqe.op_flags = sys::IORING_TIMEOUT_UPDATE | sys::IORING_TIMEOUT_ABS;
+            sqe.addr = tag;
             sqe.flags = sys::IOSQE_CQE_SKIP_SUCCESS;
             sqe.user_data = IGNORED;
+        }
+        let Some(deadline) = deadline else {
+            return Ok(());
+        };
+        let at = &mut self.timer_at[usize::from(tag != TIMER)];
+        *at = timespec(deadline);
+        let at = ptr::from_ref(at).expose_provenance() as u64;
+        if armed {
+            sqe.off = at;
+            sqe.op_flags = sys::IORING_TIMEOUT_UPDATE | sys::IORING_TIMEOUT_ABS;
         } else {
             sqe.opcode = sys::IORING_OP_TIMEOUT;
             sqe.addr = at;
             sqe.len = 1;
             sqe.op_flags = sys::IORING_TIMEOUT_ABS;
-            sqe.user_data = TIMER;
+            sqe.user_data = tag;
         }
-        armed.set(Some(deadline));
+        Ok(())
+    }
+
+    fn set_wheel(&mut self, wheel: &WheelTimer, deadline: Option<Duration>) -> io::Result<()> {
+        let previous = wheel.armed.get();
+        if previous == deadline {
+            return Ok(());
+        }
+        let tag = wheel.tag.get().max(1);
+        self.queue_timeout(u64::from(tag), previous.is_some(), deadline)?;
+        // A cancel and the CQE it causes can both race an immediate rearm.
+        wheel.tag.set(if deadline.is_none() {
+            tag.wrapping_add(1).max(1)
+        } else {
+            tag
+        });
+        wheel.armed.set(deadline);
         Ok(())
     }
 
@@ -2070,7 +2146,7 @@ impl Inner {
             if self.enter(min_complete, Some(remaining), None).is_err() {
                 break;
             }
-            self.reap(&timer);
+            let _ = self.reap(&timer);
             for (mut payload, completion) in mem::take(&mut self.released) {
                 payload.deliver(completion);
             }
@@ -2122,7 +2198,8 @@ impl Inner {
     /// for them, and collects the other wakers to wake, the orphaned
     /// payloads to finish and the orphaned streams to deliver to. The wake
     /// timer's completion goes to `timer`.
-    fn reap(&mut self, timer: &Timer) {
+    fn reap(&mut self, timer: &Timer) -> io::Result<()> {
+        let mut rearm = Ok(None);
         let mut completions = self.ring.completions();
         self.stats.completions += u64::from(completions.len());
         for cqe in &mut completions {
@@ -2141,6 +2218,10 @@ impl Inner {
                 if cqe.res == -libc::ETIME {
                     timer.fired.set(true);
                 }
+                continue;
+            }
+            if cqe.user_data == u64::from(timer.wheel.tag.get()) {
+                rearm = timer.wheel.complete(cqe.res);
                 continue;
             }
             route(
@@ -2169,6 +2250,10 @@ impl Inner {
                 );
             }
         }
+        if let Some(deadline) = rearm? {
+            self.set_wheel(&timer.wheel, Some(deadline))?;
+        }
+        Ok(())
     }
 }
 
@@ -2290,6 +2375,16 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
+
+    #[test]
+    fn an_expiry_that_beat_a_postponement_rearms_the_new_deadline() {
+        let wheel = WheelTimer::default();
+        let later = monotonic_now() + Duration::from_secs(3600);
+        wheel.armed.set(Some(later));
+        assert_eq!(wheel.complete(-libc::ETIME).unwrap(), Some(later));
+        assert!(!wheel.fired.get());
+        assert!(wheel.armed.get().is_none(), "rearm needs a fresh timeout");
+    }
 
     static STUCK_DROPPED: AtomicBool = AtomicBool::new(false);
 

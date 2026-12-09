@@ -4,7 +4,7 @@
 use std::io;
 use std::time::Duration;
 
-use ruio_engine::{Build, Engine, LocalWaker, Unpark};
+use ruio_engine::{Build, Engine, LocalWaker, Unpark, Window};
 
 use crate::{Builder, Driver, Entered, Unparker};
 
@@ -51,6 +51,16 @@ impl Engine for Driver {
     #[inline]
     fn timer_fired(&self) -> bool {
         Driver::timer_fired(self)
+    }
+
+    #[inline]
+    fn set_wheel_wake(&self, window: Option<Window>) -> io::Result<()> {
+        Driver::set_wheel_wake(self, window)
+    }
+
+    #[inline]
+    fn wheel_fired(&self) -> bool {
+        Driver::wheel_fired(self)
     }
 
     #[inline]
