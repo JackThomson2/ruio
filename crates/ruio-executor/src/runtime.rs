@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
-use crate::engine::{Build, Engine, NativeBuilder};
+use crate::engine::{self, Build, Engine, NativeBuilder};
 use crate::handle::Handle;
 use crate::scheduler::Scheduler;
 use crate::task::{JoinHandle, Main};
@@ -103,10 +103,7 @@ impl Builder {
     /// The thread keeps its class unless set.
     pub fn qos(mut self, qos: crate::Qos) -> Self {
         self.qos = Some(qos);
-        #[cfg(ruio_iocp)]
-        {
-            self.engine = self.engine.coalesce_timer(qos.is_eco());
-        }
+        self.engine = engine::for_qos(self.engine, qos);
         self
     }
 

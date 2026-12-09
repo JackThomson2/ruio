@@ -17,9 +17,17 @@
 //! `Remote` is what other threads keep of the engine. An unparker is
 //! enough except on io_uring, where `Handle::ring` also needs a remote
 //! ring. The `uring` module provides that handle and the ring-specific API.
+//!
+//! `for_qos` gives the engine's builder what a runtime's quality-of-service
+//! class changes in it: nothing, but for the completion port's timer, which
+//! the `iocp` module sets.
 
+#[cfg(ruio_iocp)]
+mod iocp;
 #[cfg(ruio_uring)]
 mod uring;
+#[cfg(ruio_iocp)]
+pub(crate) use iocp::for_qos;
 #[cfg(ruio_uring)]
 pub(crate) use uring::{Native, Remote, public};
 
@@ -52,3 +60,11 @@ impl Remote {
 
 /// The builder of the engine.
 pub(crate) type NativeBuilder = <Native as Engine>::Builder;
+
+/// The engine's builder for a runtime of class `qos`, which is the builder
+/// as it was: the class changes nothing in this engine.
+#[cfg(not(ruio_iocp))]
+#[inline]
+pub(crate) fn for_qos(engine: NativeBuilder, _qos: crate::Qos) -> NativeBuilder {
+    engine
+}
