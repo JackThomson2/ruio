@@ -208,6 +208,16 @@ works with it.
   orphans to finish and streams to hand over to are taken out only if
   there are any, to run once the state is released. The timer's state
   lives in cells beside it, which the scheduler reads without a borrow.
+  The kernel fires that timeout when it is due: unlike a thread's own
+  timed waits, io_uring's take none of its timer slack (`hrtimer_start`
+  in `io_uring/timeout.c`, a range of none for an `io_uring_enter` wait),
+  which lets the kernel end them together with other timers. The driver
+  reads the slack of the thread that makes it (`PR_GET_TIMERSLACK`),
+  widens each window the executor gives the timer (`Engine::wake_between`)
+  by it, and arms the timer for the window's roundest time. A thread whose
+  slack is raised so wakes as seldom for its runtime's timers as for its
+  own sleeps, and one at the default 50 µs, under a tick of the wheel,
+  much as before.
 - A wait leaves itself out of iowait accounting (`IORING_ENTER_NO_IOWAIT`,
   Linux 6.15, probed through `IORING_FEAT_NO_IOWAIT`). The kernel counts a
   wait as one for I/O while the task has requests in flight, which a ring

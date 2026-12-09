@@ -224,7 +224,10 @@ impl Builder {
         let inner = Rc::new(Shared {
             id,
             notify,
-            timer: Timer::default(),
+            timer: Timer {
+                slack: thread_timer_slack(),
+                ..Timer::default()
+            },
             state,
         });
         DRIVERS.with(|drivers| {
@@ -268,6 +271,18 @@ fn soft_nofile_limit() -> u32 {
         return 0;
     }
     u32::try_from(limit.rlim_cur).unwrap_or(u32::MAX)
+}
+
+/// The calling thread's timer slack: how late the kernel may end its timed
+/// waits, so that it can end them together with other timers; none if the
+/// kernel will not say.
+fn thread_timer_slack() -> Duration {
+    // By the system call, which returns the slack whole, where `prctl`
+    // returns an int that may not hold it in nanoseconds.
+    // SAFETY: PR_GET_TIMERSLACK reads the calling thread's slack, and
+    // takes no arguments.
+    let slack = unsafe { libc::syscall(libc::SYS_prctl, libc::PR_GET_TIMERSLACK, 0, 0, 0, 0) };
+    u64::try_from(slack).map_or(Duration::ZERO, Duration::from_nanos)
 }
 
 impl Default for Builder {
@@ -385,6 +400,9 @@ struct Timer {
     /// Whether the timer has fired since [`Driver::timer_fired`] last said
     /// so.
     fired: Cell<bool>,
+    /// The timer slack of the thread that made the driver, which widens
+    /// each window [`Driver::wake_between`] is given.
+    slack: Duration,
 }
 
 struct Inner {
@@ -681,6 +699,23 @@ impl Driver {
         self.inner.state.borrow_mut().arm_timer(deadline, armed)
     }
 
+    /// Makes sure the ring wakes between `earliest` and `latest`, times on
+    /// `CLOCK_MONOTONIC`, as [`wake_at`](Driver::wake_at) does by `earliest`,
+    /// but at the window's roundest time ([`ruio_engine::roundest`]), once
+    /// the window is widened by the timer slack the thread that made the
+    /// driver had then. The kernel puts the thread's own timed waits off by
+    /// that slack, so that it can wake the thread for them together with
+    /// other timers, but fires io_uring's timeouts when they are due: the
+    /// window brings the ring's timer in line.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Driver::wake_at`].
+    #[inline]
+    pub fn wake_between(&self, earliest: Duration, latest: Duration) -> io::Result<()> {
+        let latest = latest.max(earliest.saturating_add(self.inner.timer.slack));
+        self.wake_at(ruio_engine::roundest(earliest, latest))
+    }
     /// Whether the timer [`wake_at`](Driver::wake_at) armed has fired since
     /// this was last asked. Asking clears it.
     #[inline]
@@ -2316,5 +2351,26 @@ mod tests {
             portable::stranded::fate(id, user_data),
             Some(portable::Fate::Lost)
         ));
+    }
+
+    /// The ring's timer is put off within the timer slack of the thread that
+    /// made the driver, which the kernel does not give io_uring's timeouts,
+    /// to the roundest time the slack leaves room for.
+    #[test]
+    fn a_window_is_widened_by_the_timer_slack_of_the_driver_s_thread() {
+        const SLACK: libc::c_ulong = 50_000_000;
+        std::thread::spawn(|| {
+            // SAFETY: PR_SET_TIMERSLACK sets the calling thread's slack alone.
+            assert_eq!(unsafe { libc::prctl(libc::PR_SET_TIMERSLACK, SLACK) }, 0);
+            let driver = Driver::new().unwrap();
+            let earliest = monotonic_now() + Duration::from_secs(60);
+            driver.wake_between(earliest, earliest).unwrap();
+            let latest = earliest + Duration::from_nanos(SLACK);
+            let roundest = ruio_engine::roundest(earliest, latest);
+            assert_ne!(roundest, earliest);
+            assert_eq!(driver.inner.timer.armed.get(), Some(roundest));
+        })
+        .join()
+        .unwrap();
     }
 }

@@ -132,6 +132,11 @@ pub trait Engine: Sized + 'static {
     /// however long it would have waited, and
     /// [`timer_fired`](Engine::timer_fired) then says so.
     ///
+    /// An engine may put the wake off past `latest` only by as long as the
+    /// system puts off the thread's own timers, as it would the timeout of
+    /// a wait of the thread's: by a Linux thread's timer slack, say, or as
+    /// far as macOS gathers the timers of a thread of the utility class.
+    ///
     /// The window arms the timer `wake_at` arms, which takes the earliest
     /// start and the earliest end of those it has been given since it last
     /// fired; `wake_at` gives a window with no room. A `latest` before

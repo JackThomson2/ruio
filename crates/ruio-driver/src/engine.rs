@@ -44,6 +44,11 @@ impl Engine for Driver {
     }
 
     #[inline]
+    fn wake_between(&self, earliest: Duration, latest: Duration) -> io::Result<()> {
+        Driver::wake_between(self, earliest, latest)
+    }
+
+    #[inline]
     fn timer_fired(&self) -> bool {
         Driver::timer_fired(self)
     }
