@@ -176,6 +176,53 @@ fn runtime_threads_run_at_the_requested_qos() -> std::io::Result<()> {
     Ok(())
 }
 
+/// The calling thread's priority among the others of its process.
+#[cfg(windows)]
+fn thread_priority() -> i32 {
+    use std::ffi::c_void;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        /// A pseudo-handle of the calling thread, which is not closed.
+        safe fn GetCurrentThread() -> *mut c_void;
+
+        /// `thread`'s priority among the others of its process.
+        safe fn GetThreadPriority(thread: *mut c_void) -> i32;
+    }
+
+    GetThreadPriority(GetCurrentThread())
+}
+
+#[cfg(windows)]
+#[test]
+fn runtime_threads_run_at_the_priority_of_the_requested_qos() -> std::io::Result<()> {
+    use ruio_executor::{Builder, Qos};
+
+    // Highest, above normal and normal; background mode lowers the
+    // priority, and leaving it puts the one from before back.
+    let priorities = std::thread::spawn(|| {
+        [Qos::UserInteractive, Qos::Background, Qos::Default].map(|qos| {
+            Builder::new()
+                .qos(qos)
+                .build()
+                .map(|_runtime| thread_priority())
+        })
+    })
+    .join()
+    .unwrap();
+    let [interactive, background, default] = priorities;
+    assert_eq!(interactive?, 2);
+    assert!(background? < 0);
+    assert_eq!(default?, 0);
+    let cores = few().builder(Builder::new().qos(Qos::UserInitiated));
+    let priorities = cores.run(|_| async { thread_priority() })?;
+    assert!(
+        priorities.iter().all(|&priority| priority == 1),
+        "{priorities:?}"
+    );
+    Ok(())
+}
+
 #[cfg(any(target_os = "linux", windows))]
 #[test]
 fn each_core_runs_main_pinned_to_its_cpu() {

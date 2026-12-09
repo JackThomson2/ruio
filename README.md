@@ -142,6 +142,16 @@ a 1 ms sleep takes about 4 ms and 30 ms, and a thousand tasks sleeping 1
 to 50 ms woke the runtime 60% and 97% less often than at the default
 class.
 
+On Windows, `Builder::qos` sets the same classes as Windows has them: the
+two the user waits on raise the thread's priority and keep Windows from
+throttling it, `Qos::Utility` has Windows run it at EcoQoS, on efficient
+cores at an efficient speed, and `Qos::Background` puts it in background
+mode too, at the lowest priority for the processor, the disk and memory.
+At those two the runtime's timers come at the ticks of Windows' timer,
+some 16 ms apart, as the thread's own waits do: a hundred tasks sleeping
+50 to 250 ms at a time woke one runtime 87% less often than at the default
+class, and eight at 88% fewer moments, the ticks.
+
 A sleep or interval given a tolerance with `set_tolerance` may end that
 much late, so that the runtime wakes once for the timers due within each
 other's tolerance, and, on macOS and iOS, the system wakes the thread

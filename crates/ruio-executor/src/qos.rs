@@ -1,13 +1,46 @@
-//! Quality-of-service classes, by which macOS, iOS and watchOS place a
-//! thread.
+//! Quality-of-service classes: how urgent a thread's work is, by which the
+//! system places the thread.
 
 use std::io;
 
-/// A thread's quality-of-service class on macOS, iOS and watchOS, most
-/// urgent first. The system takes it into account in choosing the cores the
-/// thread runs on, what it yields to under load, and how long it may put
-/// off the thread's timers to save energy. A thread that asks for none runs
-/// as [`Qos::Default`].
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "watchos"))]
+#[path = "qos/apple.rs"]
+mod system;
+#[cfg(windows)]
+#[path = "qos/windows.rs"]
+mod system;
+
+/// Where the system has no classes, putting a thread in one does nothing.
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "watchos", windows)))]
+mod system {
+    use std::io;
+
+    use super::Qos;
+
+    pub(super) fn enter(_to: Qos, _from: Qos) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "watchos"))]
+pub(crate) use system::Class;
+
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "watchos")))]
+pub(crate) use remembered::Class;
+
+/// A thread's quality-of-service class, most urgent first, which the
+/// system takes into account in choosing the cores the thread runs on, how
+/// fast it runs them, what it yields to under load, and how late it may
+/// fire its timers to save energy. A thread that asks for none runs as
+/// [`Qos::Default`].
+///
+/// On macOS, iOS and watchOS each is the system's own class of that name.
+/// On Windows the two classes the user waits on raise the thread's priority
+/// and keep Windows from throttling it, [`Qos::Default`] leaves both to
+/// Windows, [`Qos::Utility`] has Windows run the thread at EcoQoS, on its
+/// efficient cores at an efficient speed, and [`Qos::Background`] puts it
+/// in background mode too, with the lowest priority for the processor, the
+/// disk and memory. Elsewhere a class changes nothing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Qos {
     /// Work the user is interacting with, as an app's main thread does.
@@ -20,8 +53,7 @@ pub enum Qos {
     /// milliseconds late, so that the thread wakes less often; see
     /// [`Builder::qos`](crate::Builder::qos).
     Utility,
-    /// Work the user does not see. Its timers may fire tens of
-    /// milliseconds late.
+    /// Work the user does not see. Its timers may fire later still.
     Background,
 }
 
@@ -31,55 +63,57 @@ impl Qos {
         self.class().enter()
     }
 
-    /// The class as the system names it.
+    /// The class as a thread takes it on.
     pub(crate) fn class(self) -> Class {
-        Class(match self {
-            Self::UserInteractive => libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE,
-            Self::UserInitiated => libc::qos_class_t::QOS_CLASS_USER_INITIATED,
-            Self::Default => libc::qos_class_t::QOS_CLASS_DEFAULT,
-            Self::Utility => libc::qos_class_t::QOS_CLASS_UTILITY,
-            Self::Background => libc::qos_class_t::QOS_CLASS_BACKGROUND,
-        })
+        Class::of(self)
+    }
+
+    /// Whether Windows runs the class's work at EcoQoS, where the thread's
+    /// timers may come at the ticks of Windows' timer.
+    #[cfg(windows)]
+    pub(crate) fn is_eco(self) -> bool {
+        matches!(self, Self::Utility | Self::Background)
     }
 }
 
-/// A thread's class as the system reports it, for work the thread hands
-/// on to run in.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Class(libc::qos_class_t);
+/// The class ruio put a thread in, where the system cannot say which a
+/// thread is in: Windows has no call that reads back whether it runs a
+/// thread at EcoQoS.
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "watchos")))]
+mod remembered {
+    use std::cell::Cell;
+    use std::io;
 
-impl PartialEq for Class {
-    fn eq(&self, other: &Self) -> bool {
-        self.0 as u32 == other.0 as u32
+    use super::{Qos, system};
+
+    thread_local! {
+        /// The class ruio last put the thread in.
+        static CURRENT: Cell<Qos> = const { Cell::new(Qos::Default) };
     }
-}
 
-impl Class {
-    /// The calling thread's, or the default class for a thread that has
-    /// none, which runs as one of the default class does.
-    pub(crate) fn current() -> Self {
-        use libc::qos_class_t::{QOS_CLASS_DEFAULT, QOS_CLASS_UNSPECIFIED};
+    /// A thread's class as ruio last put it in one, for work the thread
+    /// hands on to run in. A class the program gives the thread by other
+    /// means goes unseen.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub(crate) struct Class(Qos);
 
-        let mut class = QOS_CLASS_UNSPECIFIED;
-        let mut priority = 0;
-        // SAFETY: pthread_self has no preconditions.
-        let thread = unsafe { libc::pthread_self() };
-        // SAFETY: the thread is the caller, live, and both outputs are writable.
-        let read = unsafe { libc::pthread_get_qos_class_np(thread, &mut class, &mut priority) };
-        match class {
-            QOS_CLASS_UNSPECIFIED => Self(QOS_CLASS_DEFAULT),
-            _ if read != 0 => Self(QOS_CLASS_DEFAULT),
-            class => Self(class),
+    impl Class {
+        /// The class `qos` names.
+        pub(crate) fn of(qos: Qos) -> Self {
+            Self(qos)
         }
-    }
 
-    /// Puts the calling thread in this class.
-    pub(crate) fn enter(self) -> io::Result<()> {
-        // SAFETY: the call takes a class and a priority within it, and
-        // changes the calling thread alone.
-        match unsafe { libc::pthread_set_qos_class_self_np(self.0, 0) } {
-            0 => Ok(()),
-            errno => Err(io::Error::from_raw_os_error(errno)),
+        /// The class ruio last put the calling thread in, or the default
+        /// class if it has put it in none.
+        pub(crate) fn current() -> Self {
+            Self(CURRENT.get())
+        }
+
+        /// Puts the calling thread in this class.
+        pub(crate) fn enter(self) -> io::Result<()> {
+            system::enter(self.0, CURRENT.get())?;
+            CURRENT.set(self.0);
+            Ok(())
         }
     }
 }

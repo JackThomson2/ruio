@@ -1064,6 +1064,30 @@ baseline are used only when probed.
   for work handed off at a class of its own; nothing raises such a job's
   class while a task of a higher one awaits it, so a pool of a low class
   is for work nothing urgent waits on.
+  On Windows a class is a thread's priority among the process's others,
+  whether Windows throttles its work to save power, and background mode:
+  `Qos::UserInteractive` and `Qos::UserInitiated` raise the priority by
+  two and by one and turn the throttling off (`SetThreadInformation` with
+  `ThreadPowerThrottling`), which Windows calls high QoS; `Qos::Default`
+  leaves both to Windows; `Qos::Utility` turns the throttling on, which
+  runs the thread at EcoQoS, on the efficient cores at an efficient speed;
+  and `Qos::Background` also puts the thread in background mode
+  (`THREAD_MODE_BACKGROUND_BEGIN`), at the lowest priority for the
+  processor, the disk and memory, which leaving it gives back. A system
+  without throttling, before Windows 10's version 1709, refuses it, and
+  its classes differ in priority alone. Windows has no call that reads
+  back whether it throttles a thread, so the class of a thread there, as
+  the blocking pool passes it on, is the one ruio last put it in, kept in
+  the thread's locals: one the program gives the thread itself goes
+  unseen, but for background mode, which entering or leaving again takes
+  as done. A runtime built at `Utility` or `Background` builds its engine
+  to coalesce its timer, so that every wake for it comes at a tick of
+  Windows' timer, as the thread's own waits do: a hundred tasks sleeping
+  50 to 250 ms at a time for 4 s with no tolerance woke their runtime 262
+  times where it woke 2,006 at the default class, the sleeps ending 8.5
+  ms late on average, and spread over eight runtimes woke them at 271
+  moments where they woke them at 2,173. Elsewhere a class changes
+  nothing.
   The cores meet before any `main` starts, each putting in its `Handle`, so
   that every core can reach every other (`spawn_on`, `handle_of`). A core
   whose `main` has returned keeps running what the others spawn onto it

@@ -24,12 +24,13 @@
 //! is not coming. A pool may let one worker spin before sleeping, so that
 //! a job that comes soon after the last is taken without a system call.
 //! Spinning is off unless set, as it takes a core from a runtime pinned there.
-//! On macOS, iOS and watchOS a job runs in the quality-of-service class of
-//! the thread that submitted it, as the system's own dispatch queues pass a
-//! class on with their work, or in the pool's, if it was built with one: a
-//! worker reads its own class before each job, which the job before may
+//! A job runs in the quality-of-service class of the thread that submitted
+//! it, as the system's own dispatch queues pass a class on with their work
+//! on macOS, iOS and watchOS, or in the pool's, if it was built with one:
+//! a worker reads its own class before each job, which the job before may
 //! have changed, and takes on the job's with a system call when the two
-//! differ.
+//! differ. Where the system cannot say which class a thread is in, as on
+//! Windows, the class of a thread is the one ruio last put it in.
 
 use std::cell::UnsafeCell;
 use std::collections::VecDeque;
@@ -45,7 +46,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::coop;
-#[cfg(any(target_os = "macos", target_os = "ios", target_os = "watchos"))]
 use crate::qos::Class;
 use crate::sync::lock;
 use crate::task::JoinError;
@@ -73,22 +73,6 @@ const THREADS: usize = 64;
 /// How many threads a pool may have unless set.
 #[cfg(not(any(target_os = "ios", target_os = "watchos")))]
 const THREADS: usize = 512;
-
-/// Where the system has no quality-of-service classes, a job takes none on.
-#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "watchos")))]
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Class;
-
-#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "watchos")))]
-impl Class {
-    fn current() -> Self {
-        Self
-    }
-
-    fn enter(self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
 
 /// Runs `f` on a thread of the process's pool of threads for blocking work,
 /// and gives a handle that awaits its output; see [`Pool::spawn`].
@@ -138,8 +122,8 @@ pub struct Builder {
 impl Builder {
     /// A builder with the default configuration: up to 512 threads, 64 on
     /// iOS and watchOS, each let go after ten seconds idle, no spinning, the
-    /// standard library's stack size, and on macOS, iOS and watchOS each job
-    /// in the class of the thread that spawned it.
+    /// standard library's stack size, and each job in the class of the
+    /// thread that spawned it.
     pub fn new() -> Self {
         Self {
             threads: THREADS,
@@ -195,12 +179,11 @@ impl Builder {
     /// waits on, say, run at [`Qos::Background`](crate::Qos::Background).
     ///
     /// Nothing raises a job's class while a task of a higher one awaits it,
-    /// and under load, or in Low Power Mode, the system can hold work of a
-    /// low class back for long: give a pool of a low class only the work
+    /// and under load, or to save power, the system can hold work of a low
+    /// class back for long: give a pool of a low class only the work
     /// nothing urgent waits for.
     ///
     /// Unless set, each job runs in the class of the thread that spawned it.
-    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "watchos"))]
     pub fn qos(mut self, qos: crate::Qos) -> Self {
         self.class = Some(qos.class());
         self
@@ -516,9 +499,8 @@ impl Pool {
     /// [`JoinError`] if it panicked or the job was aborted before it ran.
     /// The handle can be awaited from any thread, inside a runtime or not,
     /// and dropping it leaves the job to run, its output dropped as it is
-    /// made. On macOS, iOS and watchOS the job runs in the quality-of-service
-    /// class of the calling thread, or in the pool's if it was built with one
-    /// (`Builder::qos`).
+    /// made. The job runs in the quality-of-service class of the calling
+    /// thread, or in the pool's if it was built with one (`Builder::qos`).
     pub fn spawn<F, R>(&self, f: F) -> BlockingHandle<R>
     where
         F: FnOnce() -> R + Send + 'static,

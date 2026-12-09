@@ -499,3 +499,73 @@ mod qos {
         }
     }
 }
+
+/// Jobs and the quality-of-service classes they run in on Windows, which
+/// cannot say which class a thread is in: a thread's class is the one ruio
+/// last put it in.
+#[cfg(windows)]
+mod qos_windows {
+    use std::ffi::c_void;
+
+    use ruio_executor::{Builder, Qos};
+
+    use super::*;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        /// A pseudo-handle of the calling thread, which is not closed.
+        safe fn GetCurrentThread() -> *mut c_void;
+
+        /// `thread`'s priority among the others of its process.
+        safe fn GetThreadPriority(thread: *mut c_void) -> i32;
+    }
+
+    /// The calling thread's priority, which a class sets.
+    fn priority() -> i32 {
+        GetThreadPriority(GetCurrentThread())
+    }
+
+    /// Spawns `f` on `pool` from a thread that ruio put in `qos`.
+    fn spawn_from<R: Send + 'static>(
+        pool: &Pool,
+        qos: Qos,
+        f: impl FnOnce() -> R + Send + 'static,
+    ) -> BlockingHandle<R> {
+        thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let _runtime = Builder::new().qos(qos).build().unwrap();
+                    pool.spawn(f)
+                })
+                .join()
+                .unwrap()
+        })
+    }
+
+    /// One worker, handed jobs by threads of one class after another, runs
+    /// each at its submitter's priority, in and out of background mode.
+    #[test]
+    fn a_job_runs_in_the_class_ruio_put_its_submitter_in() {
+        let pool = Pool::builder().threads(1).build();
+        let priorities = [
+            Qos::UserInitiated,
+            Qos::Background,
+            Qos::UserInteractive,
+            Qos::Default,
+        ]
+        .map(|qos| run(spawn_from(&pool, qos, priority)).unwrap());
+        let [initiated, background, interactive, default] = priorities;
+        assert_eq!((initiated, interactive, default), (1, 2, 0));
+        assert!(background < 0, "{background}");
+    }
+
+    /// A pool built with a class runs every job in it, whatever the class
+    /// of the thread that spawns it.
+    #[test]
+    fn a_pool_with_a_class_runs_every_job_in_it() {
+        let pool = Pool::builder().threads(1).qos(Qos::UserInitiated).build();
+        for qos in [Qos::Background, Qos::Default] {
+            assert_eq!(run(spawn_from(&pool, qos, priority)).unwrap(), 1);
+        }
+    }
+}

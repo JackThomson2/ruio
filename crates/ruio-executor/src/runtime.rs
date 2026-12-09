@@ -21,7 +21,6 @@ use crate::{context, coop};
 pub struct Builder {
     pub(crate) engine: NativeBuilder,
     spin: Duration,
-    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "watchos"))]
     qos: Option<crate::Qos>,
 }
 
@@ -72,7 +71,9 @@ impl Builder {
     /// Puts the thread that builds the runtime, the thread it runs on, in
     /// quality-of-service class `qos`, as it does each core's thread when
     /// [`Cores`](crate::Cores) builds with it, after any affinity hint,
-    /// which could clear the class. On macOS, iOS and watchOS a class above
+    /// which could clear the class.
+    ///
+    /// On macOS, iOS and watchOS a class above
     /// [`Qos::Default`](crate::Qos::Default) keeps the thread on the
     /// faster cores under load and runs it sooner when it wakes, at a cost
     /// in energy that matters most on a phone or a watch. At
@@ -84,10 +85,20 @@ impl Builder {
     /// other classes. So does a runtime whose thread has one of those
     /// classes when it is built, however it came by it.
     ///
+    /// On Windows a class above the default raises the thread's priority
+    /// over the process's others and keeps Windows from throttling it. At
+    /// `Utility` and `Background`, at EcoQoS, the runtime's timers come at
+    /// the ticks of Windows' timer, as the thread's own waits do, some 16 ms
+    /// apart, so that the thread wakes only when Windows wakes for other
+    /// timers too: a sleep of a millisecond takes as long as a tick.
+    ///
     /// The thread keeps its class unless set.
-    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "watchos"))]
     pub fn qos(mut self, qos: crate::Qos) -> Self {
         self.qos = Some(qos);
+        #[cfg(ruio_iocp)]
+        {
+            self.engine = self.engine.coalesce_timer(qos.is_eco());
+        }
         self
     }
 
@@ -99,7 +110,6 @@ impl Builder {
     /// `ruio_driver::Builder::build`; or if the thread cannot be put in the
     /// requested quality-of-service class.
     pub fn build(&self) -> io::Result<Runtime> {
-        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "watchos"))]
         if let Some(qos) = self.qos {
             qos.apply()?;
         }

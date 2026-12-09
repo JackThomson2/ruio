@@ -34,7 +34,7 @@ ruio-kqueue.workspace = true
 
 # CPU pinning on Linux, advisory Mach affinity on macOS and quality-of-service
 # classes on macOS, iOS and watchOS, regardless of the I/O engine. On Windows
-# the executor declares its affinity calls.
+# the executor declares its affinity and quality-of-service calls.
 [target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "ios", target_os = "watchos"))'.dependencies]
 libc.workspace = true
 
