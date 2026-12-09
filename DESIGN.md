@@ -2018,7 +2018,17 @@ Adding an engine takes:
    the port's `net`; and its line beside the other engines' on each
    module's declaration in `lib.rs`, which is where a module's engine is
    chosen. What more than one engine compiles is in `src/shared/`, once,
-   and each engine's module names it by `#[path]`.
+   and each engine's module names it by `#[path]`. What such a file needs
+   of the engine that compiles it, it takes by name from the module that
+   includes it, as `shared/io/foreign.rs` takes `Native`, and
+   `shared/io/portable_calls.rs` takes `Nonblocking`, its wait and the
+   two methods that say where a wait goes; or, where the engines differ
+   in more than names, from a `backend` module in the engine's own
+   directory, which the file declares with a path for each engine, as
+   the portable UDP socket and the portable `AsyncFd` do. So a new engine
+   adds, to each file with a backend that it compiles, a path and the
+   backend. A cfg of an engine's that is left in a shared file names the
+   one engine that has what it gates, or lacks it.
 4. Its system in `ci/engines.sh`, which has the targets CI cross-checks
    and the crate of the engine each system builds, for the scripts and
    the workflow to read.
