@@ -113,16 +113,27 @@ impl WakeBatch {
 
     #[inline]
     pub(crate) fn wake_all(mut self) {
+        // These waiters are already unlinked. Discarding the rest on
+        // unwind can strand a task with an exclusive reservation.
+        let mut first_panic = None;
+        let mut wake = |w: Waker| {
+            if let Err(payload) = std::panic::catch_unwind(|| w.wake()) {
+                first_panic.get_or_insert(payload);
+            }
+        };
         while self.pos < self.len {
             let idx = self.pos;
             self.pos += 1;
             // SAFETY: `self.inline[idx]` was initialized in `push` and advancing
             // `self.pos` guarantees `Drop` will not double-drop it on unwind.
             let w = unsafe { self.inline[idx].assume_init_read() };
-            w.wake();
+            wake(w);
         }
         for w in self.overflow.drain(..) {
-            w.wake();
+            wake(w);
+        }
+        if let Some(payload) = first_panic {
+            std::panic::resume_unwind(payload);
         }
     }
 }

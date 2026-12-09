@@ -284,7 +284,17 @@ fn a_panicking_wake_on_downgrade_releases_the_downgraders_read_slot() {
             .poll(&mut Context::from_waker(&waker))
             .is_pending()
     );
+    let counter = Arc::new(WakeCounter::default());
+    let next_waker = Waker::from(counter.clone());
+    let mut next = Box::pin(rw.read());
+    assert!(
+        next.as_mut()
+            .poll(&mut Context::from_waker(&next_waker))
+            .is_pending()
+    );
     assert!(catch_unwind(AssertUnwindSafe(|| writer.downgrade())).is_err());
+    assert_eq!(counter.0.load(Ordering::Relaxed), 1, "lost the next wake");
+    drop(next);
     let Poll::Ready(guard) = reader
         .as_mut()
         .poll(&mut Context::from_waker(Waker::noop()))
