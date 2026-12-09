@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use ruio_engine::{Build, Engine, LocalWaker, Unpark, Window};
+use ruio_engine::{Build, Engine, Unpark, Window};
 
 use crate::portable::ready::{self, Afd};
 use crate::portable::wait::Waits;
@@ -815,9 +815,6 @@ impl Engine for Iocp {
             .flatten();
         Entered { previous }
     }
-
-    /// Does nothing: the engine clones the wakers it holds.
-    unsafe fn set_local_waker(&self, _local: LocalWaker) {}
 }
 
 impl fmt::Debug for Iocp {

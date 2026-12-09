@@ -173,7 +173,8 @@ pub trait Engine: Sized + 'static {
 
     /// Holds the wakers `local` describes, those of the executor on this
     /// thread, by a reference the executor counts rather than by a clone;
-    /// see [`LocalWaker`]. An engine that holds no wakers may ignore it.
+    /// see [`LocalWaker`]. An engine that holds no wakers, or clones those
+    /// it holds, leaves this as it is, which ignores `local`.
     ///
     /// # Safety
     ///
@@ -184,7 +185,10 @@ pub trait Engine: Sized + 'static {
     /// `local.release` or `local.wake_release`; `local.wake` must wake it as
     /// `Waker::wake_by_ref` would, and `local.wake_release` as `local.wake`
     /// and then `local.release` would, without using this engine.
-    unsafe fn set_local_waker(&self, local: LocalWaker);
+    #[inline]
+    unsafe fn set_local_waker(&self, local: LocalWaker) {
+        let _ = local;
+    }
 }
 
 /// Configures and creates an [`Engine`].

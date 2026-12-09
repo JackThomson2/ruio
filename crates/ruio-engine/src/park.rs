@@ -21,7 +21,7 @@ use loom::sync::{Arc, Condvar, Mutex, atomic::AtomicBool};
 #[cfg(not(all(test, ruio_loom)))]
 use std::sync::{Arc, Condvar, Mutex, atomic::AtomicBool};
 
-use crate::{Build, Engine, LocalWaker, Unpark};
+use crate::{Build, Engine, Unpark};
 
 /// The ID of the next parker.
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -182,9 +182,6 @@ impl Engine for Parker {
             _thread: PhantomData,
         }
     }
-
-    /// Does nothing: a parker holds no wakers.
-    unsafe fn set_local_waker(&self, _local: LocalWaker) {}
 }
 
 impl fmt::Debug for Parker {

@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak as SyncWeak};
 use std::time::{Duration, Instant};
 
-use ruio_engine::{Build, Engine, LocalWaker, Unpark, Window};
+use ruio_engine::{Build, Engine, Unpark, Window};
 
 use crate::portable::{PORTABLE, PortableWaits};
 use crate::readiness::Waits;
@@ -339,9 +339,6 @@ impl Engine for Kqueue {
         CURRENT.with_borrow_mut(|stack| stack.push(entry.clone()));
         Entered(entry)
     }
-
-    // Use ordinary cloned Wakers; no local-waker vtable is needed.
-    unsafe fn set_local_waker(&self, _local: LocalWaker) {}
 }
 
 /// Builds a [`Kqueue`].
