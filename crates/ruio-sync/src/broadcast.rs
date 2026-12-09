@@ -487,8 +487,8 @@ struct SharedHeader<T> {
     cap: usize,
     /// `cap - 1`.
     mask: usize,
-    /// Byte offset from `SharedHeader` to the trailing `[Slot<T>; cap]`.
-    slots_offset: usize,
+    /// First of the `cap` trailing slots, derived from the whole allocation.
+    slots: NonNull<Slot<T>>,
     /// Combined reference count of all [`Sender`], [`WeakSender`], and
     /// [`Receiver`] handles.
     ref_cnt: AtomicUsize,
@@ -531,11 +531,11 @@ impl<T> SharedHeader<T> {
     fn alloc(cap: usize, init_rx: usize) -> SharedArc<T> {
         let (layout, slots_offset) = Self::layout_for(cap);
         // SAFETY: `layout.size() > 0` because `SharedHeader` is non-zero-sized.
-        let raw = unsafe { alloc_zeroed(layout) };
-        if raw.is_null() {
-            handle_alloc_error(layout);
-        }
-        let ptr = raw as *mut Self;
+        let raw = NonNull::new(unsafe { alloc_zeroed(layout) })
+            .unwrap_or_else(|| handle_alloc_error(layout));
+        let ptr = raw.cast::<Self>();
+        // SAFETY: `Layout::extend` placed the slots at this aligned offset.
+        let slots = unsafe { raw.add(slots_offset) }.cast();
         // Start `tail_pos` at `cap` so zero-initialized slots (`pos = 0,
         // rem = 0`) never match any receiver's `next >= cap`.
         let init_pos = cap as u64;
@@ -546,7 +546,7 @@ impl<T> SharedHeader<T> {
                 rx_cnt: AtomicUsize::new(init_rx),
                 cap,
                 mask: cap - 1,
-                slots_offset,
+                slots,
                 ref_cnt: AtomicUsize::new(1 + init_rx),
                 num_tx: AtomicUsize::new(1),
                 num_weak_tx: AtomicUsize::new(0),
@@ -560,8 +560,7 @@ impl<T> SharedHeader<T> {
                 _marker: PhantomData,
             });
         }
-        // SAFETY: `raw` was checked non-null above.
-        SharedArc(unsafe { NonNull::new_unchecked(ptr) })
+        SharedArc(ptr)
     }
 
     #[inline(always)]
@@ -634,14 +633,10 @@ impl<T> SharedHeader<T> {
     #[inline(always)]
     unsafe fn slot_at(&self, idx: usize) -> &Slot<T> {
         debug_assert!(idx < self.cap);
-        // SAFETY: Trailing `[Slot<T>; self.cap]` starts at `self.slots_offset`
-        // within the single allocation containing `self`.
-        let base =
-            unsafe { (self as *const Self as *const u8).add(self.slots_offset) } as *const Slot<T>;
-        // SAFETY: Caller guarantees `idx < self.cap` within the slots array.
-        let slot_ptr = unsafe { base.add(idx) };
-        // SAFETY: `slot_ptr` points to a valid `Slot<T>` living as long as `self`.
-        unsafe { &*slot_ptr }
+        // SAFETY: `slots` points to the trailing array and `idx < self.cap`.
+        let slot = unsafe { self.slots.add(idx) };
+        // SAFETY: the slots stay initialized and allocated as long as `self`.
+        unsafe { slot.as_ref() }
     }
 
     #[inline(never)]
@@ -716,15 +711,12 @@ impl<T> SharedHeader<T> {
         // entire allocation.
         let header = unsafe { ptr.as_ref() };
         let cap = header.cap;
-        let slots_offset = header.slots_offset;
+        let slots_base = header.slots.as_ptr();
         let (layout, _) = Self::layout_for(cap);
         let _dealloc = DeallocGuard {
             ptr: ptr.as_ptr() as *mut u8,
             layout,
         };
-        // SAFETY: Trailing `[Slot<T>; cap]` starts at `slots_offset` within
-        // this allocation.
-        let slots_base = unsafe { (ptr.as_ptr() as *mut u8).add(slots_offset) } as *mut Slot<T>;
         // SAFETY: No live references remain to the header; drop its fields
         // before dropping remaining slot payloads and freeing the block.
         unsafe { ptr::drop_in_place(ptr.as_ptr()) };
