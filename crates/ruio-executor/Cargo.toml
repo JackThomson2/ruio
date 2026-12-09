@@ -50,6 +50,10 @@ memchr = "2.8.3"
 loom = { workspace = true, features = ["futures"] }
 
 [[bench]]
+name = "blocking_burst"
+harness = false
+
+[[bench]]
 name = "blocking_queue"
 harness = false
 
