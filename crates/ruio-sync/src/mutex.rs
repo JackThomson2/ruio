@@ -348,9 +348,9 @@ unsafe fn poll_lock_slow(
         // SAFETY: `node` is pinned, initialized while parked, and alive while polled.
         let waiter = unsafe { node.as_ref() };
         if waiter.granted.load(Ordering::Relaxed) != 0 {
+            *stage = STAGE_GRANTED;
             drop(guard);
             drop(cloned);
-            *stage = STAGE_GRANTED;
             let coop = ready!(crate::coop::poll_proceed(cx));
             coop.made_progress();
             *stage = STAGE_DONE;
@@ -370,40 +370,18 @@ unsafe fn poll_lock_slow(
     let cloned = cx.waker().clone();
     let mut q = core.lock_waiters();
 
-    let mut cur = core.state.load(Ordering::Acquire);
-    loop {
-        if cur == UNLOCKED {
-            debug_assert!(q.is_empty());
-            match core.state.compare_exchange_weak(
-                UNLOCKED,
-                LOCKED,
-                Ordering::Acquire,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    drop(q);
-                    drop(cloned);
-                    *stage = STAGE_GRANTED;
-                    let coop = ready!(crate::coop::poll_proceed(cx));
-                    coop.made_progress();
-                    *stage = STAGE_DONE;
-                    return Poll::Ready(());
-                }
-                Err(actual) => cur = actual,
-            }
-        } else if cur == LOCKED {
-            match core.state.compare_exchange_weak(
-                LOCKED,
-                LOCKED_CONTENDED,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(actual) => cur = actual,
-            }
-        } else {
-            break;
-        }
+    // A nonempty queue already pins the state at LOCKED_CONTENDED. The first
+    // waiter either redirects the owner's unlock to this queue or, if the
+    // unlock won the race, acquires the mutex itself.
+    if q.is_empty() && core.state.swap(LOCKED_CONTENDED, Ordering::Acquire) == UNLOCKED {
+        core.state.store(LOCKED, Ordering::Relaxed);
+        *stage = STAGE_GRANTED;
+        drop(q);
+        drop(cloned);
+        let coop = ready!(crate::coop::poll_proceed(cx));
+        coop.made_progress();
+        *stage = STAGE_DONE;
+        return Poll::Ready(());
     }
 
     // Initialize `Waiter` lazily here so the uncontended fast path never
@@ -452,12 +430,9 @@ unsafe fn drop_lock_common(core: &MutexCore, stage: u8, node: NonNull<Waiter>) {
     // initialized, and no one else can take it out now.
     let waker = unsafe { waiter.waker.get().cast::<Waker>().read() };
     if q.is_empty() {
-        let _ = core.state.compare_exchange(
-            LOCKED_CONTENDED,
-            LOCKED,
-            Ordering::Release,
-            Ordering::Relaxed,
-        );
+        // Only the queue holder can change LOCKED_CONTENDED. An owner that
+        // already tried to unlock will recheck the list under this lock.
+        core.state.store(LOCKED, Ordering::Relaxed);
     }
     drop(q);
     drop(waker);

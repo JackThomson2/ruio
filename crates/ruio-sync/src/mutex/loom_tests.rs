@@ -42,3 +42,25 @@ fn cancelling_a_waiter_during_unlock_hands_off_to_its_successor() {
         assert!(lock.try_lock().is_ok());
     });
 }
+
+#[test]
+fn replacing_the_last_waiter_races_unlock() {
+    loom::model(|| {
+        let lock = Arc::new(Mutex::new(Cell::new(0)));
+        let owner = lock.clone().try_lock_owned().unwrap();
+        let mut first = Box::pin(lock.lock());
+        assert!(
+            first
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+
+        let worker = thread::spawn(move || owner.set(1));
+        drop(first);
+        // The owner can be on either unlock path as the queue empties and a
+        // fresh waiter arrives. No join publishes the value to this reader.
+        assert_eq!(block_on(lock.lock()).get(), 1);
+        worker.join().unwrap();
+    });
+}
