@@ -148,7 +148,11 @@ other's tolerance, and, on macOS and iOS, the system wakes the thread
 together with other programs' work. A hundred tasks sleeping 50 to 250 ms
 at a time woke the process 79% less often with a tenth of each sleep as
 its tolerance, and 90% less with a quarter, the sleeps ending 6 and 12 ms
-late on average.
+late on average. Elsewhere a runtime wakes at the roundest time within
+the tolerances, which a process's other runtimes share where theirs
+overlap: on Linux the same tasks woke one runtime 72% and 85% less often,
+the sleeps ending 4.6 and 8.7 ms late, and spread over eight runtimes,
+woke them at 75% and 88% fewer moments.
 
 iOS has the same engine and the same `net`, `io`, `fs`, `process` and
 `signal`, built for `aarch64-apple-ios` or, for the simulator,

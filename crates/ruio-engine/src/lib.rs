@@ -135,16 +135,18 @@ pub trait Engine: Sized + 'static {
     /// The window arms the timer `wake_at` arms, which takes the earliest
     /// start and the earliest end of those it has been given since it last
     /// fired; `wake_at` gives a window with no room. A `latest` before
-    /// `earliest` counts as `earliest`. An engine that cannot put a wake off
-    /// wakes at `earliest`, as this does unless the engine overrides it.
+    /// `earliest` counts as `earliest`. An engine whose system cannot choose
+    /// when to wake within the window wakes at its [`roundest`] time, as
+    /// this does unless the engine overrides it: the engines of a process,
+    /// on their own threads and one clock, then wake together for windows
+    /// that share that time, and each for every timer due by then.
     ///
     /// # Errors
     ///
     /// As for [`Engine::wake_at`].
     #[inline]
     fn wake_between(&self, earliest: Duration, latest: Duration) -> io::Result<()> {
-        let _ = latest;
-        self.wake_at(earliest)
+        self.wake_at(roundest(earliest, latest))
     }
 
     /// Whether the timer [`wake_at`](Engine::wake_at) armed has fired since
@@ -239,4 +241,51 @@ pub struct LocalWaker {
     /// operation completes, after which the engine holds its task no more,
     /// so that the executor can queue the task by that reference.
     pub wake_release: unsafe fn(*const ()),
+}
+
+/// The roundest time from `earliest` to `latest`, both included: the one
+/// that is a multiple of the largest power of two nanoseconds. `earliest`
+/// if `latest` is not after it.
+///
+/// Of the times in a window, the roundest is the one most likely to be in
+/// other windows too, and to be the roundest of theirs: threads that each
+/// wake at the roundest time of their windows, on one clock, wake together
+/// wherever their windows overlap, rather than each at a time of its own.
+#[must_use]
+pub fn roundest(earliest: Duration, latest: Duration) -> Duration {
+    let nanos = |time: Duration| u64::try_from(time.as_nanos()).unwrap_or(u64::MAX);
+    let (start, end) = (nanos(earliest), nanos(latest));
+    // Zero is a multiple of every power of two.
+    if end <= start || start == 0 {
+        return earliest;
+    }
+    // The times after `start - 1` up to `end` all have the bits above the
+    // highest in which those two differ, which `end` has set. Of them, only
+    // `end` with the bits below it cleared is a multiple of that bit.
+    let bit = 1 << (u64::BITS - 1 - ((start - 1) ^ end).leading_zeros());
+    Duration::from_nanos(end & !(bit - 1))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::roundest;
+
+    #[test]
+    fn the_roundest_time_is_the_multiple_of_the_largest_power_of_two_within() {
+        let nanos = Duration::from_nanos;
+        for start in 1..300 {
+            for end in start..start + 300 {
+                let rounder = |a: &u64, b: &u64| a.trailing_zeros().cmp(&b.trailing_zeros());
+                let expected = (start..=end).max_by(rounder).unwrap();
+                assert_eq!(roundest(nanos(start), nanos(end)), nanos(expected));
+            }
+        }
+        assert_eq!(roundest(Duration::ZERO, nanos(7)), Duration::ZERO);
+        assert_eq!(roundest(nanos(9), nanos(3)), nanos(9));
+        let far = Duration::MAX;
+        assert_eq!(roundest(far, far), far);
+        assert_eq!(roundest(nanos(3), far), nanos(1 << 63));
+    }
 }

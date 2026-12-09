@@ -6,9 +6,11 @@
 //! or more away, so that timers due close together share the runtime's
 //! wake. The engine sees a single timer: how long the runtime may park
 //! before the wheel's next deadline, and how much longer the tolerances of
-//! the timers due then let it, which the engine of macOS and iOS lets the
-//! system put the wake off by, to wake the thread for it together with
-//! other work ([`Sleep::set_tolerance`]).
+//! the timers due then let it ([`Sleep::set_tolerance`]). Within that
+//! window the engine of macOS and iOS lets the system choose when to wake
+//! the thread, together with other work, and the other engines wake at its
+//! roundest time, which the windows of a process's other runtimes share
+//! where they overlap.
 //!
 //! A [`Sleep`] is `Send` and `Sync`, although its timer is in the wheel of
 //! one runtime, so that it can be part of a future that must be: one given
@@ -287,10 +289,11 @@ impl Sleep {
     /// matters little, such as a refresh's or a keep-alive's.
     ///
     /// The engine of macOS and iOS lets the system choose when to wake
-    /// within the tolerances of the timers due; the other engines wake when
-    /// the first is due, and a tolerance changes nothing there. A tolerance
-    /// under a sixteenth of a millisecond, the wheel's tick, is none, which
-    /// a sleep has unless set.
+    /// within the tolerances of the timers due; the other engines wake at
+    /// the roundest time within them, the multiple of the largest power of
+    /// two nanoseconds, so that the runtimes of a process whose timers are
+    /// due then wake together. A tolerance under a sixteenth of a
+    /// millisecond, the wheel's tick, is none, which a sleep has unless set.
     pub fn set_tolerance(&mut self, tolerance: Duration) {
         let slack = ticks(tolerance);
         if slack != self.slack {

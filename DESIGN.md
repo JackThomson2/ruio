@@ -901,13 +901,22 @@ baseline are used only when probed.
   timers with slack is zero looks through none. The scheduler hands the
   engine that window (`Engine::wake_between`), within which kqueue lets
   the system choose when to wake the thread (see below), and the other
-  engines wake at its start. Every timer due by the wake fires then, so
-  the timers within each other's tolerance share one. A hundred tasks
-  sleeping 50 to 250 ms at a time for 4 s at the default class woke the
-  process 1,933 times with no tolerance, 403 times with a tenth of each
-  sleep and 202 with a quarter, the sleeps ending 1.1, 6.1 and 12.5 ms
-  late on average; ten tasks woke it 247, 153 and 89 times. Those are the
-  process's interrupt wake-ups, as `proc_pid_rusage` counts them.
+  engines wake at its roundest time, the multiple of the largest power of
+  two nanoseconds within it (`ruio_engine::roundest`): of a window's times
+  the one most likely to lie in other windows, and to be the roundest of
+  theirs, so that the runtimes of a process, whose engines share a clock,
+  wake together where their windows overlap. Every timer due by the wake
+  fires then, so the timers within each other's tolerance share one. A
+  hundred tasks sleeping 50 to 250 ms at a time for 4 s at the default
+  class woke the process 1,933 times with no tolerance, 403 times with a
+  tenth of each sleep and 202 with a quarter, the sleeps ending 1.1, 6.1
+  and 12.5 ms late on average; ten tasks woke it 247, 153 and 89 times.
+  Those are the process's interrupt wake-ups, as `proc_pid_rusage` counts
+  them. On Linux, under WSL 2, the hundred woke their io_uring runtime
+  2,000, 564 and 304 times, the sleeps ending 1.0, 4.6 and 8.7 ms late;
+  spread over eight runtimes, each on a core of its own, they woke the
+  runtimes 2,510, 1,672 and 1,089 times between them, at 2,223, 550 and
+  267 distinct moments, counting wakes within 0.2 ms of each other as one.
   An `Interval` (`time::interval`) ticks at a period: it keeps one
   `Sleep`, which it resets to the next tick's deadline as each ends, so a
   tick costs the wheel one removal and one arm, reads the clock once and
