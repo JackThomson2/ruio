@@ -10,6 +10,7 @@
 //! from its headers package, otherwise the copy in `/usr/include`. The C
 //! compiler is `$CC`, or `cc`. Without a header or a compiler the test is
 //! skipped, unless `RUIO_REQUIRE_ABI_CHECK` is set, which makes it fail.
+#![cfg(target_os = "linux")]
 
 use std::collections::HashMap;
 use std::env;
