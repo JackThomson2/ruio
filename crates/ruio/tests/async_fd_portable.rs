@@ -84,7 +84,7 @@ async fn readable_waits_for_data_and_try_io_reads_it() -> io::Result<()> {
 
 #[cfg(ruio_uring)]
 #[ruio::test]
-async fn a_wait_that_polls_costs_one_poll() -> io::Result<()> {
+async fn an_initially_empty_wait_queues_one_poll() -> io::Result<()> {
     let (a, mut b) = pair();
     let a = AsyncFd::new(a)?;
     let before = operations();
@@ -93,6 +93,11 @@ async fn a_wait_that_polls_costs_one_poll() -> io::Result<()> {
     assert!(pending_once(&mut readable).await);
     assert_eq!(operations() - before, 1, "one poll, polled twice");
     b.write_all(b"x")?;
+    // The descriptor is now ready, but the queued poll has not been driven.
+    assert!(
+        pending_once(&mut readable).await,
+        "still waits for the ring"
+    );
     let guard = within(readable).await?;
     assert!(guard.ready().is_readable());
     assert_eq!(operations() - before, 1);
@@ -127,20 +132,28 @@ async fn clear_ready_makes_the_next_wait_poll_again() -> io::Result<()> {
     let (a, mut b) = pair();
     let a = AsyncFd::new(a)?;
     b.write_all(b"left")?;
-    within(a.readable()).await?.clear_ready();
-    // Cleared while the data is still there: the poll finds it at once.
     #[cfg(ruio_uring)]
     let before = operations();
-    let mut readable = pin!(a.readable());
-    assert!(pending_once(&mut readable).await, "polls again");
+    within(a.readable()).await?.clear_ready();
     #[cfg(ruio_uring)]
-    assert_eq!(operations() - before, 1);
-    let mut guard = within(readable).await?;
+    assert_eq!(operations(), before, "preloaded data needs no ring poll");
+
+    // Cleared while the data is still there: the next wait finds it again.
+    let mut guard = within(a.readable()).await?;
     assert!(guard.ready().is_readable());
+    #[cfg(ruio_uring)]
+    assert_eq!(operations(), before, "a ready recheck needs no ring poll");
     guard.clear_ready_matching(Ready::WRITABLE);
     assert!(guard.ready().is_readable(), "only what it holds is cleared");
+    assert_eq!(drain(a.get_ref()), 4);
     guard.clear_ready_matching(Ready::READABLE);
     assert!(guard.ready().is_empty());
+    drop(guard);
+    let mut readable = pin!(a.readable());
+    assert!(
+        pending_once(&mut readable).await,
+        "rechecks the now-empty socket"
+    );
     Ok(())
 }
 
@@ -438,7 +451,6 @@ fn a_wait_moved_to_another_core_completes_there() {
     assert_eq!((&data[..], ran_on), (&b"moved"[..], 1));
 }
 
-#[cfg(ruio_kqueue)]
 #[ruio::test]
 async fn combined_wait_takes_either_direction_without_consuming_data() -> io::Result<()> {
     let (socket, mut peer) = pair();

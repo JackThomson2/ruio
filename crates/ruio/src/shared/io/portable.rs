@@ -11,10 +11,12 @@
 //! `AsyncFd` moves over by changing the import.
 //!
 //! The wrapper keeps readiness until cleared. A cache hit needs no system
-//! call or allocation. On Linux a cache miss queues a single-shot poll on
-//! the polling thread's ring. A future polled on a different thread can
-//! finish its wait there. Readiness is level-triggered: after a guard
-//! clears a hint, the next wait can observe the level again.
+//! call or allocation. On Linux a fresh local wait can check the level
+//! with a zero-timeout poll. If ready, it needs no ring operation. After
+//! a miss the next few waits go straight to the ring instead. A pending
+//! wait keeps its single-shot ring poll even if its future moves threads.
+//! Readiness is level-triggered: after a guard clears a hint, the next
+//! wait can observe the level again.
 //! On macOS, iOS and watchOS a cache miss arms one-shot filters on the
 //! current ruio kqueue or the off-runtime fallback set by
 //! `ruio::io::set_foreign_kqueue`, not the socket foreign reactor.
@@ -67,7 +69,7 @@ use crate::coop;
 #[cfg_attr(ruio_kqueue, path = "../../kqueue/io/portable/backend.rs")]
 mod backend;
 use backend::{
-    Descriptor, Fd, POLLRDHUP, POLLWRHUP, RESETS_WHEN_LENT, Supported, Wait, descriptor,
+    Descriptor, DescriptorState, Fd, POLLRDHUP, POLLWRHUP, RESETS_WHEN_LENT, Wait, descriptor,
 };
 
 mod interest;
@@ -76,6 +78,21 @@ pub use interest::Interest;
 /// A `POLL*` event as the bit of a poll mask.
 const fn event(event: libc::c_short) -> u32 {
     event.cast_unsigned() as u32
+}
+
+/// Checks one descriptor's level without waiting, returning its actual
+/// events (possibly none). The caller decides whether to retry on EINTR.
+pub(super) fn poll_level_once(fd: RawFd, events: u32) -> io::Result<u32> {
+    let mut poll = libc::pollfd {
+        fd,
+        events: events as libc::c_short,
+        revents: 0,
+    };
+    // SAFETY: poll(2) reads and writes the one pollfd provided.
+    if unsafe { libc::poll(&raw mut poll, 1, 0) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(event(poll.revents))
 }
 
 const POLLIN: u32 = event(libc::POLLIN);
@@ -296,7 +313,7 @@ pub struct TryIoError(());
 #[derive(Default)]
 struct Cache {
     events: AtomicU32,
-    supported: Supported,
+    backend: DescriptorState,
 }
 
 /// Polls for `fd` to have any of the events that answer a wait for
@@ -320,7 +337,7 @@ fn poll_events<W: DerefMut<Target = Option<Wait>>>(
     wait: impl FnOnce() -> W,
 ) -> Poll<io::Result<u32>> {
     let proceed = ready!(coop::poll_proceed(cx));
-    backend::check_interest(&cache.supported, fd, interest)?;
+    backend::check_interest(&cache.backend, fd, interest)?;
     let matching = interest.matching();
     // Relaxed: the cache only says which calls are worth making; what they
     // take is the kernel's, which orders it itself.
@@ -331,7 +348,7 @@ fn poll_events<W: DerefMut<Target = Option<Wait>>>(
     }
     let mut wait = wait();
     let events = interest.asked();
-    let polled = ready!(Wait::poll(&mut wait, fd, events, cx));
+    let polled = ready!(Wait::poll(&mut wait, &cache.backend, fd, events, cx));
     *wait = None;
     let events = polled?;
     proceed.made_progress();
@@ -412,7 +429,7 @@ impl<T: Descriptor> AsyncFd<T> {
     #[inline]
     pub fn with_interest(inner: T, interest: Interest) -> io::Result<Self> {
         let cache = Cache::default();
-        backend::check_interest(&cache.supported, descriptor(&inner), interest)?;
+        backend::check_interest(&cache.backend, descriptor(&inner), interest)?;
         Ok(Self {
             cache,
             read: Mutex::new(None),

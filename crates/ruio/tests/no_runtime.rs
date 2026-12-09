@@ -34,7 +34,11 @@ fn portable_io_with_no_runtime_and_no_foreign_ring_is_unsupported() {
         let (read, _) = ours.read(Vec::with_capacity(4)).await;
         assert!(unsupported(read));
 
-        let fd = PortableFd::new(theirs.into());
+        // An uncached readiness wait needs a backend, even for a writable fd.
+        theirs.set_nonblocking(true).unwrap();
+        let wrapped = ruio::io::portable::AsyncFd::new(theirs).unwrap();
+        assert!(unsupported(wrapped.writable().await));
+        let fd = PortableFd::new(wrapped.into_inner().into());
         assert!(unsupported(fd.ready(libc::POLLOUT as u32).await));
 
         let mut child = Command::new("cat")

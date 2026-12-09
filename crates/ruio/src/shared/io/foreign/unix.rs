@@ -1,26 +1,18 @@
 use std::io;
 use std::os::fd::AsRawFd;
 
+use crate::io::portable::poll_level_once;
+
 /// The level now, including error and hangup. A stale readiness hint must
 /// yield WouldBlock so the reactor clears it and waits for the next edge.
 pub(crate) fn level(fd: &impl AsRawFd, events: u32) -> io::Result<usize> {
-    let mut poll = libc::pollfd {
-        fd: fd.as_raw_fd(),
-        events: events as libc::c_short,
-        revents: 0,
-    };
+    let fd = fd.as_raw_fd();
     loop {
-        // SAFETY: poll(2) reads and writes the one pollfd provided.
-        if unsafe { libc::poll(&raw mut poll, 1, 0) } >= 0 {
-            break;
+        match poll_level_once(fd, events) {
+            Ok(0) => return Err(io::ErrorKind::WouldBlock.into()),
+            Ok(events) => return Ok(events as usize),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
         }
-        let err = io::Error::last_os_error();
-        if err.kind() != io::ErrorKind::Interrupted {
-            return Err(err);
-        }
-    }
-    match poll.revents.cast_unsigned() {
-        0 => Err(io::ErrorKind::WouldBlock.into()),
-        events => Ok(events.into()),
     }
 }

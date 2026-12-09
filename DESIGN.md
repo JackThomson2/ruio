@@ -2348,10 +2348,12 @@ performance or efficiency core.
   the readiness if it would block, `poll_read_ready` and `poll_write_ready`
   keep their waits in the wrapper, and `get_ref` reaches the owner. A
   readiness cache answers a wait with no system call while it holds the
-  events; a wait it cannot answer is one `POLL_ADD` as a portable
-  operation, on the ring of the thread that polls it or the foreign ring.
-  The poll is level-triggered, so clearing never loses readiness that is
-  still there.
+  events. On a local ring a fresh wait can check the level with `poll(2)`
+  and a zero timeout, returning without a submission if already ready.
+  After a miss, the next few waits in that direction skip the check.
+  A wait that needs the ring queues one portable `POLL_ADD`; off-runtime
+  it goes to the foreign ring. Both checks are level-triggered, so
+  clearing never loses readiness that is still there.
 - `signal` delivers signals to tasks: `signal(kind)` gives a `Signal` whose
   `recv` completes each time the signal arrives, and `ctrl_c` waits for
   `SIGINT`. A process-wide handler is installed for each kind once, the

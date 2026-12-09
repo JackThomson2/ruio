@@ -23,14 +23,14 @@ pub(super) type Fd<'a> = BorrowedFd<'a>;
 pub(super) const RESETS_WHEN_LENT: bool = true;
 
 /// The interests the descriptor supports, found as it first waits.
-pub(super) type Supported = OnceLock<Interest>;
+pub(super) type DescriptorState = OnceLock<Interest>;
 
 pub(super) fn descriptor(owner: &impl Descriptor) -> Fd<'_> {
     owner.as_fd()
 }
 
 pub(super) fn check_interest(
-    supported: &Supported,
+    supported: &DescriptorState,
     fd: Fd<'_>,
     interest: Interest,
 ) -> io::Result<()> {
@@ -79,6 +79,7 @@ pub(super) struct Wait {
 impl Wait {
     pub(super) fn poll(
         slot: &mut Option<Self>,
+        _: &DescriptorState,
         fd: Fd<'_>,
         events: u32,
         cx: &mut Context<'_>,
