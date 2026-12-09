@@ -295,63 +295,80 @@ impl Tasks {
 }
 
 /// Ready tasks. The FIFO is `head` followed by `tail`, which is empty
-/// whenever `head` is absent. A lone FIFO task needs no backing buffer.
+/// whenever `head` is absent. A lone FIFO task needs no buffer, and a wake
+/// that fills the LIFO slot need not borrow the FIFO.
 #[derive(Default)]
 struct ReadyQueue {
-    head: Option<LocalRef>,
-    tail: VecDeque<LocalRef>,
+    head: Cell<Option<LocalRef>>,
+    tail: RefCell<VecDeque<LocalRef>>,
     /// The task most recently woken by the running task.
-    lifo: Option<LocalRef>,
+    lifo: Cell<Option<LocalRef>>,
     /// How many tasks in a row came from the LIFO slot.
-    lifo_streak: u32,
+    lifo_streak: Cell<u32>,
 }
 
 impl ReadyQueue {
+    /// Inspect a slot without cloning or releasing its task reference.
     #[inline]
-    fn is_empty(&self) -> bool {
-        self.head.is_none() && self.lifo.is_none()
+    fn vacant(slot: &Cell<Option<LocalRef>>) -> bool {
+        let task = slot.take();
+        let vacant = task.is_none();
+        slot.set(task);
+        vacant
     }
 
     #[inline]
-    fn push_back(&mut self, task: LocalRef) {
-        if self.head.is_none() {
-            self.head = Some(task);
+    fn is_empty(&self) -> bool {
+        Self::vacant(&self.head) && Self::vacant(&self.lifo)
+    }
+
+    #[inline]
+    fn push_back(&self, task: LocalRef) {
+        if Self::vacant(&self.head) {
+            self.head.set(Some(task));
         } else {
-            self.tail.push_back(task);
+            self.push_tail(task);
         }
     }
 
+    /// Keep the deque's borrow and possible growth out of an inline-slot wake.
+    #[inline(never)]
+    fn push_tail(&self, task: LocalRef) {
+        self.tail.borrow_mut().push_back(task);
+    }
+
     #[inline]
-    fn push_lifo(&mut self, task: LocalRef) {
-        if let Some(displaced) = self.lifo.replace(task) {
+    fn push_lifo(&self, task: LocalRef) {
+        if let Some(displaced) = self.lifo.replace(Some(task)) {
             self.push_back(displaced);
         }
     }
 
-    fn extend(&mut self, mut tasks: impl Iterator<Item = LocalRef>) {
-        if self.head.is_none() {
-            let Some(head) = tasks.next() else { return };
-            self.head = Some(head);
-        }
-        self.tail.extend(tasks);
+    fn extend(&self, mut tasks: impl Iterator<Item = LocalRef>) {
+        let Some(first) = tasks.next() else { return };
+        self.push_back(first);
+        self.tail.borrow_mut().extend(tasks);
     }
 
     /// Give the FIFO its turn, ending the streak even if no task is waiting.
     #[inline]
-    fn pop_fifo(&mut self) -> Option<LocalRef> {
-        self.lifo_streak = 0;
-        self.head.as_ref()?;
-        mem::replace(&mut self.head, self.tail.pop_front())
+    fn pop_fifo(&self) -> Option<LocalRef> {
+        self.lifo_streak.set(0);
+        if Self::vacant(&self.head) {
+            return None;
+        }
+        self.head.replace(self.tail.borrow_mut().pop_front())
     }
 
     /// Prefer the LIFO slot for at most `LIFO_LIMIT` consecutive turns.
     #[inline]
-    fn pop(&mut self) -> Option<LocalRef> {
+    fn pop(&self) -> Option<LocalRef> {
         let Some(task) = self.lifo.take() else {
             return self.pop_fifo();
         };
-        if self.lifo_streak < LIFO_LIMIT {
-            self.lifo_streak += 1;
+        let streak = self.lifo_streak.get();
+        if streak < LIFO_LIMIT {
+            self.lifo_streak.set(streak + 1);
             return Some(task);
         }
         // Pop before appending a deferred task, so yielding the slot to
@@ -362,14 +379,19 @@ impl ReadyQueue {
         self.push_back(task);
         Some(first)
     }
+
+    fn clear(&self) {
+        self.lifo_streak.set(0);
+        // Empty the whole queue before releasing any of its task references.
+        drop((self.head.take(), self.tail.take(), self.lifo.take()));
+    }
 }
 
 /// Runs the tasks of one thread, and its engine.
 pub(crate) struct Scheduler {
     engine: Native,
     shared: Arc<Shared>,
-    /// Borrowed to enqueue or dequeue, never across a task's poll.
-    queue: RefCell<ReadyQueue>,
+    queue: ReadyQueue,
     /// The task being polled, if any, as a thin pointer.
     running: Cell<*const ()>,
     /// Every task whose future has not been dropped; this is what keeps a
@@ -425,7 +447,7 @@ impl Scheduler {
         Self {
             engine,
             shared,
-            queue: RefCell::default(),
+            queue: ReadyQueue::default(),
             running: Cell::new(ptr::null()),
             tasks: RefCell::new(Tasks::default()),
             timers: Timers::new(),
@@ -535,23 +557,22 @@ impl Scheduler {
     #[inline]
     pub(crate) fn schedule(&self, task: LocalRef) {
         let running = self.running.get();
-        let mut queue = self.queue.borrow_mut();
         if !running.is_null() && !ptr::eq(task.as_ptr().cast::<()>(), running) {
-            queue.push_lifo(task);
+            self.queue.push_lifo(task);
         } else {
-            queue.push_back(task);
+            self.queue.push_back(task);
         }
     }
 
     /// Queues a new task, at the back of the queue.
     #[inline]
     pub(crate) fn schedule_new(&self, task: LocalRef) {
-        self.queue.borrow_mut().push_back(task);
+        self.queue.push_back(task);
     }
 
     #[inline]
     fn has_ready_tasks(&self) -> bool {
-        !self.queue.borrow().is_empty()
+        !self.queue.is_empty()
     }
 
     /// Runs up to [`BUDGET`] ready tasks and fires the due timers, then turns
@@ -564,7 +585,7 @@ impl Scheduler {
     /// If the engine fails, which means events were lost.
     pub(crate) fn tick(&self, main: &Main) {
         for _ in 0..BUDGET {
-            let Some(task) = self.queue.borrow_mut().pop() else {
+            let Some(task) = self.queue.pop() else {
                 break;
             };
             self.running.set(task.as_ptr().cast());
@@ -693,7 +714,7 @@ impl Scheduler {
                     .drain(..)
                     .filter(RemoteRef::claim)
                     .map(LocalRef::adopt);
-                self.queue.borrow_mut().extend(claimed);
+                self.queue.extend(claimed);
             }
             // Taking a task in runs no code but the scheduler's own.
             for spawned in remote.spawns.drain(..) {
@@ -741,7 +762,7 @@ impl Scheduler {
                 task.cancel();
             }
         }
-        drop(self.queue.take());
+        self.queue.clear();
     }
 }
 
