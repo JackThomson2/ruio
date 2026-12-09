@@ -19,9 +19,12 @@ use crate::task::{self, JoinHandle, LocalRef, Main, RemoteRef, Task};
 use crate::time::{RemoteClock, Timers};
 use crate::wheel::Key;
 
-/// How many tasks run between turns of the engine, so that a flood of ready
-/// tasks cannot hold up completions.
+/// How many tasks may run between turns of the engine, so that a flood of
+/// ready tasks cannot hold up completions.
 const BUDGET: usize = 64;
+
+/// Poll limit after a single remote handoff to an already busy worker.
+const HANDOFF_BUDGET: usize = 8;
 
 /// How many tasks in a row may come from the LIFO slot before the queue gets
 /// a turn, so that tasks waking each other cannot starve the rest.
@@ -394,6 +397,9 @@ pub(crate) struct Scheduler {
     engine: Native,
     shared: Arc<Shared>,
     queue: ReadyQueue,
+    /// How many ready tasks to poll in the next turn. Without another
+    /// handoff this doubles back to the normal budget.
+    budget: Cell<usize>,
     /// The task being polled, if any, as a thin pointer.
     running: Cell<*const ()>,
     /// Every task whose future has not been dropped; this is what keeps a
@@ -460,6 +466,7 @@ impl Scheduler {
             engine,
             shared,
             queue: ReadyQueue::default(),
+            budget: Cell::new(BUDGET),
             running: Cell::new(ptr::null()),
             tasks: RefCell::new(Tasks::default()),
             timers: Timers::new(),
@@ -597,7 +604,11 @@ impl Scheduler {
     ///
     /// If the engine fails, which means events were lost.
     pub(crate) fn tick(&self, main: &Main) {
-        for _ in 0..BUDGET {
+        let budget = self.budget.get();
+        if budget < BUDGET {
+            self.budget.set((budget * 2).min(BUDGET));
+        }
+        for _ in 0..budget {
             let Some(task) = self.queue.pop() else {
                 break;
             };
@@ -728,6 +739,17 @@ impl Scheduler {
         self.shared.pending.store(false, Ordering::Relaxed);
         let (timers, clock_changed) = {
             let mut remote = self.shared.lock();
+            let incoming = remote.tasks.len() + remote.spawns.len();
+            if incoming != 0 {
+                // A lone task arriving while local work is runnable can
+                // be one leg of a handoff. Check for its follow-up sooner.
+                // An idle worker or a burst needs no shorter turn.
+                self.budget.set(if incoming == 1 && self.has_ready_tasks() {
+                    HANDOFF_BUDGET
+                } else {
+                    BUDGET
+                });
+            }
             if !remote.tasks.is_empty() {
                 // A task woken here meanwhile is in the queue already.
                 let claimed = remote
@@ -844,6 +866,34 @@ mod tests {
             scheduler.spin_then_park(&main).unwrap();
             assert!(main.take_wake());
         });
+    }
+
+    #[test]
+    fn consecutive_remote_spawns_do_not_wait_out_a_busy_budget() {
+        use std::sync::atomic::AtomicUsize;
+
+        let runtime = Runtime::new().unwrap();
+        let polls = Arc::new(AtomicUsize::new(0));
+        let counter = polls.clone();
+        let _busy = runtime.spawn(async move {
+            loop {
+                counter.fetch_add(1, Ordering::Relaxed);
+                crate::yield_now().await;
+            }
+        });
+        let handle = runtime.handle();
+        let first = runtime.handle().spawn(async move {
+            let before = polls.load(Ordering::Relaxed);
+            // Submit the follow-up during the first task's poll.
+            let next = std::thread::spawn(move || {
+                handle.spawn(async move { polls.load(Ordering::Relaxed) - before })
+            })
+            .join()
+            .unwrap();
+            next.await.unwrap()
+        });
+        let polls = runtime.block_on(first).unwrap();
+        assert!(polls <= HANDOFF_BUDGET, "handoff waited for {polls} polls");
     }
 
     #[test]
