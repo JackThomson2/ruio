@@ -2,15 +2,15 @@ use std::ffi::OsStr;
 use std::fmt;
 use std::future::poll_fn;
 use std::io;
+use std::mem::MaybeUninit;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::pin::pin;
 use std::process::{ExitStatus, Output, Stdio};
-use std::task::Poll;
+use std::task::{Context, Poll, ready};
 
-use super::Child;
-use crate::io::AsyncRead;
+use super::{Child, ChildStderr, ChildStdout};
 
 /// A process to spawn. Arguments, environment, working directory and
 /// inherited standard streams follow [`std::process::Command`].
@@ -208,8 +208,9 @@ impl Child {
     /// full pipe can hold up the other, and waits for the child to exit.
     pub async fn wait_with_output(mut self) -> io::Result<Output> {
         drop(self.stdin.take());
-        let (stdout, stderr) = (self.stdout.take(), self.stderr.take());
-        let (stdout, stderr) = join(read_all(stdout.as_ref()), read_all(stderr.as_ref())).await;
+        let stdout = self.stdout.as_mut().map(OutputPipe::Stdout);
+        let stderr = self.stderr.as_mut().map(OutputPipe::Stderr);
+        let (stdout, stderr) = join(read_all(stdout), read_all(stderr)).await;
         let status = self.wait().await?;
         Ok(Output {
             status,
@@ -219,13 +220,41 @@ impl Child {
     }
 }
 
-async fn read_all<R: AsyncRead>(reader: Option<&R>) -> io::Result<Vec<u8>> {
-    let Some(reader) = reader else {
-        return Ok(Vec::new());
-    };
-    // Most commands produce little output on at least one of their pipes.
-    let (read, data) = reader.read_to_end(Vec::with_capacity(8 << 10)).await;
-    read.map(|_| data)
+enum OutputPipe<'a> {
+    Stdout(&'a mut ChildStdout),
+    Stderr(&'a mut ChildStderr),
+}
+
+impl OutputPipe<'_> {
+    fn poll_append(&mut self, cx: &mut Context<'_>, out: &mut Vec<u8>) -> Poll<io::Result<usize>> {
+        // With no spare room, read before growing: EOF needs no allocation,
+        // whether the vector is empty or already holds the entire output.
+        // The pipe retains its wait, not this scratch buffer, across polls.
+        let mut probe = [MaybeUninit::uninit(); 1024];
+        let spare = out.spare_capacity_mut();
+        let full = spare.is_empty();
+        let dst = if full { &mut probe[..] } else { spare };
+        let n = ready!(match self {
+            Self::Stdout(pipe) => pipe.poll_read(cx, dst),
+            Self::Stderr(pipe) => pipe.poll_read(cx, dst),
+        })?;
+        if full {
+            // SAFETY: poll_read initialized this prefix of the probe.
+            out.extend_from_slice(unsafe { probe[..n].assume_init_ref() });
+        } else {
+            // SAFETY: poll_read initialized n bytes of out's spare capacity.
+            unsafe { out.set_len(out.len() + n) };
+        }
+        Poll::Ready(Ok(n))
+    }
+}
+
+async fn read_all(pipe: Option<OutputPipe<'_>>) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    if let Some(mut pipe) = pipe {
+        while poll_fn(|cx| pipe.poll_append(cx, &mut out)).await? != 0 {}
+    }
+    Ok(out)
 }
 
 async fn join<A: Future, B: Future>(a: A, b: B) -> (A::Output, B::Output) {

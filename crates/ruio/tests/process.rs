@@ -319,6 +319,11 @@ async fn wait_with_output_reads_the_pipes_and_closes_the_input() -> io::Result<(
         (&output.stdout[..], &output.stderr[..]),
         (&b"piped"[..], &b""[..])
     );
+    assert_eq!(
+        output.stderr.capacity(),
+        0,
+        "an empty capture owns no buffer"
+    );
     Ok(())
 }
 
