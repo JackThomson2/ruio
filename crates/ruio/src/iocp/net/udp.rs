@@ -175,9 +175,10 @@ impl UdpSocket {
         self.socket.send_to(buf, addr)
     }
 
-    /// Sends one datagram, applying the source and ECN controls to it
-    /// alone. Unsupported controls, including segmentation, fail the send
-    /// and return the buffer.
+    /// Sends one datagram, or a batch with `segment_size`, applying the
+    /// source and ECN controls to this send alone. Check the socket's
+    /// `max_transmit_segments` before batching. A failed segmented send
+    /// returns the buffer without retrying it as a single datagram.
     pub fn send_msg<B: IoBuf>(&self, buf: B, meta: UdpSendMeta) -> SendMsg<'_, B> {
         self.socket.send_msg(buf, meta)
     }

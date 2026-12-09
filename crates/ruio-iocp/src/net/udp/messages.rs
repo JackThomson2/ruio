@@ -22,6 +22,9 @@ use crate::sys;
 /// One datagram received with [`UdpSocket::recv_msg_stream`].
 pub type UdpMessage = ruio_udp::UdpMessage<BufLease>;
 
+/// RUIO's send batch budget, not a guarantee about a particular route.
+const MAX_SEND_SEGMENTS: usize = 64;
+
 impl UdpSocket {
     /// Adopts the existing socket on the current engine without rebinding.
     /// See [`configure_messages`](Self::configure_messages) for the options.
@@ -60,6 +63,13 @@ impl UdpSocket {
             }
         }
         let mut caps = UdpCapabilities::default();
+        // Probe the socket we will use. Setting a size and restoring it
+        // would also change sends issued through a duplicate in the meantime.
+        if udp_option(socket, sys::UDP_SEND_MSG_SIZE)? == Some(0)
+            && self.send_extension()?.is_some()
+        {
+            caps.max_transmit_segments = MAX_SEND_SEGMENTS;
+        }
         // Do not infer a no-fragmentation guarantee from the address family
         // or a requested setting. Require explicit PMTU enforcement for
         // every IP version the socket can use.
@@ -69,16 +79,17 @@ impl UdpSocket {
         Ok(caps)
     }
 
-    /// Sends one datagram with per-packet source and ECN controls. An
-    /// unsupported control or segmentation request fails the send without
-    /// changing options on the socket.
+    /// Sends a datagram, or segments the payload for this send alone.
+    /// A rejected batch returns the buffer and is never retried unsplit.
     pub fn send_msg<B: IoBuf>(&self, buf: B, meta: UdpSendMeta) -> SendMsg<'_, B> {
+        let controls = self.send_controls(meta, buf.bytes_init());
         let sending = SendingMsg {
             datagram: Sending {
                 buf,
                 to: RawAddr::new(&meta.destination),
             },
-            controls: self.send_controls(meta),
+            controls,
+            segmented: meta.segment_size.is_some(),
             message: None,
         };
         SendMsg {
@@ -86,11 +97,8 @@ impl UdpSocket {
         }
     }
 
-    fn send_controls(&self, meta: UdpSendMeta) -> io::Result<Option<SendControls>> {
-        if meta.segment_size.is_some() {
-            return Err(unsupported("per-packet UDP segmentation is unsupported"));
-        }
-        if meta.src_ip.is_none() && meta.ecn.is_none() {
+    fn send_controls(&self, meta: UdpSendMeta, bytes: usize) -> io::Result<Option<SendControls>> {
+        if meta.src_ip.is_none() && meta.ecn.is_none() && meta.segment_size.is_none() {
             return Ok(None);
         }
         // Wine 9 advertises WSASendMsg but ignores its entire control
@@ -112,6 +120,21 @@ impl UdpSocket {
         };
         let mut control = Control::new();
         let mut len = 0;
+        if let Some(size) = meta.segment_size {
+            if bytes.div_ceil(usize::from(size.get())) > MAX_SEND_SEGMENTS {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "too many UDP segments",
+                ));
+            }
+            // Winsock takes a DWORD here, not Linux's u16 UDP_SEGMENT.
+            control.push(
+                &mut len,
+                sys::IPPROTO_UDP,
+                sys::UDP_SEND_MSG_SIZE,
+                &u32::from(size.get()).to_ne_bytes(),
+            );
+        }
         if let Some(source) = meta.src_ip {
             let source = source.to_canonical();
             if source.is_unspecified() || source.is_ipv4() != destination.is_ipv4() {
@@ -147,20 +170,28 @@ impl UdpSocket {
             );
         }
 
-        let send = match self.send_msg.get() {
-            Some(send) => send,
-            None => {
-                let mut send: Option<sys::WsaSendMsg> = None;
-                // SAFETY: the option is a nullable pointer of the exact type the ID names.
-                let status =
-                    unsafe { extension(socket, &sys::WSAID_WSASENDMSG, (&raw mut send).cast()) };
-                let send = optional_extension(status, send)?
-                    .ok_or_else(|| unsupported("the UDP provider has no WSASendMsg"))?;
-                self.send_msg.set(Some(send));
-                send
-            }
-        };
+        let send = self
+            .send_extension()?
+            .ok_or_else(|| unsupported("the UDP provider has no WSASendMsg"))?;
         Ok(Some(SendControls { send, control, len }))
+    }
+
+    fn send_extension(&self) -> io::Result<Option<sys::WsaSendMsg>> {
+        if let Some(send) = self.send_msg.get() {
+            return Ok(Some(send));
+        }
+        let mut send: Option<sys::WsaSendMsg> = None;
+        // SAFETY: the option is a nullable pointer of the exact type the ID names.
+        let status = unsafe {
+            extension(
+                socket_of(self.socket.raw()),
+                &sys::WSAID_WSASENDMSG,
+                (&raw mut send).cast(),
+            )
+        };
+        let send = optional_extension(status, send)?;
+        self.send_msg.set(send);
+        Ok(send)
     }
 
     /// Receives into the pool's full buffers, with any controls the socket
@@ -231,7 +262,13 @@ fn get_option(socket: sys::Socket, level: i32, name: i32) -> io::Result<u32> {
 }
 
 fn enable_control(socket: sys::Socket, level: i32, name: i32) -> io::Result<()> {
-    let value = 1_u32;
+    match set_option(socket, level, name, 1) {
+        Err(err) if unsupported_option(&err) => Ok(()),
+        result => result,
+    }
+}
+
+fn set_option(socket: sys::Socket, level: i32, name: i32, value: u32) -> io::Result<()> {
     // SAFETY: the socket is open and Winsock reads only the supplied bytes.
     let status = unsafe {
         sys::setsockopt(
@@ -243,10 +280,7 @@ fn enable_control(socket: sys::Socket, level: i32, name: i32) -> io::Result<()> 
         )
     };
     if status != 0 {
-        let err = last_error();
-        if !unsupported_option(&err) {
-            return Err(err);
-        }
+        return Err(last_error());
     }
     Ok(())
 }
@@ -266,18 +300,35 @@ fn ip_levels(socket: sys::Socket, local: SocketAddr) -> io::Result<[Option<i32>;
     ])
 }
 
-fn require_no_offload(socket: sys::Socket, name: i32) -> io::Result<()> {
+fn udp_option(socket: sys::Socket, name: i32) -> io::Result<Option<u32>> {
     match get_option(socket, sys::IPPROTO_UDP, name) {
-        Ok(0) => Ok(()),
-        Ok(_) => Err(unsupported(
-            "the UDP socket has a socket-wide offload enabled",
-        )),
-        Err(err) if unsupported_option(&err) => Ok(()),
+        Ok(value) => Ok(Some(value)),
+        Err(err) if unsupported_option(&err) => Ok(None),
         // Only these IPPROTO_UDP queries have this exception: Wine 9
         // rejects the whole level with WSAEINVAL. Keep probing, since
         // providers that implement the option may report a nonzero value.
-        Err(err) if err.raw_os_error() == Some(sys::WSAEINVAL) && sys::is_wine() => Ok(()),
+        Err(err) if err.raw_os_error() == Some(sys::WSAEINVAL) && sys::is_wine() => Ok(None),
         Err(err) => Err(err),
+    }
+}
+
+fn require_no_offload(socket: sys::Socket, name: i32) -> io::Result<()> {
+    if udp_option(socket, name)?.is_some_and(|size| size != 0) {
+        return Err(unsupported(
+            "the UDP socket has a socket-wide offload enabled",
+        ));
+    }
+    Ok(())
+}
+
+/// Do not send a super-packet on a provider without segmentation, or let
+/// an inherited socket-wide setting split an ordinary datagram.
+pub(super) fn check_send_size(socket: sys::Socket, segmented: bool) -> io::Result<()> {
+    match udp_option(socket, sys::UDP_SEND_MSG_SIZE)? {
+        Some(0) => Ok(()),
+        Some(_) => Err(unsupported("socket-wide UDP segmentation is enabled")),
+        None if segmented => Err(unsupported("UDP segmentation is unavailable")),
+        None => Ok(()),
     }
 }
 
@@ -306,6 +357,7 @@ impl<B: IoBuf> fmt::Debug for SendMsg<'_, B> {
 struct SendingMsg<B> {
     datagram: Sending<B>,
     controls: io::Result<Option<SendControls>>,
+    segmented: bool,
     message: Option<sys::WsaMsg>,
 }
 
@@ -330,8 +382,7 @@ unsafe fn start_send_msg<B: IoBuf>(
         Err(err) => return Err(std::mem::replace(err, io::ErrorKind::Unsupported.into())),
     };
     let socket = socket_of(handle);
-    // An adopted socket must not silently split even an ordinary send.
-    require_no_offload(socket, sys::UDP_SEND_MSG_SIZE)?;
+    check_send_size(socket, sending.segmented)?;
     let len = u32::try_from(sending.datagram.buf.bytes_init())
         .map_err(|_| io::ErrorKind::InvalidInput)?;
     let Some(controls) = controls else {
@@ -508,7 +559,7 @@ impl Control {
         }
     }
 
-    // The caller appends at most one IN6_PKTINFO and one ECN integer.
+    // Room for IN6_PKTINFO, ECN and the UDP segmentation DWORD together.
     fn push(&mut self, cursor: &mut usize, level: i32, kind: i32, data: &[u8]) {
         let len = CMSG_HEADER + data.len();
         let head = *cursor + size_of::<usize>();
@@ -558,5 +609,44 @@ fn read_controls(mut bytes: &[u8], meta: &mut UdpRecvMeta) {
         }
         // Winsock may omit trailing alignment padding on the last record.
         bytes = bytes.get(len.next_multiple_of(CMSG_ALIGN)..).unwrap_or(&[]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::windows::io::AsRawSocket;
+
+    #[test]
+    fn an_inherited_send_size_is_not_used_or_overwritten() -> io::Result<()> {
+        crate::net::tests::run(async {
+            let raw = net::UdpSocket::bind("127.0.0.1:0")?;
+            let fd = raw.as_raw_socket() as sys::Socket;
+            if sys::is_wine() || udp_option(fd, sys::UDP_SEND_MSG_SIZE)?.is_none() {
+                return Ok(());
+            }
+            let socket = UdpSocket::adopt(raw.try_clone()?)?;
+            let peer = net::UdpSocket::bind("127.0.0.1:0")?;
+            let addr = peer.local_addr()?;
+            socket.connect(addr)?;
+            let connected = socket.send(vec![1; 1400]);
+            let addressed = socket.send_to(vec![2; 1400], addr);
+            let message = socket.send_msg(vec![3; 1400], UdpSendMeta::new(addr));
+            set_option(fd, sys::IPPROTO_UDP, sys::UDP_SEND_MSG_SIZE, 1200)?;
+            for (i, (result, buf)) in [connected.await, addressed.await, message.await]
+                .into_iter()
+                .enumerate()
+            {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Unsupported);
+                assert_eq!(buf, vec![i as u8 + 1; 1400]);
+            }
+            assert_eq!(udp_option(fd, sys::UDP_SEND_MSG_SIZE)?, Some(1200));
+            peer.set_nonblocking(true)?;
+            assert_eq!(
+                peer.recv_from(&mut [0; 1]).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            Ok(())
+        })
     }
 }

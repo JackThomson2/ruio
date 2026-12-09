@@ -34,10 +34,10 @@ async fn check_adopted_messages(bind: IpAddr, loopback: IpAddr) -> io::Result<()
     assert_eq!(within(sender.send_msg(vec![1; 32], meta)).await.0?, 32);
     let (socket, caps) = UdpSocket::from_std_with_messages(socket, UdpRecvOptions::default())?;
     assert_eq!(local, socket.local_addr()?);
-    assert_eq!(
-        (caps.max_transmit_segments, caps.max_receive_segments),
-        (1, 1)
-    );
+    assert_eq!(caps.max_receive_segments, 1);
+    if on_emulator("wine") {
+        assert_eq!(caps.max_transmit_segments, 1);
+    }
 
     let pool = BufPool::new(1, 32)?;
     let mut messages = socket.recv_msg_stream(&pool)?;
@@ -128,10 +128,6 @@ async fn packet_controls_do_not_change_the_next_send() -> io::Result<()> {
         }
     }
 
-    let mut segmented = plain;
-    segmented.segment_size = NonZeroU16::new(2);
-    assert_unsupported_send(&sender, segmented).await;
-
     // The failed sends must not have left a datagram ahead of this one.
     assert_eq!(within(sender.send_msg(vec![5], plain)).await.0?, 1);
     let msg = within(messages.next()).await.expect("ordinary message")?;
@@ -143,6 +139,43 @@ async fn packet_controls_do_not_change_the_next_send() -> io::Result<()> {
     }
     drop(msg);
     assert!(messages.next_ready().is_none());
+    Ok(())
+}
+
+#[ruio::test]
+async fn segmentation_preserves_packet_boundaries_and_the_next_send() -> io::Result<()> {
+    for ip in [
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(Ipv6Addr::LOCALHOST),
+    ] {
+        let mut sender = UdpSocket::bind((ip, 0))?;
+        let caps = sender.configure_messages(UdpRecvOptions::default())?;
+        let receiver = UdpSocket::bind((ip, 0))?;
+        let plain = UdpSendMeta::new(receiver.local_addr()?);
+        let mut batch = plain;
+        batch.segment_size = NonZeroU16::new(1200);
+        if caps.max_transmit_segments > 1 {
+            let data: Vec<u8> = (0..2437).map(|i| (i % 251) as u8).collect();
+            let ptr = data.as_ptr();
+            let (sent, data) = within(sender.send_msg(data, batch)).await;
+            assert_eq!(sent?, data.len());
+            assert_eq!(data.as_ptr(), ptr);
+            for expected in data.chunks(1200) {
+                let (result, got) = within(receiver.recv_from(Vec::with_capacity(4096))).await;
+                assert_eq!(result?, (expected.len(), sender.local_addr()?));
+                assert_eq!(got, expected);
+            }
+        } else {
+            assert_unsupported_send(&sender, batch).await;
+        }
+        // Longer than one segment: an option left on the socket would split it.
+        let data = vec![7; 1300];
+        let (sent, data) = within(sender.send_msg(data, plain)).await;
+        assert_eq!(sent?, 1300);
+        let (result, got) = within(receiver.recv_from(Vec::with_capacity(4096))).await;
+        assert_eq!(result?, (1300, sender.local_addr()?));
+        assert_eq!(got, data);
+    }
     Ok(())
 }
 

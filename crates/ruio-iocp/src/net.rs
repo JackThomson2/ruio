@@ -1235,6 +1235,13 @@ mod tests {
         }
     }
 
+    /// Runs a socket test on the engine compiled into this unit-test binary.
+    pub(super) fn run(future: impl Future<Output = io::Result<()>>) -> io::Result<()> {
+        let engine = Builder::new().build()?;
+        let _entered = engine.enter();
+        block_on(&engine, future)
+    }
+
     /// Polls `future` once, as the task of no waker, and drops it.
     fn poll_once<F: Future>(future: F) -> Poll<F::Output> {
         pin!(future).poll(&mut Context::from_waker(Waker::noop()))

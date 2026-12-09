@@ -22,7 +22,7 @@ use super::{
 };
 use crate::buf::BufPool;
 use crate::handle::{IoHandle, Raw};
-use crate::op::{Limit, Op, Read, Started, Write};
+use crate::op::{Limit, Op, Read, Start, Started, Write};
 use crate::sys;
 
 mod messages;
@@ -56,6 +56,8 @@ impl Raw for net::UdpSocket {
 pub struct UdpSocket {
     socket: IoHandle<net::UdpSocket>,
     send_msg: Cell<Option<sys::WsaSendMsg>>,
+    /// Options on an adopted socket can also be set through a duplicate.
+    shared_options: bool,
 }
 
 impl UdpSocket {
@@ -104,7 +106,7 @@ impl UdpSocket {
             bind_to(&socket, addr)?;
             Ok(net::UdpSocket::from(socket))
         })?;
-        Self::adopt(socket)
+        Self::with_socket(socket, false)
     }
 
     /// Takes a socket from the standard library, for the port of the
@@ -124,10 +126,15 @@ impl UdpSocket {
     }
 
     fn adopt(socket: net::UdpSocket) -> io::Result<Self> {
+        Self::with_socket(socket, true)
+    }
+
+    fn with_socket(socket: net::UdpSocket, shared_options: bool) -> io::Result<Self> {
         report_no_resets(&socket)?;
         Ok(Self {
             socket: IoHandle::new(socket)?,
             send_msg: Cell::new(None),
+            shared_options,
         })
     }
 
@@ -183,7 +190,12 @@ impl UdpSocket {
     /// Sends `buf`'s bytes as a datagram to the peer the socket is
     /// connected to; see [`Write`].
     pub fn send<B: IoBuf>(&self, buf: B) -> Write<'_, B> {
-        Write::with(self.socket.target(), buf, 0, start_send::<B>, outcome)
+        let start: Start<B> = if self.shared_options {
+            checked_send
+        } else {
+            start_send
+        };
+        Write::with(self.socket.target(), buf, 0, start, outcome)
     }
 
     /// Receives a datagram from the peer the socket is connected to into
@@ -201,6 +213,11 @@ impl UdpSocket {
         };
         SendTo {
             op: Op::new(self.socket.target(), sending, 0),
+            start: if self.shared_options {
+                checked_send_to
+            } else {
+                start_send_to
+            },
         }
     }
 
@@ -353,6 +370,36 @@ struct Sending<B> {
     to: RawAddr,
 }
 
+/// Starts an ordinary send on an adopted socket.
+///
+/// # Safety
+///
+/// As for [`Start`].
+unsafe fn checked_send<B: IoBuf>(
+    socket: sys::Handle,
+    buf: &mut B,
+    overlapped: *mut sys::Overlapped,
+) -> io::Result<Started> {
+    messages::check_send_size(socket_of(socket), false)?;
+    // SAFETY: the caller supplies the live socket, buffer and OVERLAPPED.
+    unsafe { start_send(socket, buf, overlapped) }
+}
+
+/// As [`checked_send`], with a destination.
+///
+/// # Safety
+///
+/// As for [`Start`].
+unsafe fn checked_send_to<B: IoBuf>(
+    socket: sys::Handle,
+    sending: &mut Sending<B>,
+    overlapped: *mut sys::Overlapped,
+) -> io::Result<Started> {
+    messages::check_send_size(socket_of(socket), false)?;
+    // SAFETY: the caller keeps the slot, its buffer and the socket live.
+    unsafe { start_send_to(socket, sending, overlapped) }
+}
+
 /// Starts a send of a datagram to an address, as `op`'s `Start` says.
 ///
 /// # Safety
@@ -399,6 +446,7 @@ unsafe fn start_send_to<B: IoBuf>(
 #[must_use = "futures do nothing unless polled"]
 pub struct SendTo<'a, B: IoBuf> {
     op: Op<'a, Sending<B>>,
+    start: Start<Sending<B>>,
 }
 
 impl<B: IoBuf> SendTo<'_, B> {
@@ -417,7 +465,8 @@ impl<B: IoBuf> Future for SendTo<'_, B> {
     type Output = BufResult<usize, B>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let (result, sending) = ready!(self.op.poll_with(cx, start_send_to::<B>, outcome));
+        let start = self.start;
+        let (result, sending) = ready!(self.op.poll_with(cx, start, outcome));
         Poll::Ready((result.map(|sent| sent as usize), sending.buf))
     }
 }
