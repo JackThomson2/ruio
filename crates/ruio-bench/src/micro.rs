@@ -164,9 +164,14 @@
 //!   descheduled while it runs, on either runtime.
 //! - `spawn output`: `/bin/echo` spawned, its output read from a pipe to
 //!   the end, and waited for.
+//! - `child drain`: a child spawned and waited for as in `spawn output`,
+//!   but with a MiB of output to collect instead of one line.
 //! - `child pipes`: 64 bytes written to the input of a `cat` that runs the
 //!   whole time and read back from its output: each way a write, a read and
 //!   a wake of the other process, on the one CPU they share.
+//! - `pty readable`, `pty wake`: read one byte from a nonblocking PTY master
+//!   through a portable readiness guard. Write the byte to the slave before
+//!   asking for readiness, or after the first pending poll, respectively.
 //! - `portable write read`: `write read` on a pair of portable streams: a
 //!   `send(2)` and a `recv(2)` made at once, which find room and the byte,
 //!   so that the ring is never entered.
@@ -199,6 +204,7 @@
 //! - `hyper get 16`: the same from 16 tasks at once through one client and
 //!   its pool, the server a thread a connection over eight other cores.
 
+mod pty;
 pub(crate) mod sync;
 
 use std::cell::{Cell, RefCell};
@@ -599,9 +605,30 @@ pub(crate) const ALL: &[Micro] = &[
         tokio: Some(tokio_spawn_output),
     },
     Micro {
+        name: "child drain",
+        ruio: |load| {
+            let mut cmd = ruio::process::Command::from(drain_command());
+            ruio_runtime()?.block_on(child_drain(load, || cmd.output()))
+        },
+        tokio: Some(|load| {
+            let mut cmd = tokio::process::Command::from(drain_command());
+            tokio_runtime()?.block_on(child_drain(load, || cmd.output()))
+        }),
+    },
+    Micro {
         name: "child pipes",
         ruio: ruio_child_pipes,
         tokio: Some(tokio_child_pipes),
+    },
+    Micro {
+        name: "pty readable",
+        ruio: |load| pty::ruio(load, false),
+        tokio: Some(|load| pty::tokio(load, false)),
+    },
+    Micro {
+        name: "pty wake",
+        ruio: |load| pty::ruio(load, true),
+        tokio: Some(|load| pty::tokio(load, true)),
     },
     Micro {
         name: "portable write read",
@@ -3042,6 +3069,25 @@ fn tokio_spawn_output(load: &Load) -> io::Result<f64> {
         })
         .await)
     })
+}
+
+fn drain_command() -> std::process::Command {
+    let mut cmd = std::process::Command::new("head");
+    cmd.args(["-c", "1048576", "/dev/zero"]);
+    cmd
+}
+
+async fn child_drain<F: Future<Output = io::Result<std::process::Output>>>(
+    load: &Load,
+    mut output: impl FnMut() -> F,
+) -> io::Result<f64> {
+    Ok(rate(load.measure, async || {
+        let out = output().await.expect("the child runs");
+        assert!(out.status.success());
+        assert_eq!(out.stdout.len(), 1 << 20);
+        assert!(out.stderr.is_empty());
+    })
+    .await)
 }
 
 /// How many bytes `child pipes` sends through `cat` each way.
