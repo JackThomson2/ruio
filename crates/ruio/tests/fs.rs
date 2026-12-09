@@ -89,6 +89,94 @@ fn pattern(len: usize) -> Vec<u8> {
     (0..len).map(|index| (index % 251) as u8).collect()
 }
 
+#[cfg(ruio_uring)]
+#[ruio::test]
+async fn vectored_io_scatters_a_short_read_without_moving_the_file_position() -> io::Result<()> {
+    let scratch = Scratch::new("vectored");
+    for direct in [false, true] {
+        let path = scratch.path(if direct { "direct" } else { "plain" });
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .direct_descriptor(direct)
+            .open(&path)
+            .await?;
+        assert_eq!(file.is_direct(), direct);
+        let (written, bufs) = within(file.write_vectored(["ab", "", "cde"])).await;
+        assert_eq!(written?, 5);
+        assert_eq!(bufs, ["ab", "", "cde"]);
+        assert_eq!(within(file.write_vectored_at(["X", "Y"], 0)).await.0?, 2);
+
+        let bufs = vec![
+            Vec::with_capacity(2),
+            Vec::new(),
+            Vec::with_capacity(4),
+            b"untouched".to_vec(),
+        ];
+        let (read, bufs) = within(file.read_vectored(bufs)).await;
+        assert_eq!(read?, 0);
+        assert!(bufs[..3].iter().all(Vec::is_empty));
+
+        let (read, bufs) = within(file.read_vectored_at(bufs, 0)).await;
+        assert_eq!(read?, 5);
+        assert_eq!(bufs[0], b"XY");
+        assert!(bufs[1].is_empty());
+        assert_eq!(bufs[2], b"cde");
+        assert_eq!(bufs[3], b"untouched");
+        let (read, bufs) = within(file.read_vectored(vec![Vec::with_capacity(1)])).await;
+        assert_eq!(read?, 0);
+        assert!(bufs[0].is_empty());
+    }
+    Ok(())
+}
+
+#[cfg(ruio_uring)]
+#[ruio::test]
+async fn vectored_fixed_io_checks_and_uses_ranges_of_one_registered_slot() -> io::Result<()> {
+    use ruio::uring::{Probe, sys};
+
+    let scratch = Scratch::new("vectored-fixed");
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .open(scratch.path("file"))
+        .await?;
+    let registered = FixedBuffers::new(&ruio::driver(), 2, 4096)?;
+    let mut buf = registered.check_out(1).unwrap();
+    buf.extend_from_slice(b"abcdefgh");
+
+    let (read, buf) = within(file.read_vectored_fixed_at(buf, &[0..4, 3..5], 0)).await;
+    assert_eq!(read.unwrap_err().kind(), ErrorKind::InvalidInput);
+    let (written, buf) = within(file.write_vectored_fixed_at(buf, &[0..2, 7..9], 0)).await;
+    assert_eq!(written.unwrap_err().kind(), ErrorKind::InvalidInput);
+    assert_eq!(&*buf, b"abcdefgh");
+
+    let (written, mut buf) = within(file.write_vectored_fixed_at(buf, &[5..8, 0..2], 0)).await;
+    if Probe::current()?.supports_opcode(sys::IORING_OP_WRITEV_FIXED) {
+        assert_eq!(written?, 5);
+    } else {
+        assert_eq!(written.unwrap_err().kind(), ErrorKind::Unsupported);
+        assert_eq!(within(file.write_at("fghab", 0)).await.0?, 5);
+    }
+    assert_eq!(&*buf, b"abcdefgh");
+    buf.clear();
+
+    let (read, buf) = within(file.read_vectored_fixed_at(buf, &[8..11, 1..5, 20..22], 0)).await;
+    if Probe::current()?.supports_opcode(sys::IORING_OP_READV_FIXED) {
+        assert_eq!(read?, 5);
+        assert_eq!(&*buf, b"aabdefghfgh");
+        let (read, buf) = within(file.read_vectored_fixed_at(buf, &[20..22, 3..6], 5)).await;
+        assert_eq!(read?, 0);
+        assert_eq!(&*buf, b"aabdefghfgh");
+    } else {
+        assert_eq!(read.unwrap_err().kind(), ErrorKind::Unsupported);
+        assert!(buf.is_empty());
+    }
+    Ok(())
+}
+
 #[ruio::test]
 async fn files_are_written_and_read_back() -> io::Result<()> {
     let scratch = Scratch::new("rw");
@@ -391,6 +479,14 @@ async fn direct_io_reads_and_writes_aligned_buffers() -> io::Result<()> {
     read?;
     assert_eq!(&*buf, &data[block..3 * block]);
 
+    let bufs = (0..2)
+        .map(|_| AlignedBuf::with_capacity(block, alignment.memory))
+        .collect();
+    let (read, bufs) = within(file.read_vectored_at(bufs, 0)).await;
+    assert_eq!(read?, 2 * block);
+    assert_eq!(&*bufs[0], &data[..block]);
+    assert_eq!(&*bufs[1], &data[block..2 * block]);
+
     let registered = FixedBuffers::new(&ruio::driver(), 2, block)?;
     let buf = registered.check_out(1).unwrap();
     let (read, buf) = within(file.read_fixed_at(buf, 3 * block as u64)).await;
@@ -399,8 +495,8 @@ async fn direct_io_reads_and_writes_aligned_buffers() -> io::Result<()> {
     Ok(())
 }
 
-/// A polled file's reads, plain, exact and into registered buffers, go
-/// through the driver's polled ring.
+/// A polled file's scalar and vectored reads go through the driver's
+/// polled ring, including reads into registered buffers.
 #[cfg(ruio_uring)]
 #[ruio::test]
 async fn polled_reads_go_through_the_polled_ring() -> io::Result<()> {
@@ -419,12 +515,28 @@ async fn polled_reads_go_through_the_polled_ring() -> io::Result<()> {
     read?;
     assert_eq!(buf.len(), 2 * BLOCK);
 
-    let registered = FixedBuffers::new(&ruio::driver(), 1, BLOCK)?;
+    let registered = FixedBuffers::new(&ruio::driver(), 1, 2 * BLOCK)?;
     let buf = registered.check_out(0).unwrap();
     let (read, buf) = within(file.read_fixed_at(buf, BLOCK as u64)).await;
-    assert_eq!(read?, BLOCK);
-    assert_eq!(buf.len(), BLOCK);
-    assert_eq!(ruio::driver().stats().polled - before, 3);
+    assert_eq!(read?, 2 * BLOCK);
+    assert_eq!(buf.len(), 2 * BLOCK);
+
+    let bufs = (0..2)
+        .map(|_| AlignedBuf::with_capacity(BLOCK, BLOCK))
+        .collect();
+    let (read, bufs) = within(file.read_vectored_at(bufs, 0)).await;
+    assert_eq!(read?, 2 * BLOCK);
+    assert!(bufs.iter().all(|buf| buf.len() == BLOCK));
+    let (fixed, buf) =
+        within(file.read_vectored_fixed_at(buf, &[BLOCK..2 * BLOCK, 0..BLOCK], 0)).await;
+    if ruio::uring::Probe::current()?.supports_opcode(ruio::uring::sys::IORING_OP_READV_FIXED) {
+        assert_eq!(fixed?, 2 * BLOCK);
+        assert_eq!(ruio::driver().stats().polled - before, 5);
+    } else {
+        assert_eq!(fixed.unwrap_err().kind(), ErrorKind::Unsupported);
+        assert_eq!(ruio::driver().stats().polled - before, 4);
+    }
+    assert_eq!(buf.len(), 2 * BLOCK);
 
     let err = within(
         file.read_at(AlignedBuf::with_capacity(BLOCK, BLOCK), 0)

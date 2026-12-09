@@ -117,6 +117,7 @@ mod dir;
 #[path = "../../shared/fs/path_jobs.rs"]
 mod path_jobs;
 pub mod portable;
+mod vectored;
 
 pub use dir::{DirEntry, ReadDir, read_dir};
 use path_jobs::pooled;

@@ -22,6 +22,10 @@ use super::{Install, Read};
 use crate::buf::{BufResult, IoBufMut};
 use crate::{Completion, Descriptor, DirectFd, Driver, Fd, Operation, PolledFd};
 
+mod vectored;
+
+pub use vectored::{ReadV, ReadVFixed, WriteV, WriteVFixed};
+
 /// A path as the kernel reads it, ending in a nul byte.
 fn c_path(path: &Path) -> io::Result<CString> {
     CString::new(path.as_os_str().as_bytes()).map_err(|_| path_nul_error())

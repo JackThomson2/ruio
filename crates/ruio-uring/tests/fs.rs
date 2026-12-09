@@ -13,8 +13,8 @@ use std::path::PathBuf;
 
 use ruio_uring::buf::{AlignedBuf, IoBuf};
 use ruio_uring::ops::{
-    Close, Fadvise, Fallocate, Fsync, Ftruncate, LinkAt, MkdirAt, OpenAt, OpenPath, Read, RenameAt,
-    Statx, SymlinkAt, SyncFileRange, UnlinkAt, Write,
+    Close, Fadvise, Fallocate, Fsync, Ftruncate, LinkAt, MkdirAt, OpenAt, OpenPath, Read, ReadV,
+    RenameAt, Statx, SymlinkAt, SyncFileRange, UnlinkAt, Write, WriteV,
 };
 use ruio_uring::{Descriptor, Driver, Fd};
 
@@ -53,6 +53,27 @@ fn plain(descriptor: Descriptor) -> OwnedFd {
 fn is_open(fd: RawFd) -> bool {
     // SAFETY: F_GETFD reads the descriptor's flags and changes nothing.
     unsafe { libc::fcntl(fd, libc::F_GETFD) != -1 }
+}
+
+#[test]
+fn vectored_io_returns_the_buffers_on_validation_or_cancellation() {
+    let bufs = vec![""; libc::UIO_MAXIOV as usize + 1];
+    let (err, bufs) = WriteV::new(-1, bufs).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    assert_eq!(bufs.len(), libc::UIO_MAXIOV as usize + 1);
+
+    let driver = Driver::new().unwrap();
+    let scratch = Scratch::new("readv-cancel");
+    let path = scratch.path("file");
+    fs::write(&path, b"data").unwrap();
+    let file = fs::File::open(&path).unwrap();
+    let bufs = vec![b"old".to_vec(), Vec::with_capacity(16)];
+    let read = ReadV::at(file.as_raw_fd(), bufs, 0).unwrap();
+    let chain = driver.op(Fsync::new(-1)).link(driver.op(read));
+    let (failed, (read, bufs)) = block_on(&driver, chain);
+    assert_eq!(failed.unwrap_err().raw_os_error(), Some(libc::EBADF));
+    assert_eq!(read.unwrap_err().raw_os_error(), Some(libc::ECANCELED));
+    assert_eq!(bufs, [b"old".to_vec(), vec![]]);
 }
 
 #[test]
