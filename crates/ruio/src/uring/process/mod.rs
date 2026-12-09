@@ -518,7 +518,9 @@ macro_rules! pipe_read_methods {
         /// A read that takes less than `buf` has drained the pipe, so the
         /// next one waits for the pipe to be readable before it reads. Each
         /// read spends a step of the task's budget ([`coop`](crate::coop)).
-        /// A read that finds the pipe empty waits as
+        /// A local bulk reader can yield once after draining a full buffer
+        /// before arming a wait, letting another ready pipe or its writer
+        /// make progress. A read that still finds the pipe empty waits as
         /// [`PortableFd::poll_ready`](crate::uring::PortableFd::poll_ready)
         /// does. The wait of the poll method is the pipe's own, which it
         /// borrows the pipe mutably to keep; the owned-buffer reads have
@@ -528,7 +530,7 @@ macro_rules! pipe_read_methods {
             cx: &mut Context<'_>,
             buf: &mut [MaybeUninit<u8>],
         ) -> Poll<io::Result<usize>> {
-            self.pipe.poll_read(cx, buf, &mut self.wait)
+            self.wait.poll(&self.pipe, cx, buf)
         }
 
         /// Reads into `buf` what has arrived, with one system call and no
@@ -558,6 +560,33 @@ macro_rules! pipe_read_methods {
     };
 }
 
+/// The retained poll and whether the last call filled a bulk buffer.
+#[derive(Default)]
+struct PipeReadWait {
+    ready: ReadyWait,
+    retry: bool,
+}
+
+impl PipeReadWait {
+    fn poll(
+        &mut self,
+        pipe: &Nonblocking,
+        cx: &mut Context<'_>,
+        buf: &mut [MaybeUninit<u8>],
+    ) -> Poll<io::Result<usize>> {
+        // At least one atomic write's worth of data, not the small reads
+        // of a request/reply pipe whose writer may now be idle.
+        let bulk = buf.len() >= libc::PIPE_BUF;
+        let polled = if std::mem::take(&mut self.retry) && bulk {
+            pipe.poll_read_retry(cx, buf, &mut self.ready)
+        } else {
+            pipe.poll_read(cx, buf, &mut self.ready)
+        };
+        self.retry = bulk && matches!(polled, Poll::Ready(Ok(n)) if n == buf.len());
+        polled
+    }
+}
+
 /// Reads a child's standard output, with system calls made at once that
 /// wait on the ring of the thread polling them only if nothing has arrived;
 /// [`AsyncRead`] reads it to its end, and the poll methods into the caller's
@@ -565,7 +594,7 @@ macro_rules! pipe_read_methods {
 pub struct ChildStdout {
     pipe: Nonblocking,
     /// The wait of `poll_read`.
-    wait: ReadyWait,
+    wait: PipeReadWait,
 }
 
 impl ChildStdout {
@@ -601,7 +630,7 @@ impl TryFrom<std::process::ChildStdout> for ChildStdout {
     fn try_from(stdout: std::process::ChildStdout) -> io::Result<Self> {
         Ok(Self {
             pipe: Nonblocking::new(stdout.into(), Kind::Pipe)?,
-            wait: ReadyWait::new(),
+            wait: PipeReadWait::default(),
         })
     }
 }
@@ -610,7 +639,7 @@ impl TryFrom<std::process::ChildStdout> for ChildStdout {
 pub struct ChildStderr {
     pipe: Nonblocking,
     /// The wait of `poll_read`.
-    wait: ReadyWait,
+    wait: PipeReadWait,
 }
 
 impl ChildStderr {
@@ -644,7 +673,7 @@ impl TryFrom<std::process::ChildStderr> for ChildStderr {
     fn try_from(stderr: std::process::ChildStderr) -> io::Result<Self> {
         Ok(Self {
             pipe: Nonblocking::new(stderr.into(), Kind::Pipe)?,
-            wait: ReadyWait::new(),
+            wait: PipeReadWait::default(),
         })
     }
 }

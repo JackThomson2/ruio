@@ -75,6 +75,26 @@ impl Nonblocking {
         self.poll_transfer(cx, READABLE, wait, len, |io| io.try_read(buf))
     }
 
+    /// As `poll_read`, but yield once on a local ring if the read would
+    /// block. Only called by a child pipe that has spent its retry credit.
+    #[cfg(ruio_uring)]
+    pub(crate) fn poll_read_retry(
+        &self,
+        cx: &mut Context<'_>,
+        buf: &mut [MaybeUninit<u8>],
+        wait: &mut Wait,
+    ) -> Poll<io::Result<usize>> {
+        self.poll_call::<_, true>(
+            cx,
+            READABLE,
+            wait,
+            Some(&self.read),
+            buf.len(),
+            |io| io.try_read(buf),
+            |done| *done,
+        )
+    }
+
     /// Writes as much of `buf` as there is room for, waiting with `wait` for
     /// room if there is none.
     pub(crate) fn poll_write(
@@ -111,7 +131,7 @@ impl Nonblocking {
         } else {
             &self.write
         };
-        self.poll_call(cx, events, wait, Some(hint), len, transfer, |done| *done)
+        self.poll_call::<_, false>(cx, events, wait, Some(hint), len, transfer, |done| *done)
     }
 
     /// Runs `call`, a call made at once that takes something, as accepting
@@ -125,7 +145,7 @@ impl Nonblocking {
         wait: &mut Wait,
         call: impl FnMut(&Self) -> io::Result<T>,
     ) -> Poll<io::Result<T>> {
-        self.poll_call(cx, events, wait, None, 0, call, |_| 0)
+        self.poll_call::<_, false>(cx, events, wait, None, 0, call, |_| 0)
     }
 
     /// Runs `call`, a call made at once that is to move `len` bytes, and
@@ -138,7 +158,7 @@ impl Nonblocking {
     /// task's budget.
     #[inline]
     #[allow(clippy::too_many_arguments)]
-    fn poll_call<T>(
+    fn poll_call<T, const RETRY: bool>(
         &self,
         cx: &mut Context<'_>,
         events: u32,
@@ -189,6 +209,11 @@ impl Nonblocking {
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                     if let Some(hint) = hint {
                         hint.blocked();
+                    }
+                    #[cfg(ruio_uring)]
+                    if RETRY && ruio_uring::Driver::current().is_some() {
+                        cx.waker().wake_by_ref();
+                        return Poll::Pending;
                     }
                     if let Some(polled) =
                         self.poll_registered(cx, events, hint, len, &mut call, &moved)

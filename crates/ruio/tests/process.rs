@@ -222,6 +222,45 @@ async fn data_goes_through_the_childs_pipes_with_poll_methods() -> io::Result<()
     Ok(())
 }
 
+#[cfg(ruio_uring)]
+#[ruio::test]
+async fn a_bulk_reader_retries_once_then_parks() -> io::Result<()> {
+    use std::io::Write;
+
+    let (reader, mut writer) = std::io::pipe()?;
+    let mut stdout = ChildStdout::try_from(std::process::ChildStdout::from(OwnedFd::from(reader)))?;
+    writer.write_all(&[7; libc::PIPE_BUF])?;
+    let mut buf = [MaybeUninit::uninit(); libc::PIPE_BUF];
+    assert_eq!(
+        within(poll_fn(|cx| stdout.poll_read(cx, &mut buf))).await?,
+        buf.len()
+    );
+
+    let ops = || ruio::driver().stats().operations;
+    let before = ops();
+    // The writer stays open. The first empty read schedules a retry;
+    // without a refill the next must arm a real wait, not spin.
+    let mut polls = 0;
+    within(poll_fn(|cx| {
+        assert!(stdout.poll_read(cx, &mut buf).is_pending());
+        if polls == 0 {
+            assert_eq!(ops(), before);
+            polls += 1;
+            Poll::Pending
+        } else {
+            assert_eq!(ops(), before + 1);
+            Poll::Ready(())
+        }
+    }))
+    .await;
+    drop(writer);
+    assert_eq!(
+        within(poll_fn(|cx| stdout.poll_read(cx, &mut buf))).await?,
+        0
+    );
+    Ok(())
+}
+
 /// A vectored write gives its buffers' bytes one after the other.
 #[ruio::test]
 async fn poll_write_vectored_writes_the_buffers_in_order() -> io::Result<()> {
