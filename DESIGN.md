@@ -2635,14 +2635,13 @@ a read that took more than the caller has goes there too.
   which costs the more the more memory the parent maps. `process_group`
   keeps the fast way. The child's pidfd is opened at once; unreaped, the
   child cannot have given its number to another process.
-- `wait` closes the child's input, as the standard library does, and waits
-  with a portable `IORING_OP_WAITID` on the pidfd, which the kernel
-  completes as the child exits: no thread blocks and nothing handles
-  `SIGCHLD`. The wait watches the child rather than reap it (`WNOWAIT`),
-  and the child is reaped with one `waitid(2)` as the future completes,
-  which keeps the status: a wait that reaped in the kernel, dropped as the
-  child exited, under a timeout say, would lose the status with its
-  output. `try_wait` reaps the same way without waiting.
+- `wait` closes the child's input, as the standard library does, then
+  calls `try_wait` to reap with a nonblocking `waitid(2)` and cache the
+  status. If the child is still running, `wait` uses a portable
+  `IORING_OP_POLL_ADD` on the pidfd and retries the reap when notified.
+  An already waitable child needs no ring, no thread blocks, and nothing
+  handles `SIGCHLD`. The poll only notifies: dropping the wait before it
+  handles the notification leaves the status for the next wait.
 - Signals go through the pidfd, so they reach the child and no process that
   took its number. `signal_group` reaches the group the child leads, as one
   spawned with `process_group(0)` does, through the pidfd's `struct pid`:
@@ -4466,10 +4465,10 @@ Since M7:
   flight (see [Portable operations](#portable-operations) and
   [Files](#files)).
 - `ruio::process` spawns child processes as the standard library does, with
-  a pidfd each, waits for them with `IORING_OP_WAITID` on the ring, which
-  the driver has as `Waitid`, watching rather than reaping so that a
-  dropped wait loses no status, signals them and the groups they lead
-  through their pidfds, kills the group on drop if asked, and reaps
+  a pidfd each, reaps them without a ring request if already waitable,
+  otherwise polling the pidfd for exit without consuming the status. It
+  signals them and the groups they lead through their pidfds, kills the
+  group on drop if asked, and reaps
   dropped children on a thread of its own; its pipes are nonblocking, read
   and written at once and waited for with portable polls, as fast as
   tokio's (see [Processes](#processes)).

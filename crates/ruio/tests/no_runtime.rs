@@ -37,12 +37,15 @@ fn portable_io_with_no_runtime_and_no_foreign_ring_is_unsupported() {
         let fd = PortableFd::new(theirs.into());
         assert!(unsupported(fd.ready(libc::POLLOUT as u32).await));
 
-        let mut child = Command::new("sleep")
-            .arg("0.01")
+        let mut child = Command::new("cat")
+            .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .spawn()
             .unwrap();
+        // Keep the child running until the wait has needed a ring.
+        let stdin = child.stdin.take().unwrap();
         assert!(unsupported(child.wait().await));
+        drop(stdin);
         // Reaped, once it exits, as a child dropped unwaited for is.
         drop(child);
     });

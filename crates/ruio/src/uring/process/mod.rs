@@ -1,5 +1,5 @@
 //! Child processes: spawning them, with pipes to their standard streams,
-//! waiting for them on the ring, and signalling them.
+//! waiting for them to exit, and signalling them.
 //!
 //! [`Command`] builds a process as the standard library's does, and spawns
 //! it the same way: with `posix_spawn(3)`, a clone that shares the parent's
@@ -11,12 +11,11 @@
 //! as long as the `Child` lives, so signalling it never reaches another
 //! process that took its number.
 //!
-//! [`Child::wait`] waits on the ring of the thread that polls it, with an
-//! `IORING_OP_WAITID` that the kernel completes as the child exits, and no
-//! thread blocks or handles `SIGCHLD` meanwhile. The wait watches the child
-//! rather than reap it (`WNOWAIT`), and the child is reaped with one
-//! `waitid(2)` as the future completes: a wait dropped as the child exits,
-//! under a timeout say, leaves the child and its status for the next. A
+//! [`Child::wait`] tries to reap the child with a nonblocking `waitid(2)`.
+//! Only if the child is still running does it poll the pidfd on the ring,
+//! retrying the reap when notified. No thread blocks or handles `SIGCHLD`
+//! meanwhile. The poll only reports readiness, so a wait dropped as the
+//! child exits, under a timeout say, leaves its status for the next. A
 //! child whose `Child` is dropped before it has exited is reaped as it does
 //! by a thread that polls the pidfds of such children, started as the first
 //! is dropped, so that none lingers as a zombie.
@@ -96,7 +95,6 @@ use std::ptr;
 use std::task::{Context, Poll};
 
 use ruio_uring::buf::{IoBuf, IoBufMut};
-use ruio_uring::ops::Waitid;
 use ruio_uring::{PortableFd, ReadyWait};
 
 use crate::io::{AsyncRead, AsyncWrite, Kind, Nonblocking, PortableRead, PortableWrite};
@@ -110,7 +108,7 @@ pub use command::Command;
 /// group the pidfd's process leads (Linux 6.9).
 const PIDFD_SIGNAL_PROCESS_GROUP: libc::c_uint = 1 << 2;
 
-/// The events a read of a pipe waits for.
+/// The events a read of a pipe or a wait for child exit waits for.
 const READABLE: u32 = libc::POLLIN as u32;
 
 /// The events a write to a pipe waits for.
@@ -156,8 +154,9 @@ impl Command {
 
 /// A spawned child process, which [`Command::spawn`] makes.
 ///
-/// [`wait`](Child::wait) waits for it on the ring, and reaps it, after which
-/// it can be waited for again, to the same status, and signalled no more.
+/// [`wait`](Child::wait) reaps it, waiting on the ring if it is still
+/// running. Afterwards it can be waited for again, to the same status,
+/// and signalled no more.
 /// Dropping it before then leaves the child to run, unless
 /// [`kill_on_drop`](Command::kill_on_drop) says otherwise; the child is
 /// reaped as it exits all the same.
@@ -198,32 +197,32 @@ impl Child {
     /// standard input is closed first, as the standard library closes it,
     /// so that a child that reads its input to the end can get there.
     ///
-    /// The wait runs on the ring of the thread that polls it, or, polled
+    /// An already exited child needs no ring. If the child is still
+    /// running, the wait polls its pidfd on the current thread's ring or,
     /// where no runtime runs, on the foreign ring the embedder set
-    /// ([`set_foreign_ring`](crate::uring::set_foreign_ring)); a wait dropped
-    /// before it completes, as the child exits even, leaves the child to
-    /// reap and its status to the next.
+    /// ([`set_foreign_ring`](crate::uring::set_foreign_ring)). Dropping the
+    /// wait before it completes, even as the child exits, leaves the status
+    /// for the next wait.
     ///
     /// # Errors
     ///
-    /// What `waitid(2)` reports: `ECHILD` if something else in the process
-    /// reaped the child, with `waitpid(-1)` say; and `ENOSYS`, whose kind is
-    /// [`io::ErrorKind::Unsupported`], polled where no runtime runs and no
-    /// foreign ring is set.
+    /// Errors from `waitid(2)`, including `ECHILD` if something else in the
+    /// process reaped the child, with `waitpid(-1)` say, and errors from the
+    /// pidfd poll. If the child is still running and neither a current nor
+    /// a foreign ring is available, returns `ENOSYS`
+    /// ([`io::ErrorKind::Unsupported`]).
     pub async fn wait(&mut self) -> io::Result<ExitStatus> {
         if let Some(status) = self.status {
             return Ok(status);
         }
         drop(self.stdin.take());
-        let pidfd = self.pidfd.as_raw_fd();
         loop {
-            // Watched, not reaped: whatever becomes of this future, the child
-            // and its status stay until a call that hands the status on.
-            let watch = Waitid::pidfd(pidfd).options(libc::WEXITED | libc::WNOWAIT);
-            self.pidfd.op(|_| watch).await?;
             if let Some(status) = self.try_wait()? {
                 return Ok(status);
             }
+            // Exit readiness persists, so an exit between try_wait and
+            // this poll is seen too. Only try_wait consumes the status.
+            self.pidfd.ready(READABLE).await?;
         }
     }
 
@@ -232,7 +231,8 @@ impl Child {
     ///
     /// # Errors
     ///
-    /// As for [`wait`](Child::wait).
+    /// What `waitid(2)` reports, including `ECHILD` if the child was reaped
+    /// elsewhere.
     pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
         if let Some(status) = self.status {
             return Ok(Some(status));

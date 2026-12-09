@@ -12,7 +12,7 @@ use std::io::{self, ErrorKind, IoSlice};
 use std::mem::MaybeUninit;
 use std::os::fd::AsRawFd;
 #[cfg(ruio_uring)]
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 use std::os::unix::process::ExitStatusExt;
 use std::pin::{Pin, pin};
 use std::process::Stdio;
@@ -55,9 +55,9 @@ fn pidfd(pid: u32) -> OwnedFd {
 
 /// Whether the process `pidfd` refers to exits within `PATIENCE`.
 #[cfg(ruio_uring)]
-fn exits(pidfd: &OwnedFd) -> bool {
+fn exits(pidfd: impl AsFd) -> bool {
     let mut poll = libc::pollfd {
-        fd: pidfd.as_raw_fd(),
+        fd: pidfd.as_fd().as_raw_fd(),
         events: libc::POLLIN,
         revents: 0,
     };
@@ -115,6 +115,22 @@ async fn a_child_is_spawned_and_waited_for() -> io::Result<()> {
     assert!(child.try_wait()?.unwrap().success());
     let err = Command::new("/nonexistent/program").spawn().unwrap_err();
     assert_eq!(err.kind(), ErrorKind::NotFound);
+    Ok(())
+}
+
+#[cfg(ruio_uring)]
+#[test]
+fn an_exited_child_needs_no_ring() -> io::Result<()> {
+    use futures_util::FutureExt as _;
+
+    assert!(ruio::uring::foreign_ring().is_none());
+    let mut child = shell("exit 23").stdin(Stdio::piped()).spawn()?;
+    assert!(exits(child.pidfd()));
+
+    let status = child.wait().now_or_never().unwrap()?;
+    assert_eq!(status.code(), Some(23));
+    assert!(child.stdin.is_none());
+    assert_eq!(child.wait().now_or_never().unwrap()?, status);
     Ok(())
 }
 
@@ -371,6 +387,44 @@ async fn a_wait_cut_short_leaves_the_status_to_the_next() -> io::Result<()> {
     }
     assert!(child.id().is_some());
     drop(stdin);
+    assert_eq!(within(child.wait()).await?.code(), Some(6));
+    Ok(())
+}
+
+#[cfg(ruio_uring)]
+#[ruio::test]
+async fn dropping_a_notified_wait_leaves_the_status_to_the_next() -> io::Result<()> {
+    use std::sync::Arc;
+    use std::task::{Context, Wake, Waker};
+
+    struct Notified(ruio::sync::Notify);
+
+    impl Wake for Notified {
+        fn wake(self: Arc<Self>) {
+            self.0.notify_one();
+        }
+    }
+
+    let mut child = shell("IFS= read -r line; exit 6")
+        .stdin(Stdio::piped())
+        .spawn()?;
+    let pid = child.id().unwrap();
+    let stdin = child.stdin.take();
+    {
+        let mut wait = pin!(child.wait());
+        let signal = Arc::new(Notified(ruio::sync::Notify::new()));
+        let waker = Waker::from(Arc::clone(&signal));
+        assert!(
+            wait.as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        drop(stdin);
+        // Drive the ring until it wakes the wait, without polling the wait
+        // again to consume the notification.
+        within(signal.0.notified()).await;
+    }
+    assert!(unreaped(pid));
     assert_eq!(within(child.wait()).await?.code(), Some(6));
     Ok(())
 }

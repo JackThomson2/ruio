@@ -525,9 +525,10 @@ On a Xeon Platinum 8488C with Linux 7.0, over loopback (see
   is read whole 2.7 times as often as through `tokio::fs::read`, a cached
   1 MiB file 1.5 times, and its status comes 2.4 times as often. `fs::read`
   sizes its buffer from the file and reads it in one turn of the ring, so a
-  cold read of a tree makes the device reads `std::fs::read` makes. Child processes spawn as tokio's do and
-  are waited for on the ring, with no `SIGCHLD` handler, and 64 bytes go
-  through a child's pipes and back as often as through tokio's.
+  cold read of a tree makes the device reads `std::fs::read` makes.
+  Child processes spawn as tokio's do, and waiting for exit uses the ring
+  only while the child is still running, with no `SIGCHLD` handler.
+  64 bytes go through a child's pipes and back as often as through tokio's.
 - **Send sockets and hyper-util's client**: the streams of `net::portable`
   are `Send` and read and write with system calls made at once on
   whichever thread polls them, so 64 bytes go to an echo thread and back
