@@ -143,9 +143,10 @@ where
 }
 
 /// Lets the other ready tasks run before the current one continues.
-pub async fn yield_now() {
+#[inline]
+pub fn yield_now() -> impl Future<Output = ()> {
     let mut yielded = false;
-    future::poll_fn(|cx| {
+    future::poll_fn(move |cx| {
         if yielded {
             Poll::Ready(())
         } else {
@@ -154,5 +155,4 @@ pub async fn yield_now() {
             Poll::Pending
         }
     })
-    .await;
 }
