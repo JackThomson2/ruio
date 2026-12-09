@@ -10,19 +10,25 @@
 use std::cell::UnsafeCell;
 use std::fmt;
 use std::future::{Future, poll_fn};
+#[cfg(not(all(test, ruio_loom)))]
 use std::hint::spin_loop;
 use std::marker::PhantomData;
 use std::mem::{ManuallyDrop, MaybeUninit};
 use std::pin::Pin;
 use std::ptr::{NonNull, addr_of_mut};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering, fence};
 use std::task::{Context, Poll, Wake, Waker, ready};
 
+// Let Loom schedule the thread that owns LOCKED.
+#[cfg(all(test, ruio_loom))]
+use loom::hint::spin_loop;
+
 use crate::coop::poll_proceed;
+use crate::sync::atomic::{AtomicU8, Ordering, fence};
 
 use self::pool::{alloc_slot, dealloc_slot};
 
+#[cfg_attr(all(test, ruio_loom), path = "oneshot/model_pool.rs")]
 mod pool;
 
 pub mod error {
@@ -159,7 +165,7 @@ unsafe fn waker_eq(stored: *const Waker, current: &Waker) -> bool {
 /// Create a new one-shot channel returning `(Sender, Receiver)`.
 #[inline]
 pub fn channel<T>() -> (Sender<T>, Receiver<T>) {
-    let ptr = alloc_slot::<Inner<T>>();
+    let ptr: NonNull<Inner<T>> = alloc_slot();
     // SAFETY: `ptr` points to allocated storage sized and aligned for `Inner<T>`.
     let state_ptr = unsafe { addr_of_mut!((*ptr.as_ptr()).state) };
     // SAFETY: `ptr` is uniquely owned raw storage from `alloc_slot`; only
@@ -1057,5 +1063,7 @@ fn thread_unpark_waker() -> Waker {
         .unwrap_or_else(|_| Waker::from(Arc::new(Unpark(std::thread::current()))))
 }
 
-#[cfg(test)]
+#[cfg(all(test, ruio_loom))]
+mod loom_tests;
+#[cfg(all(test, not(ruio_loom)))]
 mod tests;
