@@ -102,22 +102,13 @@ pub use pool_call::{FileCall, SetLen, SyncAll, SyncData};
 #[path = "../fs/pool_dir.rs"]
 mod pool_dir;
 pub use pool_dir::{ReadDir, read_dir};
+#[path = "../fs/path_jobs.rs"]
+mod path_jobs;
+use path_jobs::pooled;
+pub use path_jobs::{canonicalize, copy, read_link, remove_dir_all, set_permissions};
 #[path = "../fs/pool_path.rs"]
 mod pool_path;
 pub use pool_path::*;
-
-/// Runs `call` on the blocking pool, and waits for what it returns.
-async fn pooled<T, F>(call: F) -> io::Result<T>
-where
-    F: FnOnce() -> io::Result<T> + Send + 'static,
-    T: Send + 'static,
-{
-    // A `JoinError` is a panic inside the call: the job cannot be
-    // cancelled, as nothing but this holds its handle.
-    ruio_executor::spawn_blocking(call)
-        .await
-        .map_err(io::Error::other)?
-}
 
 /// The standard library's file that `file` shares, once nothing else has
 /// it: a call of the blocking pool's whose future was dropped, or a write

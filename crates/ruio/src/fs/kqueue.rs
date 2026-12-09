@@ -35,6 +35,10 @@ mod pool_dir;
 pub use pool_dir::{
     DirEntryWithFileType, ReadDir, ReadDirWithFileType, read_dir, read_dir_with_file_type,
 };
+#[path = "path_jobs.rs"]
+mod path_jobs;
+use path_jobs::pooled;
+pub use path_jobs::{canonicalize, copy, read_link, remove_dir_all, set_permissions};
 #[path = "pool_path.rs"]
 mod pool_path;
 pub use pool_path::*;
@@ -57,12 +61,6 @@ pub mod portable {
 
 /// The future of [`File::allocate`], which is `Send`.
 pub type Allocate<'a> = FileCall<'a>;
-
-async fn pooled<R: Send + 'static>(
-    f: impl FnOnce() -> io::Result<R> + Send + 'static,
-) -> io::Result<R> {
-    crate::spawn_blocking(f).await.map_err(io::Error::other)?
-}
 
 /// Reads up to `len` bytes into the spare capacity of `buf`, at `offset` or
 /// at the file's position, and returns how many it read, which now end

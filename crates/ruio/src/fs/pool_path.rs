@@ -1,7 +1,7 @@
 //! Path operations implemented by the standard library on the blocking pool.
 
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::SystemTime;
 
 use super::pooled;
@@ -114,24 +114,6 @@ pub async fn try_exists(path: impl AsRef<Path>) -> io::Result<bool> {
     pooled(move || path.try_exists()).await
 }
 
-/// Returns the target stored in a symbolic link, without resolving it.
-pub async fn read_link(path: impl AsRef<Path>) -> io::Result<PathBuf> {
-    let path = path.as_ref().to_owned();
-    pooled(move || std::fs::read_link(path)).await
-}
-
-/// Resolves symbolic links and returns the absolute path.
-pub async fn canonicalize(path: impl AsRef<Path>) -> io::Result<PathBuf> {
-    let path = path.as_ref().to_owned();
-    pooled(move || std::fs::canonicalize(path)).await
-}
-
-/// Sets the permissions of the file at `path`.
-pub async fn set_permissions(path: impl AsRef<Path>, perm: std::fs::Permissions) -> io::Result<()> {
-    let path = path.as_ref().to_owned();
-    pooled(move || std::fs::set_permissions(path, perm)).await
-}
-
 /// Reads a whole file into a new buffer.
 pub async fn read(path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
     let path = path.as_ref().to_owned();
@@ -195,16 +177,4 @@ pub async fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<
 pub async fn hard_link(original: impl AsRef<Path>, link: impl AsRef<Path>) -> io::Result<()> {
     let (original, link) = (original.as_ref().to_owned(), link.as_ref().to_owned());
     pooled(move || std::fs::hard_link(original, link)).await
-}
-
-/// Copies a file and returns the number of bytes copied.
-pub async fn copy(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<u64> {
-    let (from, to) = (from.as_ref().to_owned(), to.as_ref().to_owned());
-    pooled(move || std::fs::copy(from, to)).await
-}
-
-/// Removes a directory tree without following symlinks in it.
-pub async fn remove_dir_all(path: impl AsRef<Path>) -> io::Result<()> {
-    let path = path.as_ref().to_owned();
-    pooled(move || std::fs::remove_dir_all(path)).await
 }

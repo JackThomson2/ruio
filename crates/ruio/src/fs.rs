@@ -97,7 +97,7 @@ use std::marker::PhantomData;
 use std::mem;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime};
@@ -114,9 +114,12 @@ use ruio_driver::{
 use crate::net::{Desc, Sock, ThreadBound};
 
 mod dir;
+mod path_jobs;
 pub mod portable;
 
 pub use dir::{DirEntry, ReadDir, read_dir};
+use path_jobs::pooled;
+pub use path_jobs::{canonicalize, copy, read_link, remove_dir_all, set_permissions};
 
 /// The status fields [`Metadata`] asks for.
 const METADATA: u32 = libc::STATX_BASIC_STATS | libc::STATX_BTIME | libc::STATX_DIOALIGN;
@@ -467,7 +470,7 @@ impl File {
             Desc::Plain(file) => file.try_clone()?,
             Desc::Direct(_) => self.sock.op(InstallFd::new).await?.into(),
         };
-        on_pool(move || file.set_permissions(perm)).await
+        pooled(move || file.set_permissions(perm)).await
     }
 
     /// The file as a plain descriptor: a plain file as it is, and a direct
@@ -1403,14 +1406,6 @@ async fn metadata_of(fd: std::os::fd::RawFd) -> io::Result<Metadata> {
     Ok(Metadata { stat: *stat })
 }
 
-/// Runs `f` on the blocking pool, as a job of its own, for what io_uring has
-/// no operation for; a job that panics reports an error.
-async fn on_pool<R: Send + 'static>(
-    f: impl FnOnce() -> io::Result<R> + Send + 'static,
-) -> io::Result<R> {
-    crate::spawn_blocking(f).await.map_err(io::Error::other)?
-}
-
 /// The status of the file at `path`, following a final symbolic link.
 ///
 /// # Errors
@@ -1450,42 +1445,6 @@ pub async fn try_exists(path: impl AsRef<Path>) -> io::Result<bool> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(err) => Err(err),
     }
-}
-
-/// Reads where the symbolic link at `path` points, on the blocking pool,
-/// which io_uring has no operation for.
-///
-/// # Errors
-///
-/// What `readlink(2)` reports: `InvalidInput` if the file is no symbolic
-/// link.
-pub async fn read_link(path: impl AsRef<Path>) -> io::Result<PathBuf> {
-    let path = path.as_ref().to_owned();
-    on_pool(move || std::fs::read_link(path)).await
-}
-
-/// The absolute path of the file at `path`, with every symbolic link
-/// followed and no `.` or `..` left, on the blocking pool, which io_uring
-/// has no operation for.
-///
-/// # Errors
-///
-/// What `realpath(3)` reports, such as `NotFound`.
-pub async fn canonicalize(path: impl AsRef<Path>) -> io::Result<PathBuf> {
-    let path = path.as_ref().to_owned();
-    on_pool(move || std::fs::canonicalize(path)).await
-}
-
-/// Sets the permissions of the file at `path`, on the blocking pool, which
-/// io_uring has no operation for; [`File::set_permissions`] sets an open
-/// file's.
-///
-/// # Errors
-///
-/// What `chmod(2)` reports.
-pub async fn set_permissions(path: impl AsRef<Path>, perm: std::fs::Permissions) -> io::Result<()> {
-    let path = path.as_ref().to_owned();
-    on_pool(move || std::fs::set_permissions(path, perm)).await
 }
 
 /// The buffer a whole-file read starts with where the file's size says
@@ -1799,36 +1758,6 @@ pub async fn symlink(original: impl AsRef<Path>, link: impl AsRef<Path>) -> io::
 /// byte.
 pub async fn hard_link(original: impl AsRef<Path>, link: impl AsRef<Path>) -> io::Result<()> {
     PortableOp::new(LinkAt::new(original, link)?).await
-}
-
-/// Copies the contents and permissions of the file at `from` to `to`,
-/// making or emptying it, on the blocking pool: with `copy_file_range(2)`,
-/// which lets the file system share or move the blocks rather than copy
-/// them, and which io_uring has no operation for. The copy's length comes
-/// back.
-///
-/// # Errors
-///
-/// What opening the files and `copy_file_range(2)` report.
-pub async fn copy(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<u64> {
-    let (from, to) = (from.as_ref().to_owned(), to.as_ref().to_owned());
-    on_pool(move || std::fs::copy(from, to)).await
-}
-
-/// Removes the directory at `path` and everything in it, on the blocking
-/// pool, as the standard library does: following no symbolic link, and
-/// opening each directory on the way down by its name in its parent, so
-/// that a link swapped in meanwhile cannot lead the removal out of the
-/// tree. One job walks the whole tree, which is cheaper than an io-wq
-/// hand-off for each of its entries' statx and unlink.
-///
-/// # Errors
-///
-/// What `openat(2)`, `getdents64(2)` and `unlinkat(2)` report, such as
-/// `NotFound`.
-pub async fn remove_dir_all(path: impl AsRef<Path>) -> io::Result<()> {
-    let path = path.as_ref().to_owned();
-    on_pool(move || std::fs::remove_dir_all(path)).await
 }
 
 #[cfg(test)]
