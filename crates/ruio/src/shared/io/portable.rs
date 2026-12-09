@@ -66,7 +66,9 @@ use crate::coop;
 #[cfg_attr(ruio_uring, path = "../../uring/io/portable/backend.rs")]
 #[cfg_attr(ruio_kqueue, path = "../../kqueue/io/portable/backend.rs")]
 mod backend;
-use backend::{Descriptor, Fd, POLLRDHUP, POLLWRHUP, Wait, descriptor};
+use backend::{
+    Descriptor, Fd, POLLRDHUP, POLLWRHUP, RESETS_WHEN_LENT, Supported, Wait, descriptor,
+};
 
 mod interest;
 pub use interest::Interest;
@@ -289,12 +291,12 @@ impl fmt::Debug for Ready {
 pub struct TryIoError(());
 
 /// Hints and supported directions describe the same descriptor. Discard
-/// both before lending the owner mutably on macOS, iOS and watchOS.
+/// both before lending the owner mutably where the backend resets them,
+/// as kqueue's does.
 #[derive(Default)]
 struct Cache {
     events: AtomicU32,
-    #[cfg(ruio_kqueue)]
-    supported: std::sync::OnceLock<Interest>,
+    supported: Supported,
 }
 
 /// Polls for `fd` to have any of the events that answer a wait for
@@ -318,7 +320,6 @@ fn poll_events<W: DerefMut<Target = Option<Wait>>>(
     wait: impl FnOnce() -> W,
 ) -> Poll<io::Result<u32>> {
     let proceed = ready!(coop::poll_proceed(cx));
-    #[cfg(ruio_kqueue)]
     backend::check_interest(&cache.supported, fd, interest)?;
     let matching = interest.matching();
     // Relaxed: the cache only says which calls are worth making; what they
@@ -411,10 +412,7 @@ impl<T: Descriptor> AsyncFd<T> {
     #[inline]
     pub fn with_interest(inner: T, interest: Interest) -> io::Result<Self> {
         let cache = Cache::default();
-        #[cfg(ruio_uring)]
-        let _ = interest;
-        #[cfg(ruio_kqueue)]
-        backend::check_interest(&cache.supported, inner.as_fd(), interest)?;
+        backend::check_interest(&cache.supported, descriptor(&inner), interest)?;
         Ok(Self {
             cache,
             read: Mutex::new(None),
@@ -435,8 +433,7 @@ impl<T: Descriptor> AsyncFd<T> {
     /// [`with_interest`](Self::with_interest).
     #[inline]
     pub fn get_mut(&mut self) -> &mut T {
-        #[cfg(ruio_kqueue)]
-        {
+        if RESETS_WHEN_LENT {
             *self.read.get_mut().unwrap_or_else(PoisonError::into_inner) = None;
             *self.write.get_mut().unwrap_or_else(PoisonError::into_inner) = None;
             self.cache = Cache::default();
@@ -840,14 +837,12 @@ impl<T: Descriptor> AsyncFdReadyMutGuard<'_, T> {
         &mut self,
         f: impl FnOnce(&mut AsyncFd<T>) -> io::Result<R>,
     ) -> Result<io::Result<R>, TryIoError> {
-        #[cfg(ruio_kqueue)]
-        {
+        if RESETS_WHEN_LENT {
             self.events = 0;
         }
         let result = f(self.async_fd);
         // get_mut invalidates the cache before the owner can be replaced.
-        #[cfg(ruio_kqueue)]
-        {
+        if RESETS_WHEN_LENT {
             self.events = *self.async_fd.cache.events.get_mut() & self.interest.matching();
         }
         match result {
@@ -866,8 +861,7 @@ impl<T: Descriptor> AsyncFdReadyMutGuard<'_, T> {
 
     /// The wrapper, mutably.
     pub fn get_mut(&mut self) -> &mut AsyncFd<T> {
-        #[cfg(ruio_kqueue)]
-        {
+        if RESETS_WHEN_LENT {
             self.clear_ready();
         }
         self.async_fd
@@ -880,8 +874,7 @@ impl<T: Descriptor> AsyncFdReadyMutGuard<'_, T> {
 
     /// The descriptor's owner, mutably.
     pub fn get_inner_mut(&mut self) -> &mut T {
-        #[cfg(ruio_kqueue)]
-        {
+        if RESETS_WHEN_LENT {
             self.events = 0;
         }
         self.async_fd.get_mut()

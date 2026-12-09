@@ -17,12 +17,20 @@ pub(super) const POLLRDHUP: u32 = 1 << 16;
 pub(super) const POLLWRHUP: u32 = 1 << 17;
 pub(super) type Fd<'a> = BorrowedFd<'a>;
 
+/// Whether lending the owner mutably, when it may be replaced, discards
+/// the waits and hints kept for its descriptor: on kqueue it does, and the
+/// next wait checks the replacement's descriptor and interests again.
+pub(super) const RESETS_WHEN_LENT: bool = true;
+
+/// The interests the descriptor supports, found as it first waits.
+pub(super) type Supported = OnceLock<Interest>;
+
 pub(super) fn descriptor(owner: &impl Descriptor) -> Fd<'_> {
     owner.as_fd()
 }
 
 pub(super) fn check_interest(
-    supported: &OnceLock<Interest>,
+    supported: &Supported,
     fd: Fd<'_>,
     interest: Interest,
 ) -> io::Result<()> {
