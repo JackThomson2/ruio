@@ -6,6 +6,11 @@
 //! `mutex handoff` queues a second acquisition before releasing the first;
 //! `mutex queue` queues two, which are served in turn, and `mutex cancel`
 //! drops the queued acquisition instead.
+//! `rwlock write handoff` queues a writer behind a writer. `rwlock read
+//! wake` parks a reader behind a writer, and `rwlock write wake` a writer
+//! behind a reader, before the holder releases. `rwlock downgrade` turns an
+//! uncontended write guard into a read guard. `rwlock cancel` drops a reader
+//! queued behind a writer before the writer releases.
 //! `notify permit` consumes a permit stored before creating the future;
 //! `notify before poll` stores it between creation and first poll. `notify
 //! coalesced` publishes with a permit already stored and no consumer.
@@ -109,6 +114,57 @@ pub(crate) const ALL: &[Micro] = &[
         let lock = sync::RwLock::new(0_u64);
         let lock = black_box(&lock);
         measure(load, async || *lock.write().await += 1)
+    }),
+    pair!("rwlock write handoff", |sync, load| {
+        let lock = sync::RwLock::new(0_u64);
+        let lock = black_box(&lock);
+        measure(load, async || {
+            let held = lock.write().await;
+            let mut next = pin!(lock.write());
+            park(next.as_mut());
+            drop(held);
+            *next.await += 1;
+        })
+    }),
+    pair!("rwlock read wake", |sync, load| {
+        let lock = sync::RwLock::new(0_u64);
+        let lock = black_box(&lock);
+        measure(load, async || {
+            let held = lock.write().await;
+            let mut next = pin!(lock.read());
+            park(next.as_mut());
+            drop(held);
+            black_box(*next.await);
+        })
+    }),
+    pair!("rwlock write wake", |sync, load| {
+        let lock = sync::RwLock::new(0_u64);
+        let lock = black_box(&lock);
+        measure(load, async || {
+            let held = lock.read().await;
+            let mut next = pin!(lock.write());
+            park(next.as_mut());
+            drop(held);
+            *next.await += 1;
+        })
+    }),
+    pair!("rwlock downgrade", |sync, load| {
+        let lock = sync::RwLock::new(0_u64);
+        let lock = black_box(&lock);
+        measure(load, async || {
+            let mut held = lock.write().await;
+            *held += 1;
+            black_box(*held.downgrade());
+        })
+    }),
+    pair!("rwlock cancel", |sync, load| {
+        let lock = sync::RwLock::new(0_u64);
+        let lock = black_box(&lock);
+        measure(load, async || {
+            let held = lock.write().await;
+            park(lock.read());
+            drop(held);
+        })
     }),
     pair!("semaphore", |sync, load| {
         let sem = sync::Semaphore::new(1);
