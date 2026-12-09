@@ -56,4 +56,5 @@ status=0
 "${test[@]}" --no-fail-fast -p ruio-engine -p ruio-buf -p "$(engine_crate "$target")" -p ruio-executor -p ruio ||
     status=$?
 "${test[@]}" --no-fail-fast -p ruio-compat --lib --tests || status=$?
+"${test[@]}" -p ruio-watch --lib --tests || status=$?
 exit "$status"

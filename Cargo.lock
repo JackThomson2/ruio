@@ -737,6 +737,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ruio-watch"
+version = "0.0.0"
+dependencies = [
+ "cc",
+ "ruio-sync",
+]
+
+[[package]]
 name = "rusticata-macros"
 version = "4.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
