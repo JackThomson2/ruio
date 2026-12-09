@@ -15,8 +15,8 @@ use crate::buf::{BufResult, IoBuf, IoBufMut, Slice};
 /// How many bytes each of [`copy`]'s two buffers holds.
 const COPY_BUF: usize = 64 << 10;
 
-/// How much spare room [`read_to_end`](AsyncRead::read_to_end) makes at
-/// least before each read.
+/// How much room [`read_to_end`](AsyncRead::read_to_end) asks for when
+/// the vector is full.
 const READ_TO_END_ROOM: usize = 32 << 10;
 
 /// A source of bytes read with owned buffers: a stream socket, or a file at
@@ -267,8 +267,8 @@ impl<R: AsyncRead + ?Sized, B: IoBufMut> fmt::Debug for ReadExact<'_, R, B> {
 ///
 /// The output is the vector, and `Ok` with how many bytes were added, or
 /// the error that stopped the read. What arrived before an error is in the
-/// vector either way. Each read goes into all of the vector's spare room,
-/// which is made at least 32 KiB first, so a long input costs few reads.
+/// vector either way. Each read uses the vector's spare capacity; only
+/// when none is left does the reader reserve at least another 32 KiB.
 #[must_use = "a read does nothing until polled"]
 pub struct ReadToEnd<'a, R: AsyncRead + ?Sized> {
     reader: &'a R,
@@ -278,11 +278,10 @@ pub struct ReadToEnd<'a, R: AsyncRead + ?Sized> {
 }
 
 impl<'a, R: AsyncRead + ?Sized> ReadToEnd<'a, R> {
-    /// Starts a read into the vector's spare room, made at least
-    /// [`READ_TO_END_ROOM`] first.
+    /// Starts a read with room for at least one byte, so zero means EOF.
     #[inline]
     fn start(&mut self, mut buf: Vec<u8>) {
-        if buf.capacity() - buf.len() < READ_TO_END_ROOM {
+        if buf.len() == buf.capacity() {
             buf.reserve(READ_TO_END_ROOM);
         }
         let done = buf.len();

@@ -176,6 +176,18 @@ fn read_to_end_grows_the_vector_after_what_it_holds() {
 }
 
 #[test]
+fn read_to_end_keeps_a_buffer_with_room_for_data_and_eof() {
+    let reader = Pieces::new(b"tail".to_vec(), 2);
+    let mut buf = Vec::with_capacity(16);
+    buf.extend_from_slice(b"head:");
+    let capacity = buf.capacity();
+    let (read, buf) = futures_executor::block_on(reader.read_to_end(buf));
+    assert_eq!(read.unwrap(), 4);
+    assert_eq!(buf, b"head:tail");
+    assert_eq!(buf.capacity(), capacity);
+}
+
+#[test]
 fn write_all_takes_as_many_writes_as_it_needs() {
     let data = pattern(1000);
     let sink = Sink::new(300);

@@ -223,7 +223,8 @@ async fn read_all<R: AsyncRead>(reader: Option<&R>) -> io::Result<Vec<u8>> {
     let Some(reader) = reader else {
         return Ok(Vec::new());
     };
-    let (read, data) = reader.read_to_end(Vec::new()).await;
+    // Most commands produce little output on at least one of their pipes.
+    let (read, data) = reader.read_to_end(Vec::with_capacity(8 << 10)).await;
     read.map(|_| data)
 }
 
