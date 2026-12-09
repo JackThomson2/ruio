@@ -275,8 +275,8 @@ designated port as file and pipe waits.
 )]
 #[cfg_attr(
     ruio_kqueue,
-    doc = "On macOS and iOS the adapter reads and writes a portable TCP or
-Unix stream directly on the thread that polls it. A pending wait moves to
+    doc = "On macOS, iOS and watchOS the adapter reads and writes a portable TCP
+or Unix stream directly on the thread that polls it. A pending wait moves to
 that thread's kqueue. There is no foreign socket reactor. For files, reads
 and writes use the blocking-pool staging buffer; flush or shutdown waits for
 an accepted write."

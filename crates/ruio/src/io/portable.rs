@@ -15,13 +15,13 @@
 //! the polling thread's ring. A future polled on a different thread can
 //! finish its wait there. Readiness is level-triggered: after a guard
 //! clears a hint, the next wait can observe the level again.
-//! On macOS and iOS a cache miss arms one-shot filters on the current ruio
-//! kqueue or the off-runtime fallback set by `ruio::io::set_foreign_kqueue`,
-//! not the socket foreign reactor. `READABLE | WRITABLE` waits for either;
-//! each filter reports its own EOF, which can accompany queued data.
-//! A caller-owned kqueue supports only `READABLE`: the guard signals that
-//! there may be events to take, without consuming any of them. Priority and
-//! error interests return `Unsupported`.
+//! On macOS, iOS and watchOS a cache miss arms one-shot filters on the
+//! current ruio kqueue or the off-runtime fallback set by
+//! `ruio::io::set_foreign_kqueue`, not the socket foreign reactor.
+//! `READABLE | WRITABLE` waits for either; each filter reports its own EOF,
+//! which can accompany queued data. A caller-owned kqueue supports only
+//! `READABLE`: the guard signals that there may be events to take, without
+//! consuming any of them. Priority and error interests return `Unsupported`.
 //!
 //! [`ruio::io::AsyncFd`](super::AsyncFd) belongs to one runtime thread
 //! and offers owned-buffer I/O. This wrapper leaves I/O to the owner's
@@ -290,7 +290,7 @@ impl fmt::Debug for Ready {
 pub struct TryIoError(());
 
 /// Hints and supported directions describe the same descriptor. Discard
-/// both before lending the owner mutably on macOS and iOS.
+/// both before lending the owner mutably on macOS, iOS and watchOS.
 #[derive(Default)]
 struct Cache {
     events: AtomicU32,
@@ -385,9 +385,9 @@ impl<T: Descriptor> AsyncFd<T> {
     ///
     /// # Errors
     ///
-    /// On macOS and iOS the descriptor must be nonblocking and pollable (for
-    /// example a socket, anonymous pipe or terminal). Regular files belong in
-    /// [`crate::fs`], not a kqueue readiness loop.
+    /// On macOS, iOS and watchOS the descriptor must be nonblocking and
+    /// pollable (for example a socket, anonymous pipe or terminal). Regular
+    /// files belong in [`crate::fs`], not a kqueue readiness loop.
     #[inline]
     pub fn new(inner: T) -> io::Result<Self> {
         Self::with_interest(inner, Interest::READABLE | Interest::WRITABLE)
@@ -395,9 +395,10 @@ impl<T: Descriptor> AsyncFd<T> {
 
     /// Wraps `inner`, whose descriptor the waits poll, for `interest`.
     ///
-    /// Each wait polls for the interest it is given. On macOS and iOS only
-    /// readable, writable or both are supported. Priority and error interests
-    /// are rejected, even in combinations, rather than waiting indefinitely.
+    /// Each wait polls for the interest it is given. On macOS, iOS and
+    /// watchOS only readable, writable or both are supported. Priority and
+    /// error interests are rejected, even in combinations, rather than
+    /// waiting indefinitely.
     ///
     /// For a caller-owned kqueue, use [`Interest::READABLE`] alone.
     /// The queue need not have `O_NONBLOCK` set. The runtime observes it
@@ -406,8 +407,8 @@ impl<T: Descriptor> AsyncFd<T> {
     ///
     /// # Errors
     ///
-    /// As for [`new`](AsyncFd::new); `Unsupported` on macOS and iOS for an
-    /// unsupported interest.
+    /// As for [`new`](AsyncFd::new); `Unsupported` on macOS, iOS and watchOS
+    /// for an unsupported interest.
     #[inline]
     pub fn with_interest(inner: T, interest: Interest) -> io::Result<Self> {
         let cache = Cache::default();
@@ -429,8 +430,8 @@ impl<T: Descriptor> AsyncFd<T> {
         &self.inner
     }
 
-    /// The descriptor's owner, to change. On macOS and iOS this disarms
-    /// retained waits and invalidates hints. The next wait checks the
+    /// The descriptor's owner, to change. On macOS, iOS and watchOS this
+    /// disarms retained waits and invalidates hints. The next wait checks the
     /// replacement against the descriptor and interest requirements of
     /// [`with_interest`](Self::with_interest).
     #[inline]
@@ -550,9 +551,9 @@ impl<T: Descriptor> AsyncFd<T> {
     ///
     /// # Errors
     ///
-    /// What the kernel reports for the poll. On macOS and iOS `Unsupported` is
-    /// returned for priority or error interests, for writable interest on
-    /// a kqueue, or when a wait has no live kqueue to drive it.
+    /// What the kernel reports for the poll. On macOS, iOS and watchOS
+    /// `Unsupported` is returned for priority or error interests, for writable
+    /// interest on a kqueue, or when a wait has no live kqueue to drive it.
     pub async fn ready(&self, interest: Interest) -> io::Result<AsyncFdReadyGuard<'_, T>> {
         let events = self.wait(interest).await?;
         Ok(AsyncFdReadyGuard {

@@ -1,4 +1,4 @@
-//! Child processes on macOS and iOS. A shared reaper waits for exits
+//! Child processes on macOS, iOS and watchOS. A shared reaper waits for exits
 //! independently of any runtime. Off-runtime, pipes wait on an applicable
 //! [foreign reactor](crate::io::Reactor) or the configured
 //! [foreign kqueue](crate::io::set_foreign_kqueue).
@@ -8,8 +8,11 @@
 //! process descriptor: only ownership of the unreaped child prevents its
 //! PID from being reused.
 //!
-//! An iOS app's sandbox does not let it start other processes, so
-//! [`Command::spawn`] fails there; the iOS simulator allows it.
+//! An iOS or watchOS app's sandbox does not let it start other processes,
+//! so [`Command::spawn`] fails there; the simulators allow it. watchOS has
+//! no `fork`, so a command that needs one, with
+//! [`pre_exec`](Command::pre_exec), a user, a group or a `PATH` of its own
+//! for a bare program name, fails with `Unsupported` on the simulator too.
 
 use std::fmt;
 use std::io;

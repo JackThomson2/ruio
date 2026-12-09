@@ -67,11 +67,11 @@ thread can use the selected port without entering either runtime; ruio
 starts no dedicated waiter thread. With no live backend, a new wait
 returns `Unsupported`.
 For protocols that make their own UDP message calls, use
-`net::portable::UdpSocket::from_std` on Windows, Linux, macOS or iOS. It keeps
-the original socket and its options. `poll_recv_ready` and `writable().await`
-report readiness; `try_io` runs the caller's nonblocking call and clears
-only its direction on `WouldBlock`. The socket implements `AsSocket` on
-Windows and `AsFd` on Unix. No packet or metadata is copied by the adapter.
+`net::portable::UdpSocket::from_std` on Windows, Linux, macOS, iOS or watchOS.
+It keeps the original socket and its options. `poll_recv_ready` and
+`writable().await` report readiness; `try_io` runs the caller's nonblocking call
+and clears only its direction on `WouldBlock`. The socket implements `AsSocket`
+on Windows and `AsFd` on Unix. No packet or metadata is copied by the adapter.
 
 For native packet I/O, adopt the same bound socket with
 `net::UdpSocket::from_std_with_messages(socket, options)`. Use the returned
@@ -113,8 +113,8 @@ next address starts once the latest has gone unanswered for 250 ms, so an
 address that never answers holds a connect up a quarter of a second
 rather than over a minute.
 
-On macOS and iOS the default engine is kqueue. Local TCP connects resolve
-hostnames on the blocking pool; listener binds resolve synchronously and
+On macOS, iOS and watchOS the default engine is kqueue. Local TCP connects
+resolve hostnames on the blocking pool; listener binds resolve synchronously and
 try addresses in order. `TcpListener::bind_reuseport` lets runtime threads
 in one process accept from a single listening socket. An idle runtime does
 not strand connections in a private queue.
@@ -126,7 +126,7 @@ changing Mach thread policy can clear a worker's requested QoS class.
 If the kernel does not support affinity sets, as on current Apple Silicon,
 workers still run normally. `spawn_on` always selects a runtime, not a CPU.
 
-On macOS and iOS, `Builder::qos` puts a runtime's thread, or each of a
+On macOS, iOS and watchOS, `Builder::qos` puts a runtime's thread, or each of a
 `Cores` run's, in a quality-of-service class, after any affinity hint. A
 thread the program starts runs at the default class, which waits longer
 for a core under load: on a busy M2 Pro, a 1 ms kqueue timeout averaged
@@ -143,6 +143,19 @@ iOS has the same engine and the same `net`, `io`, `fs`, `process` and
 `aarch64-apple-ios-sim`. The affinity hints are macOS's alone. An app's
 sandbox does not let it start other processes, so `process::Command`
 fails on a device; the simulator allows it.
+
+watchOS has them too, built for `aarch64-apple-watchos` or, for the
+simulator, `aarch64-apple-watchos-sim`. `arm64_32-apple-watchos`, which
+watches ran before watchOS 26 and models before the Series 9 and the
+Ultra 2 still do, has no standard library from rustup; it builds with
+nightly's `-Zbuild-std`. As on iOS, `process::Command` fails on a device,
+and as watchOS has no `fork`, a command that needs one, with `pre_exec`, a
+user, a group or a `PATH` of its own for a bare program name, fails with
+`Unsupported` on the simulator too.
+On a watch, watchOS keeps BSD sockets, `net`'s TCP and UDP among them,
+off the network, though the simulator does not: a watch app reaches the
+network through URLSession or the Network framework
+([TN3135](https://developer.apple.com/documentation/technotes/tn3135-low-level-networking-on-watchos)).
 
 Local TCP and Unix streams offer `read_exact`, `write_all` and
 `write_all_vectored`. Accepts and owned-buffer transfers support `.timeout()`;
@@ -184,9 +197,9 @@ filesystem can verify the extents. It does not fill existing holes.
 Serialize it with file growth or truncation; a dropped or timed-out call
 may still extend the file. Paths can be read, written, renamed, copied,
 linked and removed. Use `fs::read_dir` and `next_entry` to list a directory in batches,
-or consume it as a `Stream` with the `futures` feature. On macOS and iOS, use
-`fs::read_dir_with_file_type` when you also need types. Each result carries
-the ordinary `entry` and its non-following `file_type` snapshot (or its
+or consume it as a `Stream` with the `futures` feature. On macOS, iOS and
+watchOS, use `fs::read_dir_with_file_type` when you also need types. Each result
+carries the ordinary `entry` and its non-following `file_type` snapshot (or its
 lookup error), collected in the same refill job. A type error does not
 stop iteration, and `entry.metadata().await` still makes a fresh lookup.
 
@@ -251,8 +264,8 @@ multishot operations.
 On any target, building with `RUSTFLAGS='--cfg ruio_engine="park"'` selects
 the executor and shared buffer types, but no `ruio::net`, `io` or `fs`.
 
-On macOS and iOS, to echo one TCP connection until EOF, reusing the received
-buffers:
+On macOS, iOS and watchOS, to echo one TCP connection until EOF, reusing the
+received buffers:
 
 ```rust
 use ruio::buf::BufPool;
@@ -292,9 +305,9 @@ the sleep. Dropping it cancels the pending timer. If the owner shuts down
 before delivering an armed timer, the waiter wakes with `BrokenPipe`.
 This works on io_uring, IOCP, kqueue and the no-I/O park engine.
 
-## Energy on iOS
+## Energy on iOS and watchOS
 
-A phone pays for each time its CPU wakes and for each core kept busy.
+A phone or a watch pays for each time its CPU wakes and for each core kept busy.
 ruio keeps its own share small, and leaves the choices that trade speed
 for battery to the app:
 
@@ -325,8 +338,8 @@ for battery to the app:
 |---|---|
 | [`ruio`](crates/ruio) | The runtime: `Runtime`, `Cores`, `spawn`, `spawn_on`, `spawn_blocking`, `JoinSet`, which holds tasks of other cores too, `time`, `sync`, `net` and `fs`, whose I/O runs on the thread's ring, links, allocation, range syncs and advice included, `io`, the owned-buffer traits they share, with `copy`, `splice` and `AsyncFd` for any other descriptor, `signal`, and `process`, which spawns child processes and waits for them on the ring; the path functions of `fs`, `read_dir` among them, everything in `process`, the sockets of `net::portable`, the file of `fs::portable`, which also reads, writes and seeks through poll methods as tokio's file does, and `io::portable::AsyncFd`, shaped as tokio's, are `Send`, running on the ring of whichever thread polls them, and where no runtime runs, on a tokio worker say, on the foreign ring `uring::set_foreign_ring` sets, failing with `Unsupported` if none is set, while the portable sockets and a child's pipes wait there on the executor's own reactor once `io::set_foreign_reactor` sets one, as `ruio-compat`'s `TokioReactor`; with the `futures` feature, every stream implements futures-core's `Stream`; on Windows, `net`, `fs` and `io` but for what only a ring or Unix has, with the portable sockets and file and the foreign reactor, `process`, `signal`, which delivers the console's control events, and `buf`'s pool of buffers, on the I/O completion port, under the same names and signatures |
 | [`ruio-compat`](crates/ruio-compat) | `Compat`, which gives ruio's streams, files and `AsyncFd`s the `AsyncRead`, `AsyncBufRead` and `AsyncWrite` of `tokio::io` and of futures-io, and hyper's own I/O traits, for hyper, rustls and the rest of the ecosystem; `Executor`, which runs hyper's HTTP/2 on ruio's tasks; `Timer`, which gives hyper ruio's timers for its timeouts; `PortableCompat`, which gives the portable streams and a child's pipes those traits with no buffers of its own, and the portable file them and `AsyncSeek`; and, with the `client` feature, a connector that runs hyper-util's client on them; on Windows, a `Compat` for TCP streams and files, built on the traits of `io`, with `Executor` and `Timer`, and `PortableCompat`, the client and `TokioReactor` as on Linux |
-| [`ruio-executor`](crates/ruio-executor) | The per-thread scheduler, tasks, timers and the thread-per-core builder, over the engine chosen at build time: io_uring on Linux, kqueue on macOS and iOS, IOCP on Windows, park elsewhere or when forced |
-| [`ruio-kqueue`](crates/ruio-kqueue) | The engine of macOS and iOS and its descriptor readiness registrations |
+| [`ruio-executor`](crates/ruio-executor) | The per-thread scheduler, tasks, timers and the thread-per-core builder, over the engine chosen at build time: io_uring on Linux, kqueue on macOS, iOS and watchOS, IOCP on Windows, park elsewhere or when forced |
+| [`ruio-kqueue`](crates/ruio-kqueue) | The engine of macOS, iOS and watchOS and its descriptor readiness registrations |
 | [`ruio-engine`](crates/ruio-engine) | The contract between the executor and its I/O engine, a check that an engine keeps it, and the park engine |
 | [`ruio-iocp`](crates/ruio-iocp) | The I/O completion port engine of Windows, files, named pipes and TCP and UDP sockets that read and write through it with owned buffers, operations that time out, streams that move from one engine's port to another's, and a pool of buffers that streams, UDP sockets and files read into; and, in `portable`, waits for handles and sockets that any thread may hold and poll, and the sockets, pipes and file reads and writes that any thread makes: a proof of concept |
 | [`ruio-buf`](crates/ruio-buf) | The buffer traits, slices and aligned buffers shared by every engine; the optional thread-local pool used by kqueue and IOCP |

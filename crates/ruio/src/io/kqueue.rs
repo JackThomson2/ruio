@@ -1,4 +1,5 @@
-//! Descriptor readiness and the owned-buffer I/O traits on macOS and iOS.
+//! Descriptor readiness and the owned-buffer I/O traits on macOS, iOS and
+//! watchOS.
 
 use std::future::poll_fn;
 use std::io;

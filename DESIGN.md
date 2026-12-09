@@ -5,7 +5,7 @@ the fastest way to do network and file I/O from Rust on current kernels, with
 an API that still reads like ordinary async Rust.
 Other systems get engines of their own, chosen when a program is built and
 at no cost to io_uring: Windows has a proof of concept on I/O completion
-ports, and macOS and iOS use kqueue for descriptor readiness (see
+ports, and macOS, iOS and watchOS use kqueue for descriptor readiness (see
 [Engines](#engines)).
 
 ## Goals
@@ -34,7 +34,7 @@ ports, and macOS and iOS use kqueue for descriptor readiness (see
 | Topic | Decision | Reason |
 |---|---|---|
 | Execution model | Thread-per-core: one ring and one executor per thread; spawned tasks need not be `Send`. | `SINGLE_ISSUER` and `DEFER_TASKRUN` assume one submitting thread, registered files and buffers belong to a single ring, and the hot path needs no atomics or locks. |
-| Engines | One engine per build: io_uring on Linux, kqueue on macOS and iOS, an I/O completion port on Windows, and park (no I/O) elsewhere or with `--cfg ruio_engine="park"`. The executor drives its engine through the contract of `ruio-engine`, by type. See [Engines](#engines). | The io_uring build must cost nothing for the others: no dispatch, wrapper or field, and the calls compile to the driver's own. Features unify, so a feature would let any dependency move a whole binary off io_uring; a `--cfg` belongs to the binary. |
+| Engines | One engine per build: io_uring on Linux, kqueue on macOS, iOS and watchOS, an I/O completion port on Windows, and park (no I/O) elsewhere or with `--cfg ruio_engine="park"`. The executor drives its engine through the contract of `ruio-engine`, by type. See [Engines](#engines). | The io_uring build must cost nothing for the others: no dispatch, wrapper or field, and the calls compile to the driver's own. Features unify, so a feature would let any dependency move a whole binary off io_uring; a `--cfg` belongs to the binary. |
 | Work stealing | Not in the first release, but kept possible (see [Keeping work stealing possible](#keeping-work-stealing-possible)). | It fights per-ring state, but some workloads want it. |
 | Send I/O | Portable operations (`PortableOp`, and `PortableFd` for a descriptor) run on the ring of the thread that polls them, and where no driver is current, on another executor's thread, on the foreign ring the embedder sets, or fail with `ENOSYS` (`Unsupported`) if none is set; `fs::portable`'s file runs its operations as portable ones, and `net::portable`'s sockets and a child's pipes are plain nonblocking descriptors whose reads and writes are system calls made at once, which wait on the polling thread's ring only when there is nothing to read or no room, and on another executor's thread on that executor's reactor, once the embedder sets it as the foreign one (`ruio_compat::TokioReactor` is tokio's); the sockets and files of `net` and `fs` stay with their ring. | Futures that must be `Send`, as `async_trait`'s, hyper-util's client and those spawned onto another core are, could hold no I/O of the ring; a portable operation costs a comparison a poll while it stays on its thread, and a portable socket makes the system calls tokio's does, and on tokio's threads waits as tokio's does. |
 | Minimum kernel | Linux 6.10. Detected by capability, not by version string. | 6.1, the oldest LTS with `DEFER_TASKRUN`, had everything the core needs, but 6.10 adds bundles, which send and receive several provided buffers per request: the network path needs them to beat epoll on large messages (see [Benchmarks](#benchmarks)). It also brings `NO_SQARRAY` (6.6), multishot read (6.7) and socket options through `URING_CMD` (6.7). Distribution kernels backport features, so version numbers mislead. |
@@ -52,7 +52,7 @@ crates/
   ruio-engine/    the contract between the executor and its I/O engine; the park engine
   ruio-buf/       shared buffer traits, slices and aligned buffers; an optional thread-local pool
   ruio-iocp/      the I/O completion port engine of Windows; files, named pipes, TCP and UDP sockets, a pool of buffers; a proof of concept
-  ruio-kqueue/    the kqueue engine of macOS and iOS and descriptor readiness waits
+  ruio-kqueue/    the kqueue engine of macOS, iOS and watchOS and descriptor readiness waits
   ruio-driver/    one ring: setup, SQ/CQ, operation table, Op<T> futures, pools,
                   registered buffers and files, capability probe; the io_uring engine
   ruio-executor/  per-thread scheduler, tasks, timer wheel, thread-per-core builder
@@ -966,8 +966,8 @@ baseline are used only when probed.
   Windows pin it to its selected CPU; on Linux this keeps the ring local
   to its submitter. On Windows, where processors come in groups of
   64, a CPU's number is 64 times its group's plus its own within it.
-  On macOS and iOS the selection is a logical slot, validated against the
-  standard library's available parallelism. On macOS,
+  On macOS, iOS and watchOS the selection is a logical slot, validated against
+  the standard library's available parallelism. On macOS,
   `Cores::affinity_hints(true)` requests
   a [Mach thread affinity tag](https://developer.apple.com/library/archive/releasenotes/Performance/RN-AffinityAPI/)
   of `slot + 1`; zero means no affinity. Equal tags suggest sharing a
@@ -975,9 +975,9 @@ baseline are used only when probed.
   Hints are off by default because setting thread policy can clear the
   worker's requested QoS class. A disabled or unsupported affinity policy
   leaves the choice to the scheduler; other placement errors fail startup.
-  On macOS and iOS, `Builder::qos` puts the thread that builds a runtime in
-  a quality-of-service class, after any hint, so that the class stands. A
-  thread the program starts has the default class, at which it waits
+  On macOS, iOS and watchOS, `Builder::qos` puts the thread that builds a
+  runtime in a quality-of-service class, after any hint, so that the class
+  stands. A thread the program starts has the default class, at which it waits
   longer for a core under load: with the host busy, a 1 ms kqueue timeout
   ran 2.1 ms on average and up to 17 ms, and 100 µs ones up to 3 ms,
   against 1.13 ms and 126 µs at most at `Qos::UserInteractive`; a single
@@ -1131,18 +1131,18 @@ baseline are used only when probed.
 
 An engine is a thread's source of events, which the executor turns
 between its tasks and parks on while none is ready: io_uring's ring on
-Linux, an I/O completion port on Windows, and kqueue on macOS and iOS.
+Linux, an I/O completion port on Windows, and kqueue on macOS, iOS and watchOS.
 io_uring stays the engine ruio is measured by, and the others must cost it
 nothing. `ruio` builds on any engine. Its I/O runs in full on io_uring;
 on Windows a part of `net`, `fs` and `io`, with their portable sockets
 and file, and `process` and `signal` run on the completion port, a
 proof of concept, and `ruio-compat` adapts its streams and files, so
-that hyper and rustls run there. On macOS and iOS it offers the local TCP,
-UDP, descriptor and file I/O described below. Park runs no I/O.
+that hyper and rustls run there. On macOS, iOS and watchOS it offers the local
+TCP, UDP, descriptor and file I/O described below. Park runs no I/O.
 
 - **One engine per build.** The engine is chosen when a binary is built,
   never at run time: io_uring on Linux; an I/O completion port on
-  Windows; kqueue on macOS and iOS; the park engine of `ruio-engine`
+  Windows; kqueue on macOS, iOS and watchOS; the park engine of `ruio-engine`
   elsewhere and on any target with
   `--cfg ruio_engine="park"`, in `RUSTFLAGS` or the binary's
   `.cargo/config.toml`. A Cargo feature would not do: features unify
@@ -1206,9 +1206,9 @@ UDP, descriptor and file I/O described below. Park runs no I/O.
   contract in a way a test with no I/O can see: unparks lost or adding
   up, a timeout or a timer that ends a park early or never. The tests of
   the driver, park, kqueue and the completion port run it.
-- **macOS and iOS: readiness, not completion.** Each runtime has its own kqueue.
-  `kevent` waits for descriptor readiness, a timeout bounded by the next
-  timer deadline, or an unpark via `EVFILT_USER`. `ruio::io::AsyncFd`
+- **macOS, iOS and watchOS: readiness, not completion.** Each runtime has its
+  own kqueue. `kevent` waits for descriptor readiness, a timeout bounded by the
+  next timer deadline, or an unpark via `EVFILT_USER`. `ruio::io::AsyncFd`
   registers a nonblocking descriptor. One read wait and one write wait
   can coexist; a second pending wait in the same direction fails with
   `AlreadyExists`. Readiness is a hint to retry a syscall, including at
@@ -1443,10 +1443,13 @@ UDP, descriptor and file I/O described below. Park runs no I/O.
   iOS shares the kernel and runs the same engine and modules, and a build
   for Mac Catalyst, whose target OS is iOS, selects them too. An iOS app's
   sandbox does not let it start other processes, so `process::Command`
-  fails on a device. CI's `ios` job runs the `macos` job's tests on the
-  iOS simulator, whose programs run on the host's kernel: it checks the
-  build for iOS, its link and the iOS userland rather than a device's
-  kernel.
+  fails on a device. watchOS shares them as well and sandboxes its apps
+  alike, and has no `fork`, so a command that needs one, with `pre_exec`,
+  a user or a group, fails with `Unsupported` on its simulator too; on a
+  watch, BSD sockets reach no network (TN3135). CI's `ios` and `watchos`
+  jobs run the `macos` job's tests on the simulators, whose programs run
+  on the host's kernel: they check the build for each system, its link
+  and its userland rather than a device's kernel.
 - **Windows: an I/O completion port, a proof of concept.** The
   executor runs on `ruio_iocp::Iocp` on Windows. A park waits on the port
   with `GetQueuedCompletionStatusEx` until the earlier of its timeout and
@@ -1906,11 +1909,11 @@ and stays out of the other engines' builds, so that code using it fails
 to compile there rather than doing something else; the third depends on
 the system, not the engine.
 
-The first column is a roadmap for kqueue, not its current API. The macOS
-and iOS subset described above includes buffer pools, streams, portable
-descriptor readiness, foreign socket and pipe waits, child processes, Unix
-signals and sender-affine UDP port sharing. Local datagrams are not
-portable sockets.
+The first column is a roadmap for kqueue, not its current API. The macOS,
+iOS and watchOS subset described above includes buffer pools, streams,
+portable descriptor readiness, foreign socket and pipe waits, child
+processes, Unix signals and sender-affine UDP port sharing. Local
+datagrams are not portable sockets.
 
 | Module | Every engine with I/O | io_uring's own | By the system |
 |---|---|---|---|

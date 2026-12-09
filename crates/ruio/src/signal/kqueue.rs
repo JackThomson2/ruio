@@ -1,4 +1,4 @@
-//! Unix signals delivered to tasks on macOS and iOS.
+//! Unix signals delivered to tasks on macOS, iOS and watchOS.
 //!
 //! A process-wide handler records the arrival and nudges one dispatcher
 //! through a nonblocking pipe. The dispatcher, not the handler, wakes tasks.

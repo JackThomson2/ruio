@@ -30,7 +30,7 @@ from the threads of a tokio runtime once it is the foreign reactor:"#
 #[cfg_attr(
     ruio_kqueue,
     doc = r#"
-On macOS and iOS this registers a portable TCP, UDP or Unix socket or a
+On macOS, iOS and watchOS this registers a portable TCP, UDP or Unix socket or a
 child pipe with Tokio's `AsyncFd` without transferring descriptor ownership.
 The registration lasts until the descriptor closes or is handed back to its
 owner. It belongs to the first Tokio runtime that registered it; that

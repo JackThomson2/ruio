@@ -1,10 +1,14 @@
-//! Thread-local TCP, UDP and Unix sockets on macOS and iOS. TCP takes IP
-//! addresses or host names; Unix sockets use pathnames or connected pairs.
+//! Thread-local TCP, UDP and Unix sockets on macOS, iOS and watchOS. TCP takes
+//! IP addresses or host names; Unix sockets use pathnames or connected pairs.
 //! Operations use nonblocking system calls and wait on the socket's runtime.
 //! One read-side and one write-side wait may be pending per socket;
 //! competing waits in the same direction fail with `AlreadyExists`.
 //! Receive streams can share a buffer pool without reserving buffers for
 //! idle sockets.
+//!
+//! On a watch, watchOS keeps BSD sockets, these among them, off the
+//! network, which its simulator does not; see
+//! [TN3135](https://developer.apple.com/documentation/technotes/tn3135-low-level-networking-on-watchos).
 
 use std::ffi::{CStr, OsStr};
 use std::future::poll_fn;
