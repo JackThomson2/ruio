@@ -367,8 +367,8 @@ impl<T: Operation> Linkable for Op<T> {
         matches!(self.state, State::Unsubmitted(_))
     }
 
-    fn members<'a>(&'a mut self, members: &mut Vec<&'a mut dyn Member>) {
-        members.push(self);
+    fn members(&mut self) -> impl Iterator<Item = &mut dyn Member> {
+        std::iter::once(self as &mut dyn Member)
     }
 
     fn poll_chain(&mut self, cx: &mut Context<'_>) -> Poll<T::Output> {

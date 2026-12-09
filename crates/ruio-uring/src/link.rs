@@ -33,10 +33,11 @@ pub(crate) mod private {
         /// it can still join a chain.
         fn unsubmitted(&self) -> bool;
 
-        /// Adds the part's operations to `members`, in order, and records
-        /// that a chain holds them, so that the part does not queue them
-        /// itself.
-        fn members<'a>(&'a mut self, members: &mut Vec<&'a mut dyn Member>);
+        /// Visits the part's operations in order and records that a chain
+        /// holds them, so that the part does not queue them itself.
+        fn members(&mut self) -> impl Iterator<Item = &mut dyn Member>
+        where
+            Self: Sized;
 
         /// Polls the part's operations, once they are queued.
         fn poll_chain(&mut self, cx: &mut Context<'_>) -> Poll<Self::Output>;
@@ -260,10 +261,9 @@ impl<A: Chain, B: Chain> Linkable for Link<A, B> {
         !self.queued
     }
 
-    fn members<'a>(&'a mut self, members: &mut Vec<&'a mut dyn private::Member>) {
+    fn members(&mut self) -> impl Iterator<Item = &mut dyn private::Member> {
         self.queued = true;
-        self.first.members(members);
-        self.second.members(members);
+        self.first.members().chain(self.second.members())
     }
 
     fn poll_chain(&mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
@@ -294,9 +294,8 @@ impl<A: Chain, B: Chain> Future for Link<A, B> {
         let this = self.get_mut();
         if !this.queued {
             let driver = this.driver().clone();
-            let mut members = Vec::new();
-            this.members(&mut members);
-            driver.queue_chain(&mut members, Waiter::Task(cx.waker()));
+            let mut members: Staged<_, 4> = this.members().collect();
+            driver.queue_chain(members.slots(), Waiter::Task(cx.waker()));
         }
         this.poll_chain(cx)
     }

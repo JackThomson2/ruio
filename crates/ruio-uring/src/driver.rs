@@ -1211,11 +1211,12 @@ impl Driver {
     /// Queues the operations of a chain, each linked to the next, for
     /// `waiter`, and records in each its `user_data`, or, if the chain
     /// cannot be queued, the error; see [`Link`](crate::Link).
-    pub(crate) fn queue_chain(&self, members: &mut [&mut dyn Member], waiter: Waiter<'_>) {
-        self.inner
-            .state
-            .borrow_mut()
-            .queue_chain(members, |member| &mut **member, waiter);
+    pub(crate) fn queue_chain(&self, members: &mut [Option<&mut dyn Member>], waiter: Waiter<'_>) {
+        self.inner.state.borrow_mut().queue_chain(
+            members,
+            |slot| slot.as_deref_mut().expect("initialized chain member"),
+            waiter,
+        );
     }
 
     /// Whether `other` drives the same ring.

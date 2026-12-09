@@ -190,6 +190,26 @@ fn a_chain_of_three_runs_in_order() {
     assert_eq!(&out, b"second third");
 }
 
+/// A typed chain that spills its member list still runs in order across
+/// links nested on either side.
+#[test]
+fn a_nested_chain_runs_in_order_past_the_inline_capacity() {
+    let driver = Driver::new().unwrap();
+    let (mut output, sink) = io::pipe().unwrap();
+    let write = |byte| driver.op(Write::new(sink.as_raw_fd(), vec![byte]));
+    let chain = write(b'a')
+        .link(write(b'b'))
+        .link(write(b'c').link(write(b'd').link(write(b'e'))));
+    let (((a, _), (b, _)), ((c, _), ((d, _), (e, _)))) = block_on(&driver, chain);
+    for written in [a, b, c, d, e] {
+        assert_eq!(written.unwrap(), 1);
+    }
+    drop(sink);
+    let mut data = Vec::new();
+    output.read_to_end(&mut data).unwrap();
+    assert_eq!(data, b"abcde");
+}
+
 /// Dropping a chain in flight cancels it: what had not run never does.
 #[test]
 fn dropping_a_chain_cancels_it() {
