@@ -246,29 +246,20 @@ pub(crate) const SOCK_STREAM: i32 = 1;
 /// `SOCK_DGRAM`: a datagram socket.
 pub(crate) const SOCK_DGRAM: i32 = 2;
 
-pub(crate) const IPPROTO_IP: i32 = 0;
+pub(crate) use crate::udp_cmsg::{
+    IP_PKTINFO, IP_RECVECN, IPPROTO_IP, IPPROTO_IPV6, IPPROTO_UDP, UDP_SEND_MSG_SIZE,
+};
 
 /// `IPPROTO_TCP`.
 pub(crate) const IPPROTO_TCP: i32 = 6;
-
-/// `IPPROTO_UDP`.
-pub(crate) const IPPROTO_UDP: i32 = 17;
-
-/// `IPPROTO_IPV6`: the level of the options of IPv6 sockets.
-pub(crate) const IPPROTO_IPV6: i32 = 41;
 
 /// `IPV6_V6ONLY`: whether an IPv6 socket reaches IPv6 addresses alone,
 /// rather than IPv4 ones too, in their IPv6 form; a `DWORD`, which Windows
 /// sets by default.
 pub(crate) const IPV6_V6ONLY: i32 = 27;
 
-// The option and control numbers below are the same at IPPROTO_IP and
-// IPPROTO_IPV6. IP_ECN/IPV6_ECN (control) share the receive option number.
-pub(crate) const IP_PKTINFO: i32 = 19;
-pub(crate) const IP_RECVECN: i32 = 50;
 pub(crate) const IP_MTU_DISCOVER: i32 = 71;
 pub(crate) const IP_PMTUDISC_DO: u32 = 1;
-pub(crate) const UDP_SEND_MSG_SIZE: i32 = 2;
 pub(crate) const UDP_RECV_MAX_COALESCED_SIZE: i32 = 3;
 
 /// `WSA_FLAG_OVERLAPPED`: a socket for overlapped I/O.

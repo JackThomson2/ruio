@@ -29,6 +29,41 @@ mod messages;
 
 pub use messages::{RecvMsgStream, SendMsg, UdpMessage};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Receives {
+    Fresh,
+    /// A consuming overlapped receive may still be retiring on the port.
+    Used,
+    /// Even unread packets may now be aggregates; only receive with metadata.
+    Messages,
+}
+
+/// Handles made by RUIO start with coalescing off. An external duplicate
+/// can change an adopted socket's options after a future or stream is made.
+#[derive(Clone, Copy)]
+pub(super) enum PlainRecv {
+    Allow,
+    Check,
+    Refuse,
+}
+
+impl PlainRecv {
+    pub(super) fn check(self, socket: sys::Socket) -> io::Result<()> {
+        match self {
+            Self::Allow => Ok(()),
+            Self::Check => messages::check_plain_recv(socket),
+            Self::Refuse => Err(Self::error()),
+        }
+    }
+
+    fn error() -> io::Error {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            "use recv_msg_stream on a coalescing UDP socket",
+        )
+    }
+}
+
 impl Raw for net::UdpSocket {
     fn raw(&self) -> sys::Handle {
         handle_of(self.as_raw_socket())
@@ -58,6 +93,7 @@ pub struct UdpSocket {
     send_msg: Cell<Option<sys::WsaSendMsg>>,
     /// Options on an adopted socket can also be set through a duplicate.
     shared_options: bool,
+    receives: Cell<Receives>,
 }
 
 impl UdpSocket {
@@ -135,7 +171,25 @@ impl UdpSocket {
             socket: IoHandle::new(socket)?,
             send_msg: Cell::new(None),
             shared_options,
+            receives: Cell::new(Receives::Fresh),
         })
+    }
+
+    fn plain_recv(&self) -> PlainRecv {
+        if self.receives.get() == Receives::Messages {
+            PlainRecv::Refuse
+        } else if self.shared_options {
+            PlainRecv::Check
+        } else {
+            PlainRecv::Allow
+        }
+    }
+
+    fn overlapped_recv(&self) -> PlainRecv {
+        if self.receives.get() == Receives::Fresh {
+            self.receives.set(Receives::Used);
+        }
+        self.plain_recv()
     }
 
     /// The address the socket is bound to.
@@ -201,8 +255,12 @@ impl UdpSocket {
     /// Receives a datagram from the peer the socket is connected to into
     /// `buf`, up to its `bytes_total`; see [`Read`].
     pub fn recv<B: IoBufMut>(&self, buf: B) -> Read<'_, B> {
-        let target = self.socket.target();
-        Read::with(target, buf, 0, start_recv::<B>, datagram_outcome)
+        let start: Start<B> = match self.overlapped_recv() {
+            PlainRecv::Allow => start_recv,
+            PlainRecv::Check => checked_recv,
+            PlainRecv::Refuse => |_, _, _| Err(PlainRecv::error()),
+        };
+        Read::with(self.socket.target(), buf, 0, start, datagram_outcome)
     }
 
     /// Sends `buf`'s bytes as a datagram to `addr`; see [`SendTo`].
@@ -227,6 +285,7 @@ impl UdpSocket {
         let receiving = Receiving {
             buf,
             from: RawAddr::room(),
+            guard: self.overlapped_recv(),
         };
         RecvFrom {
             op: Op::new(self.socket.target(), receiving, 0),
@@ -240,7 +299,7 @@ impl UdpSocket {
     /// each datagram's address, for a socket that answers whoever sends to
     /// it.
     pub fn recv_stream(&self, pool: &BufPool) -> RecvStream<'_> {
-        RecvStream::of_datagrams(Datagrams::new(&self.socket, pool, 0))
+        RecvStream::of_datagrams(Datagrams::new(&self.socket, pool, 0, self.plain_recv()))
     }
 
     /// The datagrams arriving on the socket, each with the address it came
@@ -273,7 +332,9 @@ impl UdpSocket {
     /// the room each datagram leaves out, and what the system reports of the
     /// socket's address.
     pub fn recv_from_stream(&self, pool: &BufPool) -> io::Result<RecvFromStream<'_>> {
-        RecvFromStream::new(&self.socket, pool, self.local_addr()?)
+        let guard = self.plain_recv();
+        guard.check(socket_of(self.socket.raw()))?;
+        RecvFromStream::new(&self.socket, pool, self.local_addr()?, guard)
     }
 }
 
@@ -483,6 +544,22 @@ impl<B: IoBuf> fmt::Debug for SendTo<'_, B> {
 struct Receiving<B> {
     buf: B,
     from: RawAddr,
+    guard: PlainRecv,
+}
+
+/// Starts a connected UDP receive only if it can return a single datagram.
+///
+/// # Safety
+///
+/// As for [`Start`].
+unsafe fn checked_recv<B: IoBufMut>(
+    socket: sys::Handle,
+    buf: &mut B,
+    overlapped: *mut sys::Overlapped,
+) -> io::Result<Started> {
+    messages::check_plain_recv(socket_of(socket))?;
+    // SAFETY: the caller supplies the live socket, buffer and OVERLAPPED.
+    unsafe { start_recv(socket, buf, overlapped) }
 }
 
 /// Starts a receive of a datagram and its sender's address, as `op`'s
@@ -496,6 +573,7 @@ unsafe fn start_recv_from<B: IoBufMut>(
     receiving: &mut Receiving<B>,
     overlapped: *mut sys::Overlapped,
 ) -> io::Result<Started> {
+    receiving.guard.check(socket_of(socket))?;
     let mut buffer = sys::WsaBuf {
         len: u32::try_from(receiving.buf.bytes_total()).unwrap_or(u32::MAX),
         buf: receiving.buf.stable_mut_ptr(),
@@ -556,7 +634,7 @@ impl<B: IoBufMut> Future for RecvFrom<'_, B> {
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let start = start_recv_from::<B>;
         let (result, receiving) = ready!(self.op.poll_with(cx, start, datagram_outcome));
-        let Receiving { mut buf, from } = receiving;
+        let Receiving { mut buf, from, .. } = receiving;
         let result = result.and_then(|received| {
             // A count beyond the buffer would be the length of a datagram
             // that did not fit, of which the buffer holds what did.

@@ -1,7 +1,7 @@
 //! Packet metadata, independent of the socket API and the buffer's owner.
 
 use std::net::{IpAddr, SocketAddr};
-use std::num::NonZeroU16;
+use std::num::{NonZeroU16, NonZeroUsize};
 use std::ops::Deref;
 use std::time::Duration;
 
@@ -172,6 +172,9 @@ pub struct UdpCapabilities {
     pub max_transmit_segments: usize,
     /// Maximum number of datagrams to allow room for in a receive.
     pub max_receive_segments: usize,
+    /// An additional byte limit on coalesced receives, where the provider
+    /// specifies one. It does not limit the size of a single datagram.
+    pub max_coalesced_bytes: Option<NonZeroUsize>,
     /// Whether the IP stack may fragment outgoing datagrams.
     pub may_fragment: bool,
 }
@@ -182,14 +185,39 @@ impl Default for UdpCapabilities {
         Self {
             max_transmit_segments: 1,
             max_receive_segments: 1,
+            max_coalesced_bytes: None,
             may_fragment: true,
         }
+    }
+}
+
+impl UdpCapabilities {
+    /// Payload space for a receive given the largest individual datagram
+    /// the caller will accept. Does not include the engine's control/header
+    /// space. Saturates if the segment count times the size overflows.
+    pub fn receive_payload_capacity(&self, datagram: usize) -> usize {
+        let batch = datagram.saturating_mul(self.max_receive_segments);
+        self.max_coalesced_bytes
+            .map_or(batch, |n| batch.min(n.get()))
+            .max(datagram)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_byte_limit_bounds_the_aggregate_but_not_a_single_datagram() {
+        let mut caps = UdpCapabilities {
+            max_receive_segments: 64,
+            ..Default::default()
+        };
+        assert_eq!(caps.receive_payload_capacity(1200), 64 * 1200);
+        caps.max_coalesced_bytes = NonZeroUsize::new(8192);
+        assert_eq!(caps.receive_payload_capacity(1200), 8192);
+        assert_eq!(caps.receive_payload_capacity(10000), 10000);
+    }
 
     #[test]
     fn only_complete_messages_have_a_stride() {

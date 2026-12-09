@@ -5,6 +5,7 @@ use std::fmt;
 use std::future::{Future, poll_fn};
 use std::io;
 use std::net::{self, IpAddr, SocketAddr};
+use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::ptr;
 use std::task::{Context, Poll, ready};
@@ -14,16 +15,21 @@ use ruio_udp::{EcnCodepoint, UdpCapabilities, UdpRecvMeta, UdpRecvOptions, UdpSe
 
 use super::super::datagrams::{Datagrams, receive_from};
 use super::super::{extension, last_error, outcome, socket_of, taken};
-use super::{RawAddr, Sending, UdpSocket, start_send_to};
+use super::{PlainRecv, RawAddr, Receives, Sending, UdpSocket, start_send_to};
 use crate::buf::{BufLease, BufPool};
 use crate::op::{Op, Started};
 use crate::sys;
+use crate::udp_cmsg::Control;
 
 /// One datagram received with [`UdpSocket::recv_msg_stream`].
 pub type UdpMessage = ruio_udp::UdpMessage<BufLease>;
 
 /// RUIO's send batch budget, not a guarantee about a particular route.
 const MAX_SEND_SEGMENTS: usize = 64;
+
+/// The receive option is a byte limit, not a segment count. Leave room
+/// for the UDP header within a 16-bit packet length.
+const MAX_COALESCED_BYTES: u32 = u16::MAX as u32 - 8;
 
 impl UdpSocket {
     /// Adopts the existing socket on the current engine without rebinding.
@@ -37,22 +43,28 @@ impl UdpSocket {
         Ok((socket, capabilities))
     }
 
-    /// Enables the requested packet info and ECN controls where the provider
-    /// supports them. Existing receive settings are not cleared. Coalescing
-    /// and timestamps are not enabled, and an already coalescing socket is
-    /// rejected rather than treating its aggregates as single datagrams.
+    /// Enables requested packet info, ECN and receive coalescing where the
+    /// provider supports them. Existing settings are not cleared. Enabling
+    /// coalescing (or observing it already enabled) makes subsequent receives
+    /// message-only, even after the stream is dropped.
+    ///
+    /// Configure at setup. After a plain overlapped receive, enabling
+    /// coalescing can return `ResourceBusy` until the port has reaped pending
+    /// I/O. Aliases must not change offloads during I/O or read without
+    /// metadata on a coalescing socket.
     pub fn configure_messages(&mut self, options: UdpRecvOptions) -> io::Result<UdpCapabilities> {
         let socket = socket_of(self.socket.raw());
         let local = self.local_addr()?;
-        require_no_offload(socket, sys::UDP_RECV_MAX_COALESCED_SIZE)?;
         // The ordinary path needs no IP controls. In particular, Wine 9
         // reports IPV6_V6ONLY as one byte rather than a Winsock DWORD.
         // Leave the IP options alone and report conservative limits.
         if sys::is_wine() {
+            check_plain_recv(socket)?;
             return Ok(UdpCapabilities::default());
         }
         let levels = ip_levels(socket, local)?;
-        if (options.dst_ip || options.ecn) && recv_extension(socket)?.is_some() {
+        let recv = recv_extension(socket)?;
+        if (options.dst_ip || options.ecn) && recv.is_some() {
             for level in levels.into_iter().flatten() {
                 if options.dst_ip {
                     enable_control(socket, level, sys::IP_PKTINFO)?;
@@ -76,7 +88,51 @@ impl UdpSocket {
         caps.may_fragment = levels.into_iter().flatten().any(|level| {
             get_option(socket, level, sys::IP_MTU_DISCOVER).ok() != Some(sys::IP_PMTUDISC_DO)
         });
+        if let Some(bytes) = self.configure_coalescing(socket, options.gro, recv.is_some())? {
+            caps.max_coalesced_bytes = Some(bytes);
+            // In the worst case each full datagram carries only one byte.
+            caps.max_receive_segments = bytes.get();
+        }
         Ok(caps)
+    }
+
+    fn configure_coalescing(
+        &mut self,
+        socket: sys::Socket,
+        enable: bool,
+        has_recv_msg: bool,
+    ) -> io::Result<Option<NonZeroUsize>> {
+        let option = sys::UDP_RECV_MAX_COALESCED_SIZE;
+        let Some(mut bytes) = udp_option(socket, option)? else {
+            return Ok(None);
+        };
+        if bytes == 0 {
+            if !enable || !has_recv_msg {
+                return Ok(None);
+            }
+            // &mut excludes live receive futures, but a dropped one's
+            // cancellation may still be in flight. A zero-byte peek never
+            // consumes a datagram and does not constrain this transition.
+            if self.receives.get() == Receives::Used && self.socket.engine().has_pending_io() {
+                return Err(io::ErrorKind::ResourceBusy.into());
+            }
+            match set_option(socket, sys::IPPROTO_UDP, option, MAX_COALESCED_BYTES) {
+                Err(err) if unsupported_option(&err) => return Ok(None),
+                result => result?,
+            }
+        }
+        // Fail closed even if the provider can't deliver metadata or
+        // reading back a setting we just enabled fails.
+        self.receives.set(Receives::Messages);
+        if !has_recv_msg {
+            return Err(unsupported("coalesced UDP receives require WSARecvMsg"));
+        }
+        if bytes == 0 {
+            bytes = get_option(socket, sys::IPPROTO_UDP, option)?;
+        }
+        let limit = NonZeroUsize::new(bytes as usize)
+            .ok_or_else(|| unsupported("provider did not enable UDP receive coalescing"))?;
+        Ok(Some(limit))
     }
 
     /// Sends a datagram, or segments the payload for this send alone.
@@ -127,13 +183,7 @@ impl UdpSocket {
                     "too many UDP segments",
                 ));
             }
-            // Winsock takes a DWORD here, not Linux's u16 UDP_SEGMENT.
-            control.push(
-                &mut len,
-                sys::IPPROTO_UDP,
-                sys::UDP_SEND_MSG_SIZE,
-                &u32::from(size.get()).to_ne_bytes(),
-            );
+            control.push_segment(&mut len, size);
         }
         if let Some(source) = meta.src_ip {
             let source = source.to_canonical();
@@ -196,14 +246,20 @@ impl UdpSocket {
 
     /// Receives into the pool's full buffers, with any controls the socket
     /// reports. If the provider has no reliable `WSARecvMsg`, returns
-    /// ordinary datagrams without ancillary observations. A coalescing
-    /// socket is not supported by either path.
+    /// ordinary datagrams without ancillary observations only if the socket
+    /// is not coalescing.
     pub fn recv_msg_stream(&self, pool: &BufPool) -> io::Result<RecvMsgStream<'_>> {
         let socket = socket_of(self.socket.raw());
-        require_no_offload(socket, sys::UDP_RECV_MAX_COALESCED_SIZE)?;
+        let recv = recv_extension(socket)?;
+        let guard = if recv.is_some() {
+            PlainRecv::Allow
+        } else {
+            self.plain_recv()
+        };
+        guard.check(socket)?;
         Ok(RecvMsgStream {
-            datagrams: Datagrams::new(&self.socket, pool, 0),
-            recv: recv_extension(socket)?,
+            datagrams: Datagrams::new(&self.socket, pool, 0, guard),
+            recv,
         })
     }
 }
@@ -255,7 +311,11 @@ fn get_option(socket: sys::Socket, level: i32, name: i32) -> io::Result<u32> {
     if status != 0 {
         return Err(last_error());
     }
-    if !(1..=size_of_val(&value)).contains(&(len as usize)) {
+    // A partial DWORD is not a valid segmentation/coalescing size; in
+    // particular its low byte alone must not be taken to mean disabled.
+    if !(1..=size_of_val(&value)).contains(&(len as usize))
+        || (level == sys::IPPROTO_UDP && len as usize != size_of_val(&value))
+    {
         return Err(io::ErrorKind::InvalidData.into());
     }
     Ok(value)
@@ -312,11 +372,9 @@ fn udp_option(socket: sys::Socket, name: i32) -> io::Result<Option<u32>> {
     }
 }
 
-fn require_no_offload(socket: sys::Socket, name: i32) -> io::Result<()> {
-    if udp_option(socket, name)?.is_some_and(|size| size != 0) {
-        return Err(unsupported(
-            "the UDP socket has a socket-wide offload enabled",
-        ));
+pub(super) fn check_plain_recv(socket: sys::Socket) -> io::Result<()> {
+    if udp_option(socket, sys::UDP_RECV_MAX_COALESCED_SIZE)?.is_some_and(|size| size != 0) {
+        return Err(PlainRecv::error());
     }
     Ok(())
 }
@@ -525,90 +583,16 @@ fn receive_msg(
     let mut meta = UdpRecvMeta::new(from.to_socket_addr()?);
     meta.payload_truncated = flags & sys::MSG_TRUNC != 0;
     meta.control_truncated = flags & sys::MSG_CTRUNC != 0;
-    if control_len <= control.bytes.len() {
-        read_controls(&control.bytes[..control_len], &mut meta);
-    } else if !meta.control_truncated {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
+    control.decode(control_len, data.len(), &mut meta)?;
     Ok(UdpMessage { data, meta })
 }
 
-// WSA_CMSG_LEN and WSA_CMSG_SPACE: a native SIZE_T and two INTs, with
-// each following header aligned to the alignment of the first.
-const CMSG_HEADER: usize = size_of::<usize>() + 2 * size_of::<i32>();
-const CMSG_ALIGN: usize = align_of::<usize>();
-
-#[repr(C)]
-struct Control {
-    _align: [usize; 0],
-    bytes: [u8; 128],
-}
-
 impl Control {
-    fn new() -> Self {
-        Self {
-            _align: [],
-            bytes: [0; 128],
-        }
-    }
-
     fn buffer(&mut self, len: usize) -> sys::WsaBuf {
         sys::WsaBuf {
             len: len as u32,
             buf: self.bytes.as_mut_ptr(),
         }
-    }
-
-    // Room for IN6_PKTINFO, ECN and the UDP segmentation DWORD together.
-    fn push(&mut self, cursor: &mut usize, level: i32, kind: i32, data: &[u8]) {
-        let len = CMSG_HEADER + data.len();
-        let head = *cursor + size_of::<usize>();
-        self.bytes[*cursor..head].copy_from_slice(&len.to_ne_bytes());
-        self.bytes[head..head + 4].copy_from_slice(&level.to_ne_bytes());
-        self.bytes[head + 4..head + 8].copy_from_slice(&kind.to_ne_bytes());
-        self.bytes[*cursor + CMSG_HEADER..*cursor + len].copy_from_slice(data);
-        *cursor += len.next_multiple_of(CMSG_ALIGN);
-    }
-}
-
-fn read_controls(mut bytes: &[u8], meta: &mut UdpRecvMeta) {
-    while let Some((len, header)) = bytes.split_first_chunk::<{ size_of::<usize>() }>()
-        && let Some((level, header)) = header.split_first_chunk::<4>()
-        && let Some((kind, _)) = header.split_first_chunk::<4>()
-    {
-        let len = usize::from_ne_bytes(*len);
-        let Some(data) = bytes.get(CMSG_HEADER..len) else {
-            break;
-        };
-        match (i32::from_ne_bytes(*level), i32::from_ne_bytes(*kind)) {
-            (sys::IPPROTO_IP, sys::IP_PKTINFO) => {
-                if let Some((ip, index)) = data.split_first_chunk::<4>()
-                    && let Some(index) = index.first_chunk::<4>()
-                {
-                    meta.dst_ip = Some(IpAddr::from(*ip));
-                    meta.interface_index = Some(u32::from_ne_bytes(*index));
-                }
-            }
-            (sys::IPPROTO_IPV6, sys::IP_PKTINFO) => {
-                if let Some((ip, index)) = data.split_first_chunk::<16>()
-                    && let Some(index) = index.first_chunk::<4>()
-                {
-                    meta.dst_ip = Some(IpAddr::from(*ip));
-                    meta.interface_index = Some(u32::from_ne_bytes(*index));
-                }
-            }
-            (sys::IPPROTO_IP | sys::IPPROTO_IPV6, sys::IP_RECVECN) => {
-                if let Some(value) = data.first_chunk::<4>() {
-                    let ecn = i32::from_ne_bytes(*value);
-                    if (0..=3).contains(&ecn) {
-                        meta.ecn = Some(EcnCodepoint::from_traffic_class(ecn as u8));
-                    }
-                }
-            }
-            _ => {}
-        }
-        // Winsock may omit trailing alignment padding on the last record.
-        bytes = bytes.get(len.next_multiple_of(CMSG_ALIGN)..).unwrap_or(&[]);
     }
 }
 
@@ -616,6 +600,89 @@ fn read_controls(mut bytes: &[u8], meta: &mut UdpRecvMeta) {
 mod tests {
     use super::*;
     use std::os::windows::io::AsRawSocket;
+    use std::task::Waker;
+
+    #[test]
+    fn plain_receives_check_the_adopted_socket_before_consuming() -> io::Result<()> {
+        crate::net::tests::run(async {
+            let raw = net::UdpSocket::bind("127.0.0.1:0")?;
+            let fd = raw.as_raw_socket() as sys::Socket;
+            if recv_extension(fd)?.is_none()
+                || udp_option(fd, sys::UDP_RECV_MAX_COALESCED_SIZE)?.is_none()
+            {
+                return Ok(());
+            }
+            let mut socket = UdpSocket::adopt(raw.try_clone()?)?;
+            let peer = net::UdpSocket::bind("127.0.0.1:0")?;
+            socket.connect(peer.local_addr()?)?;
+            let pool = BufPool::new(1, 2048)?;
+            {
+                let connected = socket.recv(Vec::with_capacity(100));
+                let addressed = socket.recv_from(Vec::with_capacity(100));
+                let mut connected_stream = socket.recv_stream(&pool);
+                let mut addressed_stream = socket.recv_from_stream(&pool)?;
+                set_option(fd, sys::IPPROTO_UDP, sys::UDP_RECV_MAX_COALESCED_SIZE, 4096)?;
+                peer.send_to(b"kept", socket.local_addr()?)?;
+                assert_eq!(
+                    connected.await.0.unwrap_err().kind(),
+                    io::ErrorKind::Unsupported
+                );
+                assert_eq!(
+                    addressed.await.0.unwrap_err().kind(),
+                    io::ErrorKind::Unsupported
+                );
+                assert_eq!(
+                    connected_stream.next().await.unwrap().unwrap_err().kind(),
+                    io::ErrorKind::Unsupported
+                );
+                assert_eq!(
+                    addressed_stream.next().await.unwrap().unwrap_err().kind(),
+                    io::ErrorKind::Unsupported
+                );
+                assert!(connected_stream.is_ended() && addressed_stream.is_ended());
+            }
+            let caps = socket.configure_messages(UdpRecvOptions::default())?;
+            assert_eq!(caps.max_receive_segments, 4096);
+            assert_eq!(
+                udp_option(fd, sys::UDP_RECV_MAX_COALESCED_SIZE)?,
+                Some(4096)
+            );
+            let mut messages = socket.recv_msg_stream(&pool)?;
+            let kept = messages.next().await.unwrap()?;
+            assert_eq!(&*kept.data, b"kept");
+            assert_eq!(kept.stride(), Some(4));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn coalescing_waits_for_a_cancelled_plain_receive_to_retire() -> io::Result<()> {
+        crate::net::tests::run(async {
+            let mut socket = UdpSocket::bind("127.0.0.1:0")?;
+            let fd = socket_of(socket.socket.raw());
+            if recv_extension(fd)?.is_none()
+                || udp_option(fd, sys::UDP_RECV_MAX_COALESCED_SIZE)? != Some(0)
+            {
+                return Ok(());
+            }
+            let mut pending = Box::pin(socket.recv_from(Vec::with_capacity(4)));
+            assert!(
+                pending
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            drop(pending);
+            let mut options = UdpRecvOptions::default();
+            options.gro = true;
+            assert_eq!(
+                socket.configure_messages(options).unwrap_err().kind(),
+                io::ErrorKind::ResourceBusy
+            );
+            assert_eq!(udp_option(fd, sys::UDP_RECV_MAX_COALESCED_SIZE)?, Some(0));
+            Ok(())
+        })
+    }
 
     #[test]
     fn an_inherited_send_size_is_not_used_or_overwritten() -> io::Result<()> {

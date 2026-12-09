@@ -428,6 +428,12 @@ impl Iocp {
         in_flight.set(in_flight.get() + 1);
     }
 
+    /// Whether an overlapped operation, including a cancelled one, is
+    /// still awaiting its packet.
+    pub(crate) fn has_pending_io(&self) -> bool {
+        self.inner.in_flight.get() != 0
+    }
+
     /// Whether as many operations have finished during the calls that
     /// started them as may between two turns of the port.
     pub(crate) fn at_once_spent(&self) -> bool {

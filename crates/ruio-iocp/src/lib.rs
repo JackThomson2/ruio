@@ -89,6 +89,7 @@ pub mod pipe;
 pub mod portable;
 #[cfg(windows)]
 mod sys;
+mod udp_cmsg;
 
 #[cfg(windows)]
 pub use engine::{Builder, Entered, Iocp, Unparker};

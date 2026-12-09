@@ -78,11 +78,23 @@ For native packet I/O, adopt the same bound socket with
 socket capabilities, not the OS name, to choose a batch size. `send_msg`
 accepts an owned buffer and per-send source IP, ECN and segment size. It
 never retries a failed segmented send as one datagram. `recv_msg_stream`
-yields one pool lease plus `UdpRecvMeta`; size each slot for the whole
-aggregate plus headroom (256 extra bytes covers the current backends).
+yields one pool lease plus `UdpRecvMeta`; size each slot for
+`caps.receive_payload_capacity(largest_datagram)` plus headroom
+(256 extra bytes covers the current backends).
 `message.stride()` is
 `Some(0)` for one empty datagram and `None` when payload or control data
 was cut short. Do not use a peer-only receive on a GRO-enabled socket.
+
+On native Windows, `send_msg` uses a per-message Winsock segmentation
+control when supported; it never sets a socket-wide send size. A nonzero
+inherited send size is rejected rather than silently splitting an ordinary
+datagram. Set `UdpRecvOptions::gro` at setup to allow receive coalescing.
+RUIO requests at most 65,527 aggregate bytes, or preserves an already-set
+limit. Size a pool slot for that byte limit and the largest single
+datagram you accept: Windows limits bytes, not the number of packets.
+Only metadata-aware receives may consume from a coalescing socket,
+including through duplicates. Do not race socket-option changes through
+another handle with I/O. On Wine, batching stays off.
 
 [`udp_message_owner`](crates/ruio/examples/udp_message_owner.rs) shows the
 ownership boundary for a QUIC adapter. Keep the socket and leases on their

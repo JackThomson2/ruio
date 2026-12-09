@@ -185,3 +185,61 @@ fn adopting_without_a_runtime_is_an_error() -> io::Result<()> {
     assert!(UdpSocket::from_std_with_messages(socket, UdpRecvOptions::default()).is_err());
     Ok(())
 }
+
+#[ruio::test]
+async fn coalescing_is_opt_in_and_preserves_udp_framing() -> io::Result<()> {
+    let mut receiver = UdpSocket::bind("127.0.0.1:0")?;
+    let mut sender = UdpSocket::bind("127.0.0.1:0")?;
+    let defaults = UdpRecvOptions::default();
+    let mut options = defaults;
+    options.gro = true;
+    let caps = receiver.configure_messages(options)?;
+    // Not asking again does not disable an active option.
+    assert_eq!(
+        receiver.configure_messages(defaults)?.max_receive_segments,
+        caps.max_receive_segments
+    );
+    let room = u32::try_from(caps.receive_payload_capacity(1200)).expect("a Winsock DWORD length");
+    let pool = BufPool::new(1, room)?;
+    if caps.max_receive_segments > 1 {
+        assert_eq!(
+            receiver.recv_from_stream(&pool).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+    } else if on_emulator("wine") {
+        assert_eq!(caps.max_transmit_segments, 1);
+    }
+    let plain = UdpSendMeta::new(receiver.local_addr()?);
+    let payload: Vec<u8> = (0..2437).map(|i| (i / 1200) as u8).collect();
+    if sender.configure_messages(defaults)?.max_transmit_segments > 1 {
+        let mut batch = plain;
+        batch.segment_size = NonZeroU16::new(1200);
+        assert_eq!(
+            within(sender.send_msg(payload.clone(), batch)).await.0?,
+            payload.len()
+        );
+    } else {
+        for packet in payload.chunks(1200) {
+            assert_eq!(
+                within(sender.send_msg(packet.to_vec(), plain)).await.0?,
+                packet.len()
+            );
+        }
+    }
+    let mut stream = receiver.recv_msg_stream(&pool)?;
+    let mut expected = payload.chunks(1200).peekable();
+    // Coalescing is permitted, not guaranteed (in particular on loopback).
+    while expected.peek().is_some() {
+        let msg = within(stream.next()).await.expect("message")?;
+        assert_eq!(msg.meta.peer, sender.local_addr()?);
+        let stride = msg.stride().expect("complete control and data");
+        for datagram in msg.data.chunks(stride) {
+            assert_eq!(datagram, expected.next().expect("no extra datagrams"));
+        }
+    }
+    assert!(stream.next_ready().is_none());
+    assert_eq!(within(sender.send_msg(Vec::new(), plain)).await.0?, 0);
+    let empty = within(stream.next()).await.expect("one empty datagram")?;
+    assert_eq!(empty.stride(), Some(0));
+    Ok(())
+}

@@ -15,6 +15,7 @@ use crate::op::Op;
 use crate::sys;
 
 use super::recv::{poll_lease, poll_wait, start_peek};
+use super::udp::PlainRecv;
 use super::{RawAddr, socket_of};
 
 /// How many bytes of each buffer an IPv4 socket's datagram leaves out
@@ -65,6 +66,7 @@ impl<'a> RecvFromStream<'a> {
         socket: &'a IoHandle<net::UdpSocket>,
         pool: &BufPool,
         local: SocketAddr,
+        guard: PlainRecv,
     ) -> io::Result<Self> {
         let header = match local {
             SocketAddr::V4(_) => IPV4_HEADER,
@@ -77,7 +79,7 @@ impl<'a> RecvFromStream<'a> {
             ));
         }
         Ok(Self {
-            datagrams: Datagrams::new(socket, pool, header),
+            datagrams: Datagrams::new(socket, pool, header, guard),
         })
     }
 
@@ -228,6 +230,7 @@ pub(super) struct Datagrams<'a> {
     claim: Claim,
     /// How many bytes of each buffer a datagram leaves out before it.
     header: usize,
+    guard: PlainRecv,
     /// Whether the socket was made non-blocking, as the first wait makes
     /// it.
     unblocked: bool,
@@ -261,11 +264,17 @@ pub(super) struct Received {
 impl<'a> Datagrams<'a> {
     /// The datagrams arriving on `socket`, received into `pool`, each
     /// leaving out the first `header` bytes of its buffer.
-    pub(super) fn new(socket: &'a IoHandle<net::UdpSocket>, pool: &BufPool, header: usize) -> Self {
+    pub(super) fn new(
+        socket: &'a IoHandle<net::UdpSocket>,
+        pool: &BufPool,
+        header: usize,
+        guard: PlainRecv,
+    ) -> Self {
         Self {
             socket,
             claim: Claim::new(pool),
             header,
+            guard,
             unblocked: false,
             state: State::Idle,
         }
@@ -293,6 +302,11 @@ impl<'a> Datagrams<'a> {
         mut cx: Option<&mut Context<'_>>,
         mut receive: impl FnMut(sys::Handle, BufLease) -> io::Result<T>,
     ) -> Poll<Option<io::Result<T>>> {
+        if !self.is_ended()
+            && let Err(err) = self.guard.check(socket_of(self.socket.raw()))
+        {
+            return self.fail(err);
+        }
         loop {
             match &mut self.state {
                 State::Ended => return Poll::Ready(None),

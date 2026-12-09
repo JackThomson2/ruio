@@ -18,7 +18,10 @@ pub use iocp::SendMsg;
 
 /// A UDP socket.
 ///
-/// Each send is a datagram, and each receive takes one. A datagram larger
+/// Ordinary sends and receives each transfer one datagram. Only
+/// [`send_msg`](Self::send_msg) requests segmentation, and only
+/// [`recv_msg_stream`](Self::recv_msg_stream) may receive aggregates.
+/// A datagram larger
 /// than the buffer it is received into is cut short, and the rest of it
 /// lost, as on Linux, where Windows by itself would fail the receive. And a
 /// datagram sent to a port that nobody is bound to fails none of the
@@ -89,7 +92,9 @@ impl UdpSocket {
     }
 
     /// Adopts a socket on the current runtime without rebinding it, and
-    /// applies [`configure_messages`](Self::configure_messages).
+    /// applies [`configure_messages`](Self::configure_messages). Before
+    /// enabling coalescing, retire any outstanding ordinary receives on
+    /// other handles for the same socket.
     pub fn from_std_with_messages(
         socket: net::UdpSocket,
         options: UdpRecvOptions,
@@ -98,11 +103,22 @@ impl UdpSocket {
         Ok((Self { socket }, capabilities))
     }
 
-    /// Enables requested packet information and ECN if supported. Options
-    /// not requested are left alone. IOCP does not enable coalescing or
-    /// timestamps, and rejects sockets already set to coalesce datagrams.
-    /// Under Wine the message path receives only payload and peer, without
-    /// enabling packet controls or promising that the IP stack won't fragment.
+    /// Enables requested packet information, ECN and receive coalescing
+    /// where supported. Options not requested are left alone. Timestamps
+    /// are not enabled. Under Wine the message path receives payload and
+    /// peer only and reports single-datagram limits.
+    ///
+    /// Set `gro` at socket setup, before posting ordinary receives. Once
+    /// coalescing is enabled or inherited, use only [`Self::recv_msg_stream`].
+    /// Other handles sharing this socket must follow the same rule and must
+    /// not change offload settings during I/O. Windows limits aggregates in
+    /// bytes: `max_receive_segments` then bounds the one-byte-segment case.
+    /// Use [`UdpCapabilities::receive_payload_capacity`] for pool sizing.
+    ///
+    /// # Errors
+    ///
+    /// `ResourceBusy` if a previous plain receive may still be retiring on
+    /// the port, or `Unsupported` if inherited aggregates cannot be decoded.
     pub fn configure_messages(&mut self, options: UdpRecvOptions) -> io::Result<UdpCapabilities> {
         self.socket.configure_messages(options)
     }
