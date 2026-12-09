@@ -856,8 +856,12 @@ impl<T> Ring<T> {
 
     #[inline(always)]
     pub(super) fn read_ready_one(&self, head: &mut u64) -> T {
+        self.read_ready_slot(head, self.slot(*head))
+    }
+
+    #[inline(always)]
+    fn read_ready_slot(&self, head: &mut u64, slot: &Slot<T>) -> T {
         let h = *head;
-        let slot = self.slot(h);
         // SAFETY: Caller verified `slot.stamp == s_ready(h)` with Acquire.
         let value = unsafe { slot.take() };
         slot.stamp
@@ -921,7 +925,7 @@ impl<T> Ring<T> {
         let slot = self.slot(h);
         let r_stamp = s_ready(h);
         if slot.stamp.load(Ordering::Acquire) == r_stamp {
-            return Ok(self.read_ready_one(head));
+            return Ok(self.read_ready_slot(head, slot));
         }
         // Distinguish genuinely empty from a mid-write synchronous reservation.
         if (self.tail.0.load(Ordering::Acquire) >> T_SHIFT) == h {
@@ -941,7 +945,7 @@ impl<T> Ring<T> {
         for _ in 0..TRY_RECV_SPINS {
             spin_loop();
             if slot.stamp.load(Ordering::Acquire) == r_stamp {
-                return Ok(self.read_ready_one(head));
+                return Ok(self.read_ready_slot(head, slot));
             }
         }
         // Wake any previously registered async `poll_recv` waker before
@@ -954,7 +958,7 @@ impl<T> Ring<T> {
             let _ = ready!(self.poll_park_rx(h, cx));
             Poll::Ready(())
         });
-        Ok(self.read_ready_one(head))
+        Ok(self.read_ready_slot(head, slot))
     }
 
     #[inline]

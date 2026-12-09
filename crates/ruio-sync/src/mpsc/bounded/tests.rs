@@ -2,8 +2,8 @@ use std::cell::Cell;
 use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
@@ -411,6 +411,14 @@ fn permits_close_eof_and_drop_semantics() {
 
 #[test]
 fn ring_mid_write_try_recv_waits_and_late_publish_after_drop_does_not_leak() {
+    struct NotifySlowPath(mpsc::Sender<()>);
+
+    impl Wake for NotifySlowPath {
+        fn wake(self: Arc<Self>) {
+            let _ = self.0.send(());
+        }
+    }
+
     let ring = Ring::<usize>::new(4);
     let mut rx = Receiver {
         inner: Inner::Ring(ring.clone()),
@@ -421,14 +429,24 @@ fn ring_mid_write_try_recv_waits_and_late_publish_after_drop_does_not_leak() {
         Ok(seq) => seq,
         Err(_) => panic!("expected claim"),
     };
-    assert_eq!(rx.len(), 1);
+    // A later producer may finish while the head ticket is still being written.
+    ring.try_send(5678).unwrap();
+    assert_eq!(rx.len(), 2);
+
+    // Install an async waker that try_recv wakes before parking. Do not
+    // publish the head ticket until try_recv has reached that slow path.
+    let (notify, slow_path) = mpsc::channel();
+    let waker = Waker::from(Arc::new(NotifySlowPath(notify)));
+    assert!(rx.poll_recv(&mut Context::from_waker(&waker)).is_pending());
     std::thread::scope(|scope| {
         let reader = scope.spawn(|| rx.try_recv());
-        std::thread::yield_now();
+        let reached_slow_path = slow_path.recv_timeout(Duration::from_secs(5));
         // SAFETY: We exclusively claimed `claimed` above.
         unsafe { ring.write_slot(claimed, 1234) };
+        assert_eq!(reached_slow_path, Ok(()));
         assert_eq!(reader.join().unwrap(), Ok(1234));
     });
+    assert_eq!(rx.try_recv(), Ok(5678));
 
     // Now simulate drop(rx) while a writer holds an unpublished ticket.
     let payload = Arc::new(());
