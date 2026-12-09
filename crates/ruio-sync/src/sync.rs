@@ -10,7 +10,7 @@ pub(crate) use loom::sync::atomic;
 
 #[cfg(all(test, ruio_loom))]
 pub(crate) mod lock {
-    use std::sync::PoisonError;
+    use std::sync::{PoisonError, TryLockError};
 
     pub(crate) use loom::sync::MutexGuard as WaitMutexGuard;
     use loom::sync::atomic::{AtomicBool, Ordering};
@@ -51,6 +51,14 @@ pub(crate) mod lock {
 
         pub(crate) fn lock(&self) -> WaitMutexGuard<'_, T> {
             self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+
+        pub(crate) fn try_lock(&self) -> Option<WaitMutexGuard<'_, T>> {
+            match self.0.try_lock() {
+                Ok(guard) => Some(guard),
+                Err(TryLockError::Poisoned(err)) => Some(err.into_inner()),
+                Err(TryLockError::WouldBlock) => None,
+            }
         }
     }
 }

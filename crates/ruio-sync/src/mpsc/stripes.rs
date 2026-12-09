@@ -2,10 +2,10 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Poll, Waker, ready};
 
-use crate::park::WaitMutex as Mutex;
+use crate::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use crate::sync::lock::WaitMutex as Mutex;
 
 use super::{Waiter, wake};
 
@@ -195,6 +195,7 @@ impl<T> Drop for Receiver<T> {
     }
 }
 
+#[cfg(all(test, not(ruio_loom)))]
 #[test]
 fn a_hole_pins_the_phase_across_ticket_wraparound() {
     use std::sync::atomic::Ordering::Relaxed;

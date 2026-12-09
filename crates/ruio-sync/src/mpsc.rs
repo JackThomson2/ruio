@@ -1,8 +1,10 @@
 //! Multi-producer, single-consumer FIFO channels (unbounded and bounded).
 
 mod bounded;
+#[cfg(all(test, ruio_loom))]
+mod loom_tests;
 mod stripes;
-#[cfg(test)]
+#[cfg(all(test, not(ruio_loom)))]
 mod tests;
 
 use std::collections::VecDeque;
@@ -13,9 +15,15 @@ use std::task::{Context, Poll, Wake, Waker, ready};
 
 use crate::coop::{cooperative, poll_proceed};
 use crate::notify::Notify;
-use crate::park::{WaitMutex as Mutex, WaitMutexGuard as MutexGuard};
+use crate::sync::lock::{WaitMutex as Mutex, WaitMutexGuard as MutexGuard};
 pub use bounded::{Permit, Receiver, Sender, channel};
 pub use error::{SendError, SendTimeoutError, TryRecvError, TrySendError};
+
+// Only the sender refcount participates in the close protocol.
+#[cfg(all(test, ruio_loom))]
+use loom::sync::Arc as SenderArc;
+#[cfg(not(all(test, ruio_loom)))]
+use std::sync::Arc as SenderArc;
 
 /// Channel error types for [`UnboundedSender`], [`UnboundedReceiver`],
 /// [`Sender`], and [`Receiver`].
@@ -187,7 +195,7 @@ struct Writers<T> {
 }
 
 /// The sending half. Cloning it never clones a message.
-pub struct UnboundedSender<T>(Arc<Writers<T>>);
+pub struct UnboundedSender<T>(SenderArc<Writers<T>>);
 
 /// The receiving half. A closed queue can still contain accepted messages.
 pub struct UnboundedReceiver<T> {
@@ -216,7 +224,7 @@ pub fn unbounded_channel<T>() -> (UnboundedSender<T>, UnboundedReceiver<T>) {
         striped: OnceLock::new(),
     };
     (
-        UnboundedSender(Arc::new(tx)),
+        UnboundedSender(SenderArc::new(tx)),
         UnboundedReceiver {
             shared,
             ready: VecDeque::new(),
@@ -253,7 +261,7 @@ impl<T> UnboundedSender<T> {
 
     /// Returns `true` if both senders belong to the same channel.
     pub fn same_channel(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        SenderArc::ptr_eq(&self.0, &other.0)
     }
 
     /// Returns `true` if the receiver has been closed or dropped.
