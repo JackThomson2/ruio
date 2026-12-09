@@ -8,11 +8,9 @@
 //!   (no per-slot `std::sync::Mutex` allocations). Starting `tail_pos` at
 //!   `cap` means zero-initialized slots (`pos = 0, rem = 0, locked = 0`) never
 //!   match any receiver cursor without running a per-slot init loop.
-//! - **Fused `AtomicU64` publish/tail state (`pub_state`):** packs `B_CLOSED`
-//!   (bit `0`), a 4-bit active-waiter shard mask (bits `1..5`), `B_SENDING`
-//!   (bit `5`, serializing sends/subscribes/drops), and a 58-bit monotonic
-//!   tail position (bits `6..64`). `Receiver::try_recv` on an empty or lagged
-//!   channel and `Receiver::len` require **zero** locks.
+//! - **Publication:** the tail position, closed flag and waiter shard mask
+//!   share one word. Its lock bit serializes updates; ready receivers can
+//!   sample the published position without taking the lock.
 //! - **Packed 32-bit slot state + zero-clone last-reader move:** each slot
 //!   packs `SLOT_LOCKED` (bit `31`) and `rem` (bits `0..31`) in one
 //!   `AtomicU32`. Non-lagging sends observing `state == 0` write the slot with
@@ -47,13 +45,12 @@ const NUM_SHARDS: usize = 4;
 
 /// Bit `0`: all strong [`Sender`] handles have been dropped.
 const B_CLOSED: u64 = 1 << 0;
-/// Bits `1..5`: 4-bit active waiter shard mask.
+/// Bits `1..5`: active waiter shards.
 const SHARD_MASK: u64 = 0b1111 << 1;
-/// Bit `5`: exclusive writer/subscriber lock on `pub_state` and `rx_cnt`.
+/// Bit `5`: exclusive lock for all changes to the tail word and `rx_cnt`.
 const B_SENDING: u64 = 1 << 5;
-/// Bits `6..64`: 58-bit monotonic tail sequence position.
 const POS_SHIFT: u32 = 6;
-const POS_RAW_MASK: u64 = (1u64 << 58) - 1;
+const POS_RAW_MASK: u64 = u64::MAX >> POS_SHIFT;
 
 /// Bit `31` of `Slot::state`: exclusive access to `Slot::pos` and `Slot::val`.
 const SLOT_LOCKED: u32 = 1 << 31;
@@ -474,8 +471,7 @@ unsafe fn drain_shard(list: &mut WaitList, batch: &mut WakeBatch) {
 
 #[repr(C)]
 struct SharedHeader<T> {
-    /// Bit `0` = `B_CLOSED`, bits `1..5` = `SHARD_MASK`, bit `5` = `B_SENDING`,
-    /// bits `6..64` = 58-bit `tail_pos`.
+    /// Tail position, lock bit, waiter shard mask and closed flag.
     pub_state: AtomicU64,
     /// Number of active [`Receiver`] handles (mutated under `B_SENDING`).
     rx_cnt: AtomicUsize,
@@ -497,6 +493,47 @@ struct SharedHeader<T> {
     /// Sharded intrusive waiter lists for tasks parked in [`Receiver::recv`].
     shards: [ShardLock; NUM_SHARDS],
     _marker: PhantomData<T>,
+}
+
+/// Only the owner of B_SENDING can change the tail, membership or shard
+/// bits. `word` is the next unlocked state; dropping the guard publishes it.
+struct TailGuard<'a> {
+    tail: &'a AtomicU64,
+    word: u64,
+}
+
+impl TailGuard<'_> {
+    #[inline]
+    fn position(&self) -> u64 {
+        self.word >> POS_SHIFT
+    }
+
+    /// Mark a shard only while the receiver still needs a wake. The caller
+    /// holds the shard lock through insertion, even after releasing the tail.
+    #[inline]
+    fn register(mut self, next: u64, bit: u64) -> bool {
+        if self.position() != next || self.word & B_CLOSED != 0 {
+            return false;
+        }
+        self.word |= bit;
+        true
+    }
+
+    /// Publish and unlock in one store. Registrations not in the returned
+    /// mask must recheck the new state before they can park.
+    #[inline]
+    fn publish(mut self, state: u64) -> u64 {
+        let mask = self.word & SHARD_MASK;
+        self.word = state & !SHARD_MASK;
+        mask
+    }
+}
+
+impl Drop for TailGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.tail.store(self.word, Ordering::Release);
+    }
 }
 
 /// Ensures the heap block is still freed if a slot's `T::drop` panics during
@@ -588,59 +625,35 @@ impl<T> SharedHeader<T> {
     }
 
     #[inline(always)]
-    fn acquire_sending(&self) -> u64 {
-        let prev = self.pub_state.fetch_or(B_SENDING, Ordering::Acquire);
-        if (prev & B_SENDING) == 0 {
-            prev
-        } else {
-            self.acquire_sending_slow()
+    fn try_lock_tail(&self) -> Option<u64> {
+        let word = self.pub_state.load(Ordering::Relaxed);
+        if word & B_SENDING != 0 {
+            return None;
+        }
+        self.pub_state
+            .compare_exchange_weak(word, word | B_SENDING, Ordering::Acquire, Ordering::Relaxed)
+            .ok()
+    }
+
+    #[inline(always)]
+    fn lock_tail(&self) -> TailGuard<'_> {
+        let word = self
+            .try_lock_tail()
+            .unwrap_or_else(|| self.lock_tail_slow());
+        TailGuard {
+            tail: &self.pub_state,
+            word,
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn acquire_sending_slow(&self) -> u64 {
+    fn lock_tail_slow(&self) -> u64 {
         let mut spins = 0u32;
         loop {
-            if (self.pub_state.load(Ordering::Relaxed) & B_SENDING) == 0 {
-                let prev = self.pub_state.fetch_or(B_SENDING, Ordering::Acquire);
-                if (prev & B_SENDING) == 0 {
-                    return prev;
-                }
-            }
             spin_wait(&mut spins);
-        }
-    }
-
-    /// Publish `pos + 1`, release `B_SENDING`, and claim+clear any active
-    /// `SHARD_MASK` bits.
-    #[inline(always)]
-    fn finish_send(&self, s: u64) -> u64 {
-        if (s & SHARD_MASK) == 0 {
-            // Bit 5 (`B_SENDING`) is 1: adding `B_SENDING` clears bit 5,
-            // carries +1 into `tail_pos` (bits 6..64), and returns `prev`.
-            let prev = self.pub_state.fetch_add(B_SENDING, Ordering::AcqRel);
-            let mask = prev & SHARD_MASK;
-            if mask == 0 {
-                return 0;
-            }
-            return mask | (self.pub_state.fetch_and(!SHARD_MASK, Ordering::AcqRel) & SHARD_MASK);
-        }
-        self.finish_send_with_waiters(s | B_SENDING)
-    }
-
-    #[inline(always)]
-    fn finish_send_with_waiters(&self, mut cur: u64) -> u64 {
-        loop {
-            let next = cur.wrapping_add(B_SENDING) & !SHARD_MASK;
-            match self.pub_state.compare_exchange_weak(
-                cur,
-                next,
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return cur & SHARD_MASK,
-                Err(actual) => cur = actual,
+            if let Some(word) = self.try_lock_tail() {
+                return word;
             }
         }
     }
@@ -861,19 +874,9 @@ impl<T> Drop for Sender<T> {
     #[inline]
     fn drop(&mut self) {
         if self.shared.num_tx.fetch_sub(1, Ordering::AcqRel) == 1 {
-            let mut cur = self.shared.pub_state.load(Ordering::Relaxed);
-            let mask = loop {
-                let next = (cur | B_CLOSED) & !SHARD_MASK;
-                match self.shared.pub_state.compare_exchange_weak(
-                    cur,
-                    next,
-                    Ordering::AcqRel,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => break cur & SHARD_MASK,
-                    Err(actual) => cur = actual,
-                }
-            };
+            let tail = self.shared.lock_tail();
+            let closed = tail.word | B_CLOSED;
+            let mask = tail.publish(closed);
             if mask != 0 {
                 self.shared.wake_shards(mask);
             }
@@ -905,27 +908,22 @@ impl<T> Sender<T> {
         if self.shared.rx_cnt.load(Ordering::Relaxed) == 0 {
             return Err(error::SendError(value));
         }
-        let (s, pos, rem, slot, old_rem) = loop {
-            let s = self.shared.acquire_sending();
+        let (tail, pos, rem, slot, old_rem) = loop {
+            let tail = self.shared.lock_tail();
             let rem = self.shared.rx_cnt.load(Ordering::Relaxed);
             if rem == 0 {
-                self.shared
-                    .pub_state
-                    .fetch_and(!B_SENDING, Ordering::Release);
                 return Err(error::SendError(value));
             }
-            let pos = s >> POS_SHIFT;
+            let pos = tail.position();
             let idx = (pos as usize) & self.shared.mask;
             // SAFETY: `idx < self.shared.cap`.
             let slot = unsafe { self.shared.slot_at(idx) };
             if let Some(old_rem) = slot.try_lock_for_write() {
-                break (s, pos, rem, slot, old_rem);
+                break (tail, pos, rem, slot, old_rem);
             }
             // The reader may be running user Clone code which itself needs
             // the tail, for instance to subscribe. Retry at the current tail.
-            self.shared
-                .pub_state
-                .fetch_and(!B_SENDING, Ordering::Release);
+            drop(tail);
             slot.wait_for_reader();
         };
         if std::mem::needs_drop::<T>() && old_rem != 0 {
@@ -938,7 +936,7 @@ impl<T> Sender<T> {
             // SAFETY: Holding `SLOT_LOCKED` grants exclusive write access to `slot.val`.
             unsafe { ptr::write(val_ptr, value) };
             slot.state.store(rem as u32, Ordering::Release);
-            let mask = self.shared.finish_send(s);
+            let mask = tail.publish((pos + 1) << POS_SHIFT);
             // Drop any overwritten value outside both `slot` and `B_SENDING`.
             drop(old_val);
             if mask != 0 {
@@ -954,7 +952,7 @@ impl<T> Sender<T> {
         // SAFETY: The same exclusive access covers `slot.val`.
         unsafe { ptr::write(slot.val.get().cast::<T>(), value) };
         slot.state.store(rem as u32, Ordering::Release);
-        let mask = self.shared.finish_send(s);
+        let mask = tail.publish((pos + 1) << POS_SHIFT);
         if mask != 0 {
             self.shared.wake_shards(mask);
         }
@@ -981,8 +979,8 @@ impl<T> Sender<T> {
     /// Returns the number of queued values still retained for at least one
     /// active receiver.
     pub fn len(&self) -> usize {
-        let s = self.shared.acquire_sending();
-        let tail_pos = s >> POS_SHIFT;
+        let tail = self.shared.lock_tail();
+        let tail_pos = tail.position();
         let base_idx = (tail_pos as usize) & self.shared.mask;
         let mut low = 0usize;
         let mut high = self.shared.cap;
@@ -997,24 +995,17 @@ impl<T> Sender<T> {
                 high = mid;
             }
         }
-        self.shared
-            .pub_state
-            .fetch_and(!B_SENDING, Ordering::Release);
         self.shared.cap - low
     }
 
     /// Returns `true` if no queued values remain unread by active receivers.
     pub fn is_empty(&self) -> bool {
-        let s = self.shared.acquire_sending();
-        let tail_pos = s >> POS_SHIFT;
+        let tail = self.shared.lock_tail();
+        let tail_pos = tail.position();
         let idx = (tail_pos.wrapping_sub(1) as usize) & self.shared.mask;
         // SAFETY: `idx < self.shared.cap`.
         let slot = unsafe { self.shared.slot_at(idx) };
-        let empty = (slot.state.load(Ordering::Acquire) & REM_MASK) == 0;
-        self.shared
-            .pub_state
-            .fetch_and(!B_SENDING, Ordering::Release);
-        empty
+        (slot.state.load(Ordering::Acquire) & REM_MASK) == 0
     }
 
     /// Returns the number of active [`Receiver`] handles.
@@ -1155,12 +1146,12 @@ impl PollWaiter {
 
 #[inline]
 fn new_receiver<T>(shared: SharedArc<T>) -> Receiver<T> {
-    let s = shared.acquire_sending();
+    let tail = shared.lock_tail();
     let cur = shared.rx_cnt.load(Ordering::Relaxed);
     assert!(cur < MAX_RECEIVERS, "max receivers");
     shared.rx_cnt.store(cur + 1, Ordering::Release);
-    let next = s >> POS_SHIFT;
-    shared.pub_state.fetch_and(!B_SENDING, Ordering::Release);
+    let next = tail.position();
+    drop(tail);
     Receiver {
         shared,
         next,
@@ -1384,9 +1375,7 @@ fn handle_lag_cold<T: Clone>(
     shared: &SharedHeader<T>,
     next: &mut u64,
 ) -> Result<T, error::TryRecvError> {
-    let s = shared.acquire_sending();
-    let tail_pos = s >> POS_SHIFT;
-    shared.pub_state.fetch_and(!B_SENDING, Ordering::Release);
+    let tail_pos = shared.lock_tail().position();
     let oldest = tail_pos.wrapping_sub(shared.cap as u64) & POS_RAW_MASK;
     let missed = oldest.wrapping_sub(*next) & POS_RAW_MASK;
     if missed > 0 {
@@ -1403,13 +1392,11 @@ impl<T> Drop for Receiver<T> {
         if let Some(slot) = self.poll_waiter.as_mut() {
             slot.unlink(&self.shared);
         }
-        let s = self.shared.acquire_sending();
+        let tail = self.shared.lock_tail();
         let new_rx = self.shared.rx_cnt.load(Ordering::Relaxed) - 1;
         self.shared.rx_cnt.store(new_rx, Ordering::Release);
-        let until = s >> POS_SHIFT;
-        self.shared
-            .pub_state
-            .fetch_and(!B_SENDING, Ordering::Release);
+        let until = tail.position();
+        drop(tail);
         if new_rx == 0 {
             // Pair with `Sender::closed()`'s `SeqCst` load of `rx_cnt` and
             // `Notify::notified()`'s `SeqCst` epoch snapshot.
@@ -1550,6 +1537,13 @@ unsafe fn poll_recv_slow<T: Clone>(
         let bit = 1u64 << (1 + shard);
         let cloned = cx.waker().clone();
         let mut list = shared.shards[shard].lock();
+        // Lock order is shard then tail. Publishers release the tail before
+        // draining any shard, so the list is stable across this registration.
+        if !shared.lock_tail().register(*next, bit) {
+            drop(list);
+            drop(cloned);
+            continue;
+        }
         // SAFETY: `node` is pinned and live for the duration of the wait.
         let waiter = unsafe { node.as_ref() };
         waiter.woken.store(0, Ordering::Relaxed);
@@ -1559,23 +1553,6 @@ unsafe fn poll_recv_slow<T: Clone>(
         unsafe { (*waiter.waker.get()).write(cloned) };
         // SAFETY: `node` is pinned and unlinked.
         unsafe { list.push_back(node) };
-
-        // Single-word modification order with `Sender::send` / `Sender::drop`.
-        let prev = shared.pub_state.fetch_or(bit, Ordering::AcqRel);
-        if (prev >> POS_SHIFT) != *next || (prev & B_CLOSED) != 0 {
-            // SAFETY: Still holding `shards[shard].lock()` since `push_back`.
-            unsafe { list.remove(node) };
-            if list.head.is_none() {
-                shared.pub_state.fetch_and(!bit, Ordering::Release);
-            }
-            // SAFETY: Still holding `shards[shard].lock()`.
-            unsafe { *waiter.has_waker.get() = false };
-            // SAFETY: We just wrote `cloned` into `waker` under this lock.
-            let w = unsafe { waiter.waker.get().cast::<Waker>().read() };
-            drop(list);
-            drop(w);
-            continue;
-        }
 
         *shard_slot = shard as u8;
         *stage = STAGE_PARKED;
@@ -1664,9 +1641,7 @@ fn unlink_waiter<T>(shared: &SharedHeader<T>, waiter: &Waiter, shard: u8, stage:
         // SAFETY: Still parked in `list` while `woken == 0`.
         unsafe { list.remove(node) };
         if list.head.is_none() {
-            shared
-                .pub_state
-                .fetch_and(!(1u64 << (1 + shard)), Ordering::Release);
+            shared.lock_tail().word &= !(1u64 << (1 + shard));
         }
         // SAFETY: Shard lock synchronizes `has_waker` while `woken == 0`.
         let has_waker = unsafe { *waiter.has_waker.get() };

@@ -31,6 +31,22 @@ fn publication_races_receiver_registration() {
 }
 
 #[test]
+fn concurrent_publishers_deliver_the_same_order_to_each_subscriber() {
+    model(|| {
+        let (tx, mut a) = channel(2);
+        let mut b = tx.subscribe();
+        let other = tx.clone();
+        let worker = thread::spawn(move || assert_eq!(other.send(1).unwrap(), 2));
+        assert_eq!(tx.send(2).unwrap(), 2);
+        worker.join().unwrap();
+
+        let order = [a.try_recv().unwrap(), a.try_recv().unwrap()];
+        assert!(order == [1, 2] || order == [2, 1]);
+        assert_eq!([b.try_recv().unwrap(), b.try_recv().unwrap()], order);
+    });
+}
+
+#[test]
 fn overwrite_does_not_hold_the_tail_while_waiting_for_clone() {
     struct Message(Option<super::Sender<Message>>);
 
