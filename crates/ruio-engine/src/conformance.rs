@@ -15,8 +15,8 @@ const PATIENCE: Duration = Duration::from_secs(10);
 /// Builds an engine with `builder` and turns it as the executor does,
 /// through the contract alone, failing where the engine breaks the
 /// contract in a way a test with no I/O can see: unparks from this thread
-/// and another, a park's timeout, and the deadline timer. It parks for a
-/// tenth of a second or so in all.
+/// and another, a park's timeout, and the deadline timer and its windows.
+/// It parks for a fifth of a second or so in all.
 ///
 /// An engine's tests call it with each configuration worth checking.
 ///
@@ -70,6 +70,23 @@ pub fn check<E: Engine>(builder: &E::Builder) {
         .unwrap();
     park_until_the_timer_fires(&engine);
     assert!(E::monotonic_now() >= deadline, "the timer fired early");
+
+    // A window's wake comes within it.
+    let earliest = E::monotonic_now() + SHORT;
+    engine.wake_between(earliest, earliest + SHORT).unwrap();
+    park_until_the_timer_fires(&engine);
+    assert!(E::monotonic_now() >= earliest, "the timer fired early");
+
+    // A window that ends sooner draws in the end of a wider one.
+    let earliest = E::monotonic_now() + SHORT;
+    engine
+        .wake_between(earliest, earliest + Duration::from_secs(3600))
+        .unwrap();
+    engine
+        .wake_between(earliest + SHORT, earliest + SHORT)
+        .unwrap();
+    park_until_the_timer_fires(&engine);
+    assert!(E::monotonic_now() >= earliest, "the timer fired early");
 
     // An unparker outlives its engine, and then does nothing.
     drop(entered);

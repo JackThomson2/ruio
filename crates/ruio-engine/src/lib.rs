@@ -123,6 +123,30 @@ pub trait Engine: Sized + 'static {
     /// that fails.
     fn wake_at(&self, deadline: Duration) -> io::Result<()>;
 
+    /// Makes sure the engine wakes between `earliest` and `latest`, times on
+    /// the clock of [`monotonic_now`](Engine::monotonic_now), as
+    /// [`wake_at`](Engine::wake_at) does by `earliest`, but free to put the
+    /// wake off until `latest`: so that the system can wake the thread for
+    /// it together with other work due by then, the program's own or other
+    /// programs', and wake it less often. A park returns within the window
+    /// however long it would have waited, and
+    /// [`timer_fired`](Engine::timer_fired) then says so.
+    ///
+    /// The window arms the timer `wake_at` arms, which takes the earliest
+    /// start and the earliest end of those it has been given since it last
+    /// fired; `wake_at` gives a window with no room. A `latest` before
+    /// `earliest` counts as `earliest`. An engine that cannot put a wake off
+    /// wakes at `earliest`, as this does unless the engine overrides it.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Engine::wake_at`].
+    #[inline]
+    fn wake_between(&self, earliest: Duration, latest: Duration) -> io::Result<()> {
+        let _ = latest;
+        self.wake_at(earliest)
+    }
+
     /// Whether the timer [`wake_at`](Engine::wake_at) armed has fired since
     /// this was last asked. Asking clears it.
     fn timer_fired(&self) -> bool;
