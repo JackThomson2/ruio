@@ -108,6 +108,25 @@ fn a_reset_sleep_waits_for_the_new_deadline() {
     assert!(start.elapsed() < Duration::from_millis(10) + SLACK);
 }
 
+/// A sleep with a tolerance ends no earlier than its deadline, and no later
+/// than its tolerance lets it: when in between is the system's choice on
+/// macOS and iOS, and at the deadline elsewhere.
+#[test]
+fn a_tolerant_sleep_ends_within_its_tolerance() {
+    let runtime = Runtime::new().unwrap();
+    let duration = Duration::from_millis(20);
+    let tolerance = Duration::from_millis(100);
+    let start = Instant::now();
+    runtime.block_on(async {
+        let mut nap = sleep(duration);
+        nap.set_tolerance(tolerance);
+        nap.await;
+    });
+    let elapsed = start.elapsed();
+    assert!(elapsed >= duration, "{elapsed:?}");
+    assert!(elapsed < duration + tolerance + SLACK, "{elapsed:?}");
+}
+
 #[test]
 fn dropped_and_endless_sleeps_do_not_hold_the_runtime() {
     let runtime = Runtime::new().unwrap();

@@ -149,6 +149,15 @@ impl Interval {
     pub fn set_missed_tick_behavior(&mut self, behavior: MissedTickBehavior) {
         self.missed_tick_behavior = behavior;
     }
+
+    /// Lets each tick come as much as `tolerance` late, so that the runtime
+    /// can wake for it together with other work due by then, as
+    /// [`Sleep::set_tolerance`] lets a sleep end late. A tick that comes late
+    /// by less than a period moves none of those after it.
+    #[inline]
+    pub fn set_tolerance(&mut self, tolerance: Duration) {
+        self.sleep.set_tolerance(tolerance);
+    }
 }
 
 impl fmt::Debug for Interval {

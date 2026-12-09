@@ -890,6 +890,24 @@ baseline are used only when probed.
   arms many timers reads it once. A deadline that passed during the pass
   is armed, and fires at the next tick, rather than ending at once; none
   ends early.
+  A sleep or interval may be given a tolerance (`set_tolerance`), how
+  much later than its tick it may fire, which the wheel keeps with the
+  timer as its slack, in whole ticks. The wheel reports its next deadline
+  with the latest tick the wake for it may be put off to: the earliest of
+  the timers' deadlines with their slack added. A slot's timers are due
+  no earlier than it begins, so the wheel looks through the slots that
+  begin before that tick, up to 64 more timers, and a slot it does not
+  look through bounds the tick by its start; a wheel whose count of
+  timers with slack is zero looks through none. The scheduler hands the
+  engine that window (`Engine::wake_between`), within which kqueue lets
+  the system choose when to wake the thread (see below), and the other
+  engines wake at its start. Every timer due by the wake fires then, so
+  the timers within each other's tolerance share one. A hundred tasks
+  sleeping 50 to 250 ms at a time for 4 s at the default class woke the
+  process 1,933 times with no tolerance, 403 times with a tenth of each
+  sleep and 202 with a quarter, the sleeps ending 1.1, 6.1 and 12.5 ms
+  late on average; ten tasks woke it 247, 153 and 89 times. Those are the
+  process's interrupt wake-ups, as `proc_pid_rusage` counts them.
   An `Interval` (`time::interval`) ticks at a period: it keeps one
   `Sleep`, which it resets to the next tick's deadline as each ends, so a
   tick costs the wheel one removal and one arm, reads the clock once and

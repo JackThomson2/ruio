@@ -573,12 +573,15 @@ impl Scheduler {
         }
         self.take_remote();
         self.fire_timers();
-        // The engine's own timer wakes it for the earliest timer, so a park
-        // needs no timeout, and no turn needs the time until a timer is due.
+        // The engine's own timer wakes it for the earliest timer, within the
+        // window the timers due then leave it, so a park needs no timeout,
+        // and no turn needs the time until a timer is due.
         let turned = self
             .timers
-            .next_deadline()
-            .map_or(Ok(()), |deadline| Engine::wake_at(&self.engine, deadline))
+            .next_wake()
+            .map_or(Ok(()), |(earliest, latest)| {
+                Engine::wake_between(&self.engine, earliest, latest)
+            })
             .and_then(|()| {
                 if !self.has_ready_tasks() && !main.is_woken() {
                     self.wait(main)

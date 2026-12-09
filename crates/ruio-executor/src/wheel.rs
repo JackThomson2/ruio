@@ -13,6 +13,13 @@
 //! Inserting and removing a timer take constant time, and finding the next
 //! deadline takes one bit scan per level, and a look through the timers of
 //! one slot, up to [`SCAN_LIMIT`] of them, when that slot is above level 0.
+//!
+//! A timer may have a slack: how many ticks after its deadline it may fire.
+//! While one does, finding the next deadline also looks through the slot
+//! that holds it at level 0, and through the slots that follow while they
+//! begin before the wake for it must come, up to [`SCAN_LIMIT`] more
+//! timers, to tell how long that wake may be put off without any timer
+//! firing later than its slack lets it ([`Expiration`]).
 
 use std::mem;
 
@@ -29,10 +36,11 @@ const MAX_DISTANCE: u64 = 1 << (SLOT_BITS * LEVELS as u32);
 /// Marks the end of a list.
 const NONE: u32 = u32::MAX;
 
-/// How many timers of a slot above level 0 the wheel looks through for the
-/// earliest deadline among them. A slot with more reports its start, where
-/// its timers move down a level, as the earliest bound the wheel knows in
-/// constant time.
+/// How many timers of a slot the wheel looks through for the earliest
+/// deadline among them. A slot with more reports its start, where its
+/// timers move down a level, as the earliest bound the wheel knows in
+/// constant time, and no slack. The wheel looks through as many more, in
+/// the slots that follow, for their slack.
 const SCAN_LIMIT: usize = 64;
 
 /// Names a timer in a [`Wheel`].
@@ -40,6 +48,26 @@ const SCAN_LIMIT: usize = 64;
 pub(crate) struct Key {
     index: u32,
     generation: u32,
+}
+
+/// When the wheel next has timers due: at `earliest`, the earliest deadline
+/// among them or a bound below it, and by `latest`, the latest tick to which
+/// the wake for them may be put off without any timer firing later than its
+/// slack lets it. `latest` is not before `earliest`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Expiration {
+    pub(crate) earliest: u64,
+    pub(crate) latest: u64,
+}
+
+impl Expiration {
+    /// A wake at `tick` that cannot be put off.
+    fn at(tick: u64) -> Self {
+        Self {
+            earliest: tick,
+            latest: tick,
+        }
+    }
 }
 
 /// Timers with wakers, ordered by deadline.
@@ -52,6 +80,8 @@ pub(crate) struct Wheel {
     free: u32,
     /// The timers of a slot being processed, kept to reuse the allocation.
     scratch: Vec<u32>,
+    /// How many queued timers have a slack.
+    tolerant: usize,
 }
 
 struct Level {
@@ -63,6 +93,8 @@ struct Level {
 
 struct Entry {
     generation: u32,
+    /// How many ticks after its deadline the timer may fire.
+    slack: u32,
     deadline: u64,
     /// The task waiting for the timer, held as the thread holds wakers: a
     /// task of its runtime by a local reference, which costs no atomic
@@ -102,6 +134,7 @@ impl Wheel {
             entries: Vec::new(),
             free: NONE,
             scratch: Vec::new(),
+            tolerant: 0,
         }
     }
 
@@ -111,10 +144,10 @@ impl Wheel {
     }
 
     /// Adds a timer due at `deadline`, which should be after the current
-    /// tick, to wake `waker`. A deadline beyond the wheel's reach is brought
-    /// in to its edge, so the timer fires early there and its owner has to
-    /// check the time.
-    pub(crate) fn insert(&mut self, deadline: u64, waker: Alarm) -> Key {
+    /// tick, and allowed to fire `slack` ticks after it, to wake `waker`. A
+    /// deadline beyond the wheel's reach is brought in to its edge, so the
+    /// timer fires early there and its owner has to check the time.
+    pub(crate) fn insert(&mut self, deadline: u64, slack: u32, waker: Alarm) -> Key {
         debug_assert!(
             deadline > self.elapsed,
             "{deadline} is not after {}",
@@ -124,11 +157,13 @@ impl Wheel {
         let index = self.allocate();
         let entry = &mut self.entries[index as usize];
         entry.deadline = deadline;
+        entry.slack = slack;
         entry.waker = Some(waker);
         let key = Key {
             index,
             generation: entry.generation,
         };
+        self.tolerant += usize::from(slack != 0);
         self.link(index);
         key
     }
@@ -151,7 +186,9 @@ impl Wheel {
     /// Removes a timer, fired or not. Returns its waker, if it still had one,
     /// for the caller to drop after releasing the wheel.
     pub(crate) fn remove(&mut self, key: Key) -> Option<Alarm> {
-        self.entry(key)?;
+        let entry = self.entry(key)?;
+        let tolerant = entry.slack != 0 && matches!(entry.state, State::Queued { .. });
+        self.tolerant -= usize::from(tolerant);
         self.unlink(key.index);
         let entry = &mut self.entries[key.index as usize];
         entry.generation = entry.generation.wrapping_add(1);
@@ -160,34 +197,60 @@ impl Wheel {
         entry.waker.take()
     }
 
-    /// The earliest tick at which a timer is due, or, for a slot above
-    /// level 0 with more than [`SCAN_LIMIT`] timers, the tick its timers
-    /// move down a level at, which is before any of them is due. Waking at
-    /// a timer's deadline rather than at each slot it moves down through
+    /// When the wheel next has timers due, if it has any. They are due at
+    /// the earliest deadline of the first slot's timers, or, for a slot with
+    /// more than [`SCAN_LIMIT`] timers, at the tick its timers move down a
+    /// level at, or fire, which is before any of them is due. Waking at a
+    /// timer's deadline rather than at each slot it moves down through
     /// spares a sleeper a wake-up per level: [`advance`](Self::advance)
     /// moves the timers down as it goes.
-    pub(crate) fn next_expiration(&self) -> Option<u64> {
-        let (level, slot, tick) = self.next_slot()?;
-        if level == 0 {
-            return Some(tick);
+    ///
+    /// The wake may be put off until the earliest of the timers' deadlines
+    /// with their slack added. A slot's timers are due no earlier than it
+    /// begins, so the wheel looks through the slots that begin before that,
+    /// up to [`SCAN_LIMIT`] timers of theirs, and puts the wake off no later
+    /// than the start of a slot it does not look through.
+    pub(crate) fn next_expiration(&self) -> Option<Expiration> {
+        let (mut level, mut slot, start) = self.next_slot()?;
+        if level == 0 && self.tolerant == 0 {
+            return Some(Expiration::at(start));
         }
-        Some(self.earliest_in(level, slot).unwrap_or(tick))
+        let mut left = SCAN_LIMIT;
+        let Some(mut due) = self.scan(level, slot, &mut left) else {
+            return Some(Expiration::at(start));
+        };
+        left = SCAN_LIMIT;
+        while due.latest > due.earliest
+            && let Some((later_level, later_slot, begins)) = self.slot_after(level, slot)
+            && begins < due.latest
+        {
+            match self.scan(later_level, later_slot, &mut left) {
+                Some(later) => due.latest = due.latest.min(later.latest),
+                None => due.latest = begins,
+            }
+            (level, slot) = (later_level, later_slot);
+        }
+        Some(due)
     }
 
-    /// The earliest deadline of the timers in a slot, if it holds no more
-    /// than [`SCAN_LIMIT`].
-    fn earliest_in(&self, level: usize, slot: usize) -> Option<u64> {
+    /// When the timers of a slot are due, if it holds no more than `left`
+    /// of them, which it counts off: at the earliest of their deadlines,
+    /// and by the earliest of their deadlines with their slack added.
+    fn scan(&self, level: usize, slot: usize, left: &mut usize) -> Option<Expiration> {
         let mut index = self.levels[level].heads[slot];
-        let mut earliest = u64::MAX;
-        for _ in 0..SCAN_LIMIT {
+        let mut due = Expiration::at(u64::MAX);
+        while *left != 0 {
+            *left -= 1;
             let entry = self.entries.get(index as usize)?;
             let State::Queued { next, .. } = entry.state else {
                 return None;
             };
-            earliest = earliest.min(entry.deadline);
+            due.earliest = due.earliest.min(entry.deadline);
+            let latest = entry.deadline.saturating_add(entry.slack.into());
+            due.latest = due.latest.min(latest);
             index = next;
             if index == NONE {
-                return Some(earliest);
+                return Some(due);
             }
         }
         None
@@ -216,6 +279,7 @@ impl Wheel {
             for &index in &taken {
                 let entry = &mut self.entries[index as usize];
                 if entry.deadline <= tick {
+                    self.tolerant -= usize::from(entry.slack != 0);
                     entry.state = State::Fired;
                     wakers.extend(entry.waker.take());
                 } else {
@@ -248,6 +312,7 @@ impl Wheel {
                 .expect("too many timers");
             self.entries.push(Entry {
                 generation: 0,
+                slack: 0,
                 deadline: 0,
                 waker: None,
                 state: State::Fired,
@@ -323,7 +388,22 @@ impl Wheel {
     /// tick it comes due. Timers on a lower level are always due before any
     /// on a higher one.
     fn next_slot(&self) -> Option<(usize, usize, u64)> {
-        (0..LEVELS).find_map(|level| {
+        self.first_slot_from(0)
+    }
+
+    /// The first slot with timers after `slot` of `level`, and the tick it
+    /// comes due.
+    fn slot_after(&self, level: usize, slot: usize) -> Option<(usize, usize, u64)> {
+        match self.levels[level].slot_after(self.elapsed, level, slot) {
+            Some((slot, tick)) => Some((level, slot, tick)),
+            None => self.first_slot_from(level + 1),
+        }
+    }
+
+    /// The first slot with timers on the lowest level from `level` up that
+    /// has any, and the tick it comes due.
+    fn first_slot_from(&self, level: usize) -> Option<(usize, usize, u64)> {
+        (level..LEVELS).find_map(|level| {
             let (slot, tick) = self.levels[level].next_slot(self.elapsed, level)?;
             Some((level, slot, tick))
         })
@@ -334,15 +414,28 @@ impl Level {
     /// The first occupied slot at or after the one `elapsed` falls in, and
     /// the tick that slot begins.
     fn next_slot(&self, elapsed: u64, level: usize) -> Option<(usize, u64)> {
-        if self.occupied == 0 {
+        self.slot_from(elapsed, level, 0)
+    }
+
+    /// The first occupied slot after `slot`, and the tick that slot begins.
+    fn slot_after(&self, elapsed: u64, level: usize, slot: usize) -> Option<(usize, u64)> {
+        let current = slot_for(elapsed, level) as u32;
+        let ahead = (slot as u32 + SLOTS as u32 - current) % SLOTS as u32;
+        self.slot_from(elapsed, level, ahead + 1)
+    }
+
+    /// The first occupied slot `skip` or more slots on from the one `elapsed`
+    /// falls in, and the tick that slot begins.
+    fn slot_from(&self, elapsed: u64, level: usize, skip: u32) -> Option<(usize, u64)> {
+        let current = slot_for(elapsed, level) as u32;
+        let rotated = self.occupied.rotate_right(current).checked_shr(skip)?;
+        if rotated == 0 {
             return None;
         }
-        let shift = level as u32 * SLOT_BITS;
-        let current = ((elapsed >> shift) % SLOTS as u64) as u32;
-        let ahead = self.occupied.rotate_right(current).trailing_zeros();
+        let ahead = skip + rotated.trailing_zeros();
         let slot = ((current + ahead) % SLOTS as u32) as usize;
 
-        let slot_span = 1u64 << shift;
+        let slot_span = 1u64 << (level as u32 * SLOT_BITS);
         let level_span = slot_span << SLOT_BITS;
         let level_start = elapsed & !(level_span - 1);
         let mut tick = level_start + slot as u64 * slot_span;
@@ -414,11 +507,11 @@ mod tests {
         let mut wheel = Wheel::new();
         for deadline in [1, 63, 64, 65, 4095, 4096, 300_000, 1 << 30, (1 << 36) - 2] {
             let (fired, waker) = flag();
-            let key = wheel.insert(wheel.elapsed() + deadline, held(&waker));
+            let key = wheel.insert(wheel.elapsed() + deadline, 0, held(&waker));
             let deadline = wheel.elapsed() + deadline;
             // The wheel reports the deadline itself, whatever the level, and
             // moves the timer down the levels as it advances to it.
-            assert_eq!(wheel.next_expiration(), Some(deadline));
+            assert_eq!(wheel.next_expiration(), Some(Expiration::at(deadline)));
             advance(&mut wheel, deadline - 1);
             assert!(!fired.0.load(Ordering::SeqCst));
             advance(&mut wheel, deadline);
@@ -438,18 +531,61 @@ mod tests {
         // Ticks 4100 to 4164 share the second slot of level 2, which begins
         // at 4096.
         let keys: Vec<_> = (0..=SCAN_LIMIT as u64)
-            .map(|i| wheel.insert(4164 - i, held(&waker)))
+            .map(|i| wheel.insert(4164 - i, 0, held(&waker)))
             .collect();
-        assert_eq!(wheel.next_expiration(), Some(4096));
+        assert_eq!(wheel.next_expiration(), Some(Expiration::at(4096)));
         wheel.remove(keys[0]);
-        assert_eq!(wheel.next_expiration(), Some(4100));
+        assert_eq!(wheel.next_expiration(), Some(Expiration::at(4100)));
+    }
+
+    #[test]
+    fn slack_puts_off_a_wake_until_the_earliest_deadline_with_slack() {
+        let mut wheel = Wheel::new();
+        let (_, waker) = flag();
+        let window = |earliest, latest| Some(Expiration { earliest, latest });
+        // Level 1's second slot holds ticks 64 to 127, its third 128 to 191.
+        wheel.insert(100, 50, held(&waker));
+        assert_eq!(wheel.next_expiration(), window(100, 150));
+        let same_slot = wheel.insert(120, 0, held(&waker));
+        assert_eq!(wheel.next_expiration(), window(100, 120));
+        wheel.remove(same_slot);
+        let next_slot = wheel.insert(130, 10, held(&waker));
+        assert_eq!(wheel.next_expiration(), window(100, 140));
+        wheel.remove(next_slot);
+        let next_slot = wheel.insert(130, 40, held(&waker));
+        assert_eq!(wheel.next_expiration(), window(100, 150));
+        wheel.remove(next_slot);
+        // Level 2's second slot begins at 4096, past the slack.
+        wheel.insert(5000, 0, held(&waker));
+        assert_eq!(wheel.next_expiration(), window(100, 150));
+        assert_eq!(advance(&mut wheel, 100), 1);
+        assert_eq!(wheel.next_expiration(), window(5000, 5000));
+        // On level 0, slots are ticks.
+        wheel.insert(110, 20, held(&waker));
+        assert_eq!(wheel.next_expiration(), window(110, 130));
+        wheel.insert(115, 0, held(&waker));
+        assert_eq!(wheel.next_expiration(), window(110, 115));
+    }
+
+    #[test]
+    fn slack_puts_off_a_wake_no_later_than_a_slot_it_does_not_look_through() {
+        let mut wheel = Wheel::new();
+        let (_, waker) = flag();
+        wheel.insert(100, 1000, held(&waker));
+        // More timers in the slots that follow than the wheel looks through:
+        // the slot of tick 192 is the first it does not.
+        for tick in 128..128 + SCAN_LIMIT as u64 + 1 {
+            wheel.insert(tick, 1000, held(&waker));
+        }
+        let next = wheel.next_expiration().unwrap();
+        assert_eq!((next.earliest, next.latest), (100, 192));
     }
 
     #[test]
     fn removed_timers_never_fire() {
         let mut wheel = Wheel::new();
         let (fired, waker) = flag();
-        let key = wheel.insert(100, held(&waker));
+        let key = wheel.insert(100, 0, held(&waker));
         assert!(wheel.remove(key).is_some());
         assert_eq!(wheel.next_expiration(), None);
         assert_eq!(advance(&mut wheel, 1000), 0);
@@ -461,9 +597,9 @@ mod tests {
     fn stale_keys_do_not_touch_the_entry_that_reused_the_slot() {
         let mut wheel = Wheel::new();
         let (_, waker) = flag();
-        let first = wheel.insert(10, held(&waker));
+        let first = wheel.insert(10, 0, held(&waker));
         wheel.remove(first);
-        let second = wheel.insert(20, held(&waker));
+        let second = wheel.insert(20, 0, held(&waker));
         assert_eq!(first.index, second.index);
         assert!(wheel.remove(first).is_none());
         assert!(wheel.task_waker(first).is_none());
@@ -474,7 +610,7 @@ mod tests {
     fn deadlines_beyond_reach_fire_at_the_edge() {
         let mut wheel = Wheel::new();
         let (_, waker) = flag();
-        let key = wheel.insert(u64::MAX, held(&waker));
+        let key = wheel.insert(u64::MAX, 0, held(&waker));
         advance(&mut wheel, MAX_DISTANCE - 2);
         assert!(!wheel.fired(key));
         advance(&mut wheel, MAX_DISTANCE - 1);
@@ -495,53 +631,65 @@ mod tests {
     }
 
     /// Random inserts, removals and advances, checked against a list of
-    /// timers: each fires when time reaches its deadline, and not before.
+    /// timers: each fires when time reaches its deadline, and not before,
+    /// and the wake for the next is never put off past any timer's slack.
     #[test]
     fn matches_a_simple_model() {
         let mut rng = Lcg(0x9e37_79b9_7f4a_7c15);
         let mut wheel = Wheel::new();
-        let mut live: Vec<(Key, u64, Arc<Flag>)> = Vec::new();
+        let mut live: Vec<(Key, u64, u32, Arc<Flag>)> = Vec::new();
         for _ in 0..20_000 {
             match rng.below(10) {
                 0..=4 => {
-                    // Distances across every level, and past the wheel's reach.
+                    // Distances across every level, and past the wheel's reach;
+                    // half the timers with a slack, across slots of level 1.
                     let digits = rng.below(7) as u32;
                     let distance = 1 + rng.below(1 << (6 * digits).min(40));
                     let deadline = wheel.elapsed() + distance;
+                    let slack = rng.below(2) as u32 * rng.below(1 << 12) as u32;
                     let (fired, waker) = flag();
-                    let key = wheel.insert(deadline, held(&waker));
+                    let key = wheel.insert(deadline, slack, held(&waker));
                     let due = deadline.min(wheel.elapsed() + MAX_DISTANCE - 1);
-                    live.push((key, due, fired));
+                    live.push((key, due, slack, fired));
                 }
                 5 | 6 if !live.is_empty() => {
-                    let (key, due, fired) = live.swap_remove(rng.below(live.len() as u64) as usize);
+                    let (key, due, _, fired) =
+                        live.swap_remove(rng.below(live.len() as u64) as usize);
                     let was_fired = wheel.fired(key);
                     assert_eq!(was_fired, due <= wheel.elapsed());
                     assert_eq!(wheel.remove(key).is_none(), was_fired);
                     assert_eq!(fired.0.load(Ordering::SeqCst), was_fired);
                 }
                 _ => {
-                    let now = match rng.below(3) {
+                    let next = wheel.next_expiration();
+                    let now = match rng.below(4) {
                         0 => wheel.elapsed() + rng.below(100),
-                        1 => wheel.next_expiration().unwrap_or(wheel.elapsed()),
+                        1 => next.map_or(wheel.elapsed(), |next| next.earliest),
+                        2 => next.map_or(wheel.elapsed(), |next| next.latest),
                         _ => wheel.elapsed() + rng.below(1 << 30),
                     };
-                    if let Some(next) = wheel.next_expiration() {
-                        assert!(next > wheel.elapsed());
+                    if let Some(next) = next {
+                        assert!(next.earliest > wheel.elapsed());
+                        assert!(next.latest >= next.earliest);
                         let pending: Vec<_> = live
                             .iter()
-                            .filter(|(key, _, _)| !wheel.fired(*key))
-                            .map(|&(_, due, _)| due)
+                            .filter(|(key, ..)| !wheel.fired(*key))
+                            .map(|&(_, due, slack, _)| (due, due + u64::from(slack)))
                             .collect();
-                        let earliest = pending.iter().copied().min();
-                        assert!(earliest.is_some_and(|earliest| next <= earliest));
-                        // No slot can be crowded with this few timers.
+                        let earliest = pending.iter().map(|&(due, _)| due).min();
+                        let latest = pending.iter().map(|&(_, latest)| latest).min();
+                        assert!(earliest.is_some_and(|earliest| next.earliest <= earliest));
+                        assert!(latest.is_some_and(|latest| next.latest <= latest));
+                        // No slot can be crowded with this few timers, nor
+                        // can the slots after the first hold more than the
+                        // wheel looks through.
                         if pending.len() <= SCAN_LIMIT {
-                            assert_eq!(Some(next), earliest);
+                            assert_eq!(Some(next.earliest), earliest);
+                            assert_eq!(Some(next.latest), latest);
                         }
                     }
                     advance(&mut wheel, now);
-                    for (key, due, fired) in &live {
+                    for (key, due, _, fired) in &live {
                         let expected = *due <= now;
                         assert_eq!(wheel.fired(*key), expected, "timer due at {due}, now {now}");
                         assert_eq!(fired.0.load(Ordering::SeqCst), expected);

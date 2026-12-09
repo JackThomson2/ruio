@@ -138,6 +138,14 @@ a 1 ms sleep takes about 4 ms and 30 ms, and a thousand tasks sleeping 1
 to 50 ms woke the runtime 60% and 97% less often than at the default
 class.
 
+A sleep or interval given a tolerance with `set_tolerance` may end that
+much late, so that the runtime wakes once for the timers due within each
+other's tolerance, and, on macOS and iOS, the system wakes the thread
+together with other programs' work. A hundred tasks sleeping 50 to 250 ms
+at a time woke the process 79% less often with a tenth of each sleep as
+its tolerance, and 90% less with a quarter, the sleeps ending 6 and 12 ms
+late on average.
+
 iOS has the same engine and the same `net`, `io`, `fs`, `process` and
 `signal`, built for `aarch64-apple-ios` or, for the simulator,
 `aarch64-apple-ios-sim`. The affinity hints are macOS's alone. An app's
@@ -314,6 +322,12 @@ for battery to the app:
 - An idle runtime does not wake: it sleeps in `kevent` until I/O, a timer
   or another thread needs it. A timer costs one wake-up, at its deadline,
   and timers due close together share one.
+- Give a timer whose moment matters little, a refresh's, a poll's or a
+  keep-alive's, a tolerance with `Sleep::set_tolerance` or
+  `Interval::set_tolerance`: a tenth of its time or more, as Apple
+  suggests. The runtime then wakes once for the timers due within each
+  other's tolerance, and the system wakes the thread with other programs'
+  work (see Status above).
 - Give each runtime the class of its work with `Builder::qos`: what the
   user is waiting for at `Qos::UserInitiated`, and syncing, prefetching
   and uploads at `Qos::Utility` or `Qos::Background`. At those two the

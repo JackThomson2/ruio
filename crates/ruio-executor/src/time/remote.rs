@@ -176,7 +176,7 @@ impl Inbox {
         match slot.intent {
             Intent::Waiting(deadline, _) if now < deadline => {
                 // Includes early notifications at the wheel's horizon.
-                slot.key = Some(timers.insert_alarm(deadline, now, Alarm::Remote(id)));
+                slot.key = Some(timers.insert_alarm(deadline, 0, now, Alarm::Remote(id)));
             }
             Intent::Waiting(..) => {
                 return mem::replace(&mut slot.intent, Intent::Delivered).into_waker();
@@ -467,7 +467,7 @@ mod tests {
             assert_eq!(inbox.slots.len(), 1);
         }
         clock.apply(timers);
-        assert_eq!(timers.next_deadline(), None);
+        assert_eq!(timers.next_wake(), None);
         assert_eq!(
             clock.change(None, Intent::Waiting(due, Waker::noop().clone())),
             Some(0)
@@ -521,7 +521,7 @@ mod tests {
                 Pin::new(&mut sibling).poll(&mut cx),
                 Poll::Ready(Ok(()))
             ));
-            assert_eq!(timers.next_deadline(), None);
+            assert_eq!(timers.next_wake(), None);
             let state = clock.lock();
             let State::Open(inbox) = &*state else {
                 unreachable!()

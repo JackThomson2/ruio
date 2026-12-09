@@ -5,7 +5,10 @@
 //! the further away it was armed for, up to the millisecond of a timer 8 ms
 //! or more away, so that timers due close together share the runtime's
 //! wake. The engine sees a single timer: how long the runtime may park
-//! before the wheel's next deadline.
+//! before the wheel's next deadline, and how much longer the tolerances of
+//! the timers due then let it, which the engine of macOS and iOS lets the
+//! system put the wake off by, to wake the thread for it together with
+//! other work ([`Sleep::set_tolerance`]).
 //!
 //! A [`Sleep`] is `Send` and `Sync`, although its timer is in the wheel of
 //! one runtime, so that it can be part of a future that must be: one given
@@ -22,7 +25,7 @@ use std::fmt;
 use std::future::{Future, IntoFuture, poll_fn};
 use std::io;
 use std::pin::{Pin, pin};
-use std::ptr;
+use std::ptr::{self, NonNull};
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
@@ -64,12 +67,14 @@ pub(crate) struct Timers {
     start_monotonic: Duration,
 }
 
-/// The engine only needs one deadline after a batch of wheel edits. Keep
-/// the resolved value on its clock, including the common empty-wheel case.
+/// The engine only needs one window after a batch of wheel edits. Keep the
+/// resolved value on its clock, including the common empty-wheel case.
 #[derive(Clone, Copy)]
 enum Next {
     Dirty,
-    At(Duration),
+    /// From the deadline to wake the engine at to the latest the wake may
+    /// be put off to.
+    At(Duration, Duration),
 }
 
 /// A foreign waker can run arbitrary code, including from Drop. Do not
@@ -96,24 +101,28 @@ impl Timers {
     }
 
     /// When the wheel next has work, on the engine's clock: the deadline to
-    /// wake the engine at.
+    /// wake the engine at, and the latest the timers due then let the wake
+    /// be put off to.
     #[inline]
-    pub(crate) fn next_deadline(&self) -> Option<Duration> {
+    pub(crate) fn next_wake(&self) -> Option<(Duration, Duration)> {
         match self.next.get()? {
-            Next::At(deadline) => Some(deadline),
-            Next::Dirty => self.resolve_deadline(),
+            Next::At(earliest, latest) => Some((earliest, latest)),
+            Next::Dirty => self.resolve_wake(),
         }
     }
 
     // Keep the bitmap walk and time conversion off the no-timer path in
     // the scheduler loop. A dirty batch pays for this call only once.
     #[inline(never)]
-    fn resolve_deadline(&self) -> Option<Duration> {
-        let next = self.wheel.borrow().next_expiration().map(|tick| {
+    fn resolve_wake(&self) -> Option<(Duration, Duration)> {
+        let on_clock = |tick: u64| {
             self.start_monotonic
                 .saturating_add(Duration::from_nanos(tick.saturating_mul(TICK_NANOS)))
-        });
-        self.next.set(next.map(Next::At));
+        };
+        let next = self.wheel.borrow().next_expiration();
+        let next = next.map(|next| (on_clock(next.earliest), on_clock(next.latest)));
+        self.next
+            .set(next.map(|(earliest, latest)| Next::At(earliest, latest)));
         next
     }
 
@@ -147,17 +156,19 @@ impl Timers {
     }
 
     #[inline]
-    fn insert(&self, deadline: Instant, now: Instant, waker: &Waker) -> Key {
+    fn insert(&self, deadline: Instant, slack: u32, now: Instant, waker: &Waker) -> Key {
         // A foreign waker's clone can run user code.
-        self.insert_alarm(deadline, now, Alarm::Task(HeldWaker::of(waker)))
+        self.insert_alarm(deadline, slack, now, Alarm::Task(HeldWaker::of(waker)))
     }
 
+    /// Arms a timer for `deadline`, which may fire `slack` ticks after the
+    /// tick it is armed for.
     #[inline]
-    fn insert_alarm(&self, deadline: Instant, now: Instant, alarm: Alarm) -> Key {
+    fn insert_alarm(&self, deadline: Instant, slack: u32, now: Instant, alarm: Alarm) -> Key {
         let mut wheel = self.wheel.borrow_mut();
         let tick = self.tick_for(deadline, now).max(wheel.elapsed() + 1);
         self.next.set(Some(Next::Dirty));
-        wheel.insert(tick, alarm)
+        wheel.insert(tick, slack, alarm)
     }
 
     /// Removes a timer, fired or not. Returns its waker, if it still had one,
@@ -181,8 +192,8 @@ impl Timers {
     pub(crate) fn fire(&self, now: Instant, mut remote: impl FnMut(usize)) {
         let elapsed = now.saturating_duration_since(self.start);
         if self
-            .next_deadline()
-            .is_none_or(|next| elapsed < next.saturating_sub(self.start_monotonic))
+            .next_wake()
+            .is_none_or(|(next, _)| elapsed < next.saturating_sub(self.start_monotonic))
         {
             return;
         }
@@ -214,6 +225,8 @@ impl Timers {
 #[must_use = "futures do nothing unless polled"]
 pub struct Sleep {
     deadline: Instant,
+    /// How many ticks late the sleep may end; see [`Sleep::set_tolerance`].
+    slack: u32,
     timer: Option<Armed>,
 }
 
@@ -223,7 +236,7 @@ pub struct Sleep {
 /// cannot be reached finds the runtime by its id among those alive, and a
 /// runtime that has gone has no wheel to remove the timer from.
 struct Armed {
-    owner: *const Shared,
+    owner: NonNull<Shared>,
     id: u64,
     key: Key,
 }
@@ -244,6 +257,7 @@ pub fn sleep(duration: Duration) -> Sleep {
 pub fn sleep_until(deadline: Instant) -> Sleep {
     Sleep {
         deadline,
+        slack: 0,
         timer: None,
     }
 }
@@ -266,6 +280,25 @@ impl Sleep {
         self.disarm();
     }
 
+    /// Lets the sleep end as much as `tolerance` later than it otherwise
+    /// would, so that the runtime, and the system under it, can wake for it
+    /// together with other work due by then, and so wake less often. Apple
+    /// suggests a tenth of the time slept or more for a timer whose moment
+    /// matters little, such as a refresh's or a keep-alive's.
+    ///
+    /// The engine of macOS and iOS lets the system choose when to wake
+    /// within the tolerances of the timers due; the other engines wake when
+    /// the first is due, and a tolerance changes nothing there. A tolerance
+    /// under a sixteenth of a millisecond, the wheel's tick, is none, which
+    /// a sleep has unless set.
+    pub fn set_tolerance(&mut self, tolerance: Duration) {
+        let slack = ticks(tolerance);
+        if slack != self.slack {
+            self.slack = slack;
+            self.disarm();
+        }
+    }
+
     #[inline]
     fn disarm(&mut self) {
         let Some(Armed { owner, id, key }) = self.timer.take() else {
@@ -275,7 +308,7 @@ impl Sleep {
         // else the owner, if it is still alive, removes the timer at its
         // next turn. The id tells the owner from a later runtime at the same
         // address.
-        let removed = context::with_owner(owner, |scheduler| {
+        let removed = context::with_owner(owner.as_ptr(), |scheduler| {
             (scheduler.shared().id() == id).then(|| scheduler.timers().remove(key))
         });
         match removed {
@@ -299,7 +332,7 @@ impl Sleep {
         let timers = scheduler.timers();
         let shared = scheduler.shared();
         if let Some(armed) = &self.timer
-            && ptr::eq(armed.owner, Arc::as_ptr(shared))
+            && ptr::eq(armed.owner.as_ptr(), Arc::as_ptr(shared))
             && armed.id == shared.id()
         {
             let same = timers
@@ -323,9 +356,9 @@ impl Sleep {
         // Not armed yet, armed by another runtime, or fired at the edge of
         // the wheel's reach, before the deadline: arm here.
         self.disarm();
-        let key = timers.insert(self.deadline, scheduler.now(), waker);
+        let key = timers.insert(self.deadline, self.slack, scheduler.now(), waker);
         self.timer = Some(Armed {
-            owner: Arc::as_ptr(shared),
+            owner: NonNull::from(shared.as_ref()),
             id: shared.id(),
             key,
         });
@@ -441,6 +474,11 @@ fn deadline_after(duration: Duration) -> Instant {
         .unwrap_or(now)
 }
 
+/// `duration` in whole ticks, or as many as a slack can hold.
+fn ticks(duration: Duration) -> u32 {
+    u32::try_from(duration.as_nanos() / u128::from(TICK_NANOS)).unwrap_or(u32::MAX)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -448,24 +486,38 @@ mod tests {
     #[test]
     fn an_earlier_arm_and_its_removal_change_the_next_engine_deadline() {
         let timers = Timers::new();
+        let next = || timers.next_wake().map(|(earliest, _)| earliest);
         let later = Duration::from_millis(20);
         let start = timers.start;
-        let keep = timers.insert(start + later, start, Waker::noop());
-        assert_eq!(timers.next_deadline(), Some(timers.start_monotonic + later));
-        let early = timers.insert(start + Duration::from_micros(2001), start, Waker::noop());
+        let keep = timers.insert(start + later, 0, start, Waker::noop());
+        assert_eq!(next(), Some(timers.start_monotonic + later));
+        let early = timers.insert(start + Duration::from_micros(2001), 0, start, Waker::noop());
         // The 33rd tick, on a grain of four: the 36th.
         assert_eq!(
-            timers.next_deadline(),
+            next(),
             Some(timers.start_monotonic + Duration::from_nanos(2_250_000))
         );
         drop(timers.remove(early));
         // The engine may still notify at the cancelled deadline.
         timers.fire(timers.start + Duration::from_millis(3), |_| unreachable!());
         assert!(!timers.wheel.borrow().fired(keep));
-        assert_eq!(timers.next_deadline(), Some(timers.start_monotonic + later));
+        assert_eq!(next(), Some(timers.start_monotonic + later));
         timers.fire(timers.start + later, |_| unreachable!());
         assert!(timers.wheel.borrow().fired(keep));
-        assert_eq!(timers.next_deadline(), None);
+        assert_eq!(next(), None);
+    }
+
+    #[test]
+    fn a_tolerance_lets_the_engine_put_off_its_wake_by_whole_ticks() {
+        let timers = Timers::new();
+        let start = timers.start;
+        let deadline = Duration::from_millis(20);
+        let slack = ticks(Duration::from_micros(5_030));
+        timers.insert(start + deadline, slack, start, Waker::noop());
+        // 80 ticks of 62.5 µs, and not the rest of one.
+        let earliest = timers.start_monotonic + deadline;
+        let latest = earliest + Duration::from_millis(5);
+        assert_eq!(timers.next_wake(), Some((earliest, latest)));
     }
 
     #[test]
