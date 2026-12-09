@@ -109,7 +109,7 @@ struct Vtable {
     is_finished: unsafe fn(*const Header) -> bool,
     abort: unsafe fn(*const Header),
     detach: unsafe fn(*const Header),
-    dealloc: unsafe fn(*const Header),
+    dealloc: unsafe fn(NonNull<Header>),
 }
 
 /// How a task holds the shared part of the scheduler that owns it.
@@ -529,9 +529,11 @@ unsafe fn release_share(header: *const Header) {
 /// so that nothing reaches the task again.
 #[inline]
 unsafe fn free(header: *const Header) {
+    // SAFETY: this is the allocation pointer of a live task.
+    let header = unsafe { NonNull::new_unchecked(header.cast_mut()) };
     let (dealloc, owner, hold) = {
         // SAFETY: the task is alive.
-        let task = unsafe { &*header };
+        let task = unsafe { header.as_ref() };
         (task.vtable.dealloc, task.owner(), task.hold.get())
     };
     // SAFETY: nothing reaches the task again; the vtable is the task's own.
@@ -739,9 +741,9 @@ fn main_is_finished(_: *const Header) -> bool {
     false
 }
 
-unsafe fn dealloc_main(header: *const Header) {
+unsafe fn dealloc_main(header: NonNull<Header>) {
     // SAFETY: the vtable's contract; a main header is a boxed `Header`.
-    drop(unsafe { Box::from_raw(header.cast_mut()) });
+    drop(unsafe { Box::from_raw(header.as_ptr()) });
 }
 
 /// The header of the future given to `block_on`, which its wakers name as a
@@ -987,10 +989,10 @@ where
         drop(output);
     }
 
-    unsafe fn dealloc(header: *const Header) {
+    unsafe fn dealloc(header: NonNull<Header>) {
         // SAFETY: the vtable's contract, and the header is the first field
         // of the `#[repr(C)]` task, so its address is the task's.
-        let task = unsafe { Self::get(header) };
+        let task = unsafe { Self::get(header.as_ptr()) };
         let owner = task.header.owner();
         // A task finishes, and wakes its awaiter, before its last reference
         // can go. Were one still held, it is a reference of the awaiter's
@@ -999,10 +1001,10 @@ where
             debug_assert!(false, "a task is freed with its awaiter still held");
             mem::forget(awaiter);
         }
-        let block = NonNull::from(task).cast::<u8>();
-        // SAFETY: nothing reaches the task again, and `get`'s reference is
-        // not used after this.
-        unsafe { ptr::drop_in_place(block.cast::<Self>().as_ptr()) };
+        // SAFETY: nothing reaches the task again. Drop it through the
+        // allocation pointer, not through the shared borrow of the task.
+        unsafe { header.cast::<Self>().drop_in_place() };
+        let block = header.cast::<u8>();
         // The memory goes back to the scheduler on the runtime's thread,
         // which the owner it was spawned by names, and to the allocator
         // anywhere else.

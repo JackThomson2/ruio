@@ -306,20 +306,20 @@ where
         }
     }
 
-    unsafe fn dealloc(header: *const Header) {
+    unsafe fn dealloc(header: NonNull<Header>) {
         // SAFETY: the vtable's contract, and the header is the first field
         // of the `#[repr(C)]` task, so its address is the task's.
-        let task = unsafe { Self::get(header) };
+        let task = unsafe { Self::get(header.as_ptr()) };
         // A task is cancelled or completes before its last reference can
         // go, and its output is taken or dropped before: nothing in the
         // stage that could not be dropped on any thread.
         // SAFETY: nothing reaches the task again.
         let stage = unsafe { &*task.stage.get() };
         debug_assert!(matches!(stage, RemoteStage::Consumed));
-        let block = NonNull::from(task).cast::<u8>();
-        // SAFETY: nothing reaches the task again, and `get`'s reference is
-        // not used after this.
-        unsafe { ptr::drop_in_place(block.cast::<Self>().as_ptr()) };
+        // SAFETY: nothing reaches the task again. Drop it through the
+        // allocation pointer, not through the shared borrow of the task.
+        unsafe { header.cast::<Self>().drop_in_place() };
+        let block = header.cast::<u8>();
         // The memory goes to the runtime running on this thread, if there is
         // one, for its next spawn of the layout, and to the allocator
         // otherwise.
