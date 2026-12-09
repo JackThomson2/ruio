@@ -22,11 +22,12 @@ use std::ops::{Deref, DerefMut};
 use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::pin::Pin;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU8, Ordering};
 use std::task::{Context, Poll, Waker};
 
 use crate::notify::{WakeBatch, waker_eq};
-use crate::park::RawWaitLock;
+use crate::sync::atomic::{AtomicU8, Ordering};
+use crate::sync::const_fn;
+use crate::sync::lock::RawWaitLock;
 
 // Encode `INITIALIZED` as `0` so hot `get()` compiles to a single compare-zero
 // branch (`cbnz`) without an immediate comparison.
@@ -85,6 +86,10 @@ struct Waiter {
     next: UnsafeCell<Option<NonNull<Waiter>>>,
     _pin: PhantomPinned,
 }
+
+// The queue protocol takes the waker explicitly; the MaybeUninit slot does
+// not run drop glue. Loom's atomic is a handle to model-owned state.
+const _: () = assert!(!std::mem::needs_drop::<Waiter>());
 
 // SAFETY: `outcome` is atomic; `has_waker`, `waker`, `prev`, and `next` are
 // mutated exclusively under `OnceCell::wait_lock`.
@@ -536,20 +541,24 @@ impl<T> Drop for AcquireInit<'_, T> {
 }
 
 impl<T> OnceCell<T> {
-    /// Creates a new empty `OnceCell`.
-    #[inline]
-    pub const fn new() -> Self {
-        Self::const_new()
+    const_fn! {
+        /// Creates a new empty `OnceCell`.
+        #[inline]
+        pub const fn new() -> Self {
+            Self::const_new()
+        }
     }
 
-    /// Creates a new empty `OnceCell` in a `const` context.
-    #[inline]
-    pub const fn const_new() -> Self {
-        Self {
-            state: AtomicU8::new(UNINIT),
-            wait_lock: RawWaitLock::new(),
-            waiters: UnsafeCell::new(WaitQueue::new()),
-            value: UnsafeCell::new(MaybeUninit::uninit()),
+    const_fn! {
+        /// Creates a new empty `OnceCell` in a `const` context.
+        #[inline]
+        pub const fn const_new() -> Self {
+            Self {
+                state: AtomicU8::new(UNINIT),
+                wait_lock: RawWaitLock::new(),
+                waiters: UnsafeCell::new(WaitQueue::new()),
+                value: UnsafeCell::new(MaybeUninit::uninit()),
+            }
         }
     }
 
@@ -562,14 +571,28 @@ impl<T> OnceCell<T> {
         }
     }
 
-    /// Creates a new `OnceCell` pre-populated with `value` in a `const` context.
+    const_fn! {
+        /// Creates a new `OnceCell` pre-populated with `value` in a `const` context.
+        #[inline]
+        pub const fn const_new_with(value: T) -> Self {
+            Self {
+                state: AtomicU8::new(INITIALIZED),
+                wait_lock: RawWaitLock::new(),
+                waiters: UnsafeCell::new(WaitQueue::new()),
+                value: UnsafeCell::new(MaybeUninit::new(value)),
+            }
+        }
+    }
+
     #[inline]
-    pub const fn const_new_with(value: T) -> Self {
-        Self {
-            state: AtomicU8::new(INITIALIZED),
-            wait_lock: RawWaitLock::new(),
-            waiters: UnsafeCell::new(WaitQueue::new()),
-            value: UnsafeCell::new(MaybeUninit::new(value)),
+    fn with_state_mut<R>(&mut self, f: impl FnOnce(&mut u8) -> R) -> R {
+        #[cfg(all(test, ruio_loom))]
+        {
+            self.state.with_mut(f)
+        }
+        #[cfg(not(all(test, ruio_loom)))]
+        {
+            f(self.state.get_mut())
         }
     }
 
@@ -594,7 +617,7 @@ impl<T> OnceCell<T> {
     /// uninitialized.
     #[inline]
     pub fn get_mut(&mut self) -> Option<&mut T> {
-        if *self.state.get_mut() == INITIALIZED {
+        if self.with_state_mut(|state| *state == INITIALIZED) {
             // SAFETY: `&mut self` guarantees exclusive access and initialized state.
             Some(unsafe { self.value.get_mut().assume_init_mut() })
         } else {
@@ -710,8 +733,13 @@ impl<T> OnceCell<T> {
     /// Takes the value out of this `OnceCell`, leaving it uninitialized.
     #[inline]
     pub fn take(&mut self) -> Option<T> {
-        if *self.state.get_mut() == INITIALIZED {
-            *self.state.get_mut() = UNINIT;
+        if self.with_state_mut(|state| {
+            if *state != INITIALIZED {
+                return false;
+            }
+            *state = UNINIT;
+            true
+        }) {
             // SAFETY: `&mut self` guarantees exclusive access and initialized state.
             Some(unsafe { self.value.get_mut().assume_init_read() })
         } else {
@@ -793,7 +821,7 @@ impl<T> OnceCell<T> {
 impl<T> Drop for OnceCell<T> {
     #[inline]
     fn drop(&mut self) {
-        if *self.state.get_mut() == INITIALIZED {
+        if self.with_state_mut(|state| *state == INITIALIZED) {
             // SAFETY: `&mut self` guarantees exclusive access and initialized state.
             unsafe {
                 self.value.get_mut().assume_init_drop();
@@ -840,5 +868,7 @@ impl<T: PartialEq> PartialEq for OnceCell<T> {
 
 impl<T: Eq> Eq for OnceCell<T> {}
 
-#[cfg(test)]
+#[cfg(all(test, ruio_loom))]
+mod loom_tests;
+#[cfg(all(test, not(ruio_loom)))]
 mod tests;
