@@ -49,7 +49,10 @@ fn thread_cpu() -> Duration {
     // SAFETY: the clock is the calling thread's, and `now` is writable.
     let read = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut now) };
     assert_eq!(read, 0);
-    Duration::new(now.tv_sec.unsigned_abs(), now.tv_nsec.unsigned_abs() as u32)
+    Duration::new(
+        now.tv_sec.try_into().unwrap(),
+        now.tv_nsec.try_into().unwrap(),
+    )
 }
 
 /// Each look for work on kqueue is a system call, so a runtime parks at

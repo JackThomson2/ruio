@@ -164,7 +164,8 @@ pub(crate) fn wait<'a>(
         // Bound the kernel's conversion to nanoseconds. The caller recomputes
         // the time remaining if such a long wait ends short of its deadline.
         tv_sec: d.as_secs().min(i32::MAX as u64) as libc::time_t,
-        tv_nsec: d.subsec_nanos().into(),
+        // Under a billion, which a long holds where it has 32 bits too.
+        tv_nsec: d.subsec_nanos() as libc::c_long,
     });
     // SAFETY: the queue is open, the output slice has the indicated length,
     // and a non-null timeout points at an initialized timespec for the call.
