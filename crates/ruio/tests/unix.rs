@@ -87,8 +87,7 @@ async fn streams_connect_to_a_listener() -> io::Result<()> {
     read?;
     assert_eq!(buf, b"over a unix socket");
 
-    // A direct stream asks its addresses through a descriptor installed for
-    // the call, and is given one for good by `into_plain`.
+    // A direct stream can ask for either address before it becomes plain.
     listener.set_direct(true);
     let mut incoming = listener.incoming();
     let _client = ruio::spawn(UnixStream::connect(path.0.clone()));

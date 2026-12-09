@@ -1,5 +1,5 @@
-//! Socket options and queue sizes through the ring, on plain and direct
-//! descriptors, and installing a direct descriptor as a plain one.
+//! Socket options, addresses and queue sizes through the ring, and
+//! installing a direct descriptor as a plain one.
 #![cfg(target_os = "linux")]
 
 mod support;
@@ -7,12 +7,14 @@ mod support;
 use std::io::{self, Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::linux::net::SocketAddrExt;
+use std::os::unix::net;
 use std::time::{Duration, Instant};
 
 use ruio_uring::ops::{
-    Connect, GetSockOpt, InstallFd, Send, SetSockOpt, Socket, UnreadBytes, UnsentBytes,
+    Connect, GetSockName, GetSockOpt, InstallFd, Send, SetSockOpt, Socket, UnreadBytes, UnsentBytes,
 };
-use ruio_uring::{Descriptor, Driver, Fd};
+use ruio_uring::{Descriptor, Driver, Fd, SockAddr};
 
 use support::{block_on, settle};
 
@@ -31,6 +33,56 @@ fn direct_pair(driver: &Driver) -> (Descriptor, TcpStream) {
     block_on(driver, driver.op(connect)).unwrap();
     let (accepted, _) = listener.accept().unwrap();
     (socket, accepted)
+}
+
+#[test]
+fn tcp_socket_names_through_the_ring() -> io::Result<()> {
+    let driver = Driver::new()?;
+    let (socket, accepted) = direct_pair(&driver);
+    let local = match block_on(&driver, driver.op(GetSockName::new(socket.fd()))) {
+        Err(err) if err.raw_os_error() == Some(libc::EOPNOTSUPP) => {
+            eprintln!("kernel lacks the socket name command for TCP");
+            return Ok(());
+        }
+        result => result?,
+    };
+    let peer = block_on(&driver, driver.op(GetSockName::new(socket.fd()).peer(true)))?;
+    assert_eq!(local.as_inet(), Some(accepted.peer_addr()?));
+    assert_eq!(peer.as_inet(), Some(accepted.local_addr()?));
+
+    let unconnected = direct_socket(&driver);
+    let get = GetSockName::new(unconnected.fd()).peer(true);
+    let err = block_on(&driver, driver.op(get)).unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(libc::ENOTCONN));
+    Ok(())
+}
+
+#[test]
+fn unix_socket_names_through_the_ring() -> io::Result<()> {
+    let driver = Driver::new()?;
+    let name = format!("ruio-sockname-{}\0peer", std::process::id());
+    let addr = net::SocketAddr::from_abstract_name(name.as_bytes())?;
+    let listener = net::UnixListener::bind_addr(&addr)?;
+    let socket = Socket::new(libc::AF_UNIX, libc::SOCK_STREAM, 0).direct(&driver);
+    let socket = block_on(&driver, driver.op(socket))?;
+    let connect = Connect::new(socket.fd(), SockAddr::unix_abstract(name.as_bytes())?);
+    block_on(&driver, driver.op(connect))?;
+    let (_accepted, _) = listener.accept()?;
+
+    let local = match block_on(&driver, driver.op(GetSockName::new(socket.fd()))) {
+        Err(err) if err.raw_os_error() == Some(libc::EOPNOTSUPP) => {
+            eprintln!("kernel lacks the socket name command for Unix");
+            return Ok(());
+        }
+        result => result?,
+    };
+    let peer = block_on(&driver, driver.op(GetSockName::new(socket.fd()).peer(true)))?;
+    assert!(local.as_unix().unwrap().is_unnamed());
+    assert_eq!(
+        peer.as_unix().unwrap().as_abstract_name(),
+        Some(name.as_bytes())
+    );
+    Ok(())
 }
 
 /// An option of `socket`, read with `getsockopt(2)` rather than the ring.

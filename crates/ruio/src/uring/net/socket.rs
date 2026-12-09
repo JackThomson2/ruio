@@ -17,7 +17,8 @@ use std::time::{Duration, Instant};
 
 use ruio_uring::buf::{BufBundle, BufPool, BufResult, IoBuf, IoBufMut, IoBufs, Slice};
 use ruio_uring::ops::{
-    self, GetSockOpt, InstallFd, OptionValue, Recv, Send, SendVectored, SetSockOpt, Shutdown,
+    self, GetSockName, GetSockOpt, InstallFd, OptionValue, Recv, Send, SendVectored, SetSockOpt,
+    Shutdown,
 };
 use ruio_uring::{Completion, Descriptor, DirectFd, Driver, Fd, Op, Operation, SentFd, SockAddr};
 
@@ -360,22 +361,54 @@ impl<S: AsRawFd + Into<OwnedFd>> Sock<S> {
             )),
         }
     }
-    /// Runs `f` on the standard library's socket, for what only a plain
-    /// descriptor can do, such as `getsockname(2)`: the socket's own, or, for
-    /// a direct descriptor, one installed for the call through the ring
-    /// ([`InstallFd`]) and closed after it, which leaves the slot's file
-    /// open, as both refer to the one file.
+    /// Runs `f` on the object's plain descriptor or on a temporary one
+    /// installed through the ring for a direct descriptor.
     pub(crate) async fn with_plain<R>(&self, f: impl FnOnce(&S) -> io::Result<R>) -> io::Result<R>
     where
         S: From<OwnedFd>,
     {
         match &self.desc {
-            Desc::Plain(socket) => f(socket),
+            Desc::Plain(file) => f(file),
             Desc::Direct(_) => {
                 let installed = self.op(InstallFd::new).await?;
                 f(&S::from(installed))
             }
         }
+    }
+
+    /// Reads a local or peer address, using a syscall for a plain socket and
+    /// a socket command for a direct socket.
+    pub(crate) async fn name<A>(
+        &self,
+        peer: bool,
+        plain: impl FnOnce(&S) -> io::Result<A>,
+        decode: impl FnOnce(SockAddr) -> io::Result<A>,
+    ) -> io::Result<A>
+    where
+        S: From<OwnedFd>,
+    {
+        match &self.desc {
+            Desc::Plain(socket) => plain(socket),
+            Desc::Direct(_) => match self.op(|fd| GetSockName::new(fd).peer(peer)).await {
+                Ok(addr) => decode(addr),
+                Err(err) => self.name_fallback(err, plain).await,
+            },
+        }
+    }
+
+    /// Older kernels recognize URING_CMD but not the socket name command.
+    async fn name_fallback<A>(
+        &self,
+        err: io::Error,
+        plain: impl FnOnce(&S) -> io::Result<A>,
+    ) -> io::Result<A>
+    where
+        S: From<OwnedFd>,
+    {
+        if err.raw_os_error() != Some(libc::EOPNOTSUPP) {
+            return Err(err);
+        }
+        self.with_plain(plain).await
     }
 
     /// The socket as a plain descriptor: a plain one as it is, and a direct
@@ -1068,5 +1101,34 @@ impl RecvStream<'_> {
     /// been yielded; see [`ops::RecvStream::is_ended`].
     pub fn is_ended(&self) -> bool {
         self.stream.is_ended()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_unsupported_socket_name_command_installs_the_descriptor() -> io::Result<()> {
+        crate::Runtime::new()?.block_on(async {
+            let driver = crate::driver();
+            let create = ops::Socket::new(libc::AF_INET, libc::SOCK_STREAM, 0).direct(&driver);
+            let socket = Sock::new(driver.op(create).await?);
+
+            let unsupported = io::Error::from_raw_os_error(libc::EOPNOTSUPP);
+            let addr = socket
+                .name_fallback(unsupported, net::TcpStream::local_addr)
+                .await?;
+            assert_eq!(addr, net::SocketAddr::from(([0, 0, 0, 0], 0)));
+
+            for errno in [libc::ENOTCONN, libc::EINVAL] {
+                let err = io::Error::from_raw_os_error(errno);
+                // A retry would succeed in reading the local address and
+                // hide the original error.
+                let got = socket.name_fallback(err, net::TcpStream::local_addr).await;
+                assert_eq!(got.unwrap_err().raw_os_error(), Some(errno));
+            }
+            Ok(())
+        })
     }
 }

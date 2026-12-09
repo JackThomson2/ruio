@@ -1,5 +1,5 @@
-//! Socket options and queue sizes through the ring, and installing a direct
-//! descriptor as a plain one.
+//! Socket options, addresses and queue sizes through the ring, and
+//! installing a direct descriptor as a plain one.
 //!
 //! `setsockopt(2)`, `getsockopt(2)` and the `SIOCINQ` and `SIOCOUTQ`
 //! `ioctl`s take a file descriptor, which a direct descriptor is not: the
@@ -12,8 +12,8 @@
 //! another level with `EOPNOTSUPP`.
 //!
 //! [`InstallFd`] gives a direct descriptor a plain file descriptor of the
-//! process too, for what only a file descriptor can do: `getsockname(2)`,
-//! reading an option of another level, or handing the file to a library.
+//! process too, for reading an option of another level, asking for a socket
+//! address on older kernels, or handing the file to a library.
 //!
 //! [`IORING_OP_URING_CMD`]: sys::IORING_OP_URING_CMD
 
@@ -23,7 +23,7 @@ use std::os::fd::{FromRawFd, OwnedFd};
 
 use ruio_sys as sys;
 
-use crate::{Completion, Fd, Operation};
+use crate::{Completion, Fd, Operation, SockAddr};
 
 /// A value a socket option takes or gives, as the kernel reads and writes
 /// it: plain data of a fixed size, every byte pattern of which is a value.
@@ -55,7 +55,8 @@ unsafe impl<const N: usize> OptionValue for [u8; N] {}
 fn prepare_command(sqe: &mut sys::io_uring_sqe, fd: Fd, command: u32) {
     sqe.opcode = sys::IORING_OP_URING_CMD;
     fd.apply(sqe);
-    sqe.off = u64::from(command);
+    let [a, b, c, d] = command.to_ne_bytes();
+    sqe.off = u64::from_ne_bytes([a, b, c, d, 0, 0, 0, 0]);
 }
 
 /// Points `sqe` at an option: `level` and `optname` share `addr`, `optlen`
@@ -183,6 +184,59 @@ unsafe impl<T: OptionValue> Operation for SetSockOpt<T> {
 
     fn complete(self, completion: Completion) -> Self::Output {
         completion.result().map(drop)
+    }
+}
+
+/// Reads the local or peer address of a socket, like `getsockname(2)` or
+/// `getpeername(2)`.
+///
+/// Linux 6.19 added this socket command. Kernels without it return
+/// `EOPNOTSUPP`, even when they support `IORING_OP_URING_CMD`.
+#[derive(Debug)]
+pub struct GetSockName {
+    fd: Fd,
+    peer: bool,
+    addr: Box<SockAddr>,
+}
+
+impl GetSockName {
+    /// Reads the local address of `fd`.
+    pub fn new(fd: impl Into<Fd>) -> Self {
+        Self {
+            fd: fd.into(),
+            peer: false,
+            addr: Box::new(SockAddr::empty()),
+        }
+    }
+
+    /// Reads the peer address instead.
+    pub fn peer(mut self, peer: bool) -> Self {
+        self.peer = peer;
+        self
+    }
+}
+
+// SAFETY: the entry points only to the boxed address and its length, which
+// the operation owns and which stay put when it moves. The command posts
+// one completion.
+unsafe impl Operation for GetSockName {
+    type Output = io::Result<SockAddr>;
+
+    fn prepare(&mut self, sqe: &mut sys::io_uring_sqe) {
+        prepare_command(sqe, self.fd, sys::SOCKET_URING_OP_GETSOCKNAME);
+        let (addr, len) = self.addr.as_mut_ptrs();
+        sqe.addr = addr.expose_provenance() as u64;
+        sqe.addr3 = len.expose_provenance() as u64;
+        sqe.file_index = u32::from(self.peer); // optlen selects local or peer.
+    }
+
+    fn complete(self, completion: Completion) -> Self::Output {
+        completion.result()?;
+        // Like getsockname(2), the command writes the length through the
+        // pointer and can report more bytes than fit in the buffer.
+        let mut addr = *self.addr;
+        addr.set_len(addr.len() as libc::socklen_t);
+        Ok(addr)
     }
 }
 

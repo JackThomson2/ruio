@@ -991,6 +991,8 @@ consts! {
         SOCKET_URING_OP_GETSOCKOPT = 2,
         /// `setsockopt(2)`, with `level`, `optname`, `optval` and `optlen`.
         SOCKET_URING_OP_SETSOCKOPT = 3,
+        /// `getsockname(2)` or `getpeername(2)`, with `addr`, `addr3` and `optlen`.
+        SOCKET_URING_OP_GETSOCKNAME = 5,
     ];
 }
 

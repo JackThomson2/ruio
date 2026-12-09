@@ -761,6 +761,8 @@ fn a_direct_stream_outliving_its_ring_reaches_nothing() {
                 .0?;
             let (read, _) = within(stale.read(Vec::with_capacity(32))).await;
             assert_eq!(read.unwrap_err().raw_os_error(), Some(libc::EBADF));
+            let err = within(stale.local_addr()).await.unwrap_err();
+            assert_eq!(err.raw_os_error(), Some(libc::EBADF));
             io::Result::Ok(())
         })
         .unwrap();
@@ -823,8 +825,7 @@ async fn a_failed_zero_copy_write_behind_fails_flush_and_the_next_write() -> io:
 }
 
 /// A direct stream's options are set and read as a plain one's are, through
-/// the ring; its addresses, which only a file descriptor can ask for, come
-/// through one installed for the call.
+/// the ring; its addresses match those of its plain peer.
 #[cfg(ruio_uring)]
 #[ruio::test]
 async fn a_listener_accepts_direct_streams_on_request() -> io::Result<()> {
@@ -861,6 +862,7 @@ async fn a_listener_accepts_direct_streams_on_request() -> io::Result<()> {
     let server = within(incoming.next()).await.unwrap()?;
     let client = client.await.unwrap()?;
     assert!(server.is_direct());
+    assert_eq!(within(server.local_addr()).await?, addr);
     assert_eq!(
         within(server.peer_addr()).await?,
         client.local_addr().await?

@@ -158,17 +158,17 @@ impl UnixStream {
     /// The socket's own address.
     ///
     /// A plain descriptor answers at once, with `getsockname(2)`. A direct
-    /// descriptor has no file descriptor to ask with, so one is installed for
-    /// the call through the ring and closed after it; [`into_plain`] gives a
-    /// stream that is asked often a plain descriptor for good.
+    /// descriptor answers through the ring where the socket name command
+    /// is supported (Linux 6.19 and later). Otherwise, a plain descriptor
+    /// is installed for the syscall and closed afterward.
     ///
     /// # Errors
     ///
     /// What `getsockname(2)` reports.
-    ///
-    /// [`into_plain`]: UnixStream::into_plain
     pub async fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.sock.with_plain(|stream| stream.local_addr()).await
+        self.sock
+            .name(false, net::UnixStream::local_addr, unix)
+            .await
     }
 
     /// The peer's address, asked for as [`local_addr`](UnixStream::local_addr)
@@ -178,7 +178,7 @@ impl UnixStream {
     ///
     /// What `getpeername(2)` reports.
     pub async fn peer_addr(&self) -> io::Result<SocketAddr> {
-        self.sock.with_plain(|stream| stream.peer_addr()).await
+        self.sock.name(true, net::UnixStream::peer_addr, unix).await
     }
 
     /// Takes the error pending on the socket, `SO_ERROR`, if there is one,

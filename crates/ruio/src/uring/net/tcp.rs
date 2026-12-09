@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use ruio_uring::buf::{BufPool, IoBuf, IoBufMut, IoBufs};
 use ruio_uring::ops::{self, AcceptMulti, AcceptStream, Connect, Socket};
-use ruio_uring::{Descriptor, Driver, Fd};
+use ruio_uring::{Descriptor, Driver, Fd, SockAddr};
 
 use super::addr::ToSocketAddrs;
 use super::behind::{Flush, StreamSock, WriteBehind};
@@ -35,6 +35,12 @@ pub(crate) fn listen(fd: RawFd) -> io::Result<()> {
     } else {
         Err(io::Error::last_os_error())
     }
+}
+
+/// The Internet socket address the kernel reported.
+fn inet(addr: SockAddr) -> io::Result<SocketAddr> {
+    addr.as_inet()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "not an internet address"))
 }
 
 /// A TCP socket listening for connections.
@@ -111,10 +117,9 @@ impl TcpListener {
     ///
     /// A direct descriptor saves the kernel looking up the socket for each
     /// operation, and costs no file descriptor of the process. Its options
-    /// are set and read through the ring as a plain stream's are; its
-    /// addresses, which only a file descriptor can ask for, cost it one
-    /// installed for the call, unless [`accept`](TcpListener::accept) told
-    /// it its peer's.
+    /// are set and read through the ring as a plain stream's are. See
+    /// [`TcpStream::local_addr`] and [`TcpStream::peer_addr`] for address
+    /// lookups.
     ///
     /// The ring's registered file table holds the direct descriptors; see
     /// [`ruio_uring::Builder::files`]. When it is full, the kernel closes the
@@ -133,9 +138,7 @@ impl TcpListener {
         }
         SocketOp::new(driver.op(accept), |accepted| {
             let (descriptor, peer) = accepted?;
-            let peer = peer.as_inet().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "not an internet address")
-            })?;
+            let peer = inet(peer)?;
             Ok((TcpStream::new(descriptor, Some(peer)), peer))
         })
     }
@@ -300,17 +303,17 @@ impl TcpStream {
     /// The local address of the connection.
     ///
     /// A plain descriptor answers at once, with `getsockname(2)`. A direct
-    /// descriptor has no file descriptor to ask with, so one is installed for
-    /// the call through the ring and closed after it; [`into_plain`] gives a
-    /// stream that is asked often a plain descriptor for good.
+    /// descriptor answers through the ring where the socket name command
+    /// is supported (Linux 6.19 and later). Otherwise, a plain descriptor
+    /// is installed for the syscall and closed afterward.
     ///
     /// # Errors
     ///
     /// What `getsockname(2)` reports.
-    ///
-    /// [`into_plain`]: TcpStream::into_plain
     pub async fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.sock.with_plain(|stream| stream.local_addr()).await
+        self.sock
+            .name(false, net::TcpStream::local_addr, inet)
+            .await
     }
 
     /// The peer's address: the one the stream connected to, or was accepted
@@ -324,7 +327,7 @@ impl TcpStream {
     pub async fn peer_addr(&self) -> io::Result<SocketAddr> {
         match self.peer {
             Some(peer) => Ok(peer),
-            None => self.sock.with_plain(|stream| stream.peer_addr()).await,
+            None => self.sock.name(true, net::TcpStream::peer_addr, inet).await,
         }
     }
 
@@ -349,8 +352,7 @@ impl TcpStream {
     ///
     /// A plain descriptor answers at once, with `getsockopt(2)`. The kernel
     /// reads an option of `IPPROTO_TCP` through the ring for no descriptor,
-    /// so a direct one answers through a descriptor installed for the call,
-    /// as for [`local_addr`](TcpStream::local_addr).
+    /// so a direct one answers through a descriptor installed for the call.
     ///
     /// # Errors
     ///
@@ -432,11 +434,10 @@ impl TcpStream {
     /// The stream as a plain descriptor: a plain stream as it is, and a
     /// direct one with its file installed as a descriptor of the process
     /// through the ring and its slot freed, for what only a file descriptor
-    /// can do, such as handing the connection to a library, or asking its
-    /// addresses often. The writes behind the stream finish first: a chain
-    /// of them is issued one send after another on the slot, and a send not
-    /// yet issued would find the slot gone. One that failed fails the next
-    /// write, as it would have.
+    /// can do, such as handing the connection to a library. The writes
+    /// behind the stream finish first: a chain of them is issued one send
+    /// after another on the slot, and a send not yet issued would find the
+    /// slot gone. One that failed fails the next write, as it would have.
     ///
     /// # Errors
     ///
