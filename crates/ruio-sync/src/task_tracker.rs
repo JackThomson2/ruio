@@ -32,11 +32,11 @@ use std::mem::{ManuallyDrop, MaybeUninit};
 use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::pin::Pin;
 use std::ptr::{NonNull, addr_of};
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering, fence};
 use std::task::{Context, Poll, Waker};
 
 use crate::notify::{WakeBatch, waker_eq};
-use crate::park::RawWaitLock;
+use crate::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering, fence};
+use crate::sync::lock::RawWaitLock;
 
 /// Bit 0 of `state`: set while the tracker is closed.
 const CLOSED_BIT: u64 = 1;
@@ -50,17 +50,20 @@ const HAS_WAITERS: u64 = 1;
 const EPOCH_STEP: u64 = 2;
 
 const MAX_REFS: usize = isize::MAX as usize;
+#[cfg(not(all(test, ruio_loom)))]
 const LOCAL_POOL_CAP: usize = 8;
 
 const STAGE_INIT: u8 = 0;
 const STAGE_PARKED: u8 = 1;
 const STAGE_DONE: u8 = 2;
 
+#[cfg(not(all(test, ruio_loom)))]
 struct LocalPool {
     buf: [Option<NonNull<TaskTrackerInner>>; LOCAL_POOL_CAP],
     len: usize,
 }
 
+#[cfg(not(all(test, ruio_loom)))]
 impl LocalPool {
     const fn new() -> Self {
         Self {
@@ -90,6 +93,7 @@ impl LocalPool {
     }
 }
 
+#[cfg(not(all(test, ruio_loom)))]
 impl Drop for LocalPool {
     fn drop(&mut self) {
         for slot in &mut self.buf[..self.len] {
@@ -102,6 +106,7 @@ impl Drop for LocalPool {
     }
 }
 
+#[cfg(not(all(test, ruio_loom)))]
 thread_local! {
     /// Bounded per-thread freelist of 40-byte `TaskTrackerInner` blocks.
     static TRACKER_POOL: UnsafeCell<LocalPool> = const { UnsafeCell::new(LocalPool::new()) };
@@ -114,6 +119,19 @@ struct Waiter {
     prev: UnsafeCell<MaybeUninit<Option<NonNull<Waiter>>>>,
     next: UnsafeCell<MaybeUninit<Option<NonNull<Waiter>>>>,
     _pin: PhantomPinned,
+}
+
+impl Waiter {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            woken: AtomicU8::new(0),
+            waker: UnsafeCell::new(MaybeUninit::uninit()),
+            prev: UnsafeCell::new(MaybeUninit::uninit()),
+            next: UnsafeCell::new(MaybeUninit::uninit()),
+            _pin: PhantomPinned,
+        }
+    }
 }
 
 // SAFETY: `woken` is atomic; `waker`, `prev`, and `next` are mutated
@@ -133,6 +151,8 @@ struct TaskTrackerInner {
     wait_state: AtomicU64,
     waiters_head: UnsafeCell<Option<NonNull<Waiter>>>,
     lock: RawWaitLock,
+    #[cfg(all(test, ruio_loom))]
+    _allocation: loom::alloc::Track<()>,
 }
 
 // SAFETY: `refs`, `lock`, `state`, and `wait_state` are atomic; `waiters_head`
@@ -155,20 +175,24 @@ impl Drop for WaitGuard<'_> {
 impl TaskTrackerInner {
     #[inline]
     fn alloc() -> NonNull<Self> {
-        // SAFETY: `LocalPool::pop` is non-reentrant and touches only TLS state.
-        let pooled = TRACKER_POOL
-            .try_with(|pool| unsafe { (*pool.get()).pop() })
-            .ok()
-            .flatten();
-        if let Some(ptr) = pooled {
-            // SAFETY: Uniquely owned pooled block from thread-local freelist.
-            let inner = unsafe { ptr.as_ref() };
-            inner.refs.store(1, Ordering::Relaxed);
-            inner.state.store(0, Ordering::Relaxed);
-            inner.wait_state.store(0, Ordering::Relaxed);
-            // SAFETY: Uniquely owned pooled block; reset `waiters_head` before publication.
-            unsafe { *inner.waiters_head.get() = None };
-            return ptr;
+        // Modeled atomics and the lock belong to a single Loom execution.
+        #[cfg(not(all(test, ruio_loom)))]
+        {
+            // SAFETY: `LocalPool::pop` is non-reentrant and touches only TLS state.
+            let pooled = TRACKER_POOL
+                .try_with(|pool| unsafe { (*pool.get()).pop() })
+                .ok()
+                .flatten();
+            if let Some(ptr) = pooled {
+                // SAFETY: Uniquely owned pooled block from thread-local freelist.
+                let inner = unsafe { ptr.as_ref() };
+                inner.refs.store(1, Ordering::Relaxed);
+                inner.state.store(0, Ordering::Relaxed);
+                inner.wait_state.store(0, Ordering::Relaxed);
+                // SAFETY: Uniquely owned pooled block; reset `waiters_head` before publication.
+                unsafe { *inner.waiters_head.get() = None };
+                return ptr;
+            }
         }
         NonNull::from(Box::leak(Box::new(Self {
             refs: AtomicUsize::new(1),
@@ -176,6 +200,8 @@ impl TaskTrackerInner {
             wait_state: AtomicU64::new(0),
             waiters_head: UnsafeCell::new(None),
             lock: RawWaitLock::new(),
+            #[cfg(all(test, ruio_loom))]
+            _allocation: loom::alloc::Track::new(()),
         })))
     }
 
@@ -333,15 +359,16 @@ fn abort_overflow() -> ! {
 #[inline(never)]
 fn drop_inner_slow(ptr: NonNull<TaskTrackerInner>) {
     fence(Ordering::Acquire);
-    // SAFETY: Caller verified `refs` reached 0; `Acquire` fence synchronizes
-    // with every prior `Release` decrement. `LocalPool::push` is non-reentrant.
-    let overflow = TRACKER_POOL
-        .try_with(|pool| unsafe { (*pool.get()).push(ptr) })
-        .unwrap_or(Err(ptr));
-    if let Err(ptr) = overflow {
-        // SAFETY: Uniquely owned `Box` allocation not retained by the pool.
-        unsafe { drop(Box::from_raw(ptr.as_ptr())) };
+    #[cfg(not(all(test, ruio_loom)))]
+    if let Ok(Ok(())) = TRACKER_POOL.try_with(|pool| {
+        // SAFETY: Caller verified `refs` reached 0 and the acquire fence pairs
+        // with the prior release decrements. `LocalPool::push` is non-reentrant.
+        unsafe { (*pool.get()).push(ptr) }
+    }) {
+        return;
     }
+    // SAFETY: The final reference owns the allocation, not retained by a pool.
+    unsafe { drop(Box::from_raw(ptr.as_ptr())) };
 }
 
 /// Tracks spawned tasks or futures and waits until the tracker is both closed
@@ -402,7 +429,10 @@ impl TaskTracker {
             inner,
             epoch,
             stage,
+            #[cfg(not(all(test, ruio_loom)))]
             waiter: MaybeUninit::uninit(),
+            #[cfg(all(test, ruio_loom))]
+            waiter: Waiter::new(),
         }
     }
 
@@ -622,7 +652,11 @@ pub struct TaskTrackerWaitFuture<'a> {
     inner: &'a TaskTrackerInner,
     epoch: u64,
     stage: u8,
+    #[cfg(not(all(test, ruio_loom)))]
     waiter: MaybeUninit<Waiter>,
+    // Let Rust drop the modeled atomic even if the waiter was never linked.
+    #[cfg(all(test, ruio_loom))]
+    waiter: Waiter,
 }
 
 impl Future for TaskTrackerWaitFuture<'_> {
@@ -676,11 +710,12 @@ impl Future for TaskTrackerWaitFuture<'_> {
                 *stage = STAGE_DONE;
                 return Poll::Ready(());
             }
-            // SAFETY: `waiter_ptr` points to our uninitialized `Waiter` slot;
-            // `AtomicU8` has no `Drop`.
-            unsafe { (*waiter_ptr).woken = AtomicU8::new(0) };
-            // SAFETY: `woken` is now initialized and all other `Waiter` fields
-            // are `MaybeUninit` or ZST, so `waiter` is valid for this poll.
+            // SAFETY: In the native path the waiter slot is still uninitialized.
+            #[cfg(not(all(test, ruio_loom)))]
+            unsafe {
+                waiter_ptr.write(Waiter::new());
+            }
+            // SAFETY: The waiter is initialized and pinned for this poll.
             let waiter_ref = unsafe { waiter.as_ref() };
             // SAFETY: Holding `inner.lock` and `waiter` is unlinked; exclusive access to `waker`.
             unsafe { (*waiter_ref.waker.get()).write(cloned) };
@@ -735,7 +770,10 @@ impl Drop for TaskTrackerWaitFuture<'_> {
         }
         // SAFETY: `stage == STAGE_PARKED` guarantees `self.waiter` was
         // initialized during `STAGE_INIT -> STAGE_PARKED`.
+        #[cfg(not(all(test, ruio_loom)))]
         let waiter_ref = unsafe { self.waiter.assume_init_ref() };
+        #[cfg(all(test, ruio_loom))]
+        let waiter_ref = &self.waiter;
         // Lock-free drop when `notify_now()` already unlinked and woke us.
         if waiter_ref.woken.load(Ordering::Acquire) != 0 {
             return;
@@ -780,5 +818,7 @@ impl fmt::Debug for TaskTrackerWaitFuture<'_> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, ruio_loom))]
+mod loom_tests;
+#[cfg(all(test, not(ruio_loom)))]
 mod tests;
