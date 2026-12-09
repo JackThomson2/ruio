@@ -49,6 +49,10 @@ futures-util = { version = "0.3.34", default-features = false }
 loom = { workspace = true, features = ["futures"] }
 
 [[bench]]
+name = "blocking_queue"
+harness = false
+
+[[bench]]
 name = "cross_worker"
 harness = false
 
