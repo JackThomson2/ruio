@@ -544,7 +544,7 @@ payload admission limits have not changed.
 ```text
 ci/check.sh     formatting, clippy, tests and documentation, as CI runs them
 ci/asan.sh      the tests under AddressSanitizer with leak detection (nightly)
-ci/ios-simulator.sh    the macos job's tests on the iOS simulator (a Mac with Xcode)
+ci/simulator.sh ios|watchos    the macos job's tests on the iOS or watchOS simulator (a Mac with Xcode)
 cargo run -p ruio-driver --example probe    what the kernel supports
 cargo run --release -p ruio-bench -- echo   the echo benchmark; also http, randread, scale, micro, cold-read
 ```
@@ -552,30 +552,32 @@ cargo run --release -p ruio-bench -- echo   the echo benchmark; also http, randr
 [DESIGN.md](DESIGN.md) describes the design, its soundness model, and what
 the benchmarks found.
 
-### Run the iOS tests on the simulator
+### Run the iOS and watchOS tests on the simulators
 
-On a Mac with Xcode, install the simulator's target and run the suite of
-the `macos` CI job on the iOS simulator:
+On a Mac with Xcode, install a simulator's target and run the suite of
+the `macos` CI job on the iOS or the watchOS simulator:
 
 ```sh
 rustup target add aarch64-apple-ios-sim  # x86_64-apple-ios on an Intel Mac
-ci/ios-simulator.sh
+ci/simulator.sh ios
+rustup target add aarch64-apple-watchos-sim  # rustup has none for Intel
+ci/simulator.sh watchos
 ```
 
-The script runs each test on the booted simulator with `xcrun simctl
-spawn`, first booting an iPhone if none is booted. Cargo arguments select
-other tests:
+The script runs each test with `xcrun simctl spawn` on a device of the
+platform, the first booted or else the first there is, which it boots.
+Cargo arguments after the platform select other tests:
 
 ```sh
-ci/ios-simulator.sh -p ruio --test kqueue -- --nocapture
+ci/simulator.sh watchos -p ruio --test kqueue -- --nocapture
 ```
 
 simctl passes a test only the environment variables named with the
 prefix `SIMCTL_CHILD_`, less the prefix: set `SIMCTL_CHILD_RUST_BACKTRACE=1`
 for backtraces. A simulator program runs on the Mac's own kernel, so the
-suite checks the build for iOS, its link and the iOS userland, not the
-kernel of a device. The process tests spawn the Mac's own `cat` and `sh`,
-which the simulator allows and an iOS app's sandbox does not.
+suite checks the build for the platform, its link and its userland, not
+the kernel of a device. The process tests spawn the Mac's own `cat` and
+`sh`, which the simulators allow and an app's sandbox does not.
 
 ### Run Windows and macOS tests on Linux
 

@@ -20,7 +20,7 @@ jobs:
       - name: Install the toolchain from rust-toolchain.toml
         run: rustup toolchain install
       - name: Install the targets the executor is built for besides Linux
-        run: rustup target add aarch64-apple-darwin aarch64-apple-ios x86_64-pc-windows-msvc
+        run: rustup target add aarch64-apple-darwin aarch64-apple-ios aarch64-apple-watchos x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@v2
       - name: Show the kernel
         run: uname -a
@@ -146,7 +146,24 @@ jobs:
         run: rustup target add aarch64-apple-ios-sim
       - uses: Swatinem/rust-cache@v2
       - name: Test kqueue, the runtime facade and the adapters on the iOS simulator
-        run: ci/ios-simulator.sh
+        run: ci/simulator.sh ios
+
+  watchos:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    env:
+      # simctl gives the tests only the variables named with this prefix,
+      # less the prefix.
+      SIMCTL_CHILD_RUST_BACKTRACE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Install the target of the watchOS simulator
+        run: rustup target add aarch64-apple-watchos-sim
+      - uses: Swatinem/rust-cache@v2
+      - name: Test kqueue, the runtime facade and the adapters on the watchOS simulator
+        run: ci/simulator.sh watchos
 
   windows:
     runs-on: windows-latest
