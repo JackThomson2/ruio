@@ -193,6 +193,32 @@ fn racing_producers_resume_after_idle_or_cancelled_reads() {
     });
 }
 
+#[test]
+fn spent_budget_leaves_the_local_backlog_in_order() {
+    use super::*;
+
+    let (tx, mut rx) = unbounded_channel();
+    for item in 1..=3 {
+        tx.send(item).unwrap();
+    }
+    assert_eq!(rx.try_recv(), Ok(1));
+    drop(tx);
+
+    let mut cx = Context::from_waker(Waker::noop());
+    crate::coop::budgeted(|| {
+        while let Poll::Ready(step) = poll_proceed(&mut cx) {
+            step.made_progress();
+        }
+        // Both entry points must yield before removing a local item.
+        assert_eq!(std::pin::pin!(rx.recv()).poll(&mut cx), Poll::Pending);
+        assert!(rx.poll_recv(&mut cx).is_pending());
+    });
+    assert_eq!(rx.poll_recv(&mut cx), Poll::Ready(Some(2)));
+    let last = std::pin::pin!(rx.recv()).poll(&mut cx);
+    assert_eq!(last, Poll::Ready(Some(3)));
+    assert_eq!(rx.poll_recv(&mut cx), Poll::Ready(None));
+}
+
 #[cfg(feature = "tokio-coop")]
 #[test]
 fn a_full_queue_yields_even_when_receiving_batches() {

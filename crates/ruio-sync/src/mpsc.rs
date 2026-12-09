@@ -9,7 +9,7 @@ mod tests;
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::future::{Future, poll_fn};
+use std::future::poll_fn;
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll, Waker, ready};
 
@@ -437,19 +437,6 @@ impl<T> UnboundedReceiver<T> {
         Poll::Ready(None)
     }
 
-    fn read<R>(
-        &mut self,
-        mut read: impl FnMut(&mut Self, &mut Waiter<'_>) -> Poll<R>,
-    ) -> impl Future<Output = R> {
-        // On the first poll with no local backlog we're likely to park. Bring
-        // a waker to that lock acquisition, but not to every item in a batch
-        // or the poll after a wakeup.
-        let mut prepare = self.ready.is_empty() && !self.reading_stripes;
-        cooperative(poll_fn(move |cx| {
-            Waiter::poll(cx, std::mem::take(&mut prepare), |w| read(self, w))
-        }))
-    }
-
     fn available(&mut self, mut waiter: Option<&mut Waiter<'_>>) -> Poll<()> {
         if let Some(stripes) = ready!(self.source(waiter.as_deref_mut())) {
             let item = ready!(stripes.pop(waiter));
@@ -461,10 +448,8 @@ impl<T> UnboundedReceiver<T> {
     /// Receives the next value for this receiver, or `None` once the channel
     /// has closed and all queued items have been drained.
     pub async fn recv(&mut self) -> Option<T> {
-        // Keep the payload on the receiver side of the cooperative wait.
-        // Once ready, no other reader can take it before this one returns it.
-        self.read(|rx, w| rx.available(Some(w))).await;
-        self.ready.pop_front()
+        let mut first = true;
+        poll_fn(|cx| self.poll_one(cx, || std::mem::take(&mut first))).await
     }
 
     /// Receives up to `limit` values into `buffer`, returning how many were
@@ -473,24 +458,43 @@ impl<T> UnboundedReceiver<T> {
         if limit == 0 {
             return 0;
         }
-        self.read(|rx, w| {
-            if let Some(stripes) = ready!(rx.source(Some(w))) {
-                return stripes.pop_many(w, buffer, limit);
-            }
-            let count = rx.ready.len().min(limit);
-            buffer.extend(rx.ready.drain(..count));
-            Poll::Ready(count)
-        })
+        let mut prepare = self.ready.is_empty() && !self.reading_stripes;
+        cooperative(poll_fn(|cx| {
+            Waiter::poll(cx, std::mem::take(&mut prepare), |w| {
+                if let Some(stripes) = ready!(self.source(Some(w))) {
+                    return stripes.pop_many(w, buffer, limit);
+                }
+                let count = self.ready.len().min(limit);
+                buffer.extend(self.ready.drain(..count));
+                Poll::Ready(count)
+            })
+        }))
         .await
     }
 
     /// Polls to receive the next value from this receiver.
     pub fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<T>> {
+        self.poll_one(cx, || true)
+    }
+
+    fn poll_one(
+        &mut self,
+        cx: &mut Context<'_>,
+        first_poll: impl FnOnce() -> bool,
+    ) -> Poll<Option<T>> {
         let budget = ready!(poll_proceed(cx));
-        let prepare = self.ready.is_empty() && !self.reading_stripes;
-        ready!(Waiter::poll(cx, prepare, |w| self.available(Some(w))));
+        // No producer can touch the receiver's backlog. Drain it without
+        // setting up waiter state, but only after checking the budget.
+        let item = if let Some(item) = self.ready.pop_front() {
+            Some(item)
+        } else {
+            // Bring a waker to the first prefix poll, which may register it.
+            let prepare = first_poll() && !self.reading_stripes;
+            ready!(Waiter::poll(cx, prepare, |w| self.available(Some(w))));
+            self.ready.pop_front()
+        };
         budget.made_progress();
-        Poll::Ready(self.ready.pop_front())
+        Poll::Ready(item)
     }
 
     /// Attempts to receive the next value immediately without waiting.
