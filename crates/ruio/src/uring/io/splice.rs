@@ -34,10 +34,38 @@ use std::task::{Context, Poll, ready};
 
 use ruio_sys as sys;
 use ruio_uring::ops::{self, PollAdd};
-use ruio_uring::{Completion, Driver, Fd, Link, Op, Operation};
+use ruio_uring::{Completion, Descriptor, Driver, Fd, Link, Op, Operation, Probe};
 
 use crate::fs::File;
 use crate::net::{TcpStream, UnixStream};
+
+/// Creates a pipe on the current runtime's ring and returns its read and
+/// write ends, in that order, for use in operations such as
+/// [`ops::Splice`]. `flags` are as for `pipe2(2)`.
+///
+/// With `direct`, both ends live in the ring's registered file table;
+/// they can only be used on that ring. Otherwise they are plain
+/// descriptors, closed on `exec`. This does not use the pipe cache of
+/// [`splice`].
+///
+/// # Errors
+///
+/// Returns [`Unsupported`](io::ErrorKind::Unsupported) when the kernel
+/// lacks the ring pipe operation (introduced in Linux 6.16). For plain
+/// descriptors without flags, [`std::io::pipe`] also works on older
+/// kernels. Otherwise returns what pipe creation reports, such as
+/// `EMFILE` for plain descriptors or `ENFILE` for direct descriptors.
+pub async fn pipe_ring(flags: i32, direct: bool) -> io::Result<(Descriptor, Descriptor)> {
+    if !Probe::current()?.supports_opcode(sys::IORING_OP_PIPE) {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    let driver = crate::driver();
+    let mut request = ops::Pipe::new(flags);
+    if direct {
+        request = request.direct(&driver);
+    }
+    driver.op(request).await
+}
 
 /// How large a splice's pipe is made, if the system allows: the most one
 /// splice moves.

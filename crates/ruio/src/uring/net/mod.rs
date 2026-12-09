@@ -107,6 +107,7 @@ mod addr;
 mod behind;
 #[path = "../../shared/net/eyeballs.rs"]
 mod eyeballs;
+mod listener;
 #[path = "../../shared/net/message.rs"]
 mod message;
 pub mod portable;

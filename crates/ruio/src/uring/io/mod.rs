@@ -82,7 +82,7 @@ pub(crate) use nonblocking::{Kind, Nonblocking, READABLE, WRITABLE};
 pub use nonblocking::{
     PortableRead, PortableReadExact, PortableWrite, PortableWriteAll, PortableWriteAllVectored,
 };
-pub use splice::{Splice, Spliceable, splice};
+pub use splice::{Splice, Spliceable, pipe_ring, splice};
 pub use traits::{AsyncRead, AsyncWrite, Copy, ReadExact, ReadToEnd, WriteAll, copy};
 
 impl AsyncRead for TcpStream {

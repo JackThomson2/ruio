@@ -17,7 +17,74 @@ use std::task::{Context, Poll, ready};
 
 use ruio_sys as sys;
 
-use crate::{Completion, Driver, Fd, MultiOp, Multishot, Operation};
+use super::Install;
+use crate::{Completion, Descriptor, Driver, Fd, MultiOp, Multishot, Operation};
+
+/// Creates a pipe, like `pipe2(2)` (Linux 6.16).
+///
+/// The output owns the read end and then the write end. Both descriptors
+/// are closed on `exec` unless [`direct`](Pipe::direct) is used. If the
+/// operation's future is dropped, both ends are closed on completion.
+/// Check support for `IORING_OP_PIPE` with [`Probe::supports_opcode`](crate::Probe::supports_opcode).
+#[derive(Debug)]
+pub struct Pipe {
+    fds: Box<[i32; 2]>,
+    flags: u32,
+    install: Install,
+}
+
+impl Pipe {
+    /// Creates a pipe with `pipe2(2)` flags, such as `libc::O_NONBLOCK`.
+    pub fn new(flags: i32) -> Self {
+        Self {
+            fds: Box::new([-1; 2]),
+            flags: flags.cast_unsigned(),
+            install: Install::Plain,
+        }
+    }
+
+    /// Makes both ends direct descriptors, in free slots of `driver`'s
+    /// file table. The operation must run on that ring. It fails with
+    /// `ENFILE` if fewer than two slots are free.
+    pub fn direct(mut self, driver: &Driver) -> Self {
+        self.install = Install::Direct(driver.id());
+        self
+    }
+}
+
+// SAFETY: the entry points only to the boxed pair, which stays put and
+// writable until completion. A pipe request posts one completion.
+unsafe impl Operation for Pipe {
+    type Output = io::Result<(Descriptor, Descriptor)>;
+
+    fn prepare(&mut self, sqe: &mut sys::io_uring_sqe) {
+        sqe.opcode = sys::IORING_OP_PIPE;
+        sqe.addr = self.fds.as_mut_ptr().expose_provenance() as u64;
+        let cloexec = libc::O_CLOEXEC.cast_unsigned();
+        sqe.op_flags = match self.install {
+            Install::Plain => self.flags | cloexec,
+            Install::Direct(_) => self.flags & !cloexec,
+        };
+        sqe.file_index = self.install.file_index();
+    }
+
+    fn complete(self, completion: Completion) -> Self::Output {
+        // On failure the kernel rolls back any allocation. On success both
+        // numbers come from the pair, including the zero-based direct slots.
+        completion.result()?;
+        let [read, write] = *self.fds;
+        if read < 0 || write < 0 || read == write {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "pipe completion did not supply two descriptors",
+            ));
+        }
+        Ok((
+            self.install.descriptor(read.cast_unsigned()),
+            self.install.descriptor(write.cast_unsigned()),
+        ))
+    }
+}
 
 /// Points the entry's `splice_fd_in` at `fd`; a direct descriptor marks
 /// itself as a slot of the file table in `splice_flags`.

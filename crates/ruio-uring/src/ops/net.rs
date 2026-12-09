@@ -86,6 +86,84 @@ unsafe impl Operation for Socket {
     }
 }
 
+/// Binds a socket to a local address, like `bind(2)` (Linux 6.11).
+///
+/// The operation owns the socket until completion, even if its future is
+/// dropped. It hands the socket back on success and closes it on error.
+/// A direct socket must be submitted to the ring it belongs to.
+/// Check support for `IORING_OP_BIND` with [`Probe::supports_opcode`].
+#[derive(Debug)]
+pub struct Bind {
+    socket: Descriptor,
+    addr: Box<SockAddr>,
+}
+
+impl Bind {
+    /// Binds `socket` to `addr`.
+    pub fn new(socket: impl Into<Descriptor>, addr: impl Into<SockAddr>) -> Self {
+        Self {
+            socket: socket.into(),
+            addr: Box::new(addr.into()),
+        }
+    }
+}
+
+// SAFETY: the entry points only to the boxed address, which stays put
+// until completion. A bind posts one completion.
+unsafe impl Operation for Bind {
+    type Output = io::Result<Descriptor>;
+
+    fn prepare(&mut self, sqe: &mut sys::io_uring_sqe) {
+        sqe.opcode = sys::IORING_OP_BIND;
+        self.socket.fd().apply(sqe);
+        sqe.addr = self.addr.as_ptr().expose_provenance() as u64;
+        sqe.off = self.addr.len() as u64;
+    }
+
+    fn complete(self, completion: Completion) -> Self::Output {
+        completion.result()?;
+        Ok(self.socket)
+    }
+}
+
+/// Makes a socket listen for connections, like `listen(2)` (Linux 6.11).
+///
+/// Like [`Bind`], it retains the socket until completion, hands it back on
+/// success, and closes it on error. A direct socket must be submitted to
+/// the ring it belongs to. Check support for `IORING_OP_LISTEN` with
+/// [`Probe::supports_opcode`].
+#[derive(Debug)]
+pub struct Listen {
+    socket: Descriptor,
+    backlog: i32,
+}
+
+impl Listen {
+    /// Listens on `socket` with the given `backlog`.
+    pub fn new(socket: impl Into<Descriptor>, backlog: i32) -> Self {
+        Self {
+            socket: socket.into(),
+            backlog,
+        }
+    }
+}
+
+// SAFETY: the entry points to no memory, and a listen posts one completion.
+unsafe impl Operation for Listen {
+    type Output = io::Result<Descriptor>;
+
+    fn prepare(&mut self, sqe: &mut sys::io_uring_sqe) {
+        sqe.opcode = sys::IORING_OP_LISTEN;
+        self.socket.fd().apply(sqe);
+        sqe.len = self.backlog.cast_unsigned();
+    }
+
+    fn complete(self, completion: Completion) -> Self::Output {
+        completion.result()?;
+        Ok(self.socket)
+    }
+}
+
 /// Connects a socket to an address, like `connect(2)`.
 #[derive(Debug)]
 pub struct Connect {
