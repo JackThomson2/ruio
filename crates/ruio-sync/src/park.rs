@@ -38,13 +38,53 @@ enum WaitKind {
 }
 
 /// Stack-allocated intrusive waiter node parked inside a [`ParkBucket`].
+///
+/// The bucket owns the entry while it is linked. It may borrow the entry
+/// exclusively, but not the wake flag: the waiting thread polls that flag.
 struct ThreadWaiter {
+    entry: BucketEntry,
+    woken: AtomicBool,
+}
+
+struct BucketEntry {
     key: usize,
     kind: WaitKind,
     thread: Option<Thread>,
-    woken: AtomicBool,
     prev: Option<NonNull<ThreadWaiter>>,
     next: Option<NonNull<ThreadWaiter>>,
+}
+
+impl ThreadWaiter {
+    #[inline]
+    fn new(key: usize, kind: WaitKind) -> Self {
+        Self {
+            entry: BucketEntry {
+                key,
+                kind,
+                thread: Some(thread::current()),
+                prev: None,
+                next: None,
+            },
+            woken: AtomicBool::new(false),
+        }
+    }
+
+    #[inline]
+    fn park(mut self, mut queue: StdMutexGuard<'_, BucketQueue>) {
+        // SAFETY: The pointer to this stack local is non-null. The local stays
+        // in place until we observe the wake, which follows unlinking.
+        let node = unsafe { NonNull::new_unchecked(&raw mut self) };
+        // SAFETY: `node` is live and not yet linked.
+        unsafe { queue.push_back(node) };
+        drop(queue);
+
+        // SAFETY: The node is still live. Use the published pointer so both
+        // sides access the wake flag through the same raw provenance.
+        let woken = unsafe { &(*node.as_ptr()).woken };
+        while !woken.load(Ordering::Acquire) {
+            thread::park();
+        }
+    }
 }
 
 struct BucketQueue {
@@ -52,9 +92,9 @@ struct BucketQueue {
     tail: Option<NonNull<ThreadWaiter>>,
 }
 
-// SAFETY: Nodes in `BucketQueue` are synchronized exclusively by the enclosing
-// `StdMutex<BucketQueue>`, and each node lives on its parking thread's stack
-// until `unlock_slow` unlinks it and releases `woken = true`.
+// SAFETY: The enclosing `StdMutex<BucketQueue>` serializes access to the list
+// and its nodes' queue fields. Each node lives on its waiting thread's stack
+// until it is unlinked and the waiting thread observes `woken = true`.
 unsafe impl Send for BucketQueue {}
 
 impl BucketQueue {
@@ -70,64 +110,51 @@ impl BucketQueue {
     /// # Safety
     ///
     /// `node` must point to a valid, unlinked `ThreadWaiter` that remains
-    /// pinned in memory until it is popped and `node.woken` becomes `true`.
-    unsafe fn push_back(&mut self, mut node: NonNull<ThreadWaiter>) {
+    /// pinned in memory until it is unlinked and its owner observes the wake.
+    unsafe fn push_back(&mut self, node: NonNull<ThreadWaiter>) {
         let prev = self.tail;
-        // SAFETY: `node` is exclusively owned by the bucket lock until unlinked.
-        let node_ref = unsafe { node.as_mut() };
-        node_ref.prev = prev;
-        node_ref.next = None;
-        if let Some(mut tail) = prev {
+        // SAFETY: `node` is valid and we hold the bucket lock for its links.
+        let entry = unsafe { &mut (*node.as_ptr()).entry };
+        entry.prev = prev;
+        entry.next = None;
+        if let Some(tail) = prev {
             // SAFETY: `tail` is a valid node currently linked in this queue.
-            let tail_ref = unsafe { tail.as_mut() };
-            tail_ref.next = Some(node);
+            unsafe { (*tail.as_ptr()).entry.next = Some(node) };
         } else {
             self.head = Some(node);
         }
         self.tail = Some(node);
     }
 
-    /// Unlinks `node` from the bucket list.
+    /// Unlinks `node` from the bucket list and returns its successor.
     ///
     /// # Safety
     ///
     /// `node` must currently be linked in this queue.
-    unsafe fn remove(&mut self, mut node: NonNull<ThreadWaiter>) {
-        let (prev, next) = {
-            // SAFETY: `node` is linked in this queue under the bucket lock.
-            let node_ref = unsafe { node.as_mut() };
-            let prev = node_ref.prev.take();
-            let next = node_ref.next.take();
-            (prev, next)
-        };
-        if let Some(mut p) = prev {
+    unsafe fn remove(&mut self, node: NonNull<ThreadWaiter>) -> Option<NonNull<ThreadWaiter>> {
+        // SAFETY: `node` is linked in this queue under the bucket lock.
+        let entry = unsafe { &mut (*node.as_ptr()).entry };
+        let (prev, next) = (entry.prev.take(), entry.next.take());
+        if let Some(p) = prev {
             // SAFETY: `p` is linked in this queue under the bucket lock.
-            let p_ref = unsafe { p.as_mut() };
-            p_ref.next = next;
+            unsafe { (*p.as_ptr()).entry.next = next };
         } else {
             self.head = next;
         }
-        if let Some(mut n) = next {
+        if let Some(n) = next {
             // SAFETY: `n` is linked in this queue under the bucket lock.
-            let n_ref = unsafe { n.as_mut() };
-            n_ref.prev = prev;
+            unsafe { (*n.as_ptr()).entry.prev = prev };
         } else {
             self.tail = prev;
         }
+        next
     }
 
     /// Finds the first node matching `key`.
     fn find_first(&self, key: usize) -> Option<NonNull<ThreadWaiter>> {
-        let mut cursor = self.head;
-        while let Some(node) = cursor {
-            // SAFETY: Every node in the queue is valid until unlinked.
-            let node_ref = unsafe { node.as_ref() };
-            if node_ref.key == key {
-                return Some(node);
-            }
-            cursor = node_ref.next;
-        }
-        None
+        // SAFETY: The head and the nodes linked after it are valid under the
+        // bucket lock.
+        unsafe { Self::find_from(self.head, key) }
     }
 
     /// Pops the first node matching `key` and reports whether another node for
@@ -136,24 +163,41 @@ impl BucketQueue {
         let Some(first) = self.find_first(key) else {
             return (None, false);
         };
-        // SAFETY: `first` was just found linked in this queue.
-        let next = unsafe { first.as_ref() }.next;
-        // SAFETY: `first` is linked in this queue.
-        unsafe { self.remove(first) };
-        let has_more = Self::has_key_from(next, key);
+        // SAFETY: `first` was just found as the first node matching `key`.
+        let has_more = unsafe { self.remove_first(first, key) };
         (Some(first), has_more)
     }
 
-    fn has_key_from(mut cursor: Option<NonNull<ThreadWaiter>>, key: usize) -> bool {
+    /// Removes the first node matching `key` and checks for more matches.
+    ///
+    /// # Safety
+    ///
+    /// `first` must be the first node matching `key` in this queue.
+    unsafe fn remove_first(&mut self, first: NonNull<ThreadWaiter>, key: usize) -> bool {
+        // SAFETY: `first` is linked in this queue.
+        let next = unsafe { self.remove(first) };
+        // SAFETY: any following nodes are still linked under the bucket lock.
+        unsafe { Self::find_from(next, key) }.is_some()
+    }
+
+    /// Finds the first node matching `key` at or after `cursor`.
+    ///
+    /// # Safety
+    ///
+    /// If present, `cursor` must be linked in a queue whose bucket lock is held.
+    unsafe fn find_from(
+        mut cursor: Option<NonNull<ThreadWaiter>>,
+        key: usize,
+    ) -> Option<NonNull<ThreadWaiter>> {
         while let Some(node) = cursor {
-            // SAFETY: Every remaining node in the queue is valid under the lock.
-            let node_ref = unsafe { node.as_ref() };
-            if node_ref.key == key {
-                return true;
+            // SAFETY: We hold the bucket lock for the queue containing `node`.
+            let entry = unsafe { &(*node.as_ptr()).entry };
+            if entry.key == key {
+                return Some(node);
             }
-            cursor = node_ref.next;
+            cursor = entry.next;
         }
-        false
+        None
     }
 }
 
@@ -188,18 +232,18 @@ fn bucket_for(key: usize) -> &'static ParkBucket {
 ///
 /// # Safety
 ///
-/// `node` must have just been unlinked from its bucket queue, and no code may
-/// touch `node` again after this function returns.
+/// `node` must have just been unlinked from its bucket queue. The caller must
+/// not access it again after this function returns.
 #[inline]
-unsafe fn finish_wake_node(mut node: NonNull<ThreadWaiter>) -> Thread {
-    // SAFETY: `node` was unlinked from the bucket and its owner thread stays
-    // parked until `woken` becomes `true`.
-    let node_ref = unsafe { node.as_mut() };
-    let thread = node_ref
-        .thread
-        .take()
-        .expect("parked waiter always holds a thread handle");
-    node_ref.woken.store(true, Ordering::Release);
+unsafe fn finish_wake_node(node: NonNull<ThreadWaiter>) -> Thread {
+    let node = node.as_ptr();
+    // SAFETY: The node was just unlinked. Only the waker takes the handle,
+    // and the waiter keeps the node live until it observes the wake.
+    let thread =
+        unsafe { (*node).entry.thread.take() }.expect("parked waiter always holds a thread handle");
+    // SAFETY: This is the final access to the node: the waiter may drop it as
+    // soon as it observes the store, even before we call `unpark`.
+    unsafe { (*node).woken.store(true, Ordering::Release) };
     thread
 }
 
@@ -282,18 +326,11 @@ impl RawWaitLock {
                 continue;
             }
 
-            let key = ptr::from_ref(self) as usize;
+            let key = ptr::from_ref(self).addr();
             let bucket = bucket_for(key);
-            let mut waiter = ThreadWaiter {
-                key,
-                kind: WaitKind::Exclusive,
-                thread: Some(thread::current()),
-                woken: AtomicBool::new(false),
-                prev: None,
-                next: None,
-            };
+            let waiter = ThreadWaiter::new(key, WaitKind::Exclusive);
 
-            let mut queue = bucket.lock();
+            let queue = bucket.lock();
             loop {
                 s = self.state.load(Ordering::Relaxed);
                 if (s & LOCKED) == 0 {
@@ -317,15 +354,7 @@ impl RawWaitLock {
                 break;
             }
 
-            let node = NonNull::from(&mut waiter);
-            // SAFETY: `waiter` lives on this stack frame and we will not return
-            // until `unlock_slow` unlinks it and stores `woken = true`.
-            unsafe { queue.push_back(node) };
-            drop(queue);
-
-            while !waiter.woken.load(Ordering::Acquire) {
-                thread::park();
-            }
+            waiter.park(queue);
             spin = 0;
         }
     }
@@ -333,7 +362,7 @@ impl RawWaitLock {
     #[cold]
     #[inline(never)]
     fn unlock_slow(&self) {
-        let key = ptr::from_ref(self) as usize;
+        let key = ptr::from_ref(self).addr();
         let bucket = bucket_for(key);
         let mut queue = bucket.lock();
         let (waiter, has_more) = queue.pop_one(key);
@@ -547,18 +576,11 @@ impl<T: ?Sized> WaitRwLock<T> {
                 continue;
             }
 
-            let key = ptr::from_ref(&self.state) as usize;
+            let key = ptr::from_ref(&self.state).addr();
             let bucket = bucket_for(key);
-            let mut waiter = ThreadWaiter {
-                key,
-                kind: WaitKind::Shared,
-                thread: Some(thread::current()),
-                woken: AtomicBool::new(false),
-                prev: None,
-                next: None,
-            };
+            let waiter = ThreadWaiter::new(key, WaitKind::Shared);
 
-            let mut queue = bucket.lock();
+            let queue = bucket.lock();
             loop {
                 let cur = self.state.load(Ordering::Relaxed);
                 if (cur & (RW_WRITER | RW_PARKED)) == 0 {
@@ -596,15 +618,7 @@ impl<T: ?Sized> WaitRwLock<T> {
                 break;
             }
 
-            let node = NonNull::from(&mut waiter);
-            // SAFETY: `waiter` lives on this stack frame until `unlock_slow`
-            // unlinks it and stores `woken = true`.
-            unsafe { queue.push_back(node) };
-            drop(queue);
-
-            while !waiter.woken.load(Ordering::Acquire) {
-                thread::park();
-            }
+            waiter.park(queue);
             // Direct handoff: our reader count was already added to `state`.
             return WaitRwLockReadGuard { lock: self };
         }
@@ -632,18 +646,11 @@ impl<T: ?Sized> WaitRwLock<T> {
                 continue;
             }
 
-            let key = ptr::from_ref(&self.state) as usize;
+            let key = ptr::from_ref(&self.state).addr();
             let bucket = bucket_for(key);
-            let mut waiter = ThreadWaiter {
-                key,
-                kind: WaitKind::Exclusive,
-                thread: Some(thread::current()),
-                woken: AtomicBool::new(false),
-                prev: None,
-                next: None,
-            };
+            let waiter = ThreadWaiter::new(key, WaitKind::Exclusive);
 
-            let mut queue = bucket.lock();
+            let queue = bucket.lock();
             loop {
                 let cur = self.state.load(Ordering::Relaxed);
                 if cur == 0 {
@@ -672,15 +679,7 @@ impl<T: ?Sized> WaitRwLock<T> {
                 break;
             }
 
-            let node = NonNull::from(&mut waiter);
-            // SAFETY: `waiter` lives on this stack frame until `unlock_slow`
-            // unlinks it and stores `woken = true`.
-            unsafe { queue.push_back(node) };
-            drop(queue);
-
-            while !waiter.woken.load(Ordering::Acquire) {
-                thread::park();
-            }
+            waiter.park(queue);
             // Direct handoff: `RW_WRITER` is already set for us.
             return WaitRwLockWriteGuard { lock: self };
         }
@@ -715,7 +714,7 @@ impl<T: ?Sized> WaitRwLock<T> {
         // handing ownership to a queued writer.
         let _ = self.state.load(Ordering::Acquire);
 
-        let key = ptr::from_ref(&self.state) as usize;
+        let key = ptr::from_ref(&self.state).addr();
         let bucket = bucket_for(key);
         let mut queue = bucket.lock();
 
@@ -726,14 +725,11 @@ impl<T: ?Sized> WaitRwLock<T> {
         };
 
         // SAFETY: `first` is linked in `queue` under the bucket lock.
-        let first_kind = unsafe { first.as_ref() }.kind;
+        let first_kind = unsafe { (*first.as_ptr()).entry.kind };
         match first_kind {
             WaitKind::Exclusive => {
-                // SAFETY: `first` is linked in `queue`.
-                let next = unsafe { first.as_ref() }.next;
-                // SAFETY: `first` is linked in `queue`.
-                unsafe { queue.remove(first) };
-                let has_more = BucketQueue::has_key_from(next, key);
+                // SAFETY: `first` was just found as the first node matching `key`.
+                let has_more = unsafe { queue.remove_first(first, key) };
                 let next_state = if has_more {
                     RW_WRITER | RW_PARKED
                 } else {
@@ -757,18 +753,15 @@ impl<T: ?Sized> WaitRwLock<T> {
                 let mut cursor = Some(first);
                 let mut has_more = false;
                 while let Some(node) = cursor {
-                    let (node_key, node_kind, next) = {
-                        // SAFETY: `node` is linked in `queue` under the bucket lock.
-                        let node_ref = unsafe { node.as_ref() };
-                        (node_ref.key, node_ref.kind, node_ref.next)
-                    };
-                    if node_key == key {
-                        if node_kind == WaitKind::Exclusive {
+                    // SAFETY: `node` is linked in `queue` under the bucket lock.
+                    let entry = unsafe { &(*node.as_ptr()).entry };
+                    if entry.key == key {
+                        if entry.kind == WaitKind::Exclusive {
                             has_more = true;
                             break;
                         }
                         // SAFETY: `node` is linked in `queue`.
-                        unsafe { queue.remove(node) };
+                        cursor = unsafe { queue.remove(node) };
                         granted += 1;
                         if inline_len < inline_nodes.len() {
                             inline_nodes[inline_len] = Some(node);
@@ -776,8 +769,9 @@ impl<T: ?Sized> WaitRwLock<T> {
                         } else {
                             overflow_nodes.push(node);
                         }
+                    } else {
+                        cursor = entry.next;
                     }
-                    cursor = next;
                 }
 
                 let next_state = (granted * RW_READER_STEP) | if has_more { RW_PARKED } else { 0 };
@@ -910,6 +904,54 @@ mod tests {
         assert_eq!(size_of::<WaitRwLock<()>>(), 4);
     }
 
+    // Keep the lock held until the contender has published its stack waiter.
+    // Starting the contender alone would also allow an uncontended acquire.
+    fn wait_until_queued(key: usize) {
+        let bucket = bucket_for(key);
+        let start = std::time::Instant::now();
+        while bucket.lock().find_first(key).is_none() {
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(20),
+                "contender did not park"
+            );
+            thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn contended_mutex_wakes_parked_waiter() {
+        let lock = WaitMutex::new(0);
+        thread::scope(|scope| {
+            let mut guard = lock.lock();
+            let waiter = scope.spawn(|| assert_eq!(*lock.lock(), 1));
+            wait_until_queued(ptr::from_ref(&lock.lock).addr());
+            *guard = 1;
+            drop(guard);
+            waiter.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn contended_rwlock_wakes_parked_readers_and_writers() {
+        let lock = WaitRwLock::new(0);
+        let key = ptr::from_ref(&lock.state).addr();
+        thread::scope(|scope| {
+            let mut guard = lock.write();
+            let reader = scope.spawn(|| assert_eq!(*lock.read(), 1));
+            wait_until_queued(key);
+            *guard = 1;
+            drop(guard);
+            reader.join().unwrap();
+
+            let guard = lock.read();
+            let writer = scope.spawn(|| *lock.write() += 1);
+            wait_until_queued(key);
+            drop(guard);
+            writer.join().unwrap();
+        });
+        assert_eq!(*lock.read(), 2);
+    }
+
     #[test]
     fn wait_mutex_stress_and_unpoisoned_on_panic() {
         let m = Arc::new(WaitMutex::new(0usize));
@@ -920,11 +962,13 @@ mod tests {
         }));
         assert_eq!(*m.lock(), 10);
 
-        let threads: Vec<_> = (0..8)
+        let thread_count = 8;
+        let iterations = crate::test_rt::repetitions(20_000, 16);
+        let threads: Vec<_> = (0..thread_count)
             .map(|_| {
                 let m = Arc::clone(&m);
                 thread::spawn(move || {
-                    for _ in 0..20_000 {
+                    for _ in 0..iterations {
                         let mut g = m.lock();
                         *g += 1;
                     }
@@ -934,7 +978,7 @@ mod tests {
         for t in threads {
             t.join().unwrap();
         }
-        assert_eq!(*m.lock(), 10 + 8 * 20_000);
+        assert_eq!(*m.lock(), 10 + thread_count * iterations);
     }
 
     #[test]
@@ -943,13 +987,16 @@ mod tests {
         let writers_active = Arc::new(AtomicUsize::new(0));
         let readers_active = Arc::new(AtomicUsize::new(0));
 
+        let thread_count = 12;
+        // A multiple of four gives each thread the same number of writes.
+        let iterations = crate::test_rt::repetitions(8_000, 16);
         let mut threads = Vec::new();
-        for id in 0..12 {
+        for id in 0..thread_count {
             let lock = Arc::clone(&lock);
             let writers_active = Arc::clone(&writers_active);
             let readers_active = Arc::clone(&readers_active);
             threads.push(thread::spawn(move || {
-                for i in 0..8_000 {
+                for i in 0..iterations {
                     if (id + i) % 4 == 0 {
                         let mut w = lock.write();
                         assert_eq!(writers_active.fetch_add(1, Ordering::AcqRel), 0);
@@ -969,6 +1016,6 @@ mod tests {
         for t in threads {
             t.join().unwrap();
         }
-        assert_eq!(*lock.read(), 12 * 2_000);
+        assert_eq!(*lock.read(), thread_count * (iterations / 4));
     }
 }
