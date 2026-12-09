@@ -26,5 +26,13 @@ tokio-stream = { version = "0.1.17", default-features = false }
 # For `CancellationToken`, which ruio's is measured against.
 tokio-util = { version = "0.7.19", default-features = false }
 
+[dev-dependencies]
+# Both locks in the contention benchmark spend the host runtime's budget.
+ruio-sync = { workspace = true, features = ["tokio-coop"] }
+
+[[bench]]
+name = "rwlock"
+harness = false
+
 [lints]
 workspace = true

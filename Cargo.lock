@@ -622,6 +622,7 @@ dependencies = [
  "libc",
  "ruio",
  "ruio-compat",
+ "ruio-sync",
  "tokio",
  "tokio-stream",
  "tokio-util",

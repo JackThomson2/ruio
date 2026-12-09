@@ -618,6 +618,7 @@ ci/simulator.sh ios|watchos    the macos job's tests on the iOS or watchOS simul
 cargo run -p ruio-uring --example probe    what the kernel supports
 cargo run --release -p ruio-bench -- echo   the echo benchmark; also http, randread, scale, micro, cold-read
 cargo run --release -p ruio-bench -- sync   ruio vs Tokio sync primitives on one CPU, without a scheduler
+cargo bench -p ruio-bench --bench rwlock    Tokio, ruio FIFO and adaptive handoff under task contention
 ```
 
 [DESIGN.md](DESIGN.md) describes the design, its soundness model, and what
