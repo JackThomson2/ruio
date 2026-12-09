@@ -722,18 +722,24 @@ impl Engine for Iocp {
     type Unparker = Unparker;
     type Entered = Entered;
 
+    #[inline]
     fn id(&self) -> u64 {
         self.inner.id
     }
 
+    #[inline]
     fn monotonic_now() -> Duration {
         now()
     }
 
+    #[inline]
     fn submit(&self) -> io::Result<()> {
         self.inner.turn(Some(Duration::ZERO), None).map(drop)
     }
 
+    // Not inline, short as it is: `busy_turn` is generic over the clock, so
+    // inlining this would have the caller's crate build `busy_turn`, where
+    // the engine's functions that are inlined into it here would be calls.
     fn turn_while_busy(&self) -> io::Result<()> {
         self.inner.busy_turn(now)
     }
@@ -780,6 +786,7 @@ impl Engine for Iocp {
         inner.turn(earlier(after, fine), tick_after).map(drop)
     }
 
+    #[inline]
     fn wake_at(&self, deadline: Duration) -> io::Result<()> {
         self.wake_between(deadline, deadline)
     }
@@ -790,6 +797,7 @@ impl Engine for Iocp {
     /// within the window, when the system ends the waits of other threads
     /// and programs due by then too; and for a narrower window by the fine
     /// timer, at its roundest time.
+    #[inline]
     fn wake_between(&self, earliest: Duration, latest: Duration) -> io::Result<()> {
         let window = Window::new(earliest, latest);
         let armed = &self.inner.armed;
@@ -798,10 +806,12 @@ impl Engine for Iocp {
         Ok(())
     }
 
+    #[inline]
     fn timer_fired(&self) -> bool {
         self.inner.fired.replace(false)
     }
 
+    #[inline]
     fn unparker(&self) -> Unparker {
         Unparker {
             shared: Arc::clone(&self.inner.shared),
@@ -869,11 +879,13 @@ impl Build for Builder {
     /// it is dropped, to complete, before it leaks their buffers. Those
     /// that have completed by then are freed however short the timeout,
     /// none at all included. The default is one second.
+    #[inline]
     fn shutdown_timeout(mut self, timeout: Duration) -> Self {
         self.shutdown_timeout = timeout;
         self
     }
 
+    #[inline]
     fn build(&self) -> io::Result<Iocp> {
         Iocp::new(self)
     }
@@ -886,6 +898,7 @@ pub struct Unparker {
 }
 
 impl Unpark for Unparker {
+    #[inline]
     fn unpark(&self) {
         self.shared.unpark();
     }
