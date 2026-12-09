@@ -20,6 +20,9 @@
 //! - `task yield 1`, `task yield 64`: one or 64 spawned tasks yield
 //!   continuously while the main future sleeps. The rate counts completed
 //!   yields across all the tasks, not polls of the main future.
+//! - `task handoff`: two spawned tasks take turns waking each other by
+//!   reference. One step is one handoff, not a round trip; neither a channel
+//!   nor the main future participates in the exchange.
 //! - `channel`: a value sent to another task through a channel, and one
 //!   back: two wakes and two runs.
 //! - `local channel`: the same through the channels of one thread, which
@@ -205,7 +208,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::pin::pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc as std_mpsc};
+use std::sync::{Arc, OnceLock, mpsc as std_mpsc};
 use std::task::Poll;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -324,6 +327,11 @@ pub(crate) const ALL: &[Micro] = &[
         name: "task yield 64",
         ruio: |load| ruio_task_rate(load, 64, ruio::yield_now),
         tokio: Some(|load| tokio_task_rate(load, 64, tokio::task::yield_now)),
+    },
+    Micro {
+        name: "task handoff",
+        ruio: ruio_handoff,
+        tokio: Some(tokio_handoff),
     },
     Micro {
         name: "channel",
@@ -774,6 +782,55 @@ fn tokio_task_rate<F: Future<Output = ()> + Send + 'static>(
             stop.store(true, Ordering::Relaxed);
         })
         .await
+    })
+}
+
+/// Two tasks that lend each other their wakers once, then pass control back
+/// and forth until the wait ends. The last wake lets the other task stop too.
+fn handoff_pair(
+    wait: impl Future<Output = ()>,
+) -> ([impl Future<Output = u64>; 2], impl Future<Output = ()>) {
+    let wakers = Arc::new([OnceLock::new(), OnceLock::new()]);
+    let stop = Arc::new(AtomicBool::new(false));
+    let tasks = std::array::from_fn(|i| {
+        let wakers = Arc::clone(&wakers);
+        let stop = Arc::clone(&stop);
+        async move {
+            let peer = poll_fn(|cx| {
+                wakers[i].get_or_init(|| cx.waker().clone());
+                wakers[1 - i].get().map_or(Poll::Pending, Poll::Ready)
+            })
+            .await;
+            let mut count = 0;
+            poll_fn(|_| {
+                peer.wake_by_ref();
+                if stop.load(Ordering::Relaxed) {
+                    Poll::Ready(count)
+                } else {
+                    count += 1;
+                    Poll::Pending
+                }
+            })
+            .await
+        }
+    });
+    (tasks, async move {
+        wait.await;
+        stop.store(true, Ordering::Relaxed);
+    })
+}
+
+fn ruio_handoff(load: &Load) -> io::Result<f64> {
+    ruio_runtime()?.block_on(async {
+        let (tasks, stop) = handoff_pair(ruio::time::sleep(load.measure));
+        task_rate(tasks.into_iter().map(ruio::spawn).collect(), stop).await
+    })
+}
+
+fn tokio_handoff(load: &Load) -> io::Result<f64> {
+    tokio_runtime()?.block_on(async {
+        let (tasks, stop) = handoff_pair(tokio::time::sleep(load.measure));
+        task_rate(tasks.into_iter().map(tokio::spawn).collect(), stop).await
     })
 }
 
