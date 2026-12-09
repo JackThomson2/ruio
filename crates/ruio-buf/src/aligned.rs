@@ -34,10 +34,7 @@ impl AlignedBuf {
         let layout = Layout::from_size_align(capacity, align)
             .expect("an alignment that is a power of two, and a capacity that fits");
         let ptr = if capacity == 0 {
-            // A dangling pointer, aligned, for no memory at all.
-            NonNull::new(align as *mut u8)
-                .expect("an alignment is not zero")
-                .cast()
+            layout.dangling_ptr()
         } else {
             // SAFETY: the layout has a size above zero.
             let ptr = unsafe { alloc::alloc(layout) };
