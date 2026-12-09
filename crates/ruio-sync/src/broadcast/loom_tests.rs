@@ -31,6 +31,35 @@ fn publication_races_receiver_registration() {
 }
 
 #[test]
+fn overwrite_does_not_hold_the_tail_while_waiting_for_clone() {
+    struct Message(Option<super::Sender<Message>>);
+
+    impl Clone for Message {
+        fn clone(&self) -> Self {
+            // This clone runs under the slot lock and needs the tail lock.
+            if let Some(tx) = &self.0 {
+                drop(tx.subscribe());
+            }
+            Self(None)
+        }
+    }
+
+    model(|| {
+        let (tx, mut reader) = channel(1);
+        let _lagging = tx.subscribe();
+        tx.send(Message(Some(tx.clone()))).unwrap();
+        let worker = thread::spawn(move || tx.send(Message(None)).unwrap());
+        // The other subscriber forces a clone if we get to the old value
+        // before the writer overwrites it.
+        assert!(matches!(
+            reader.try_recv(),
+            Ok(_) | Err(TryRecvError::Lagged(1))
+        ));
+        worker.join().unwrap();
+    });
+}
+
+#[test]
 fn last_sender_close_races_receiver_registration() {
     model(|| {
         let (tx, mut rx) = channel(1);

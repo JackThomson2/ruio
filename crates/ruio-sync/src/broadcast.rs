@@ -201,40 +201,29 @@ impl<T> Slot<T> {
         }
     }
 
-    /// Acquire exclusive write access for a sender holding `B_SENDING`.
+    /// Try to acquire exclusive write access for a sender holding `B_SENDING`.
     ///
-    /// If `self.state == 0`, returns `0` with zero atomic RMW: readers never
-    /// modify a `0` slot and `B_SENDING` serializes all senders.
+    /// An empty slot needs only an acquire load: readers never claim it,
+    /// and `B_SENDING` excludes other senders. Return the old reader count
+    /// on success, or `None` if a reader holds the slot.
     #[inline(always)]
-    fn lock_for_write(&self) -> u32 {
-        let cur = self.state.load(Ordering::Relaxed);
+    fn try_lock_for_write(&self) -> Option<u32> {
+        let cur = self.state.load(Ordering::Acquire);
         if cur == 0 {
-            fence(Ordering::Acquire);
-            return 0;
+            return Some(0);
+        }
+        if cur & SLOT_LOCKED != 0 {
+            return None;
         }
         let prev = self.state.fetch_or(SLOT_LOCKED, Ordering::Acquire);
-        if (prev & SLOT_LOCKED) == 0 {
-            return prev;
-        }
-        self.lock_for_write_slow()
+        (prev & SLOT_LOCKED == 0).then_some(prev)
     }
 
     #[cold]
     #[inline(never)]
-    fn lock_for_write_slow(&self) -> u32 {
+    fn wait_for_reader(&self) {
         let mut spins = 0u32;
-        loop {
-            let cur = self.state.load(Ordering::Relaxed);
-            if cur == 0 {
-                fence(Ordering::Acquire);
-                return 0;
-            }
-            if (cur & SLOT_LOCKED) == 0 {
-                let prev = self.state.fetch_or(SLOT_LOCKED, Ordering::Acquire);
-                if (prev & SLOT_LOCKED) == 0 {
-                    return prev;
-                }
-            }
+        while self.state.load(Ordering::Relaxed) & SLOT_LOCKED != 0 {
             spin_wait(&mut spins);
         }
     }
@@ -916,19 +905,29 @@ impl<T> Sender<T> {
         if self.shared.rx_cnt.load(Ordering::Relaxed) == 0 {
             return Err(error::SendError(value));
         }
-        let s = self.shared.acquire_sending();
-        let rem = self.shared.rx_cnt.load(Ordering::Relaxed);
-        if rem == 0 {
+        let (s, pos, rem, slot, old_rem) = loop {
+            let s = self.shared.acquire_sending();
+            let rem = self.shared.rx_cnt.load(Ordering::Relaxed);
+            if rem == 0 {
+                self.shared
+                    .pub_state
+                    .fetch_and(!B_SENDING, Ordering::Release);
+                return Err(error::SendError(value));
+            }
+            let pos = s >> POS_SHIFT;
+            let idx = (pos as usize) & self.shared.mask;
+            // SAFETY: `idx < self.shared.cap`.
+            let slot = unsafe { self.shared.slot_at(idx) };
+            if let Some(old_rem) = slot.try_lock_for_write() {
+                break (s, pos, rem, slot, old_rem);
+            }
+            // The reader may be running user Clone code which itself needs
+            // the tail, for instance to subscribe. Retry at the current tail.
             self.shared
                 .pub_state
                 .fetch_and(!B_SENDING, Ordering::Release);
-            return Err(error::SendError(value));
-        }
-        let pos = s >> POS_SHIFT;
-        let idx = (pos as usize) & self.shared.mask;
-        // SAFETY: `idx < self.shared.cap`.
-        let slot = unsafe { self.shared.slot_at(idx) };
-        let old_rem = slot.lock_for_write();
+            slot.wait_for_reader();
+        };
         if std::mem::needs_drop::<T>() && old_rem != 0 {
             let val_ptr = slot.val.get().cast::<T>();
             // SAFETY: Holding `SLOT_LOCKED` with `old_rem != 0` guarantees
@@ -950,9 +949,9 @@ impl<T> Sender<T> {
         // Fast path: either `old_rem == 0` (no reader can enter while
         // `state == 0` and we hold `B_SENDING`) or `!needs_drop::<T>()` under
         // `SLOT_LOCKED`, avoiding any `Option<T>` stack slot on large payloads.
-        // SAFETY: Exclusive write access to `slot.pos` is guaranteed by `lock_for_write`.
+        // SAFETY: `try_lock_for_write` gave us exclusive access to the slot.
         unsafe { *slot.pos.get() = pos };
-        // SAFETY: Exclusive write access to `slot.val` is guaranteed by `lock_for_write`.
+        // SAFETY: The same exclusive access covers `slot.val`.
         unsafe { ptr::write(slot.val.get().cast::<T>(), value) };
         slot.state.store(rem as u32, Ordering::Release);
         let mask = self.shared.finish_send(s);
