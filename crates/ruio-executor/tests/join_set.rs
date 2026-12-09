@@ -86,13 +86,23 @@ impl Drop for SendDropFlag {
 fn outputs_come_in_the_order_the_tasks_finish() {
     run(async {
         let mut set = JoinSet::new();
-        for (n, millis) in [(1, 30), (2, 10), (3, 20)] {
-            set.spawn(async move {
-                sleep(Duration::from_millis(millis)).await;
+        let [first, second, third] = [1, 2, 3].map(|n| {
+            let (release, wait) = ruio_executor::sync::local::oneshot::channel();
+            let task = set.spawn(async move {
+                wait.await.unwrap();
                 n
             });
-        }
+            (release, task)
+        });
         assert_eq!(set.len(), 3);
+        // Make the completion order differ from the spawn order, without
+        // assuming all the tasks run before a short timer expires.
+        for (release, task) in [second, third, first] {
+            release.send(()).unwrap();
+            while !task.is_finished() {
+                yield_now().await;
+            }
+        }
         let mut outputs = Vec::new();
         while let Some(output) = set.join_next().await {
             outputs.push(output.unwrap());
@@ -304,10 +314,11 @@ fn join_all_resumes_a_tasks_panic() {
 
 #[test]
 fn slots_are_reused_as_tasks_come_and_go() {
+    const ROUNDS: u64 = if cfg!(miri) { 32 } else { 10_000 };
     run(async {
         let mut set = JoinSet::new();
         let mut total = 0;
-        for round in 0..10_000u64 {
+        for round in 0..ROUNDS {
             set.spawn(async move { round });
             if round % 3 == 0 {
                 set.spawn(async move { round });
@@ -319,7 +330,7 @@ fn slots_are_reused_as_tasks_come_and_go() {
         }
         assert_eq!(
             total,
-            (0..10_000u64).sum::<u64>() + (0..10_000u64).step_by(3).sum::<u64>()
+            (0..ROUNDS).sum::<u64>() + (0..ROUNDS).step_by(3).sum::<u64>()
         );
         assert!(set.is_empty());
         assert_eq!(format!("{set:?}"), "JoinSet { len: 0 }");
@@ -328,9 +339,10 @@ fn slots_are_reused_as_tasks_come_and_go() {
 
 #[test]
 fn many_tasks_finishing_on_timers_all_report() {
+    const TASKS: u64 = if cfg!(miri) { 32 } else { 1000 };
     run(async {
         let mut set = JoinSet::new();
-        for n in 0..1000u64 {
+        for n in 0..TASKS {
             set.spawn(async move {
                 sleep(Duration::from_millis(n % 20)).await;
                 n
@@ -340,7 +352,7 @@ fn many_tasks_finishing_on_timers_all_report() {
         while let Some(output) = set.join_next().await {
             sum += output.unwrap();
         }
-        assert_eq!(sum, (0..1000u64).sum::<u64>());
+        assert_eq!(sum, (0..TASKS).sum::<u64>());
     });
 }
 
@@ -555,7 +567,7 @@ fn aborting_the_set_aborts_its_remote_tasks() {
 /// the task yields.
 #[test]
 fn what_always_has_a_task_finished_does_not_starve_the_other_tasks() {
-    const MANY: usize = 10_000;
+    const MANY: usize = if cfg!(miri) { 2048 } else { 10_000 };
     Runtime::new().unwrap().block_on(async {
         let joins = Rc::new(Cell::new(0));
         let ready = Rc::new(Cell::new(false));

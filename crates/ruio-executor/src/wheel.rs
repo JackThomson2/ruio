@@ -638,7 +638,8 @@ mod tests {
         let mut rng = Lcg(0x9e37_79b9_7f4a_7c15);
         let mut wheel = Wheel::new();
         let mut live: Vec<(Key, u64, u32, Arc<Flag>)> = Vec::new();
-        for _ in 0..20_000 {
+        let steps = if cfg!(miri) { 256 } else { 20_000 };
+        for _ in 0..steps {
             match rng.below(10) {
                 0..=4 => {
                     // Distances across every level, and past the wheel's reach;

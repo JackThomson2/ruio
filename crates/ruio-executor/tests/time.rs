@@ -29,16 +29,20 @@ fn a_sleep_waits_for_its_duration() {
 
 #[test]
 fn sleeps_end_in_deadline_order() {
+    const TIMERS: u32 = if cfg!(miri) { 6 } else { 50 };
+    let spacing = Duration::from_millis(if cfg!(miri) { 100 } else { 2 });
     let runtime = Runtime::new().unwrap();
     let order = Rc::new(RefCell::new(Vec::new()));
-    let start = Instant::now();
+    // Leave time to register all the sleeps before the first is due. Tasks
+    // first polling an already elapsed deadline finish in run-queue order.
+    let first = Instant::now() + spacing * TIMERS;
     runtime.block_on(async {
-        let tasks: Vec<_> = (0..50u64)
+        let tasks: Vec<_> = (0..TIMERS)
             .rev()
             .map(|n| {
                 let order = order.clone();
                 spawn(async move {
-                    sleep(Duration::from_millis(2 * n)).await;
+                    sleep_until(first + spacing * n).await;
                     order.borrow_mut().push(n);
                 })
             })
@@ -49,8 +53,8 @@ fn sleeps_end_in_deadline_order() {
     });
     let order = order.borrow();
     assert!(order.is_sorted(), "{order:?}");
-    assert_eq!(order.len(), 50);
-    assert!(start.elapsed() < Duration::from_millis(98) + SLACK);
+    assert_eq!(order.len(), TIMERS as usize);
+    assert!(Instant::now() < first + spacing * (TIMERS - 1) + SLACK);
 }
 
 #[test]
@@ -165,24 +169,45 @@ fn timers_cost_the_kernel_one_timeout() {
 
 #[test]
 fn timers_fire_while_tasks_keep_yielding() {
+    let tasks = if cfg!(miri) { 3 } else { 100 };
     let runtime = Runtime::new().unwrap();
-    let start = Instant::now();
     runtime.block_on(async {
-        let spinners: Vec<_> = (0..100)
+        let late_turns = Rc::new(Cell::new(None));
+        let due = Rc::new(Cell::new(Instant::now()));
+        let duration = Duration::from_millis(20);
+        let spinners: Vec<_> = (0..tasks)
             .map(|_| {
-                spawn(async {
+                let late_turns = late_turns.clone();
+                let due = due.clone();
+                spawn(async move {
                     loop {
+                        // Count once the ordinary latency allowance is past:
+                        // rounding a deadline up to a wheel tick is not starvation.
+                        let late = late_turns.get().unwrap_or(0)
+                            + usize::from(Instant::now() >= due.get() + SLACK);
+                        assert!(late <= 256, "runnable tasks starved a due timer");
+                        late_turns.set(Some(late));
                         yield_now().await;
                     }
                 })
             })
             .collect();
-        sleep(Duration::from_millis(20)).await;
+        let start = Instant::now();
+        due.set(start + duration);
+        sleep_until(start + duration).await;
+        assert!(
+            late_turns.get().is_some(),
+            "no runnable task overlapped the timer"
+        );
+        // The interpreter checks scheduling progress in turns, not host latency.
+        if !cfg!(miri) {
+            assert!(start.elapsed() < duration + SLACK);
+        }
         for spinner in &spinners {
+            assert!(!spinner.is_finished(), "a spinner hit the starvation bound");
             spinner.abort();
         }
     });
-    assert!(start.elapsed() < Duration::from_millis(20) + SLACK);
 }
 
 /// A waker that counts its wakes.
@@ -287,8 +312,8 @@ fn a_sleep_dropped_on_another_thread_removes_its_timer() {
 /// another.
 #[test]
 fn a_sleep_outlives_its_runtime() {
-    let mut nap = sleep(Duration::from_millis(10));
     let first = Runtime::new().unwrap();
+    let mut nap = sleep(Duration::from_millis(50));
     arm(&first, &mut nap);
     drop(first);
     Runtime::new().unwrap().block_on(&mut nap);

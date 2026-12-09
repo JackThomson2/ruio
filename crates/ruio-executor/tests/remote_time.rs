@@ -8,9 +8,10 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use ruio_executor::blocking::Pool;
 use ruio_executor::sync::oneshot;
 use ruio_executor::time::RemoteSleep;
-use ruio_executor::{Handle, Runtime, spawn_blocking, try_handle};
+use ruio_executor::{Handle, Runtime, try_handle};
 
 const WATCHDOG: Duration = Duration::from_secs(10);
 const LONG: Duration = Duration::from_secs(3600);
@@ -78,7 +79,8 @@ fn an_armed_sleep_wakes_a_plain_thread_on_its_deadline() {
 fn a_blocking_job_waits_without_entering_any_runtime() {
     let runtime = Runtime::new().unwrap();
     let clock = runtime.handle();
-    let job = spawn_blocking(move || {
+    let pool = Pool::builder().keep_alive(Duration::ZERO).build();
+    let job = pool.spawn(move || {
         assert!(try_handle().is_none());
         let start = Instant::now();
         let mut sleep = clock.sleep(Duration::from_millis(40));

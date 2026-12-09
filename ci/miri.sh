@@ -10,12 +10,11 @@ export MIRIFLAGS="${MIRIFLAGS:+$MIRIFLAGS }-Zmiri-strict-provenance"
 test=(cargo "+${RUIO_NIGHTLY:-nightly}" miri test --locked)
 
 "${test[@]}" -p ruio-executor --features futures --test runtime --test handle --test abort \
-    --test local --test coop --test stream
+    --test local --test coop --test stream --test join_set --test time --test remote_time --test interval
 "${test[@]}" -p ruio-executor --test unbounded local
+"${test[@]}" -p ruio-executor --lib wheel::tests::
 "${test[@]}" -p ruio-buf --features local-pool --lib
 
-# Check ownership of the payload and registered wakers, including unwinding
-# and cross-thread handoff. Leave the high-volume stress tests to native CI.
-"${test[@]}" -p ruio-sync --lib -- oneshot::tests:: \
-    --skip concurrent_race_stress_never_drops_or_leaks \
-    --skip pool_handles_burst_overflow_and_thread_exit
+# Include every primitive and its threaded tests, including those that
+# participate in Tokio's cooperative budget. Only repetition counts shrink.
+"${test[@]}" -p ruio-sync --all-features --lib
