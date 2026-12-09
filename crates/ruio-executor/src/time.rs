@@ -173,6 +173,21 @@ impl Timers {
         wheel.insert(tick, slack, alarm)
     }
 
+    /// Keeps the timer and its waker if it is still pending.
+    #[inline]
+    fn retime(&self, key: Key, deadline: Instant, now: Instant) -> bool {
+        let tick = self.tick_for(deadline, now);
+        match self.wheel.borrow_mut().retime(key, tick) {
+            Some(changed) => {
+                if changed {
+                    self.next.set(Some(Next::Dirty));
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Removes a timer, fired or not. Returns its waker, if it still had one,
     /// for the caller to drop after releasing the wheel.
     #[inline]
@@ -277,8 +292,23 @@ impl Sleep {
     }
 
     /// Moves the deadline, without making a new `Sleep`.
+    ///
+    /// Inside the runtime that last polled this sleep, moving a pending
+    /// timer to a future deadline keeps its current waker registered.
+    #[inline]
     pub fn reset(&mut self, deadline: Instant) {
         self.deadline = deadline;
+        if let Some(Armed { owner, id, key }) = self.timer
+            && context::with_owner(owner.as_ptr(), |scheduler| {
+                if scheduler.shared().id() != id {
+                    return false;
+                }
+                let now = scheduler.now();
+                deadline > now && scheduler.timers().retime(key, deadline, now)
+            }) == Some(true)
+        {
+            return;
+        }
         self.disarm();
     }
 
@@ -484,7 +514,73 @@ fn ticks(duration: Duration) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::Wake;
+
     use super::*;
+
+    #[test]
+    fn a_pending_local_sleep_keeps_its_key_across_resets() {
+        #[derive(Default)]
+        struct Flag(AtomicBool);
+
+        impl Wake for Flag {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+
+        let runtime = crate::Runtime::new().unwrap();
+        runtime.block_on(async {
+            context::with_current(|scheduler| {
+                let timers = scheduler.timers();
+                let ms = scheduler.now().duration_since(timers.start).as_millis() as u64;
+                // Align to a level-2 slot (4096 ticks, or 256 ms) so
+                // the first reset stays within its slot.
+                let start = timers.start + Duration::from_millis(ms / 256 * 256);
+                let original = start + Duration::from_secs(10);
+                let later = original + Duration::from_millis(1);
+                let earlier = start + Duration::from_secs(1);
+                let mut sleep = sleep_until(original);
+                let old = Arc::new(Flag::default());
+                let old_waker = Waker::from(old.clone());
+                let latest = Arc::new(Flag::default());
+                let latest_waker = Waker::from(latest.clone());
+                let poll = |sleep: &mut Sleep, waker| {
+                    let polled = Pin::new(sleep).poll(&mut Context::from_waker(waker));
+                    assert!(polled.is_pending());
+                };
+
+                poll(&mut sleep, &old_waker);
+                let key = sleep.timer.as_ref().unwrap().key;
+                let window = |deadline| {
+                    let at = timers.start_monotonic + (deadline - timers.start);
+                    Some((at, at))
+                };
+                assert_eq!(timers.next_wake(), window(original));
+                sleep.reset(later);
+                poll(&mut sleep, &old_waker);
+                assert_eq!(sleep.timer.as_ref().unwrap().key, key);
+                assert_eq!(timers.next_wake(), window(later));
+                timers.fire(original, |_| unreachable!());
+                assert!(!old.0.load(Ordering::Relaxed));
+
+                sleep.reset(earlier);
+                poll(&mut sleep, &latest_waker);
+                assert_eq!(sleep.timer.as_ref().unwrap().key, key);
+                timers.fire(earlier - Duration::from_nanos(1), |_| unreachable!());
+                assert!(!latest.0.load(Ordering::Relaxed));
+                timers.fire(earlier, |_| unreachable!());
+                assert!(latest.0.load(Ordering::Relaxed));
+                assert!(!old.0.load(Ordering::Relaxed));
+
+                sleep.reset(later);
+                poll(&mut sleep, &latest_waker);
+                assert_ne!(sleep.timer.as_ref().unwrap().key, key);
+            })
+            .unwrap();
+        });
+    }
 
     #[test]
     fn an_earlier_arm_and_its_removal_change_the_next_engine_deadline() {

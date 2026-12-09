@@ -153,7 +153,7 @@ impl Wheel {
             "{deadline} is not after {}",
             self.elapsed
         );
-        let deadline = deadline.clamp(self.elapsed + 1, self.elapsed + MAX_DISTANCE - 1);
+        let deadline = self.within_reach(deadline);
         let index = self.allocate();
         let entry = &mut self.entries[index as usize];
         entry.deadline = deadline;
@@ -166,6 +166,35 @@ impl Wheel {
         self.tolerant += usize::from(slack != 0);
         self.link(index);
         key
+    }
+
+    /// Moves a pending timer without changing its waker, slack or key.
+    /// Returns whether its tick changed, or `None` if it is no longer queued.
+    #[inline]
+    pub(crate) fn retime(&mut self, key: Key, deadline: u64) -> Option<bool> {
+        let deadline = self.within_reach(deadline);
+        let entry = self.entry_mut(key)?;
+        let State::Queued { level, .. } = entry.state else {
+            return None;
+        };
+        let old = entry.deadline;
+        if old == deadline {
+            return Some(false);
+        }
+        entry.deadline = deadline;
+        // Deadlines in the same absolute slot have the same level, even
+        // when the slot index wraps at the top of the wheel.
+        let shift = u32::from(level) * SLOT_BITS;
+        if old >> shift != deadline >> shift {
+            self.unlink(key.index);
+            self.link(key.index);
+        }
+        Some(true)
+    }
+
+    #[inline]
+    fn within_reach(&self, deadline: u64) -> u64 {
+        deadline.clamp(self.elapsed + 1, self.elapsed + MAX_DISTANCE - 1)
     }
 
     /// Whether the timer has fired, or is no longer in the wheel.
