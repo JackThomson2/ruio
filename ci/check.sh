@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Runs the checks CI runs: formatting, lints, tests and documentation, on the
 # io_uring engine and on the park engine, the adapters of ruio-compat that
-# Windows has on io_uring, and builds for macOS, iOS, watchOS and Windows.
+# Windows has on io_uring, and cross-target library builds.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -36,9 +36,10 @@ generic=(env RUSTFLAGS='--cfg ruio_compat="generic"' CARGO_TARGET_DIR=target/gen
 # ruio-compat it is the library that is built: its tests need a C compiler
 # for the target, for the cryptography TLS is tested with. A target that is
 # not installed is skipped, or fails with RUIO_REQUIRE_CROSS_CHECK=1, as CI
-# sets; `rustup target add` installs one.
+# sets; `rustup target add` installs one. On wasm32 only ruio-sync's
+# dependency-free library build is checked, not an executor or I/O engine.
 installed="$(rustup target list --installed 2>/dev/null || true)"
-for target in aarch64-apple-darwin aarch64-apple-ios aarch64-apple-watchos x86_64-pc-windows-msvc; do
+for target in wasm32-unknown-unknown aarch64-apple-darwin aarch64-apple-ios aarch64-apple-watchos x86_64-pc-windows-msvc; do
     if ! grep -qx "$target" <<<"$installed"; then
         if [[ "${RUIO_REQUIRE_CROSS_CHECK:-}" == 1 ]]; then
             echo "error: the $target target is not installed" >&2
@@ -48,6 +49,10 @@ for target in aarch64-apple-darwin aarch64-apple-ios aarch64-apple-watchos x86_6
         continue
     fi
     case "$target" in
+        wasm32-unknown-unknown)
+            CARGO_TARGET_DIR=target/cross cargo check -p ruio-sync --lib --no-default-features --locked --target "$target"
+            continue
+            ;;
         aarch64-apple-darwin | aarch64-apple-ios | aarch64-apple-watchos) engine=ruio-kqueue ;;
         x86_64-pc-windows-msvc) engine=ruio-iocp ;;
     esac

@@ -224,7 +224,7 @@ static PARK_TABLE: [ParkBucket; BUCKET_COUNT] = [const { ParkBucket::new() }; BU
 #[inline]
 fn bucket_for(key: usize) -> &'static ParkBucket {
     // Fibonacci hash of the lock address, shifted to avoid low alignment bits.
-    let hash = (key >> 2).wrapping_mul(0x9e37_79b9_7f4a_7c15usize);
+    let hash = (key >> 2).wrapping_mul(0x9e37_79b9_7f4a_7c15_u64 as usize);
     &PARK_TABLE[(hash >> (usize::BITS - 6)) & (BUCKET_COUNT - 1)]
 }
 
