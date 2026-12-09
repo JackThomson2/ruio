@@ -24,10 +24,10 @@ use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::pin::Pin;
 use std::ptr::{NonNull, addr_of};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering, fence};
 use std::task::{Context, Poll, Waker};
 
-use crate::park::WaitMutex as Mutex;
+use crate::sync::atomic::{AtomicU8, AtomicU64, Ordering, fence};
+use crate::sync::lock::WaitMutex as Mutex;
 
 const ST_EMPTY: u64 = 0;
 const ST_WAITING: u64 = 1;
@@ -306,18 +306,22 @@ impl fmt::Debug for Notify {
 }
 
 impl Notify {
-    /// Create a new `Notify`, initialized without a stored permit.
-    #[inline]
-    pub const fn new() -> Self {
-        Self::const_new()
+    crate::sync::const_fn! {
+        /// Create a new `Notify`, initialized without a stored permit.
+        #[inline]
+        pub const fn new() -> Self {
+            Self::const_new()
+        }
     }
 
-    /// Create a new `Notify` in a `const` context.
-    #[inline]
-    pub const fn const_new() -> Self {
-        Self {
-            state: AtomicU64::new(ST_EMPTY),
-            waiters: Mutex::new(WaitList::new()),
+    crate::sync::const_fn! {
+        /// Create a new `Notify` in a `const` context.
+        #[inline]
+        pub const fn const_new() -> Self {
+            Self {
+                state: AtomicU64::new(ST_EMPTY),
+                waiters: Mutex::new(WaitList::new()),
+            }
         }
     }
 
@@ -913,5 +917,7 @@ impl Drop for OwnedNotified {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, ruio_loom))]
+mod loom_tests;
+#[cfg(all(test, not(ruio_loom)))]
 mod tests;

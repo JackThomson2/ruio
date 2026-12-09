@@ -28,6 +28,7 @@ pub mod oneshot;
 pub(crate) mod park;
 pub mod rwlock;
 pub mod semaphore;
+mod sync;
 pub mod task_tracker;
 pub mod watch;
 

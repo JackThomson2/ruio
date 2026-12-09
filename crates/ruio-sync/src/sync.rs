@@ -1,0 +1,40 @@
+//! Synchronization points in the protocols exercised by Loom. The models
+//! assume mutual exclusion at a waiter-list lock; they do not model the
+//! adaptive spin/park implementation of that lock.
+
+#[cfg(not(all(test, ruio_loom)))]
+pub(crate) use {crate::park as lock, std::sync::atomic};
+
+#[cfg(all(test, ruio_loom))]
+pub(crate) use loom::sync::atomic;
+
+#[cfg(all(test, ruio_loom))]
+pub(crate) mod lock {
+    use std::sync::PoisonError;
+
+    pub(crate) use loom::sync::MutexGuard as WaitMutexGuard;
+
+    pub(crate) struct WaitMutex<T>(loom::sync::Mutex<T>);
+
+    impl<T> WaitMutex<T> {
+        pub(crate) fn new(value: T) -> Self {
+            Self(loom::sync::Mutex::new(value))
+        }
+
+        pub(crate) fn lock(&self) -> WaitMutexGuard<'_, T> {
+            self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+    }
+}
+
+// Loom's atomics and locks have to be created inside a model. Keep a
+// single constructor body, const in every build except that unit test.
+macro_rules! const_fn {
+    ($(#[$attr:meta])* $vis:vis const fn $($rest:tt)*) => {
+        #[cfg(not(all(test, ruio_loom)))]
+        $(#[$attr])* $vis const fn $($rest)*
+        #[cfg(all(test, ruio_loom))]
+        $(#[$attr])* $vis fn $($rest)*
+    };
+}
+pub(crate) use const_fn;

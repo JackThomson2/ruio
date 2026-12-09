@@ -23,6 +23,9 @@ tokio = { version = "1.53.1", default-features = false, features = ["rt"], optio
 [dev-dependencies]
 futures-util = { version = "0.3.34", default-features = false }
 
+[target.'cfg(ruio_loom)'.dev-dependencies]
+loom = { workspace = true, features = ["futures"] }
+
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 tokio = { version = "1.53.1", default-features = false, features = ["rt", "rt-multi-thread", "time"] }
 

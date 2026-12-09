@@ -5,4 +5,4 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 RUSTFLAGS='--cfg ruio_loom --cfg ruio_engine="park"' \
-    cargo test --locked -p ruio-engine -p ruio-executor --lib loom_tests::
+    cargo test --locked -p ruio-engine -p ruio-executor -p ruio-sync --lib loom_tests::
