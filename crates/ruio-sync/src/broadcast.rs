@@ -29,6 +29,7 @@ use std::alloc::{Layout, alloc_zeroed, dealloc, handle_alloc_error};
 use std::cell::UnsafeCell;
 use std::fmt;
 use std::future::Future;
+#[cfg(not(all(test, ruio_loom)))]
 use std::hint::spin_loop;
 use std::marker::{PhantomData, PhantomPinned};
 use std::mem::MaybeUninit;
@@ -36,10 +37,12 @@ use std::ops::{Deref, DerefMut};
 use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::pin::Pin;
 use std::ptr::{self, NonNull, addr_of};
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 use std::task::{Context, Poll, Waker, ready};
 
 use crate::notify::{Notify, WakeBatch, waker_eq};
+use crate::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
+#[cfg(all(test, ruio_loom))]
+use crate::sync::lock::RawWaitLock;
 
 const NUM_SHARDS: usize = 4;
 
@@ -139,6 +142,23 @@ pub mod error {
 
 pub use self::error::{RecvError, SendError, TryRecvError};
 
+#[cfg(not(all(test, ruio_loom)))]
+#[inline(always)]
+fn spin_wait(spins: &mut u32) {
+    if *spins < 16 {
+        *spins += 1;
+        spin_loop();
+    } else {
+        std::thread::yield_now();
+    }
+}
+
+#[cfg(all(test, ruio_loom))]
+fn spin_wait(_: &mut u32) {
+    // Let the holder run without spending model steps on native backoff.
+    loom::thread::yield_now();
+}
+
 struct Slot<T> {
     /// Bit `31` = `SLOT_LOCKED`; bits `0..31` = remaining unread receiver count.
     state: AtomicU32,
@@ -195,12 +215,7 @@ impl<T> Slot<T> {
                 }
                 continue;
             }
-            if spins < 16 {
-                spins += 1;
-                spin_loop();
-            } else {
-                std::thread::yield_now();
-            }
+            spin_wait(&mut spins);
         }
     }
 
@@ -238,12 +253,7 @@ impl<T> Slot<T> {
                     return prev;
                 }
             }
-            if spins < 16 {
-                spins += 1;
-                spin_loop();
-            } else {
-                std::thread::yield_now();
-            }
+            spin_wait(&mut spins);
         }
     }
 }
@@ -368,7 +378,12 @@ impl WaitList {
 /// Compact spin-then-yield lock guarding a short pointer-only waiter list
 /// critical section (user waker `clone`/`drop`/`wake` never run under it).
 struct ShardLock {
+    #[cfg(not(all(test, ruio_loom)))]
     locked: AtomicU8,
+    // Use the modeled acquire/release lock contract. Polling the lock with
+    // relaxed loads can indefinitely see an older locked state in Loom.
+    #[cfg(all(test, ruio_loom))]
+    locked: RawWaitLock,
     list: UnsafeCell<WaitList>,
 }
 
@@ -400,27 +415,42 @@ impl DerefMut for ShardGuard<'_> {
 impl Drop for ShardGuard<'_> {
     #[inline(always)]
     fn drop(&mut self) {
+        #[cfg(not(all(test, ruio_loom)))]
         self.0.locked.store(0, Ordering::Release);
+        #[cfg(all(test, ruio_loom))]
+        // SAFETY: This guard owns the lock and releases it once.
+        unsafe {
+            self.0.locked.unlock();
+        }
     }
 }
 
 impl ShardLock {
-    #[inline]
-    const fn new() -> Self {
-        Self {
-            locked: AtomicU8::new(0),
-            list: UnsafeCell::new(WaitList::new()),
+    crate::sync::const_fn! {
+        #[inline]
+        const fn new() -> Self {
+            Self {
+                #[cfg(not(all(test, ruio_loom)))]
+                locked: AtomicU8::new(0),
+                #[cfg(all(test, ruio_loom))]
+                locked: RawWaitLock::new(),
+                list: UnsafeCell::new(WaitList::new()),
+            }
         }
     }
 
     #[inline(always)]
     fn lock(&self) -> ShardGuard<'_> {
+        #[cfg(not(all(test, ruio_loom)))]
         if self.locked.swap(1, Ordering::Acquire) != 0 {
             self.lock_slow();
         }
+        #[cfg(all(test, ruio_loom))]
+        self.locked.lock();
         ShardGuard(self)
     }
 
+    #[cfg(not(all(test, ruio_loom)))]
     #[cold]
     #[inline(never)]
     fn lock_slow(&self) {
@@ -431,12 +461,7 @@ impl ShardLock {
             {
                 return;
             }
-            if spins < 16 {
-                spins += 1;
-                spin_loop();
-            } else {
-                std::thread::yield_now();
-            }
+            spin_wait(&mut spins);
         }
     }
 }
@@ -517,6 +542,20 @@ impl Drop for DeallocGuard {
     }
 }
 
+// Slot payloads are dropped separately. End the lifetimes of the constructed
+// model slots before deallocating the block, even if a payload drop unwinds.
+#[cfg(all(test, ruio_loom))]
+struct DropSlots<T>(*mut [Slot<T>]);
+
+#[cfg(all(test, ruio_loom))]
+impl<T> Drop for DropSlots<T> {
+    fn drop(&mut self) {
+        // SAFETY: The last handle owns every initialized slot exclusively;
+        // the allocation guard outlives this guard.
+        unsafe { ptr::drop_in_place(self.0) };
+    }
+}
+
 impl<T> SharedHeader<T> {
     #[inline]
     fn layout_for(cap: usize) -> (Layout, usize) {
@@ -535,7 +574,21 @@ impl<T> SharedHeader<T> {
             .unwrap_or_else(|| handle_alloc_error(layout));
         let ptr = raw.cast::<Self>();
         // SAFETY: `Layout::extend` placed the slots at this aligned offset.
-        let slots = unsafe { raw.add(slots_offset) }.cast();
+        let slots = unsafe { raw.add(slots_offset) }.cast::<Slot<T>>();
+        // A native slot can start zeroed, but a Loom atomic must register
+        // with the current execution before the slot can be used.
+        #[cfg(all(test, ruio_loom))]
+        for i in 0..cap {
+            let slot = Slot {
+                state: AtomicU32::new(0),
+                pos: UnsafeCell::new(0),
+                val: UnsafeCell::new(MaybeUninit::uninit()),
+            };
+            // SAFETY: `i < cap` places the pointer within the trailing slots.
+            let ptr = unsafe { slots.add(i) };
+            // SAFETY: This slot is aligned and uninitialized.
+            unsafe { ptr.write(slot) };
+        }
         // Start `tail_pos` at `cap` so zero-initialized slots (`pos = 0,
         // rem = 0`) never match any receiver's `next >= cap`.
         let init_pos = cap as u64;
@@ -584,12 +637,7 @@ impl<T> SharedHeader<T> {
                     return prev;
                 }
             }
-            if spins < 16 {
-                spins += 1;
-                spin_loop();
-            } else {
-                std::thread::yield_now();
-            }
+            spin_wait(&mut spins);
         }
     }
 
@@ -717,6 +765,8 @@ impl<T> SharedHeader<T> {
             ptr: ptr.as_ptr() as *mut u8,
             layout,
         };
+        #[cfg(all(test, ruio_loom))]
+        let _drop_slots = DropSlots(ptr::slice_from_raw_parts_mut(slots_base, cap));
         // SAFETY: No live references remain to the header; drop its fields
         // before dropping remaining slot payloads and freeing the block.
         unsafe { ptr::drop_in_place(ptr.as_ptr()) };
@@ -725,7 +775,11 @@ impl<T> SharedHeader<T> {
             let slot_ptr = unsafe { slots_base.add(i) };
             // SAFETY: Exclusive ownership of the allocation during teardown.
             let s = unsafe { &mut *slot_ptr };
-            if (*s.state.get_mut() & REM_MASK) != 0 {
+            #[cfg(not(all(test, ruio_loom)))]
+            let state = *s.state.get_mut();
+            #[cfg(all(test, ruio_loom))]
+            let state = s.state.with_mut(|state| *state);
+            if (state & REM_MASK) != 0 {
                 // SAFETY: `rem > 0` guarantees `s.val` holds an initialized `T`.
                 unsafe { s.val.get_mut().assume_init_drop() };
             }
@@ -1668,5 +1722,7 @@ async fn consume_coop() {
     .await;
 }
 
-#[cfg(test)]
+#[cfg(all(test, ruio_loom))]
+mod loom_tests;
+#[cfg(all(test, not(ruio_loom)))]
 mod tests;
