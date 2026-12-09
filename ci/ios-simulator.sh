@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Runs the kqueue engine's tests on iOS, on a Mac with Xcode: built for
-# the iOS simulator and run on the booted simulator, an iPhone this boots
-# if none is. With no arguments it runs what the macos job of CI runs;
-# Cargo arguments select other tests instead, as in
+# the iOS simulator and run on a device of it, the first booted or else
+# the first there is, which this boots. With no arguments it runs what the
+# macos job of CI runs; Cargo arguments select other tests instead, as in
 #
 #   ci/ios-simulator.sh -p ruio --test kqueue -- --nocapture
 #
@@ -20,15 +20,21 @@ case $(uname -m) in
     *) target=x86_64-apple-ios ;;
 esac
 
-if ! xcrun simctl list devices booted | grep -q '(Booted)'; then
-    devices=$(xcrun simctl list devices available |
-        sed -nE 's/^ *iPhone.*\(([0-9A-F-]{36})\).*/\1/p')
-    if [[ -z $devices ]]; then
-        echo "Xcode has no iPhone simulator; add one in Devices and Simulators." >&2
-        exit 1
-    fi
-    xcrun simctl bootstatus "${devices%%$'\n'*}" -b >/dev/null
+# The UDID of the device, which ci/ios-simulator.toml spawns the tests on.
+# A booted device of another platform, a watch say, is passed over.
+RUIO_SIMULATOR=$(xcrun simctl list devices available | awk -v os=iOS '
+    /^-- / { ours = $2 == os; next }
+    ours && (n = split($0, field, /[()]/)) >= 5 {
+        if (!first) first = field[n - 3]
+        if (!booted && field[n - 1] == "Booted") booted = field[n - 3]
+    }
+    END { print booted ? booted : first }')
+if [[ -z $RUIO_SIMULATOR ]]; then
+    echo "Xcode has no iOS simulator; add one in Devices and Simulators." >&2
+    exit 1
 fi
+xcrun simctl bootstatus "$RUIO_SIMULATOR" -b >/dev/null
+export RUIO_SIMULATOR
 
 test=(cargo test --config ci/ios-simulator.toml --target "$target" --locked --all-features)
 if (( $# > 0 )); then

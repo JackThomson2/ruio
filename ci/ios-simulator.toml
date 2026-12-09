@@ -1,5 +1,7 @@
-# Runs a test built for the iOS simulator on the booted simulator. Cargo
-# supplies the test executable as $0 of the shell.
+# Runs a test built for the iOS simulator on the device ci/ios-simulator.sh
+# chose, whose UDID it exports as RUIO_SIMULATOR: `booted` could name a
+# booted device of another platform. The host's shell reads the variable,
+# and Cargo supplies the test executable as $0 of each shell.
 #
 # simctl gives a simulator's program the simulator runtime's own PATH,
 # which has no shell utilities, whatever PATH it is given, and the tests
@@ -9,6 +11,6 @@
 # does not start itself is told where its runtime is by DYLD_ROOT_PATH.
 [target.'cfg(all(target_os = "ios", target_env = "sim"))']
 runner = [
-    "xcrun", "simctl", "spawn", "booted", "/bin/sh", "-c",
-    'DYLD_ROOT_PATH="$SIMULATOR_ROOT" PATH=/usr/bin:/bin:/usr/sbin:/sbin exec "$0" "$@"',
+    "/bin/sh", "-c",
+    '''exec xcrun simctl spawn "$RUIO_SIMULATOR" /bin/sh -c 'DYLD_ROOT_PATH="$SIMULATOR_ROOT" PATH=/usr/bin:/bin:/usr/sbin:/sbin exec "$0" "$@"' "$0" "$@"''',
 ]
