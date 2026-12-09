@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use ruio_engine::{Build, Engine, Unpark, Window};
+use ruio_engine::{Build, Engine, Unpark, WakeTimers, Window};
 
 use crate::portable::ready::{self, Afd};
 use crate::portable::wait::Waits;
@@ -100,10 +100,7 @@ struct Inner {
     quiet: Cell<Option<Quiet>>,
     #[cfg(test)]
     dequeues: Cell<usize>,
-    /// The window the timer is armed for, if it is.
-    armed: Cell<Option<Window>>,
-    /// Whether the timer has fired since `timer_fired` last asked.
-    fired: Cell<bool>,
+    timers: WakeTimers,
     /// The timer that wakes the port when a wait's deadline comes, where
     /// the system has one finer than the tick its own waits end at.
     fine: Option<FineTimer>,
@@ -242,13 +239,19 @@ struct FineTimer {
     api: &'static sys::WaitPacketApi,
     timer: sys::Handle,
     packet: sys::Handle,
-    /// The deadline the timer is set for, while the packet waits for it or
-    /// lies in the port: `None` before the timer is first set, and once a
-    /// turn has taken the packet.
-    set: Cell<Option<Duration>>,
+    state: Cell<FineState>,
     /// How many times the timer has been set, for tests.
     #[cfg(test)]
     sets: Cell<usize>,
+}
+
+#[derive(Clone, Copy)]
+enum FineState {
+    Unassociated,
+    /// The timer was stopped, but the packet may still be waiting or queued.
+    Stopped,
+    /// The timer was set, and the packet is waiting or queued.
+    Armed(Duration),
 }
 
 impl FineTimer {
@@ -282,43 +285,49 @@ impl FineTimer {
             api,
             timer,
             packet,
-            set: Cell::new(None),
+            state: Cell::new(FineState::Unassociated),
             #[cfg(test)]
             sets: Cell::new(0),
         })
     }
 
-    /// Sets the timer to post a packet to `port` at `deadline`, a time on
-    /// the engines' clock, unless it is set for it already, and says
-    /// whether the deadline came as it did, when no packet follows. A timer
-    /// the system fails to set is left as it was: the wait then ends by its
-    /// own timeout.
-    fn set(&self, port: sys::Handle, deadline: Duration) -> bool {
-        let waits = match self.set.get() {
-            Some(at) if at == deadline => return false,
-            // The packet waits for the timer, or lies in the port, where
-            // the next turn takes it, and the timer is then set again.
-            Some(_) => true,
-            None => false,
+    /// Prepares the fine wake for a blocking dequeue. With no fine deadline,
+    /// stop the timer but leave the packet associated. If expiry raced with
+    /// stopping or resetting the timer, the dequeue consumes the stale
+    /// packet and the next wait can associate it anew.
+    fn prepare(&self, port: sys::Handle, deadline: Option<Duration>) {
+        let state = self.state.get();
+        let Some(deadline) = deadline else {
+            if matches!(state, FineState::Armed(_)) {
+                // SAFETY: the engine owns the open timer. Stopping it
+                // neither removes a queued packet nor ends an association.
+                if unsafe { sys::CancelWaitableTimer(self.timer) } != 0 {
+                    self.state.set(FineState::Stopped);
+                }
+            }
+            return;
         };
+        if matches!(state, FineState::Armed(at) if at == deadline) {
+            return;
+        }
         let due = sys::relative_due(deadline.saturating_sub(now()));
         // SAFETY: the timer is open, and the time is read during the call;
         // it has no period, no completion routine, and wakes no system.
         let set =
             unsafe { sys::SetWaitableTimer(self.timer, &due, 0, ptr::null(), ptr::null(), 0) };
         if set == 0 {
-            return false;
+            return;
         }
         #[cfg(test)]
         self.sets.set(self.sets.get() + 1);
-        if waits {
-            self.set.set(Some(deadline));
-            return false;
+        if !matches!(state, FineState::Unassociated) || self.associate(port) {
+            self.state.set(FineState::Armed(deadline));
         }
-        let mut signaled = 0;
-        // SAFETY: the packet, the port and the timer are open; the key is
-        // no pointer, and the packet carries nothing else; and `signaled`
-        // is written during the call.
+    }
+
+    fn associate(&self, port: sys::Handle) -> bool {
+        // SAFETY: the packet is idle, the port and timer are open, and the
+        // key is not a pointer. No already-signaled indication is needed.
         let status = unsafe {
             (self.api.associate)(
                 self.packet,
@@ -328,42 +337,27 @@ impl FineTimer {
                 ptr::null_mut(),
                 sys::STATUS_SUCCESS,
                 0,
-                &mut signaled,
+                ptr::null_mut(),
             )
         };
-        if status < sys::STATUS_SUCCESS {
-            return false;
-        }
-        if signaled != 0 {
-            // The timer expired between the two calls. The packet it may
-            // have posted is taken back, so that the packet is free for
-            // the next deadline whether it was posted or not.
-            self.cancel();
-            return true;
-        }
-        self.set.set(Some(deadline));
-        false
-    }
-    /// Ends the packet's wait for the timer, and takes the packet it posted
-    /// out of the port, if no turn has taken it.
-    fn cancel(&self) {
-        // SAFETY: the packet is open. One that neither waits nor lies in a
-        // port is left as it is.
-        unsafe { (self.api.cancel)(self.packet, 1) };
+        // An already signaled timer posts immediately. It is still the
+        // dequeue, not the association, that makes the packet reusable.
+        status >= sys::STATUS_SUCCESS
     }
 
     /// Records that a turn took the packet the timer posted, which is the
     /// engine's to associate again.
     fn taken(&self) {
-        self.set.set(None);
+        self.state.set(FineState::Unassociated);
     }
 }
 
 impl Drop for FineTimer {
     fn drop(&mut self) {
-        // The packet waits for the timer no more before either is closed.
-        self.cancel();
-        // SAFETY: the packet is open, and the engine's alone.
+        // SAFETY: the packet is open. If still associated, retract it
+        // before closing either handle.
+        unsafe { (self.api.cancel)(self.packet, 1) };
+        // SAFETY: both handles are owned exclusively by the engine.
         unsafe { sys::CloseHandle(self.packet) };
         // SAFETY: as for the packet.
         unsafe { sys::CloseHandle(self.timer) };
@@ -393,8 +387,7 @@ impl Iocp {
                 quiet: Cell::new(None),
                 #[cfg(test)]
                 dequeues: Cell::new(0),
-                armed: Cell::new(None),
-                fired: Cell::new(false),
+                timers: WakeTimers::default(),
                 fine: FineTimer::new(),
                 tick_room: room_for_a_tick(),
                 coalesce_timer: builder.coalesce_timer,
@@ -558,7 +551,7 @@ impl Inner {
         // The clock is not read for a turn that asks for no wait at all,
         // which is what the executor makes between its tasks.
         if self.idle() && ends.is_some_and(|ends| ends.is_zero() || ends <= now()) {
-            self.check_timer();
+            self.timers.fire_due(now);
             return Ok(false);
         }
         let mut entries = [sys::OverlappedEntry::EMPTY; BATCH];
@@ -569,10 +562,9 @@ impl Inner {
             // milliseconds from a tick of its timer, stands behind that, and
             // alone ends a wait for the tick after `tick_after`.
             if milliseconds > 0
-                && let (Some(fine), Some(deadline)) = (&self.fine, deadline)
-                && fine.set(self.shared.port, deadline)
+                && let Some(fine) = &self.fine
             {
-                continue;
+                fine.prepare(self.shared.port, deadline);
             }
             let taken = self.dequeue(&mut entries, milliseconds)?;
             let delivered = self.deliver(&entries[..taken]);
@@ -584,7 +576,7 @@ impl Inner {
                 break taken == 0 && !had_stash;
             }
         };
-        self.check_timer();
+        self.timers.fire_due(now);
         self.deadlines.expire();
         Ok(probed_empty)
     }
@@ -643,16 +635,6 @@ impl Inner {
         self.pending() == 0 && !self.shared.notified.load(Ordering::SeqCst)
     }
 
-    /// Records that the timer fired, if its window has begun.
-    fn check_timer(&self) {
-        if let Some(window) = self.armed.get()
-            && window.earliest() <= now()
-        {
-            self.armed.set(None);
-            self.fired.set(true);
-        }
-    }
-
     /// The time a park waits for `window` until the first tick of Windows'
     /// timer after, by its own timeout: if the window has room for a tick,
     /// the last from which that tick still comes within the window, so that
@@ -668,7 +650,7 @@ impl Inner {
 
     fn first_deadline(&self) -> Option<Duration> {
         earlier(
-            self.armed.get().map(Window::earliest),
+            self.timers.window().map(Window::earliest),
             self.deadlines.first(),
         )
     }
@@ -780,7 +762,7 @@ impl Engine for Iocp {
     fn park(&self, timeout: Option<Duration>) -> io::Result<()> {
         let inner = &self.inner;
         let after = timeout.map(|timeout| now().saturating_add(timeout));
-        let armed = inner.armed.get();
+        let armed = inner.timers.window();
         let tick_after = armed.and_then(|window| inner.tick_after(window));
         let fine = armed.filter(|_| tick_after.is_none()).map(Window::roundest);
         inner.turn(earlier(after, fine), tick_after).map(drop)
@@ -799,16 +781,24 @@ impl Engine for Iocp {
     /// timer, at its roundest time.
     #[inline]
     fn wake_between(&self, earliest: Duration, latest: Duration) -> io::Result<()> {
-        let window = Window::new(earliest, latest);
-        let armed = &self.inner.armed;
-        let window = armed.get().map_or(window, |armed| armed.and(window));
-        armed.set(Some(window));
+        self.inner.timers.request(Window::new(earliest, latest));
         Ok(())
     }
 
     #[inline]
     fn timer_fired(&self) -> bool {
-        self.inner.fired.replace(false)
+        self.inner.timers.timer_fired()
+    }
+
+    #[inline]
+    fn set_wheel_wake(&self, window: Option<Window>) -> io::Result<()> {
+        self.inner.timers.set_wheel(window);
+        Ok(())
+    }
+
+    #[inline]
+    fn wheel_fired(&self) -> bool {
+        self.inner.timers.wheel_fired()
     }
 
     #[inline]
@@ -960,10 +950,11 @@ mod tests {
     use std::task::{Context, Poll, Waker};
     use std::time::{Duration, Instant};
 
-    use ruio_engine::{Build, Engine, Unpark};
+    use ruio_engine::{Build, Engine, Unpark, Window};
 
-    use super::{AT_ONCE, Builder, Iocp, MAX_PROBE_DELAY, MAX_SKIPS};
+    use super::{AT_ONCE, BATCH, Builder, FineState, Iocp, MAX_PROBE_DELAY, MAX_SKIPS, TIMER};
     use crate::net::TcpStream;
+    use crate::sys;
 
     /// A port-owned stream and a peer that sends only when the test asks.
     fn pair() -> io::Result<(TcpStream, net::TcpStream)> {
@@ -1166,6 +1157,29 @@ mod tests {
     }
 
     #[test]
+    fn replacing_the_wheel_preserves_the_public_wake() -> io::Result<()> {
+        let engine = Builder::new().build()?;
+        let due = Window::new(Duration::ZERO, Duration::ZERO);
+        let later = Iocp::monotonic_now() + Duration::from_secs(3600);
+        engine.wake_at(due.earliest())?;
+        engine.set_wheel_wake(Some(due))?;
+        engine.set_wheel_wake(Some(Window::new(later, later)))?;
+        assert!(engine.has_work());
+        engine.turn_while_busy()?;
+        assert!(engine.timer_fired());
+        assert!(!engine.wheel_fired());
+        assert!(!engine.has_work());
+
+        engine.set_wheel_wake(Some(due))?;
+        assert!(engine.has_work());
+        engine.turn_while_busy()?;
+        assert!(engine.wheel_fired());
+        assert!(!engine.wheel_fired());
+        assert!(!engine.timer_fired());
+        Ok(())
+    }
+
+    #[test]
     fn a_park_ends_at_the_earlier_of_its_timeout_and_the_timer() {
         let engine = Builder::new().build().unwrap();
         engine
@@ -1275,6 +1289,39 @@ mod tests {
         // Long before the tick after it, which is as late as a wait that
         // the timer does not end can be.
         assert!(took < Duration::from_millis(50), "the park took {took:?}");
+    }
+
+    #[test]
+    fn withdrawing_the_wheel_stops_its_fine_wake() -> io::Result<()> {
+        let engine = Builder::new().build()?;
+        if !has_fine_timer(&engine) {
+            return Ok(());
+        }
+        let due = Iocp::monotonic_now() + Duration::from_millis(250);
+        engine.set_wheel_wake(Some(Window::new(due, due)))?;
+        engine.unparker().unpark();
+        engine.park(None)?;
+        let fine = engine.inner.fine.as_ref().unwrap();
+        assert!(matches!(fine.state.get(), FineState::Armed(at) if at == due));
+        engine.set_wheel_wake(None)?;
+        engine.unparker().unpark();
+        engine.park(None)?;
+
+        // A park would absorb stale timer packets. Look at the port itself
+        // to make sure the obsolete deadline doesn't post in the first place.
+        let mut entries = [sys::OverlappedEntry::EMPTY; BATCH];
+        assert_eq!(engine.inner.dequeue(&mut entries, 300)?, 0);
+        assert!(!engine.wheel_fired());
+
+        // The stopped timer can still post when the next window sets it.
+        let due = Iocp::monotonic_now() + Duration::from_millis(250);
+        engine.set_wheel_wake(Some(Window::new(due, due)))?;
+        engine.unparker().unpark();
+        engine.park(None)?;
+        assert_eq!(engine.inner.dequeue(&mut entries, 500)?, 1);
+        assert_eq!(entries[0].completion_key, TIMER);
+        engine.inner.deliver(&entries[..1]);
+        Ok(())
     }
 
     #[test]

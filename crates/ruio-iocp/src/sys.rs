@@ -860,6 +860,9 @@ unsafe extern "system" {
         resume: Bool,
     ) -> Bool;
 
+    /// Stops `timer` without changing its signaled state.
+    pub(crate) fn CancelWaitableTimer(timer: Handle) -> Bool;
+
     /// The calling thread's last error.
     /// Creates an event with no name and the default security: one that
     /// stays signaled until it is reset if `manual_reset`, and signaled to
