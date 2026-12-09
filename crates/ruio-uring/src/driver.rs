@@ -1210,13 +1210,18 @@ impl Driver {
 
     /// Queues the operations of a chain, each linked to the next, for
     /// `waiter`, and records in each its `user_data`, or, if the chain
-    /// cannot be queued, the error; see [`Link`](crate::Link).
-    pub(crate) fn queue_chain(&self, members: &mut [Option<&mut dyn Member>], waiter: Waiter<'_>) {
+    /// cannot be queued, the error. Returns true if queued, false if the
+    /// members already have their refusal; see [`Link`](crate::Link).
+    pub(crate) fn queue_chain(
+        &self,
+        members: &mut [Option<&mut dyn Member>],
+        waiter: Waiter<'_>,
+    ) -> bool {
         self.inner.state.borrow_mut().queue_chain(
             members,
             |slot| slot.as_deref_mut().expect("initialized chain member"),
             waiter,
-        );
+        )
     }
 
     /// Whether `other` drives the same ring.
@@ -1598,7 +1603,7 @@ impl Inner {
         members: &mut [M],
         member: impl Fn(&mut M) -> &mut dyn Member,
         waiter: Waiter<'_>,
-    ) {
+    ) -> bool {
         // The kernel links nothing to a polled operation's entry: the
         // polled ring takes no timeout, and a chain cannot span rings.
         if members.iter_mut().any(|m| member(m).polled()) {
@@ -1606,7 +1611,7 @@ impl Inner {
             for m in members {
                 member(m).refused(&err);
             }
-            return;
+            return false;
         }
         let needed = members
             .iter_mut()
@@ -1618,7 +1623,7 @@ impl Inner {
             for m in members {
                 member(m).refused(&err);
             }
-            return;
+            return false;
         }
         let mut entries: Staged<_, 4> = members
             .iter_mut()
@@ -1671,6 +1676,7 @@ impl Inner {
             self.ring.note_queued(opcode);
             self.stats.operations += 1;
         }
+        true
     }
 
     /// Queues cancellations for dropped operations, then enters the kernel:

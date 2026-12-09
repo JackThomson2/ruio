@@ -295,7 +295,11 @@ impl<A: Chain, B: Chain> Future for Link<A, B> {
         if !this.queued {
             let driver = this.driver().clone();
             let mut members: Staged<_, 4> = this.members().collect();
-            driver.queue_chain(members.slots(), Waiter::Task(cx.waker()));
+            if driver.queue_chain(members.slots(), Waiter::Task(cx.waker())) {
+                // All wakers are installed but none of these entries has
+                // reached the kernel, so no member can have a completion.
+                return Poll::Pending;
+            }
         }
         this.poll_chain(cx)
     }

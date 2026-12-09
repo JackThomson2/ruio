@@ -6,6 +6,7 @@ mod support;
 use std::io::{self, PipeReader, Read as _, Write as _};
 use std::os::fd::AsRawFd;
 use std::panic::{self, AssertUnwindSafe};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use ruio_sys as sys;
@@ -236,7 +237,7 @@ fn a_chain_too_long_for_the_ring_fails_every_operation() {
     let driver = Driver::builder().entries(2).build().unwrap();
     let (output, sink) = io::pipe().unwrap();
     let second = Duration::from_secs(1);
-    let chain = driver
+    let mut chain = driver
         .op(Write::new(sink.as_raw_fd(), b"first".to_vec()))
         .timeout(second)
         .link(
@@ -244,7 +245,9 @@ fn a_chain_too_long_for_the_ring_fails_every_operation() {
                 .op(Write::new(sink.as_raw_fd(), b"second".to_vec()))
                 .timeout(second),
         );
-    let ((first, one), (second, two)) = block_on(&driver, chain);
+    let Poll::Ready(((first, one), (second, two))) = poll_once(&mut chain) else {
+        panic!("a refused chain has no completion to wait for");
+    };
     assert_eq!(errno(first), Some(libc::EBUSY));
     assert_eq!(errno(second), Some(libc::EBUSY));
     assert_eq!(
