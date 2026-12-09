@@ -33,6 +33,10 @@
 //! per second of a loop of one small step each, on ruio and, where tokio has
 //! the same thing, on its current-thread runtime (see [`micro`](mod@micro)).
 //!
+//! `ruio-bench sync` measures the primitives without either scheduler. Both
+//! implementations are polled on the same thread with the same no-op waker;
+//! ready operations and operations with a parked waiter have separate rows.
+//!
 //! `ruio-bench randread` compares random reads with direct I/O against fio's,
 //! on a file or block device: for each queue depth, ruio's reader and fio's
 //! io_uring engine each run in a process of their own on the same CPU, with
@@ -67,7 +71,7 @@
 //!                              [--cpus LIST]
 //! ruio-bench scale-run ruio|tokio [--cores N] [--connections N] [--size BYTES] [--seconds S]
 //!                                 [--warmup S]
-//! ruio-bench micro [--only LIST] [--runs N] [--seconds S] [--cpu N]
+//! ruio-bench micro|sync [--only LIST] [--runs N] [--seconds S] [--cpu N]
 //! ruio-bench cold-read DIR [--runs N] [--cpu N]
 //! ```
 
@@ -115,7 +119,7 @@ const USAGE: &str =
                      [--seconds S] [--warmup S]
        ruio-bench scale-run ruio|tokio [--cores N] [--connections N] [--size BYTES] \
                      [--seconds S] [--warmup S]
-       ruio-bench micro [--only LIST] [--runs N] [--seconds S] [--cpu N]
+       ruio-bench micro|sync [--only LIST] [--runs N] [--seconds S] [--cpu N]
        ruio-bench cold-read DIR [--runs N] [--cpu N]";
 
 fn main() {
@@ -135,7 +139,8 @@ fn main() {
         Some("randread-ruio") => randread_ruio(&options),
         Some("scale") => scale(&options),
         Some("scale-run") => scale_run(&options),
-        Some("micro") => micro(&options),
+        Some("micro") => micro(&options, micro::ALL),
+        Some("sync") => micro(&options, micro::sync::ALL),
         Some("cold-read") => cold_read(&options),
         _ => Err(USAGE.to_owned()),
     });
@@ -425,9 +430,8 @@ fn scale_run(options: &Options) -> Result<(), String> {
     Ok(())
 }
 
-/// Measures the runtime's own overheads, each the median of a few runs, which
-/// the runtimes take in turns; see [`micro`](mod@micro).
-fn micro(options: &Options) -> Result<(), String> {
+/// Measures each case on the same CPU, alternating implementations.
+fn micro(options: &Options, cases: &[micro::Micro]) -> Result<(), String> {
     let runs: usize = options.get("runs", 3)?;
     if runs == 0 {
         return Err("--runs must be at least 1".to_owned());
@@ -439,13 +443,12 @@ fn micro(options: &Options) -> Result<(), String> {
         cpu: options.get("cpu", 0)?,
     };
     sys::pin(&[load.cpu]).map_err(|err| format!("pinning to CPU {}: {err}", load.cpu))?;
-    let benchmarks = micro::ALL
+    let benchmarks = cases
         .iter()
         .filter(|benchmark| wanted.is_empty() || wanted.contains(&benchmark.name));
 
     println!(
-        "Steps per second of the runtime's own loops, on CPU {}, medians of {runs} runs of \
-         {:.1} s; see the module documentation of ruio-bench's micro.rs for what each step is.",
+        "Steps per second on CPU {}, medians of {runs} runs of {:.1} s.",
         load.cpu,
         load.measure.as_secs_f64()
     );
