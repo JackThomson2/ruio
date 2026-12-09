@@ -26,13 +26,15 @@ pub(crate) mod lock {
         }
 
         pub(crate) fn lock(&self) {
-            while self
-                .0
-                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-                .is_err()
-            {
+            while !self.try_lock() {
                 loom::thread::yield_now();
             }
+        }
+
+        pub(crate) fn try_lock(&self) -> bool {
+            self.0
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
         }
 
         /// # Safety

@@ -33,11 +33,11 @@ use std::ops::{Deref, DerefMut};
 use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::pin::Pin;
 use std::ptr::{NonNull, addr_of};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering, fence};
 use std::task::{Context, Poll, Waker, ready};
 
 use crate::notify::{WakeBatch, waker_eq};
-use crate::park::RawWaitLock;
+use crate::sync::atomic::{AtomicU8, AtomicU64, Ordering, fence};
+use crate::sync::lock::RawWaitLock;
 
 /// Bit 0: set monotonically once this node is cancelled.
 const FLAG_CANCELLED: u8 = 1 << 0;
@@ -86,14 +86,16 @@ unsafe impl Send for Waiter {}
 unsafe impl Sync for Waiter {}
 
 impl Waiter {
-    #[inline(always)]
-    const fn new() -> Self {
-        Self {
-            woken: AtomicU8::new(0),
-            waker: UnsafeCell::new(MaybeUninit::uninit()),
-            prev: UnsafeCell::new(MaybeUninit::uninit()),
-            next: UnsafeCell::new(MaybeUninit::uninit()),
-            _pin: PhantomPinned,
+    crate::sync::const_fn! {
+        #[inline(always)]
+        const fn new() -> Self {
+            Self {
+                woken: AtomicU8::new(0),
+                waker: UnsafeCell::new(MaybeUninit::uninit()),
+                prev: UnsafeCell::new(MaybeUninit::uninit()),
+                next: UnsafeCell::new(MaybeUninit::uninit()),
+                _pin: PhantomPinned,
+            }
         }
     }
 }
@@ -256,6 +258,10 @@ struct TreeNode {
     lock: RawWaitLock,
     counts: AtomicU64,
     inner: UnsafeCell<Inner>,
+    // Box itself is not tracked by Loom. A leaked reference or link cycle
+    // must still fail the model.
+    #[cfg(all(test, ruio_loom))]
+    _allocation: loom::alloc::Track<()>,
 }
 
 // SAFETY: `flags`, `lock`, and `counts` are atomic; `inner` is exclusively
@@ -293,23 +299,17 @@ impl Drop for NodeGuard<'_> {
 }
 
 impl TreeNode {
-    #[inline]
-    const fn new() -> Self {
-        Self {
-            flags: AtomicU8::new(0),
-            lock: RawWaitLock::new(),
-            counts: AtomicU64::new(REF_ONE | HANDLE_ONE),
-            inner: UnsafeCell::new(Inner::new()),
-        }
-    }
-
-    #[inline]
-    const fn new_cancelled() -> Self {
-        Self {
-            flags: AtomicU8::new(FLAG_CANCELLED),
-            lock: RawWaitLock::new(),
-            counts: AtomicU64::new(REF_ONE | HANDLE_ONE),
-            inner: UnsafeCell::new(Inner::new()),
+    crate::sync::const_fn! {
+        #[inline]
+        const fn new(flags: u8) -> Self {
+            Self {
+                flags: AtomicU8::new(flags),
+                lock: RawWaitLock::new(),
+                counts: AtomicU64::new(REF_ONE | HANDLE_ONE),
+                inner: UnsafeCell::new(Inner::new()),
+                #[cfg(all(test, ruio_loom))]
+                _allocation: loom::alloc::Track::new(()),
+            }
         }
     }
 
@@ -363,11 +363,11 @@ fn child_node(parent_ptr: NonNull<TreeNode>) -> NonNull<TreeNode> {
     // alive with `handles >= 1` and `refs >= 1`.
     let parent = unsafe { parent_ptr.as_ref() };
     if (parent.flags.load(Ordering::Acquire) & FLAG_CANCELLED) != 0 {
-        return TreeNode::alloc(TreeNode::new_cancelled());
+        return TreeNode::alloc(TreeNode::new(FLAG_CANCELLED));
     }
 
     // Allocate outside `parent.lock` to keep the critical section minimal.
-    let mut child = Box::new(TreeNode::new());
+    let mut child = Box::new(TreeNode::new(0));
     let mut locked_parent = parent.lock();
     let cur_flags = parent.flags.load(Ordering::Relaxed);
     if (cur_flags & FLAG_CANCELLED) != 0 {
@@ -386,7 +386,7 @@ fn child_node(parent_ptr: NonNull<TreeNode>) -> NonNull<TreeNode> {
 
     // Child starts with 2 refs (handle group + `parent.children`) and 1 handle,
     // written non-atomically before publication.
-    *child.counts.get_mut() = (2 * REF_ONE) | HANDLE_ONE;
+    child.counts = AtomicU64::new((2 * REF_ONE) | HANDLE_ONE);
     let inner = child.inner.get_mut();
     // SAFETY: `parent_ptr` is live (`refs >= 1`).
     inner.parent = Some(unsafe { NodeRef::clone_from_ptr(parent_ptr) });
@@ -864,7 +864,7 @@ impl CancellationToken {
     #[inline]
     pub fn new() -> Self {
         Self {
-            inner: TreeNode::alloc(TreeNode::new()),
+            inner: TreeNode::alloc(TreeNode::new(0)),
         }
     }
 
@@ -1181,5 +1181,7 @@ impl Drop for DropGuardRef<'_> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, ruio_loom))]
+mod loom_tests;
+#[cfg(all(test, not(ruio_loom)))]
 mod tests;
