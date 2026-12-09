@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak as SyncWeak};
 use std::time::{Duration, Instant};
 
-use ruio_engine::{Build, Engine, LocalWaker, Unpark};
+use ruio_engine::{Build, Engine, LocalWaker, Unpark, Window};
 
 use crate::portable::{PORTABLE, PortableWaits};
 use crate::readiness::Waits;
@@ -46,21 +46,6 @@ pub(crate) struct Shared {
     // The permit is consumed by park even when it serves buffered I/O.
     // EVFILT_USER only interrupts kevent; it may arrive after consumption.
     permit: AtomicBool,
-}
-
-/// When the engine's timer is to end a park: not before `earliest`, and
-/// by `latest`, which is not before it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Window {
-    earliest: Duration,
-    latest: Duration,
-}
-
-impl Window {
-    /// How long after its start the window lets the wake come.
-    fn leeway(self) -> Duration {
-        self.latest - self.earliest
-    }
 }
 
 /// How late the kernel lets a wait's timeout fire: by an eighth of the
@@ -101,7 +86,7 @@ impl DeadlineWake {
     /// room than the kernel gives a wait's timeout, which is the tighter
     /// wake and takes no change to the queue.
     fn by_timer(&self, window: Window) -> bool {
-        self.coalesced || window.leeway() > TIMEOUT_LEEWAY
+        self.coalesced || window.room() > TIMEOUT_LEEWAY
     }
 }
 
@@ -145,7 +130,7 @@ impl Inner {
     fn timer_due(&self) -> bool {
         self.armed
             .get()
-            .is_some_and(|window| window.earliest <= now())
+            .is_some_and(|window| window.earliest() <= now())
     }
 
     fn has_ready_work(&self) -> bool {
@@ -221,8 +206,8 @@ impl Inner {
         match window {
             Some(window) => sys::set_timer(
                 self.queue(),
-                window.earliest.saturating_sub(now()),
-                window.leeway(),
+                window.earliest().saturating_sub(now()),
+                window.room(),
                 !wake.coalesced,
             )?,
             None => sys::stop_timer(self.queue()),
@@ -311,7 +296,7 @@ impl Engine for Kqueue {
             .armed
             .get()
             .filter(|&window| !inner.deadline_wake.by_timer(window))
-            .map(|window| window.earliest);
+            .map(Window::earliest);
         let until = match (after, armed) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -324,18 +309,13 @@ impl Engine for Kqueue {
     }
 
     fn wake_between(&self, earliest: Duration, latest: Duration) -> io::Result<()> {
-        let latest = latest.max(earliest);
+        let window = Window::new(earliest, latest);
         let armed = &self.inner.armed;
-        let window = match armed.get() {
-            // Nearly every turn finds the timer armed for the window already.
-            Some(armed) if armed.earliest <= earliest && armed.latest <= latest => return Ok(()),
-            Some(armed) => Window {
-                earliest: armed.earliest.min(earliest),
-                latest: armed.latest.min(latest),
-            },
-            None => Window { earliest, latest },
-        };
-        armed.set(Some(window));
+        let window = armed.get().map_or(window, |armed| armed.and(window));
+        // Nearly every turn finds the timer armed for the window already.
+        if armed.get() != Some(window) {
+            armed.set(Some(window));
+        }
         Ok(())
     }
 

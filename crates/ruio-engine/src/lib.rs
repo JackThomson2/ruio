@@ -20,6 +20,9 @@
 //! [`LocalWaker`] lets an engine hold the wakers of the executor's tasks
 //! by a reference the executor counts itself, rather than by a clone.
 //!
+//! [`Window`] and [`roundest`] serve an engine that arms its timer for the
+//! windows [`Engine::wake_between`] gives, within which a wake may come.
+//!
 //! [`park`] has the smallest engine that keeps the contract, which runs no
 //! I/O, for the systems ruio has no I/O engine for yet; [`conformance`]
 //! checks an engine against the contract, for the engine's own tests.
@@ -269,6 +272,62 @@ pub fn roundest(earliest: Duration, latest: Duration) -> Duration {
     // `end` with the bits below it cleared is a multiple of that bit.
     let bit = 1 << (u64::BITS - 1 - ((start - 1) ^ end).leading_zeros());
     Duration::from_nanos(end & !(bit - 1))
+}
+
+/// When a wake may come: not before the window's earliest time, and by its
+/// latest, which is not before it; see [`Engine::wake_between`]. An engine
+/// that arms its timer for windows keeps one of these.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Window {
+    earliest: Duration,
+    latest: Duration,
+}
+
+impl Window {
+    /// The window from `earliest` to `latest`, times on an engine's clock,
+    /// which has no room if `latest` is before `earliest`.
+    #[must_use]
+    pub fn new(earliest: Duration, latest: Duration) -> Self {
+        Self {
+            earliest,
+            latest: latest.max(earliest),
+        }
+    }
+
+    /// The time the wake may come at first.
+    #[must_use]
+    pub fn earliest(self) -> Duration {
+        self.earliest
+    }
+
+    /// The time the wake is to have come by.
+    #[must_use]
+    pub fn latest(self) -> Duration {
+        self.latest
+    }
+
+    /// How long after its start the window lets the wake come.
+    #[must_use]
+    pub fn room(self) -> Duration {
+        self.latest - self.earliest
+    }
+
+    /// The window's [`roundest`] time.
+    #[must_use]
+    pub fn roundest(self) -> Duration {
+        roundest(self.earliest, self.latest)
+    }
+
+    /// The window of a timer armed for this window and then for `other`, as
+    /// [`Engine::wake_between`] arms one: from the earlier start to the
+    /// earlier end.
+    #[must_use]
+    pub fn and(self, other: Self) -> Self {
+        Self {
+            earliest: self.earliest.min(other.earliest),
+            latest: self.latest.min(other.latest),
+        }
+    }
 }
 
 #[cfg(test)]
