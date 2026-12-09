@@ -954,8 +954,9 @@ baseline are used only when probed.
   timer inbox. The queue carries at most one unapplied update per slot, not
   a task per arm. Only the first change in a batch kicks the owner, which
   reads the latest requested absolute deadline and owns its wheel key.
-  Reset invalidates delivery before waking the last poller; a selected but
-  superseded expiry retires its old key without completing the next arm.
+  Reset replaces an armed deadline in that slot before waking the last
+  poller; it need not post a cancellation and then a new arm. A selected
+  but superseded expiry retires its old key without completing the next arm.
   Shutdown closes both queued and installed registrations. All sleeps share
   the owner's one engine alarm; the wheel resolves that deadline once after
   a batch of edits rather than after each insert and removal.

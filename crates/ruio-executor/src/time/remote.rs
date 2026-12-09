@@ -41,6 +41,7 @@ impl Handle {
             owner: Arc::downgrade(&self.shared),
             deadline,
             binding: None,
+            after_reset: false,
         }
     }
 }
@@ -56,13 +57,15 @@ pub struct RemoteSleep {
     owner: Weak<Shared>,
     deadline: Instant,
     binding: Option<Binding>,
+    // The first poll after reset may complete without an owner turn.
+    after_reset: bool,
 }
 
 struct Binding {
     clock: Arc<RemoteClock>,
     id: usize,
     // Reset owes a wake even after delivery takes the registered waker.
-    waiter: Option<Waker>,
+    waiter: Waker,
 }
 
 impl Drop for Binding {
@@ -164,6 +167,14 @@ impl Inbox {
     /// intent under the same gate that the caller uses to replace it.
     fn reconcile(&mut self, id: usize, timers: &Timers, now: Instant) -> Option<Waker> {
         let slot = &mut self.slots[id];
+        if slot.change.is_none()
+            && let Intent::Waiting(deadline, _) = slot.intent
+            && now < deadline
+            && let Some(key) = slot.key
+            && timers.retime(key, deadline, now)
+        {
+            return None;
+        }
         if let Some(key) = slot.key.take() {
             // A remote key holds only our slot index, never a user waker.
             drop(timers.remove(key));
@@ -326,35 +337,40 @@ impl RemoteSleep {
     }
 
     /// Moves the deadline, including after the sleep completed. If armed,
-    /// wakes the last poller to register the replacement on its next poll.
+    /// publishes the replacement and wakes the last poller. Multiple
+    /// resets before another poll need just one such notification.
     pub fn reset(&mut self, deadline: Instant) {
+        let Some(binding) = &self.binding else {
+            self.deadline = deadline;
+            return;
+        };
+        let intent = Intent::Waiting(deadline, binding.waiter.clone());
+        let open = binding.clock.change(Some(binding.id), intent).is_some();
         self.deadline = deadline;
-        if let Some(binding) = &mut self.binding
-            && let Some(waker) = binding.waiter.take()
-        {
-            binding.clock.change(Some(binding.id), Intent::Idle);
-            waker.wake();
+        let notify = !mem::replace(&mut self.after_reset, true);
+        if open {
+            if notify {
+                binding.waiter.wake_by_ref();
+            }
+        } else {
+            // Forget any preserved delivery before calling a foreign waker.
+            let retired = self.binding.take();
+            if notify && let Some(binding) = retired {
+                binding.waiter.wake_by_ref();
+            }
         }
     }
 
     fn arm(&mut self, waker: &Waker) -> io::Result<()> {
         let reset = waker.clone();
         let intent = Intent::Waiting(self.deadline, waker.clone());
-        if let Some(binding) = &mut self.binding {
-            binding
-                .clock
-                .change(Some(binding.id), intent)
-                .ok_or_else(closed)?;
-            binding.waiter = Some(reset);
-        } else {
-            let clock = self.owner.upgrade().ok_or_else(closed)?.timer_clock();
-            let id = clock.change(None, intent).ok_or_else(closed)?;
-            self.binding = Some(Binding {
-                clock,
-                id,
-                waiter: Some(reset),
-            });
-        }
+        let clock = self.owner.upgrade().ok_or_else(closed)?.timer_clock();
+        let id = clock.change(None, intent).ok_or_else(closed)?;
+        self.binding = Some(Binding {
+            clock,
+            id,
+            waiter: reset,
+        });
         Ok(())
     }
 }
@@ -364,9 +380,12 @@ impl Future for RemoteSleep {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        if let Some(binding) = &mut this.binding
-            && let Some(last) = &mut binding.waiter
-        {
+        if mem::take(&mut this.after_reset) && this.is_elapsed() {
+            this.binding = None;
+            return Poll::Ready(Ok(()));
+        }
+        if let Some(binding) = &mut this.binding {
+            let last = &mut binding.waiter;
             let proceed = coop::poll_proceed(cx);
             let (replacement, old) = if last.will_wake(cx.waker()) {
                 (None, None)
@@ -404,10 +423,7 @@ impl fmt::Debug for RemoteSleep {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RemoteSleep")
             .field("deadline", &self.deadline)
-            .field(
-                "armed",
-                &self.binding.as_ref().is_some_and(|b| b.waiter.is_some()),
-            )
+            .field("armed", &self.binding.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -532,6 +548,36 @@ mod tests {
                 "consumed results left slots in use"
             );
         }
+    }
+
+    #[test]
+    fn an_installed_reset_moves_one_key_without_waiting_for_a_repoll() {
+        let owner = Runtime::new().unwrap();
+        let handle = owner.handle();
+        let clock = handle.shared.timer_clock();
+        let timers = owner.scheduler.timers();
+        let due = timers.start + Duration::from_secs(60);
+        let later = due + Duration::from_secs(60);
+        let mut sleep = handle.sleep_until(due);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(Pin::new(&mut sleep).poll(&mut cx).is_pending());
+        clock.apply(timers);
+        let key = || match &*clock.lock() {
+            State::Open(inbox) => inbox.slots[0].key.unwrap(),
+            State::Closed(_) => unreachable!(),
+        };
+        let first = key();
+        sleep.reset(later);
+        clock.apply(timers);
+        assert_eq!(key(), first);
+        timers.fire(due, |id| clock.fire(id, timers, due));
+        assert!(Pin::new(&mut sleep).poll(&mut cx).is_pending());
+        timers.fire(later, |id| clock.fire(id, timers, later));
+        drop(owner);
+        // Even if shutdown preserved this delivery, resetting supersedes it.
+        sleep.reset(later + Duration::from_secs(60));
+        assert!(matches!(Pin::new(&mut sleep).poll(&mut cx),
+            Poll::Ready(Err(err)) if err.kind() == io::ErrorKind::BrokenPipe));
     }
 
     #[test]
