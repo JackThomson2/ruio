@@ -530,7 +530,7 @@ fn a_ready_channel_spends_the_budget() {
 #[test]
 fn local_values_come_out_in_order_from_each_sender() {
     const SENDERS: usize = 3;
-    const VALUES: usize = 5000;
+    const VALUES: usize = if cfg!(miri) { 32 } else { 5000 };
     run(async move {
         let (tx, mut rx) = local::unbounded_channel();
         let senders: Vec<_> = (0..SENDERS)

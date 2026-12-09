@@ -8,7 +8,7 @@ use std::pin::pin;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::task::{Context, Poll, Wake, Waker};
+use std::task::{Context, Poll, RawWaker, RawWakerVTable, Wake, Waker};
 use std::time::Duration;
 
 use ruio_executor::sync::local::{mpsc, oneshot};
@@ -77,15 +77,37 @@ impl Counter {
     fn woken(&self) -> usize {
         self.0.load(Ordering::Relaxed)
     }
-}
 
-impl Wake for Counter {
-    fn wake(self: Arc<Self>) {
-        self.wake_by_ref();
+    fn record(&self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.0.fetch_add(1, Ordering::Relaxed);
+    /// The cache is allowed to miss when `will_wake` returns false. Give
+    /// both the original and all its clones the very same vtable.
+    fn waker(self: &Arc<Self>) -> Waker {
+        static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, wake, wake_by_ref, release);
+
+        unsafe fn clone(data: *const ()) -> RawWaker {
+            // SAFETY: the source waker owns a strong reference.
+            unsafe { Arc::<Counter>::increment_strong_count(data.cast()) };
+            RawWaker::new(data, &VTABLE)
+        }
+        unsafe fn wake(data: *const ()) {
+            // SAFETY: a consuming wake takes ownership of this reference.
+            unsafe { Arc::<Counter>::from_raw(data.cast()) }.record();
+        }
+        unsafe fn wake_by_ref(data: *const ()) {
+            // SAFETY: the waker keeps the counter alive throughout the call.
+            unsafe { &*data.cast::<Counter>() }.record();
+        }
+        unsafe fn release(data: *const ()) {
+            // SAFETY: a dropped waker gives up its one strong reference.
+            unsafe { Arc::<Counter>::decrement_strong_count(data.cast()) };
+        }
+
+        let data = Arc::into_raw(self.clone()).cast();
+        // SAFETY: each waker owns one Arc and all callbacks are thread-safe.
+        unsafe { Waker::new(data, &VTABLE) }
     }
 }
 
@@ -109,7 +131,7 @@ fn values_come_out_in_order_and_within_the_bound() {
 
     // Interleaved senders, each in order, through a small channel.
     const SENDERS: usize = 3;
-    const VALUES: usize = 5000;
+    const VALUES: usize = if cfg!(miri) { 32 } else { 5000 };
     let (tx, mut rx) = mpsc::channel(3);
     run(async move {
         let senders: Vec<_> = (0..SENDERS)
@@ -146,7 +168,7 @@ fn values_come_out_in_order_and_within_the_bound() {
 #[test]
 fn senders_waiting_for_room_are_woken_as_it_appears() {
     const SENDERS: usize = 4;
-    const VALUES: usize = 1000;
+    const VALUES: usize = if cfg!(miri) { 32 } else { 1000 };
     run(async move {
         let (tx, mut rx) = mpsc::channel(1);
         let polled = Rc::new(Cell::new(0));
@@ -195,7 +217,7 @@ fn senders_waiting_for_room_are_woken_as_it_appears() {
 #[test]
 fn a_sender_that_waits_again_keeps_its_waker() {
     let counter = Counter::new();
-    let waker = Waker::from(Arc::clone(&counter));
+    let waker = counter.waker();
     let mut cx = Context::from_waker(&waker);
     let (tx, mut rx) = mpsc::channel(1);
     tx.try_send(0).unwrap();
@@ -227,7 +249,7 @@ fn a_sender_that_waits_again_keeps_its_waker() {
 #[test]
 fn a_receiver_that_waits_again_keeps_its_waker() {
     let counter = Counter::new();
-    let waker = Waker::from(Arc::clone(&counter));
+    let waker = counter.waker();
     let mut cx = Context::from_waker(&waker);
     let (tx, mut rx) = mpsc::channel(2);
     assert!(rx.poll_recv(&mut cx).is_pending());

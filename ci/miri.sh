@@ -9,7 +9,9 @@ export RUSTFLAGS='--cfg ruio_engine="park"'
 export MIRIFLAGS="${MIRIFLAGS:+$MIRIFLAGS }-Zmiri-strict-provenance"
 test=(cargo "+${RUIO_NIGHTLY:-nightly}" miri test --locked)
 
-"${test[@]}" -p ruio-executor --test runtime --test handle --test abort
+"${test[@]}" -p ruio-executor --features futures --test runtime --test handle --test abort \
+    --test local --test coop --test stream
+"${test[@]}" -p ruio-executor --test unbounded local
 "${test[@]}" -p ruio-buf --features local-pool --lib
 
 # Check ownership of the payload and registered wakers, including unwinding
