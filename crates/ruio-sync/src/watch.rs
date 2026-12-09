@@ -3,14 +3,14 @@
 //! Drop-in replacement for `tokio::sync::watch` (`channel`, [`Sender`],
 //! [`Receiver`], [`Ref`], [`Changed`], and [`error`]):
 //!
-//! - Packs the `CLOSED` flag (bit `0`), a 4-bit active-waiter shard mask
-//!   (bits `1..5`), and a 59-bit monotonic version counter (bits `5..64`) into
+//! - Packs the `CLOSED` flag (bit `0`), a 4-bit registered-waiter shard mask
+//!   (bits `1..5`), and a wrapping 59-bit version counter (bits `5..64`) into
 //!   a single `AtomicU64` (`Shared::state`).
 //! - Uses 4 lightweight `WaitMutex` intrusive waiter shards instead of
-//!   Tokio's 8-`Notify` `BigNotify`: `Sender::send*` acquires **zero** shard
-//!   locks when no receiver is parked, **one** shard lock with direct wake for
-//!   a single parked receiver, and drains only shards whose bit is set into an
-//!   inline `[MaybeUninit<Waker>; 32]` `WakeBatch` outside all locks.
+//!   Tokio's 8-`Notify` `BigNotify`: `Sender::send*` claims the shard mask when
+//!   publishing the version, drains only the claimed shards, and wakes outside
+//!   all locks. A single waiter is woken directly; multiple wakers go through
+//!   a `WakeBatch` with 32 inline slots.
 //! - Uses `WaitRwLock<T>` (unpoisoned on panic, eliminating
 //!   `catch_unwind` in `send_if_modified` and `wait_for`) and a single 32-byte
 //!   [`Notify`] for `Sender::closed()`.
@@ -44,10 +44,10 @@ const NUM_SHARDS: usize = 4;
 
 /// Bit `0`: all [`Sender`] handles have been dropped.
 const W_CLOSED: u64 = 1 << 0;
-/// Bits `1..5`: one bit per waiter shard indicating at least one parked waiter.
+/// Bits `1..5`: one registration bit per waiter shard, claimed at publication.
 const SHARD_MASK: u64 = 0b1111 << 1;
-/// Bits `5..64`: 59-bit monotonic version counter; adding `VER_STEP` wraps
-/// cleanly without ever modifying bits `0..5`.
+/// Bits `5..64`: the version counter wraps to zero after adding `VER_STEP`
+/// to `VER_MASK`.
 const VER_STEP: u64 = 1 << 5;
 const VER_MASK: u64 = !(W_CLOSED | SHARD_MASK);
 
@@ -248,21 +248,14 @@ unsafe fn take_and_mark_woken(node: NonNull<WatchWaiter>) -> Option<Waker> {
     w
 }
 
-/// Drain every waiter in `list`, clear `shard`'s mask bit in `state`, and push
-/// extracted wakers into `batch`.
+/// Drain every waiter in `list` and push extracted wakers into `batch`.
 ///
 /// # Safety
-/// Caller holds `shards[shard].lock()`.
+/// Caller holds the owning shard mutex.
 #[inline]
-unsafe fn drain_shard_into(
-    list: &mut WatchList,
-    state: &AtomicU64,
-    shard: usize,
-    batch: &mut WakeBatch,
-) {
+unsafe fn drain_shard_into(list: &mut WatchList, batch: &mut WakeBatch) {
     let mut cur = list.head.take();
     list.tail = None;
-    state.fetch_and(!(1u64 << (1 + shard)), Ordering::Release);
     while let Some(node) = cur {
         let ptr = node.as_ptr();
         // SAFETY: Node is owned by the shard lock until `woken.store(1, Release)`.
@@ -294,8 +287,11 @@ unsafe fn drain_shard_into(
 struct Shared<T> {
     /// The most recently sent value.
     value: RwLock<T>,
-    /// Bit `0` = `W_CLOSED`, bits `1..5` = active shard bitmask,
+    /// Bit `0` = `W_CLOSED`, bits `1..5` = registered shard bitmask,
     /// bits `5..64` = 59-bit version counter.
+    ///
+    /// A parked waiter is covered by either a set shard bit or a claimed drain.
+    /// Bits are conservative: a delayed drain can leave a bit for an empty shard.
     state: AtomicU64,
     /// Number of live [`Receiver`] handles.
     ref_rx: AtomicUsize,
@@ -337,9 +333,12 @@ impl<T> Shared<T> {
         }
     }
 
+    // Drain a nonempty mask of claimed shards. Leave any newer bits alone,
+    // even if we also drain late registrations. Woken receivers recheck the
+    // version and closure before completing.
     #[inline(never)]
     fn wake_shards(&self, mut mask: u64) {
-        // Fast path: exactly one shard has parked waiters.
+        // Fast path: exactly one shard was claimed.
         if (mask & (mask - 1)) == 0 {
             let shard = (mask.trailing_zeros() - 1) as usize;
             let single = {
@@ -353,14 +352,12 @@ impl<T> Shared<T> {
                 if unsafe { (*next_slot).is_none() } {
                     list.head = None;
                     list.tail = None;
-                    self.state
-                        .fetch_and(!(1u64 << (1 + shard)), Ordering::Release);
                     // SAFETY: `head` was just unlinked under the shard lock.
                     unsafe { take_and_mark_woken(head) }
                 } else {
                     let mut batch = WakeBatch::new();
                     // SAFETY: We hold `shards[shard].lock()`.
-                    unsafe { drain_shard_into(&mut list, &self.state, shard, &mut batch) };
+                    unsafe { drain_shard_into(&mut list, &mut batch) };
                     drop(list);
                     batch.wake_all();
                     return;
@@ -372,7 +369,7 @@ impl<T> Shared<T> {
             return;
         }
 
-        // General path: 2..=4 active shards — drain all into one batch, then
+        // General path: 2..=4 claimed shards — drain all into one batch, then
         // wake every receiver outside all locks.
         let mut batch = WakeBatch::new();
         while mask != 0 {
@@ -382,7 +379,7 @@ impl<T> Shared<T> {
             let mut list = self.shards[shard].lock();
             if list.head.is_some() {
                 // SAFETY: We hold `shards[shard].lock()`.
-                unsafe { drain_shard_into(&mut list, &self.state, shard, &mut batch) };
+                unsafe { drain_shard_into(&mut list, &mut batch) };
             }
         }
         batch.wake_all();
@@ -484,21 +481,29 @@ impl<T> Sender<T> {
     where
         F: FnOnce(&mut T) -> bool,
     {
-        let prev = {
+        let mask = {
             let mut lock = self.shared.value.write();
             if !modify(&mut lock) {
                 return false;
             }
-            // Increment the version while still holding the exclusive lock so
-            // any concurrent reader observes the matching version, and read
-            // the active shard bitmask in the same atomic RMW.
-            self.shared.state.fetch_add(VER_STEP, Ordering::AcqRel)
+            self.publish_version()
         };
-        let mask = prev & SHARD_MASK;
         if mask != 0 {
             self.shared.wake_shards(mask);
         }
         true
+    }
+
+    /// Publish a new version and return the registered shards to drain.
+    ///
+    /// The caller holds the value write lock, serializing all version updates
+    /// and keeping the version matched to the value. `&self` keeps the channel
+    /// open, so only shard bits can change between the load and swap.
+    #[inline]
+    fn publish_version(&self) -> u64 {
+        let state = &self.shared.state;
+        let version = state.load(Ordering::Relaxed) & VER_MASK;
+        state.swap(version.wrapping_add(VER_STEP), Ordering::AcqRel) & SHARD_MASK
     }
 
     /// Replaces the watched value, notifies all receivers, and returns the
@@ -576,8 +581,12 @@ impl<T> Drop for Sender<T> {
     #[inline]
     fn drop(&mut self) {
         if self.shared.ref_tx.fetch_sub(1, Ordering::AcqRel) == 1 {
-            let prev = self.shared.state.fetch_or(W_CLOSED, Ordering::AcqRel);
-            let mask = prev & SHARD_MASK;
+            // All sends precede their sender's refcount decrement, and the
+            // final decrement acquires earlier ones. Preserve the final
+            // version while closing and claiming the shards.
+            let state = &self.shared.state;
+            let version = state.load(Ordering::Relaxed) & VER_MASK;
+            let mask = state.swap(version | W_CLOSED, Ordering::AcqRel) & SHARD_MASK;
             if mask != 0 {
                 self.shared.wake_shards(mask);
             }
@@ -654,9 +663,8 @@ impl<T> Receiver<T> {
     #[inline]
     pub fn borrow(&self) -> Ref<'_, T> {
         let inner = self.shared.value.read();
-        // `value.read()` synchronizes-with `RwLockWriteGuard::drop`, which
-        // happened after `state.fetch_add(VER_STEP)`, so `Relaxed` observes
-        // the exact version of `inner`.
+        // The writer published the version before releasing the value lock,
+        // so `Relaxed` observes the exact version of `inner`.
         let new_version = self.shared.state.load(Ordering::Relaxed) & VER_MASK;
         let has_changed = self.version != new_version;
         Ref { inner, has_changed }
@@ -949,7 +957,7 @@ unsafe fn poll_changed<T>(
 
         // Single-word modification order with `Sender::send_*` / `Sender::drop`:
         // either we observe the sender's new version/close in `prev`, or the
-        // sender observes our shard bit `bit` and drains `shards[shard]`.
+        // sender claims our shard bit `bit` and drains `shards[shard]`.
         let prev = shared.state.fetch_or(bit, Ordering::AcqRel);
         if (prev & VER_MASK) != *version || (prev & W_CLOSED) != 0 {
             // SAFETY: We still hold `shards[shard].lock()` since `push_back`.

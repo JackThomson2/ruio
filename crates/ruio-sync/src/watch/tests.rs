@@ -285,7 +285,40 @@ fn changed_repoll_waker_replace_cancel_and_overflow_batch() {
 }
 
 #[test]
-fn version_wraparound_preserves_closed_and_shard_bits() {
+fn delayed_drain_preserves_later_registration_bit() {
+    let (tx, mut rx) = channel(0);
+    let counter = Arc::new(WakeCounter::default());
+    let waker = Waker::from(counter.clone());
+    let mut cx = Context::from_waker(&waker);
+    assert_eq!(rx.poll_changed(&mut cx), Poll::Pending);
+
+    // Pause a send between publishing and draining its claimed shard.
+    let mask = {
+        let mut value = tx.shared.value.write();
+        *value = 1;
+        tx.publish_version()
+    };
+    assert_ne!(mask, 0);
+    assert_eq!(tx.shared.state.load(Ordering::Relaxed) & SHARD_MASK, 0);
+
+    // Cancel the old registration and park again at the new version. The
+    // receiver reuses its boxed waiter, so this is the same shard.
+    rx.unlink_poll_waiter();
+    rx.mark_unchanged();
+    assert_eq!(rx.poll_changed(&mut cx), Poll::Pending);
+    tx.shared.wake_shards(mask);
+    assert_eq!(counter.0.load(Ordering::Relaxed), 1);
+    assert_eq!(tx.shared.state.load(Ordering::Relaxed) & SHARD_MASK, mask);
+
+    // The delayed drain is spurious. Re-polling must park until another send.
+    assert_eq!(rx.poll_changed(&mut cx), Poll::Pending);
+    tx.send(2).unwrap();
+    assert_eq!(counter.0.load(Ordering::Relaxed), 2);
+    assert_eq!(rx.poll_changed(&mut cx), Poll::Ready(Ok(())));
+}
+
+#[test]
+fn version_wraparound_claims_waiter_without_closing() {
     let (tx, mut rx) = channel(0u64);
     let max_ver = VER_MASK;
     tx.shared.state.store(max_ver, Ordering::Relaxed);
@@ -524,7 +557,12 @@ fn concurrent_fanout_cancel_and_close_stress() {
         .await
         .expect("concurrent watch stress stalled");
 
-        assert_eq!(tx_shared.state.load(Ordering::Acquire) & SHARD_MASK, 0);
+        // A delayed drain can leave a registration bit set even when every
+        // waiter has been unlinked.
+        for shard in &tx_shared.shards {
+            let list = shard.lock();
+            assert!(list.head.is_none() && list.tail.is_none());
+        }
         assert_ne!(tx_shared.state.load(Ordering::Acquire) & W_CLOSED, 0);
     });
 }
