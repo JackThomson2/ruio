@@ -22,14 +22,14 @@ use std::marker::{PhantomData, PhantomPinned};
 use std::mem::{ManuallyDrop, MaybeUninit};
 use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
-use std::ptr::NonNull;
+use std::ptr::{NonNull, null_mut};
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker, ready};
 
 use crate::TryLockError;
 use crate::blocking::{assert_not_in_async_context, block_on_sync_future};
 use crate::notify::waker_eq;
-use crate::sync::atomic::{AtomicU8, Ordering};
+use crate::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
 use crate::sync::lock::RawWaitLock;
 
 const UNLOCKED: u8 = 0;
@@ -58,26 +58,33 @@ unsafe impl Send for Waiter {}
 // `MutexCore::wait_lock` (and read-only `waker_eq` while parked).
 unsafe impl Sync for Waiter {}
 
-struct WaitQueue {
-    head: Option<NonNull<Waiter>>,
-    tail: Option<NonNull<Waiter>>,
-}
+/// Only the guard follows pointers or modifies the queue. Other threads may
+/// sample whether the tail is null, but never dereference it.
+struct WaitGuard<'a>(&'a MutexCore);
 
-// SAFETY: Access to `WaitQueue` and its linked nodes is synchronized by `wait_lock`.
-unsafe impl Send for WaitQueue {}
-
-impl WaitQueue {
+impl WaitGuard<'_> {
     #[inline]
-    const fn new() -> Self {
-        Self {
-            head: None,
-            tail: None,
-        }
+    fn head(&self) -> Option<NonNull<Waiter>> {
+        // SAFETY: Holding the guard excludes changes to the head.
+        unsafe { *self.0.head.get() }
+    }
+
+    #[inline]
+    fn set_head(&mut self, head: Option<NonNull<Waiter>>) {
+        // SAFETY: Holding the guard grants exclusive access to the head.
+        unsafe { *self.0.head.get() = head };
+    }
+
+    #[inline]
+    fn set_tail(&mut self, tail: Option<NonNull<Waiter>>) {
+        self.0
+            .tail
+            .store(tail.map_or(null_mut(), NonNull::as_ptr), Ordering::Relaxed);
     }
 
     #[inline]
     fn is_empty(&self) -> bool {
-        self.head.is_none()
+        self.head().is_none()
     }
 
     /// Push `node` onto the back of the FIFO queue.
@@ -88,35 +95,33 @@ impl WaitQueue {
     unsafe fn push_back(&mut self, node: NonNull<Waiter>) {
         // SAFETY: Caller holds `wait_lock` and `node` is an initialized, pinned `Waiter`.
         let waiter = unsafe { node.as_ref() };
+        let tail = NonNull::new(self.0.tail.load(Ordering::Relaxed));
         // SAFETY: Caller holds `wait_lock`, granting exclusive access to `waiter.prev`.
-        unsafe { *waiter.prev.get() = self.tail };
+        unsafe { *waiter.prev.get() = tail };
         // SAFETY: Caller holds `wait_lock`, granting exclusive access to `waiter.next`.
         unsafe { *waiter.next.get() = None };
-        if let Some(tail) = self.tail {
+        if let Some(tail) = tail {
             // SAFETY: Caller holds `wait_lock` and `tail` is a linked, initialized `Waiter`.
             let tail_waiter = unsafe { tail.as_ref() };
             // SAFETY: Caller holds `wait_lock`, granting exclusive access to `tail_waiter.next`.
             unsafe { *tail_waiter.next.get() = Some(node) };
         } else {
-            self.head = Some(node);
+            self.set_head(Some(node));
         }
-        self.tail = Some(node);
+        self.set_tail(Some(node));
     }
 
     /// Pop the front waiter from the FIFO queue.
-    ///
-    /// # Safety
-    /// Caller holds `wait_lock`.
     #[inline]
-    unsafe fn pop_front(&mut self) -> Option<NonNull<Waiter>> {
-        let head = self.head?;
+    fn pop_front(&mut self) -> Option<NonNull<Waiter>> {
+        let head = self.head()?;
         // SAFETY: Caller holds `wait_lock` and `head` is a linked, initialized `Waiter`.
         let head_waiter = unsafe { head.as_ref() };
         // SAFETY: Caller holds `wait_lock`, granting exclusive access to `head_waiter.next`.
         let next = unsafe { (*head_waiter.next.get()).take() };
         // SAFETY: Caller holds `wait_lock`, granting exclusive access to `head_waiter.prev`.
         unsafe { *head_waiter.prev.get() = None };
-        self.head = next;
+        self.set_head(next);
         match next {
             Some(n) => {
                 // SAFETY: Caller holds `wait_lock` and `n` is a linked, initialized `Waiter`.
@@ -124,7 +129,7 @@ impl WaitQueue {
                 // SAFETY: Caller holds `wait_lock`, granting exclusive access to `next_waiter.prev`.
                 unsafe { *next_waiter.prev.get() = None };
             }
-            None => self.tail = None,
+            None => self.set_tail(None),
         }
         Some(head)
     }
@@ -148,7 +153,7 @@ impl WaitQueue {
                 // SAFETY: Caller holds `wait_lock`, granting exclusive access to `prev_waiter.next`.
                 unsafe { *prev_waiter.next.get() = next };
             }
-            None => self.head = next,
+            None => self.set_head(next),
         }
         match next {
             Some(nx) => {
@@ -157,7 +162,7 @@ impl WaitQueue {
                 // SAFETY: Caller holds `wait_lock`, granting exclusive access to `next_waiter.prev`.
                 unsafe { *next_waiter.prev.get() = prev };
             }
-            None => self.tail = prev,
+            None => self.set_tail(prev),
         }
     }
 }
@@ -167,35 +172,17 @@ impl WaitQueue {
 struct MutexCore {
     state: AtomicU8,
     wait_lock: RawWaitLock,
-    waiters: UnsafeCell<WaitQueue>,
+    head: UnsafeCell<Option<NonNull<Waiter>>>,
+    tail: AtomicPtr<Waiter>,
 }
 
-// SAFETY: `state` and `wait_lock` are atomic; `waiters` is guarded by `wait_lock`.
+// SAFETY: `wait_lock` guards the queue links and both endpoints. The only
+// unlocked access to either endpoint is an atomic null check on `tail`.
 unsafe impl Send for MutexCore {}
-// SAFETY: `state` and `wait_lock` are atomic; `waiters` is synchronized by `wait_lock`.
+// SAFETY: The same synchronization protects access through shared references.
 unsafe impl Sync for MutexCore {}
 impl std::panic::UnwindSafe for MutexCore {}
 impl std::panic::RefUnwindSafe for MutexCore {}
-
-struct WaitGuard<'a>(&'a MutexCore);
-
-impl Deref for WaitGuard<'_> {
-    type Target = WaitQueue;
-
-    #[inline(always)]
-    fn deref(&self) -> &WaitQueue {
-        // SAFETY: Holding `WaitGuard` grants exclusive access to `waiters`.
-        unsafe { &*self.0.waiters.get() }
-    }
-}
-
-impl DerefMut for WaitGuard<'_> {
-    #[inline(always)]
-    fn deref_mut(&mut self) -> &mut WaitQueue {
-        // SAFETY: Holding `WaitGuard` grants exclusive access to `waiters`.
-        unsafe { &mut *self.0.waiters.get() }
-    }
-}
 
 impl Drop for WaitGuard<'_> {
     #[inline(always)]
@@ -212,7 +199,8 @@ impl MutexCore {
             Self {
                 state: AtomicU8::new(UNLOCKED),
                 wait_lock: RawWaitLock::new(),
-                waiters: UnsafeCell::new(WaitQueue::new()),
+                head: UnsafeCell::new(None),
+                tail: AtomicPtr::new(null_mut()),
             }
         }
     }
@@ -221,6 +209,13 @@ impl MutexCore {
     fn lock_waiters(&self) -> WaitGuard<'_> {
         self.wait_lock.lock();
         WaitGuard(self)
+    }
+
+    /// This is a routing hint. A null tail still requires a successful state
+    /// CAS, and a non-null tail still requires checking the locked queue.
+    #[inline]
+    fn may_have_waiters(&self) -> bool {
+        !self.tail.load(Ordering::Relaxed).is_null()
     }
 
     #[inline(always)]
@@ -232,22 +227,21 @@ impl MutexCore {
 
     #[inline(always)]
     fn unlock(&self) {
-        if self
-            .state
-            .compare_exchange(LOCKED, UNLOCKED, Ordering::Release, Ordering::Relaxed)
-            .is_ok()
+        if self.may_have_waiters()
+            || self
+                .state
+                .compare_exchange(LOCKED, UNLOCKED, Ordering::Release, Ordering::Relaxed)
+                .is_err()
         {
-            return;
+            self.unlock_slow();
         }
-        self.unlock_slow();
     }
 
     #[cold]
     #[inline(never)]
     fn unlock_slow(&self) {
         let mut q = self.lock_waiters();
-        // SAFETY: Holding `wait_lock` grants exclusive access to `q`.
-        if let Some(node) = unsafe { q.pop_front() } {
+        if let Some(node) = q.pop_front() {
             // If no further waiters remain behind `node`, downgrade to `LOCKED`
             // so `node`'s eventual unlock takes the fast lock-free path.
             if q.is_empty() {
@@ -275,10 +269,6 @@ unsafe fn finish_waiter(node: NonNull<Waiter>) -> Waker {
     // SAFETY: Caller holds `wait_lock` and `node` is an initialized, pinned `Waiter`
     // that remains alive until the final `Release` store to `granted`.
     let waiter = unsafe { node.as_ref() };
-    // SAFETY: Exclusive access to unlinked `node` under `wait_lock`.
-    unsafe { *waiter.prev.get() = None };
-    // SAFETY: Exclusive access to unlinked `node` under `wait_lock`.
-    unsafe { *waiter.next.get() = None };
     // SAFETY: `node` was queued until the caller unlinked it, so `waker` is
     // initialized, and no one else can take it out now.
     let waker = unsafe { waiter.waker.get().cast::<Waker>().read() };
@@ -304,7 +294,7 @@ unsafe fn poll_lock_common(
     cx: &mut Context<'_>,
 ) -> Poll<()> {
     match *stage {
-        STAGE_INIT if core.state.load(Ordering::Relaxed) == UNLOCKED => {
+        STAGE_INIT if !core.may_have_waiters() => {
             let coop = ready!(crate::coop::poll_proceed(cx));
             if core.try_lock() {
                 coop.made_progress();
