@@ -27,11 +27,12 @@ use std::rc::Rc;
 use std::task::{Context, Poll, ready};
 
 use crate::blocking::{self, BlockingHandle, Pool};
-use crate::coop;
 use crate::cores::handle_of;
 use crate::handle::Handle;
+use crate::scheduler::Scheduler;
 use crate::sync::local::WakerCell;
 use crate::task::{AbortHandle, JoinError, JoinHandle, RemoteAbortHandle, RemoteJoinHandle};
+use crate::{OUTSIDE, context, coop};
 
 /// A set of tasks spawned on the thread's runtime, whose outputs come, one
 /// at a time, in the order the tasks finish.
@@ -67,11 +68,64 @@ use crate::task::{AbortHandle, JoinError, JoinHandle, RemoteAbortHandle, RemoteJ
 pub struct JoinSet<T> {
     /// What the tasks' reporters push into.
     inner: Rc<Inner<T>>,
-    /// The tasks' join handles, by index, in a slab: a reporter names its
-    /// task by the index, and the handle stays until the task has reported.
-    handles: Vec<Option<JoinHandle<()>>>,
-    /// The free indices of the slab.
-    free: Vec<usize>,
+    handles: Handles,
+}
+
+/// A reporter names its task by slot until the set collects it. Vacant
+/// slots link to one another, so recycling a slot needs no allocation.
+#[derive(Default)]
+struct Handles {
+    slots: Vec<Slot>,
+    /// First vacant slot, or `slots.len()` when all slots are occupied.
+    next: usize,
+    /// Number of occupied slots, including finished tasks not yet joined.
+    len: usize,
+}
+
+enum Slot {
+    Occupied(JoinHandle<()>),
+    Vacant(usize),
+}
+
+impl Handles {
+    /// Construct the reporter only inside its runtime: dropping an unspawned
+    /// reporter would publish a completion for a slot that was never filled.
+    fn spawn<A>(&mut self, spawn: impl FnOnce(&Scheduler, usize) -> (JoinHandle<()>, A)) -> A {
+        let index = self.next;
+        let (handle, abort) =
+            context::with_current(|scheduler| spawn(scheduler, index)).expect(OUTSIDE);
+        let entry = Slot::Occupied(handle);
+        if let Some(slot) = self.slots.get_mut(index) {
+            let Slot::Vacant(next) = mem::replace(slot, entry) else {
+                unreachable!("the free list contains only vacant slots")
+            };
+            self.next = next;
+        } else {
+            self.slots.push(entry);
+            self.next = self.slots.len();
+        }
+        self.len += 1;
+        abort
+    }
+
+    #[inline]
+    fn remove(&mut self, index: usize) -> JoinHandle<()> {
+        let Slot::Occupied(handle) = mem::replace(&mut self.slots[index], Slot::Vacant(self.next))
+        else {
+            unreachable!("a task reports once, and its handle stays until it has")
+        };
+        self.next = index;
+        self.len -= 1;
+        handle
+    }
+
+    fn abort_all(&self) {
+        for slot in &self.slots {
+            if let Slot::Occupied(handle) = slot {
+                handle.abort();
+            }
+        }
+    }
 }
 
 /// What a set and the reporters of its tasks share.
@@ -161,8 +215,7 @@ impl<T: 'static> JoinSet<T> {
     pub fn new() -> Self {
         Self {
             inner: Rc::new(Inner::new()),
-            handles: Vec::new(),
-            free: Vec::new(),
+            handles: Handles::default(),
         }
     }
 
@@ -170,7 +223,7 @@ impl<T: 'static> JoinSet<T> {
     /// [`join_next`](JoinSet::join_next) or its like.
     #[inline]
     pub fn len(&self) -> usize {
-        self.handles.len() - self.free.len()
+        self.handles.len
     }
 
     /// Whether the set has no task in it.
@@ -190,20 +243,16 @@ impl<T: 'static> JoinSet<T> {
     where
         F: Future<Output = T> + 'static,
     {
-        let index = self.free.pop().unwrap_or(self.handles.len());
-        let handle = crate::spawn(Report {
-            future,
-            inner: Rc::clone(&self.inner),
-            index,
-            reported: false,
-        });
-        let abort = handle.abort_handle();
-        if index == self.handles.len() {
-            self.handles.push(Some(handle));
-        } else {
-            self.handles[index] = Some(handle);
-        }
-        abort
+        self.handles.spawn(|scheduler, index| {
+            let handle = scheduler.spawn(Report {
+                future,
+                inner: Rc::clone(&self.inner),
+                index,
+                reported: false,
+            });
+            let abort = handle.abort_handle();
+            (handle, abort)
+        })
     }
 
     /// Waits for the next task to finish and takes its output, or the
@@ -259,10 +308,7 @@ impl<T: 'static> JoinSet<T> {
             Finished::Ended(index) => (index, Ok(None)),
             Finished::Failed(index, err) => (index, Err(err)),
         };
-        let mut handle = self.handles[index]
-            .take()
-            .expect("a task reports once, and its handle stays until it has");
-        self.free.push(index);
+        let mut handle = self.handles.remove(index);
         match output {
             Ok(Some(output)) => Ok(output),
             Ok(None) => Err(handle
@@ -276,9 +322,7 @@ impl<T: 'static> JoinSet<T> {
     /// Aborts every task in the set. Each then finishes as cancelled, which
     /// [`join_next`](JoinSet::join_next) reports.
     pub fn abort_all(&mut self) {
-        for handle in self.handles.iter().flatten() {
-            handle.abort();
-        }
+        self.handles.abort_all();
     }
 
     /// Aborts every task in the set and waits for all of them to finish,
@@ -295,7 +339,6 @@ impl<T: 'static> JoinSet<T> {
         self.inner.detached.set(true);
         let finished = mem::take(&mut *self.inner.finished.borrow_mut());
         self.inner = Rc::new(Inner::new());
-        self.free.clear();
         let handles = mem::take(&mut self.handles);
         // Dropped after the set has let the tasks' reports go, so that a
         // handle's detaching a finished task pushes no note of it, and
@@ -394,21 +437,17 @@ impl<T: Send + 'static> JoinSet<T> {
     where
         F: Future<Output = T> + Send + 'static,
     {
-        let task = handle.spawn(future);
-        let abort = task.abort_handle();
-        let index = self.free.pop().unwrap_or(self.handles.len());
-        let handle = crate::spawn(ReportRemote {
-            task,
-            inner: Rc::clone(&self.inner),
-            index,
-            reported: false,
-        });
-        if index == self.handles.len() {
-            self.handles.push(Some(handle));
-        } else {
-            self.handles[index] = Some(handle);
-        }
-        abort
+        self.handles.spawn(|scheduler, index| {
+            let task = handle.spawn(future);
+            let abort = task.abort_handle();
+            let reporter = scheduler.spawn(ReportRemote {
+                task,
+                inner: Rc::clone(&self.inner),
+                index,
+                reported: false,
+            });
+            (reporter, abort)
+        })
     }
 }
 
@@ -489,16 +528,14 @@ impl<T> Drop for JoinSet<T> {
         self.inner.detached.set(true);
         let finished = mem::take(&mut *self.inner.finished.borrow_mut());
         drop(finished);
-        for handle in self.handles.iter().flatten() {
-            handle.abort();
-        }
+        self.handles.abort_all();
     }
 }
 
 impl<T> fmt::Debug for JoinSet<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("JoinSet")
-            .field("len", &(self.handles.len() - self.free.len()))
+            .field("len", &self.handles.len)
             .finish()
     }
 }

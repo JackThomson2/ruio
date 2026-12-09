@@ -338,6 +338,20 @@ fn slots_are_reused_as_tasks_come_and_go() {
 }
 
 #[test]
+fn a_spawn_outside_the_runtime_leaves_the_vacant_slot_alone() {
+    let mut set = run(async {
+        let mut set = JoinSet::new();
+        set.spawn(async {});
+        set.join_next().await.unwrap().unwrap();
+        set
+    });
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| set.spawn(async {})));
+    assert!(failed.is_err());
+    assert!(set.is_empty());
+    assert!(set.try_join_next().is_none());
+}
+
+#[test]
 fn many_tasks_finishing_on_timers_all_report() {
     const TASKS: u64 = if cfg!(miri) { 32 } else { 1000 };
     run(async {
