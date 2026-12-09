@@ -29,8 +29,6 @@ use std::alloc::{Layout, alloc_zeroed, dealloc, handle_alloc_error};
 use std::cell::UnsafeCell;
 use std::fmt;
 use std::future::Future;
-#[cfg(not(all(test, ruio_loom)))]
-use std::hint::spin_loop;
 use std::marker::{PhantomData, PhantomPinned};
 use std::mem::MaybeUninit;
 use std::ops::{Deref, DerefMut};
@@ -43,6 +41,7 @@ use crate::notify::{Notify, WakeBatch, waker_eq};
 use crate::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 #[cfg(all(test, ruio_loom))]
 use crate::sync::lock::RawWaitLock;
+use crate::sync::spin_wait;
 
 const NUM_SHARDS: usize = 4;
 
@@ -141,23 +140,6 @@ pub mod error {
 }
 
 pub use self::error::{RecvError, SendError, TryRecvError};
-
-#[cfg(not(all(test, ruio_loom)))]
-#[inline(always)]
-fn spin_wait(spins: &mut u32) {
-    if *spins < 16 {
-        *spins += 1;
-        spin_loop();
-    } else {
-        std::thread::yield_now();
-    }
-}
-
-#[cfg(all(test, ruio_loom))]
-fn spin_wait(_: &mut u32) {
-    // Let the holder run without spending model steps on native backoff.
-    loom::thread::yield_now();
-}
 
 struct Slot<T> {
     /// Bit `31` = `SLOT_LOCKED`; bits `0..31` = remaining unread receiver count.

@@ -65,6 +65,26 @@ pub(crate) mod lock {
     }
 }
 
+/// Waits a moment for the holder of a short-held bit lock: a pause at
+/// first, and a yield of the thread once the holder may have been
+/// descheduled.
+#[cfg(not(all(test, ruio_loom)))]
+#[inline(always)]
+pub(crate) fn spin_wait(spins: &mut u32) {
+    if *spins < 16 {
+        *spins += 1;
+        std::hint::spin_loop();
+    } else {
+        std::thread::yield_now();
+    }
+}
+
+#[cfg(all(test, ruio_loom))]
+pub(crate) fn spin_wait(_: &mut u32) {
+    // Let the holder run without spending model steps on native backoff.
+    loom::thread::yield_now();
+}
+
 // Loom's atomics and locks have to be created inside a model. Keep a
 // single constructor body, const in every build except that unit test.
 macro_rules! const_fn {
