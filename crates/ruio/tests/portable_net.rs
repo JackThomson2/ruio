@@ -9,7 +9,7 @@ use std::future::{Future, poll_fn};
 use std::io::{self, ErrorKind, IoSlice, Read as _, Write as _};
 use std::mem::MaybeUninit;
 use std::net::{Ipv4Addr, Shutdown, SocketAddr};
-#[cfg(any(ruio_uring, ruio_kqueue))]
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
 #[cfg(ruio_uring)]
 use std::os::linux::net::SocketAddrExt;
@@ -20,7 +20,7 @@ use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use ruio::net::portable::{TcpListener, TcpStream};
-#[cfg(any(ruio_uring, ruio_kqueue))]
+#[cfg(unix)]
 use ruio::net::portable::{UnixListener, UnixStream};
 
 use support::within;
@@ -61,9 +61,9 @@ fn the_sockets_are_send_and_sync() {
     fn assert_types<T: Send + Sync + Unpin>() {}
     assert_types::<TcpStream>();
     assert_types::<TcpListener>();
-    #[cfg(any(ruio_uring, ruio_kqueue))]
+    #[cfg(unix)]
     assert_types::<UnixStream>();
-    #[cfg(any(ruio_uring, ruio_kqueue))]
+    #[cfg(unix)]
     assert_types::<UnixListener>();
 }
 
@@ -386,7 +386,7 @@ async fn listeners_poll_for_connections() -> io::Result<()> {
 }
 
 /// Unix streams: a pair and a listener at a pathname, with their addresses.
-#[cfg(any(ruio_uring, ruio_kqueue))]
+#[cfg(unix)]
 #[ruio::test]
 async fn unix_streams_connect_by_path() -> io::Result<()> {
     use std::ffi::OsStr;
@@ -585,7 +585,7 @@ fn a_read_moved_to_another_core_mid_wait_completes_there() {
 #[ruio::test]
 async fn a_stream_dropped_on_another_thread_closes() -> io::Result<()> {
     let (client, server) = tcp_pair().await?;
-    #[cfg(any(ruio_uring, ruio_kqueue))]
+    #[cfg(unix)]
     assert!(client.as_raw_fd() >= 0);
     #[cfg(ruio_iocp)]
     assert_ne!(client.as_raw_socket(), u64::MAX);

@@ -3,7 +3,7 @@
 //! Tests run at once in one process, so each signals and waits for its own
 //! children only.
 
-#![cfg(any(ruio_uring, ruio_kqueue))]
+#![cfg(all(ruio_io, unix))]
 
 mod support;
 

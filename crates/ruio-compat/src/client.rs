@@ -45,7 +45,7 @@ use hyper::Uri;
 use hyper_util::client::legacy::Builder;
 use hyper_util::client::legacy::connect::{Connected, Connection};
 use ruio::net::portable::TcpStream;
-#[cfg(any(ruio_uring, ruio_kqueue))]
+#[cfg(unix)]
 use ruio::net::portable::UnixStream;
 
 use crate::{Executor, PortableCompat, Timer};
@@ -199,7 +199,7 @@ impl Connection for PortableCompat<TcpStream> {
 
 /// A plain Unix connection, for a connector of one's own, which tells
 /// hyper-util nothing more.
-#[cfg(any(ruio_uring, ruio_kqueue))]
+#[cfg(unix)]
 impl Connection for PortableCompat<UnixStream> {
     fn connected(&self) -> Connected {
         Connected::new()

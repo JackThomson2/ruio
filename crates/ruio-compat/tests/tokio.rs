@@ -1,6 +1,6 @@
 //! The adapters, through the traits of `tokio::io`.
 
-#![cfg(all(feature = "tokio", any(ruio_uring, ruio_kqueue)))]
+#![cfg(all(feature = "tokio", ruio_io, unix))]
 
 mod support;
 

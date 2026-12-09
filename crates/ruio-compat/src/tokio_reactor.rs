@@ -13,7 +13,7 @@ use ruio::io::{Reactor, Registration};
 use tokio::io::unix::AsyncFd;
 
 #[cfg_attr(
-    any(ruio_uring, ruio_kqueue),
+    unix,
     doc = r#"tokio's reactor, which ruio's portable sockets and listeners and a
 child's pipes wait on from the threads of a tokio runtime once it is the
 foreign reactor:"#

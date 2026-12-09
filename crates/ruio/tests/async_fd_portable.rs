@@ -1,7 +1,7 @@
 //! The portable `AsyncFd`: readiness waits with tokio's API, `Send` and
 //! `Sync`, on io_uring or kqueue.
 
-#![cfg(any(ruio_uring, ruio_kqueue))]
+#![cfg(all(ruio_io, unix))]
 
 #[cfg(ruio_kqueue)]
 #[path = "async_fd_portable/event_queue.rs"]

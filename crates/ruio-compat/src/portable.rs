@@ -93,12 +93,12 @@ mod sealed {
     mod sockets_and_pipes {
         use super::*;
         use ruio::net::portable::TcpStream;
-        #[cfg(any(ruio_uring, ruio_kqueue))]
+        #[cfg(unix)]
         use ruio::net::portable::UnixStream;
         use std::net::Shutdown;
 
         impl Sealed for TcpStream {}
-        #[cfg(any(ruio_uring, ruio_kqueue))]
+        #[cfg(unix)]
         impl Sealed for UnixStream {}
 
         /// Forward the writes that can take a whole vector in one call.
@@ -141,10 +141,10 @@ mod sealed {
         }
 
         reader!(TcpStream);
-        #[cfg(any(ruio_uring, ruio_kqueue))]
+        #[cfg(unix)]
         reader!(UnixStream);
         stream_writer!(TcpStream);
-        #[cfg(any(ruio_uring, ruio_kqueue))]
+        #[cfg(unix)]
         stream_writer!(UnixStream);
         mod pipes {
             use super::*;

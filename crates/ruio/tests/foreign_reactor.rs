@@ -2,7 +2,7 @@
 //! a stand-in reactor. It keeps one waker each way, as a poll-based reactor
 //! does. On Linux, no foreign ring is set in this test binary.
 
-#![cfg(any(ruio_uring, ruio_kqueue))]
+#![cfg(all(ruio_io, unix))]
 
 use std::cell::Cell;
 use std::future::{Future, poll_fn};
