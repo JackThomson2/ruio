@@ -719,6 +719,16 @@ unsafe extern "system" {
     /// The number of active processors in `group`, or zero on failure.
     pub(crate) safe fn GetActiveProcessorCount(group: u16) -> u32;
 
+    /// Writes how Windows' clock is adjusted: by `adjustment` at each
+    /// interrupt of its timer, which comes every `increment`, in units of
+    /// 100 ns, at the coarsest the timer runs at, unless `disabled`. False
+    /// on failure.
+    pub(crate) safe fn GetSystemTimeAdjustment(
+        adjustment: &mut u32,
+        increment: &mut u32,
+        disabled: &mut Bool,
+    ) -> Bool;
+
     /// Makes a port, given no file and no port, or associates a file's
     /// handle with a port under a completion key. Null on failure.
     pub(crate) fn CreateIoCompletionPort(

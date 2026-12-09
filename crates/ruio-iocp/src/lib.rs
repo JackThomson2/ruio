@@ -10,7 +10,10 @@
 //! that a park ends within a fraction of a millisecond of its deadline.
 //! The park's own timeout stands behind it, which Windows counts in
 //! milliseconds and ends at a tick of its timer, some 15 ms apart, and
-//! stands alone before Windows 10's version 1803.
+//! stands alone before Windows 10's version 1803, and for a window the
+//! wake may come anywhere within (`Engine::wake_between`) that has room
+//! for a tick: the system then wakes the thread at the tick, together
+//! with the other timers due by then, its own and other programs'.
 //!
 //! Files (`fs::File`), named pipes (`pipe::NamedPipe`) and TCP and UDP
 //! sockets (`net::TcpListener`, `net::TcpStream`, `net::UdpSocket`) read

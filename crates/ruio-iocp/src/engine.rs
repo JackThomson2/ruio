@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use ruio_engine::{Build, Engine, LocalWaker, Unpark};
+use ruio_engine::{Build, Engine, LocalWaker, Unpark, Window};
 
 use crate::portable::ready::{self, Afd};
 use crate::portable::wait::Waits;
@@ -100,13 +100,17 @@ struct Inner {
     quiet: Cell<Option<Quiet>>,
     #[cfg(test)]
     dequeues: Cell<usize>,
-    /// The deadline the timer is armed for, if it is.
-    armed: Cell<Option<Duration>>,
+    /// The window the timer is armed for, if it is.
+    armed: Cell<Option<Window>>,
     /// Whether the timer has fired since `timer_fired` last asked.
     fired: Cell<bool>,
     /// The timer that wakes the port when a wait's deadline comes, where
     /// the system has one finer than the tick its own waits end at.
     fine: Option<FineTimer>,
+    /// How much room a window needs for a park to wait for it by its own
+    /// timeout, at a tick of Windows' timer within the window, rather than
+    /// by the fine timer; see [`room_for_a_tick`].
+    tick_room: Option<Duration>,
     /// Thread-local operations whose completions have not been delivered.
     /// AFD counts its polls separately: another thread can rearm one.
     in_flight: Cell<usize>,
@@ -199,6 +203,20 @@ fn milliseconds_until(deadline: Duration) -> u32 {
     u32::try_from(left).map_or(sys::INFINITE - 1, |ms| ms.min(sys::INFINITE - 1))
 }
 
+/// How much room a window needs for a park to wait for it by its own
+/// timeout, which ends at the first tick of Windows' timer once its
+/// milliseconds have passed, so that the system wakes the thread for it
+/// together with every other timer due by that tick: the longest a tick
+/// takes, 15.625 ms on most machines, whatever finer ticks a process has
+/// asked for, and the millisecond a timeout is rounded up to. `None` if the
+/// system will not say how long a tick takes.
+fn room_for_a_tick() -> Option<Duration> {
+    let (mut adjustment, mut increment, mut disabled) = (0, 0, 0);
+    let known = sys::GetSystemTimeAdjustment(&mut adjustment, &mut increment, &mut disabled) != 0;
+    let tick = Duration::from_nanos(u64::from(increment) * 100);
+    (known && !tick.is_zero()).then(|| tick + Duration::from_millis(1))
+}
+
 /// The earlier of two deadlines, times on the engines' clock, where none is
 /// never.
 fn earlier(a: Option<Duration>, b: Option<Duration>) -> Option<Duration> {
@@ -225,6 +243,9 @@ struct FineTimer {
     /// lies in the port: `None` before the timer is first set, and once a
     /// turn has taken the packet.
     set: Cell<Option<Duration>>,
+    /// How many times the timer has been set, for tests.
+    #[cfg(test)]
+    sets: Cell<usize>,
 }
 
 impl FineTimer {
@@ -259,6 +280,8 @@ impl FineTimer {
             timer,
             packet,
             set: Cell::new(None),
+            #[cfg(test)]
+            sets: Cell::new(0),
         })
     }
 
@@ -283,6 +306,8 @@ impl FineTimer {
         if set == 0 {
             return false;
         }
+        #[cfg(test)]
+        self.sets.set(self.sets.get() + 1);
         if waits {
             self.set.set(Some(deadline));
             return false;
@@ -368,6 +393,7 @@ impl Iocp {
                 armed: Cell::new(None),
                 fired: Cell::new(false),
                 fine: FineTimer::new(),
+                tick_room: room_for_a_tick(),
                 in_flight: Cell::new(0),
                 at_once: Cell::new(0),
                 detached: op::DetachedOps::default(),
@@ -504,15 +530,17 @@ impl Inner {
 
     /// Delivers what a check for work took from the port and what the port
     /// has, waiting for a completion until `deadline`, a time on the
-    /// engines' clock, or for ever if there is none, unless the check took
-    /// some already; then cancels the operations whose deadlines have come.
-    /// The first of those deadlines ends a wait too. A turn that would not
-    /// wait asks the port for nothing when the port can hold nothing for
-    /// it, which it cannot while an operation has a deadline.
+    /// engines' clock, or until the first tick of Windows' timer after
+    /// `tick_after`, whichever comes first, or for ever if there is neither,
+    /// unless the check took some already; then cancels the operations whose
+    /// deadlines have come. The first of those deadlines ends a wait too, as
+    /// `deadline` does. A turn that would not wait asks the port for nothing
+    /// when the port can hold nothing for it, which it cannot while an
+    /// operation has a deadline.
     ///
     /// Returns true only after a zero-time dequeue found the queue empty
     /// without delivering stashed packets. The idle shortcut is not a probe.
-    fn turn(&self, deadline: Option<Duration>) -> io::Result<bool> {
+    fn turn(&self, deadline: Option<Duration>, tick_after: Option<Duration>) -> io::Result<bool> {
         self.quiet.set(None);
         self.at_once.set(0);
         let mut deadline = earlier(deadline, self.deadlines.first());
@@ -522,18 +550,20 @@ impl Inner {
             self.deliver(&stashed);
             deadline = Some(Duration::ZERO);
         }
+        let ends = earlier(deadline, tick_after);
         // The clock is not read for a turn that asks for no wait at all,
         // which is what the executor makes between its tasks.
-        if self.idle() && deadline.is_some_and(|deadline| deadline.is_zero() || deadline <= now()) {
+        if self.idle() && ends.is_some_and(|ends| ends.is_zero() || ends <= now()) {
             self.check_timer();
             return Ok(false);
         }
         let mut entries = [sys::OverlappedEntry::EMPTY; BATCH];
         let probed_empty = loop {
-            let milliseconds = deadline.map_or(sys::INFINITE, milliseconds_until);
+            let milliseconds = ends.map_or(sys::INFINITE, milliseconds_until);
             // A wait with a deadline ends by the fine timer's packet when
             // the deadline comes; its own timeout, which Windows counts in
-            // milliseconds from a tick of its timer, stands behind that.
+            // milliseconds from a tick of its timer, stands behind that, and
+            // alone ends a wait for the tick after `tick_after`.
             if milliseconds > 0
                 && let (Some(fine), Some(deadline)) = (&self.fine, deadline)
                 && fine.set(self.shared.port, deadline)
@@ -562,7 +592,7 @@ impl Inner {
     fn busy_turn(&self, clock: impl FnOnce() -> Duration) -> io::Result<()> {
         let pending = self.pending();
         if pending == 0 {
-            return self.turn(Some(Duration::ZERO)).map(drop);
+            return self.turn(Some(Duration::ZERO), None).map(drop);
         }
         // Measure from before the probe: time in the kernel or servicing
         // deadlines afterwards must not extend the window. A deadline that
@@ -582,7 +612,7 @@ impl Inner {
             }
             return Ok(());
         }
-        let probed_empty = self.turn(Some(Duration::ZERO))?;
+        let probed_empty = self.turn(Some(Duration::ZERO), None)?;
         if probed_empty && at < deadline {
             self.quiet.set(Some(Quiet {
                 until: at.saturating_add(MAX_PROBE_DELAY).min(deadline),
@@ -609,18 +639,30 @@ impl Inner {
         self.pending() == 0 && !self.shared.notified.load(Ordering::SeqCst)
     }
 
-    /// Records that the timer fired, if its deadline has passed.
+    /// Records that the timer fired, if its window has begun.
     fn check_timer(&self) {
-        if let Some(deadline) = self.armed.get()
-            && deadline <= now()
+        if let Some(window) = self.armed.get()
+            && window.earliest() <= now()
         {
             self.armed.set(None);
             self.fired.set(true);
         }
     }
 
+    /// The time a park waits for `window` until the first tick of Windows'
+    /// timer after, by its own timeout, if the window has room for a tick:
+    /// the last from which that tick still comes within the window, so that
+    /// the wake is due for as many of the thread's timers as it can be.
+    fn tick_after(&self, window: Window) -> Option<Duration> {
+        let last = window.latest().checked_sub(self.tick_room?)?;
+        (last >= window.earliest()).then_some(last)
+    }
+
     fn first_deadline(&self) -> Option<Duration> {
-        earlier(self.armed.get(), self.deadlines.first())
+        earlier(
+            self.armed.get().map(Window::earliest),
+            self.deadlines.first(),
+        )
     }
 
     /// Whether the timer's deadline or an operation's has passed.
@@ -651,7 +693,7 @@ impl Drop for Inner {
         while self.pending() > 0 {
             let before = self.pending();
             let waits = now() < deadline;
-            if self.turn(Some(deadline)).is_err() {
+            if self.turn(Some(deadline), None).is_err() {
                 break;
             }
             if !waits && self.pending() == before {
@@ -681,7 +723,7 @@ impl Engine for Iocp {
     }
 
     fn submit(&self) -> io::Result<()> {
-        self.inner.turn(Some(Duration::ZERO)).map(drop)
+        self.inner.turn(Some(Duration::ZERO), None).map(drop)
     }
 
     fn turn_while_busy(&self) -> io::Result<()> {
@@ -722,17 +764,29 @@ impl Engine for Iocp {
     }
 
     fn park(&self, timeout: Option<Duration>) -> io::Result<()> {
+        let inner = &self.inner;
         let after = timeout.map(|timeout| now().saturating_add(timeout));
-        self.inner
-            .turn(earlier(after, self.inner.armed.get()))
-            .map(drop)
+        let armed = inner.armed.get();
+        let tick_after = armed.and_then(|window| inner.tick_after(window));
+        let fine = armed.filter(|_| tick_after.is_none()).map(Window::roundest);
+        inner.turn(earlier(after, fine), tick_after).map(drop)
     }
 
     fn wake_at(&self, deadline: Duration) -> io::Result<()> {
+        self.wake_between(deadline, deadline)
+    }
+
+    /// Arms the timer for the window. A park waits for a window that has
+    /// room for a tick of Windows' timer by its own timeout, until the
+    /// first tick after the last time from which that tick still comes
+    /// within the window, when the system ends the waits of other threads
+    /// and programs due by then too; and for a narrower window by the fine
+    /// timer, at its roundest time.
+    fn wake_between(&self, earliest: Duration, latest: Duration) -> io::Result<()> {
+        let window = Window::new(earliest, latest);
         let armed = &self.inner.armed;
-        if armed.get().is_none_or(|armed| deadline < armed) {
-            armed.set(Some(deadline));
-        }
+        let window = armed.get().map_or(window, |armed| armed.and(window));
+        armed.set(Some(window));
         Ok(())
     }
 
@@ -1211,5 +1265,55 @@ mod tests {
             .unwrap();
         assert!(took >= Duration::from_millis(3), "the park took {took:?}");
         assert!(took < Duration::from_millis(15), "the park took {took:?}");
+    }
+
+    /// Parks until the timer fires for a window from 5 ms away with `room`,
+    /// and gives how late past the window the park ended, if at all, and
+    /// whether the fine timer was set for it: the least lateness of three
+    /// tries, as what else runs on the machine can only make it more.
+    fn park_through_a_window(engine: &Iocp, room: Duration) -> (Duration, bool) {
+        let sets = || engine.inner.fine.as_ref().map_or(0, |fine| fine.sets.get());
+        let before = sets();
+        let late = (0..3)
+            .map(|_| {
+                let earliest = Iocp::monotonic_now() + Duration::from_millis(5);
+                engine.wake_between(earliest, earliest + room).unwrap();
+                while !engine.timer_fired() {
+                    engine.park(None).unwrap();
+                }
+                let ended = Iocp::monotonic_now();
+                assert!(ended >= earliest, "the park ended before the window");
+                ended.saturating_sub(earliest + room)
+            })
+            .min()
+            .unwrap();
+        (late, sets() != before)
+    }
+
+    #[test]
+    fn a_window_with_room_for_a_tick_ends_a_park_at_one_and_a_narrower_one_by_the_fine_timer() {
+        let engine = Builder::new().build().unwrap();
+        if !has_fine_timer(&engine) {
+            return;
+        }
+        let room = engine
+            .inner
+            .tick_room
+            .expect("Windows says how long a tick takes");
+        let (late, fine) = park_through_a_window(&engine, room);
+        assert!(
+            !fine,
+            "the fine timer was set for a window with room for a tick"
+        );
+        assert!(
+            late < Duration::from_millis(5),
+            "the park ended {late:?} late"
+        );
+        let (late, fine) = park_through_a_window(&engine, room - Duration::from_millis(2));
+        assert!(fine, "the fine timer was not set for a narrower window");
+        assert!(
+            late < Duration::from_millis(5),
+            "the park ended {late:?} late"
+        );
     }
 }

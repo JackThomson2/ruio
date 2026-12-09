@@ -1621,10 +1621,29 @@ TCP, UDP, descriptor and file I/O described below. Park runs no I/O.
   rather than for a deadline, so a deadline that has not changed since
   the last turn costs no call and one that has costs one, and a packet
   from a deadline since replaced is no work: a turn that delivered
-  nothing else waits on. A stream's socket and a datagram socket, where
-  its provider gives it a handle of the system's own, and a file on a disk
-  ask the system to queue no completion for an operation that succeeds
-  during the call that starts it (`FILE_SKIP_COMPLETION_PORT_ON_SUCCESS`).
+  nothing else waits on. A window the wake may come anywhere within
+  (`Engine::wake_between`) that has room for a tick sets no timer: a
+  high-resolution timer takes no tolerance (`SetWaitableTimerEx` refuses
+  one with `ERROR_INVALID_PARAMETER`) and wakes the thread at a moment of
+  its own, where the wait's own timeout ends at a tick, as Windows ends
+  every other wait due by then, the process's and other programs'. The
+  room is the longest tick, 15.625 ms whatever finer ones a process asks
+  for (`GetSystemTimeAdjustment`), and the millisecond the timeout is
+  rounded up to; the wait lasts until the first tick after the latest
+  time that leaves it that room, so that the wake is due for as many of
+  the thread's timers as it can be. A narrower window sets the timer for
+  its roundest time. A hundred tasks sleeping 50 to 250 ms at a time for
+  4 s, with a tenth and a quarter of each sleep as its tolerance, woke
+  their runtime 539 and 277 times, where they woke it 2,010 times with
+  none, the sleeps ending 4.8 and 9.2 ms late on average; spread over
+  eight runtimes they woke them 1,650 and 911 times between them, at 761
+  and 361 distinct moments, where the high-resolution timer at each
+  window's roundest time woke them 1,623 and 1,048 times, at 616 and 306
+  moments that were theirs alone. A stream's socket and a datagram
+  socket, where its provider gives it a handle of the system's own, and
+  a file on a disk ask the system to queue no completion for an
+  operation that succeeds during the call that starts it
+  (`FILE_SKIP_COMPLETION_PORT_ON_SUCCESS`).
   Such an operation is finished by the poll that started it, with the
   count the call gave, and one left to finish by itself is told before
   `detach` returns. A receive that cuts a datagram short fails its call

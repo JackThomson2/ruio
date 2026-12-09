@@ -152,7 +152,10 @@ late on average. Elsewhere a runtime wakes at the roundest time within
 the tolerances, which a process's other runtimes share where theirs
 overlap: on Linux the same tasks woke one runtime 72% and 85% less often,
 the sleeps ending 4.6 and 8.7 ms late, and spread over eight runtimes,
-woke them at 75% and 88% fewer moments.
+woke them at 75% and 88% fewer moments. On Windows tolerances that leave
+room for a tick of the system's timer, some 16 ms, end the wait at a tick,
+when Windows ends the other waits due by then, rather than at a moment of
+the runtime's own; the same tasks woke one runtime 73% and 86% less often.
 
 iOS has the same engine and the same `net`, `io`, `fs`, `process` and
 `signal`, built for `aarch64-apple-ios` or, for the simulator,
