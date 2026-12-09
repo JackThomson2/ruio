@@ -7,10 +7,14 @@ use std::io;
 use std::mem;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::os::fd::{BorrowedFd, RawFd};
+use std::pin::Pin;
 use std::ptr::{self, NonNull};
 use std::task::{Context, Poll, ready};
+use std::time::Duration;
 
 use ruio_kqueue::{Handle, Interest, PortableReadiness};
+
+use crate::time::{Sleep, sleep};
 
 type DNSServiceRef = *mut c_void;
 type DNSServiceFlags = u32;
@@ -49,6 +53,15 @@ const ERR_NO_SUCH_NAME: DNSServiceErrorType = -65538;
 const ERR_NO_SUCH_RECORD: DNSServiceErrorType = -65554;
 /// `kDNSServiceErr_Timeout`: the system ended the query.
 const ERR_TIMEOUT: DNSServiceErrorType = -65568;
+
+/// How long a lookup holds back the IPv4 addresses it has found while IPv6
+/// is still to be answered: RFC 8305's Resolution Delay (section 3), after
+/// which a connect starts on IPv4 without waiting for IPv6 any longer.
+const RESOLUTION_DELAY: Duration = Duration::from_millis(50);
+
+/// Where [`Replies`] keeps each family's: IPv6's first, then IPv4's.
+const IPV6: usize = 0;
+const IPV4: usize = 1;
 
 unsafe extern "C" {
     fn DNSServiceGetAddrInfo(
@@ -164,9 +177,10 @@ impl Answer {
 struct Replies {
     /// The port that each address found comes with.
     port: u16,
-    /// The addresses found and not yet handed over, in the order reported.
-    found: Vec<SocketAddr>,
-    /// Each family's answer: IPv6's, then IPv4's.
+    /// The addresses found and not yet handed over, each family's in the
+    /// order reported.
+    found: [Vec<SocketAddr>; 2],
+    /// Each family's answer.
     answers: [Answer; 2],
     /// Whether the latest reply said that more are queued on the socket.
     more_coming: bool,
@@ -178,7 +192,7 @@ impl Replies {
     fn new(port: u16) -> Self {
         Self {
             port,
-            found: Vec::new(),
+            found: [Vec::new(), Vec::new()],
             answers: [Answer::Awaited; 2],
             more_coming: false,
             error: None,
@@ -209,10 +223,11 @@ impl Replies {
         };
         match addr {
             Some(addr) => {
+                let family = if addr.is_ipv4() { IPV4 } else { IPV6 };
                 if answer == Answer::Found {
-                    self.found.push(addr);
+                    self.found[family].push(addr);
                 }
-                self.answers[usize::from(addr.is_ipv4())].settle(answer);
+                self.answers[family].settle(answer);
             }
             None if answer != Answer::Found => {
                 for family in &mut self.answers {
@@ -220,6 +235,20 @@ impl Replies {
                 }
             }
             None => {}
+        }
+    }
+
+    /// Whether IPv4 addresses are held back, waiting for IPv6 to be answered.
+    fn holds_ipv4(&self) -> bool {
+        self.answers[IPV6] == Answer::Awaited && !self.found[IPV4].is_empty()
+    }
+
+    /// Moves into `found` the addresses to be tried: IPv6's at once, and
+    /// IPv4's once IPv6 has been answered, or once `delayed`.
+    fn hand_over(&mut self, found: &mut Vec<SocketAddr>, delayed: bool) {
+        found.append(&mut self.found[IPV6]);
+        if delayed || self.answers[IPV6] != Answer::Awaited {
+            found.append(&mut self.found[IPV4]);
         }
     }
 
@@ -372,6 +401,9 @@ pub struct Lookup {
     // socket registered on a kqueue.
     wait: PortableReadiness,
     query: Query,
+    /// The resolution delay, from when the lookup began to hold IPv4
+    /// addresses back.
+    delay: Option<Sleep>,
 }
 
 impl Lookup {
@@ -389,13 +421,17 @@ impl Lookup {
         Ok(Self {
             wait: PortableReadiness::new(),
             query: Query::start(host, port)?,
+            delay: None,
         })
     }
 
-    /// Appends to `found` the addresses reported since the last call, each
-    /// family's in the order the resolver reported them, and is ready once
-    /// the lookup is complete: once each family has been answered, with
-    /// addresses or without, and no reply is queued.
+    /// Appends to `found` the addresses to be tried that the resolver has
+    /// reported since the last call, and is ready once the lookup is
+    /// complete: once each family has been answered, with addresses or
+    /// without, and no reply is queued. IPv6 addresses come as reported;
+    /// IPv4 addresses are held back while IPv6 is still to be answered, for
+    /// up to [`RESOLUTION_DELAY`], so that a connect starts on IPv6 where it
+    /// can. Each family's come in the order the resolver reported them.
     ///
     /// # Errors
     ///
@@ -410,8 +446,11 @@ impl Lookup {
     ) -> Poll<io::Result<()>> {
         loop {
             let replies = self.query.replies();
-            found.append(&mut replies.found);
-            if let Some(outcome) = replies.outcome() {
+            let outcome = replies.outcome();
+            let delayed =
+                outcome.is_some() || replies.holds_ipv4() && delay_passed(&mut self.delay, cx);
+            replies.hand_over(found, delayed);
+            if let Some(outcome) = outcome {
                 return Poll::Ready(outcome);
             }
             // A reply already queued is read without waiting; with none,
@@ -424,5 +463,59 @@ impl Lookup {
             }
             self.query.process()?;
         }
+    }
+}
+
+/// Whether the resolution delay in `delay`, which the first call starts,
+/// has passed. A thread with no runtime has no timer, and the delay does not
+/// pass there.
+fn delay_passed(delay: &mut Option<Sleep>, cx: &mut Context<'_>) -> bool {
+    let delay = delay.get_or_insert_with(|| sleep(RESOLUTION_DELAY));
+    crate::try_handle().is_some() && Pin::new(delay).poll(cx).is_ready()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v4() -> SocketAddr {
+        (Ipv4Addr::new(192, 0, 2, 1), 80).into()
+    }
+
+    fn v6() -> SocketAddr {
+        (Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1), 80).into()
+    }
+
+    /// What `replies` hands over, delayed or not.
+    fn handed_over(replies: &mut Replies, delayed: bool) -> Vec<SocketAddr> {
+        let mut found = Vec::new();
+        replies.hand_over(&mut found, delayed);
+        found
+    }
+
+    #[test]
+    fn ipv4_addresses_wait_for_ipv6_to_be_answered_or_for_the_delay() {
+        let mut replies = Replies::new(80);
+        replies.take(FLAGS_ADD | FLAGS_MORE_COMING, ERR_NO_ERROR, Some(v4()));
+        assert!(replies.holds_ipv4());
+        assert_eq!(handed_over(&mut replies, false), []);
+        assert_eq!(handed_over(&mut replies, true), [v4()]);
+
+        let mut replies = Replies::new(80);
+        replies.take(FLAGS_ADD, ERR_NO_ERROR, Some(v4()));
+        let no_ipv6 = SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0));
+        replies.take(0, ERR_NO_SUCH_RECORD, Some(no_ipv6));
+        assert!(!replies.holds_ipv4());
+        assert_eq!(handed_over(&mut replies, false), [v4()]);
+        assert!(matches!(replies.outcome(), Some(Ok(()))));
+    }
+
+    #[test]
+    fn ipv6_addresses_come_at_once_and_first() {
+        let mut replies = Replies::new(80);
+        replies.take(FLAGS_ADD | FLAGS_MORE_COMING, ERR_NO_ERROR, Some(v4()));
+        replies.take(FLAGS_ADD | FLAGS_MORE_COMING, ERR_NO_ERROR, Some(v6()));
+        assert!(replies.outcome().is_none(), "more replies are queued");
+        assert_eq!(handed_over(&mut replies, false), [v6(), v4()]);
     }
 }

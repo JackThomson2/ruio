@@ -2109,12 +2109,15 @@ performance or efficiency core.
   `DNSServiceProcessResult` takes the replies on the polling thread. With
   `kDNSServiceFlagsReturnIntermediates` each family is answered, with
   records or with `NoSuchRecord`, so the lookup is complete once both have
-  been and no reply is queued; the addresses come IPv6 first, each family
-  in the resolver's order, and dropping the future ends the query. Hosts
-  such as `127.1` and `fe80::1%lo0`, which mDNSResponder answers as names
-  with no records, resolve at once through `getaddrinfo` with
-  `AI_NUMERICHOST`, which never touches the network, and a thread with no
-  runtime falls back to the pool. On an M2 Pro a `localhost` lookup takes
+  been and no reply is queued. A connect takes the addresses as they come,
+  but for IPv4's found while IPv6 is still unanswered, which wait for it
+  up to 50 ms, RFC 8305's resolution delay; `lookup_host` takes them all,
+  IPv6's first, each family's in the resolver's order. Dropping the future
+  ends the query. Hosts such as `127.1` and `fe80::1%lo0`, which
+  mDNSResponder answers as names with no records, resolve at once through
+  `getaddrinfo` with `AI_NUMERICHOST`, which never touches the network,
+  and a thread with no runtime falls back to the pool. On an M2 Pro a
+  `localhost` lookup takes
   0.09 ms and no thread, against 0.14 ms on the pool's warm thread and
   1.5 ms when the lookup starts it; starting a query is a round trip to the
   daemon on the polling thread, 0.06 ms for `localhost` and 0.38 ms for a
@@ -2127,10 +2130,13 @@ performance or efficiency core.
   error.
 - `TcpStream::connect`, the local stream's and the portable one's, races
   the addresses a host resolves to as Happy Eyeballs does (RFC 8305), on
-  every engine, with one driver: the families take turns in the order
-  the lookup gave them, and the next address is tried beside the
-  others once the latest attempt has gone unanswered for 250 ms, or at
-  once when every attempt has failed; the first to connect wins, and
+  every engine, with one driver: the families take turns, the first
+  address's first, as the lookup finds them, the first attempt starting on
+  the first address found and those found later joining the turns, so
+  that on macOS, iOS and watchOS a connect does not wait for the slower
+  family's answer; the next address is tried beside the others once the
+  latest attempt has gone unanswered for 250 ms, or at once when every
+  attempt has failed; the first to connect wins, and
   dropping the others closes their sockets. Tried in turn, an address that
   never answered, as an IPv6 address does where its route is broken, held
   a connect up for the kernel's timeout, over a minute of the radio

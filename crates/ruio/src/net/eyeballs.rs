@@ -1,14 +1,15 @@
 //! Connecting to the first of a host's addresses to answer, as Happy
 //! Eyeballs does (RFC 8305).
 
+use std::collections::VecDeque;
 use std::future::{Future, poll_fn};
 use std::io;
 use std::net::SocketAddr;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use super::addr::{self, ToSocketAddrs};
+use super::addr::{self, Addrs, ToSocketAddrs};
 use crate::time::{Sleep, sleep};
 
 /// How long an attempt may go unanswered before the next address is tried
@@ -17,13 +18,17 @@ const CONNECTION_ATTEMPT_DELAY: Duration = Duration::from_millis(250);
 
 /// Connects to the first of `addr`'s addresses to accept a connection, as
 /// Happy Eyeballs does (RFC 8305): the address families take turns, in the
-/// order the system sorted them, and the next address is tried beside those
+/// order the lookup found them, and the next address is tried beside those
 /// still trying once the latest has gone unanswered for
 /// [`CONNECTION_ATTEMPT_DELAY`], or at once when every attempt has failed.
 /// The first to connect wins; dropping the others closes their sockets. So
 /// an address that does not answer holds the connection up a quarter of a
 /// second, rather than the minute and more the kernel sends a connection
 /// request for, keeping the device's radio up, before it fails it.
+///
+/// The first attempt starts on the first address found, without waiting for
+/// the lookup to find the rest, and the addresses it finds later take their
+/// turns as they come.
 ///
 /// A thread outside a runtime has no timer: polled there, an attempt starts
 /// only once those before it have failed.
@@ -36,14 +41,24 @@ pub(super) async fn connect_tcp<T, F: Future<Output = io::Result<T>>>(
     addr: impl ToSocketAddrs,
     mut connect: impl FnMut(SocketAddr) -> F,
 ) -> io::Result<T> {
-    let mut addrs = interleave(addr::resolve(&addr).await?).into_iter();
+    let mut lookup = pin!(addr::resolve(&addr));
+    let mut resolving = true;
+    let mut found = Vec::new();
+    let mut candidates = Candidates::default();
     let mut attempts: Vec<Pin<Box<F>>> = Vec::new();
     let mut last = None;
-    // When to try the next address beside those trying: one address alone
-    // needs no timer.
-    let mut next = (addrs.len() > 1).then(|| sleep(CONNECTION_ATTEMPT_DELAY));
+    // When to try the next address beside those trying.
+    let mut next = sleep(CONNECTION_ATTEMPT_DELAY);
     poll_fn(|cx| {
         loop {
+            if resolving && let Poll::Ready(resolved) = lookup.as_mut().poll_addrs(cx, &mut found) {
+                resolving = false;
+                // An attempt's error, if one has failed, tells more.
+                if let Err(err) = resolved {
+                    last.get_or_insert(err);
+                }
+            }
+            candidates.extend(found.drain(..));
             let mut i = 0;
             while let Some(attempt) = attempts.get_mut(i) {
                 match attempt.as_mut().poll(cx) {
@@ -55,8 +70,8 @@ pub(super) async fn connect_tcp<T, F: Future<Output = io::Result<T>>>(
                     Poll::Pending => i += 1,
                 }
             }
-            if addrs.len() == 0 {
-                if !attempts.is_empty() {
+            if candidates.is_empty() {
+                if resolving || !attempts.is_empty() {
                     return Poll::Pending;
                 }
                 let err = last.take().unwrap_or_else(|| {
@@ -70,10 +85,8 @@ pub(super) async fn connect_tcp<T, F: Future<Output = io::Result<T>>>(
             if !attempts.is_empty() && !elapsed(&mut next, cx) {
                 return Poll::Pending;
             }
-            if let Some(next) = &mut next {
-                next.reset(Instant::now() + CONNECTION_ATTEMPT_DELAY);
-            }
-            attempts.extend(addrs.next().map(|addr| Box::pin(connect(addr))));
+            next.reset(Instant::now() + CONNECTION_ATTEMPT_DELAY);
+            attempts.extend(candidates.next().map(|addr| Box::pin(connect(addr))));
         }
     })
     .await
@@ -81,27 +94,51 @@ pub(super) async fn connect_tcp<T, F: Future<Output = io::Result<T>>>(
 
 /// Whether the delay before the next attempt has passed. A thread outside a
 /// runtime cannot wait for it, and it does not pass there.
-fn elapsed(next: &mut Option<Sleep>, cx: &mut Context<'_>) -> bool {
-    next.as_mut()
-        .is_some_and(|next| crate::try_handle().is_some() && Pin::new(next).poll(cx).is_ready())
+fn elapsed(next: &mut Sleep, cx: &mut Context<'_>) -> bool {
+    crate::try_handle().is_some() && Pin::new(next).poll(cx).is_ready()
 }
 
-/// `addrs`, in the order the system sorted them, with the address families
-/// taking turns, the first address's first (RFC 8305, section 4).
-fn interleave(addrs: impl Iterator<Item = SocketAddr>) -> Vec<SocketAddr> {
-    let mut addrs = addrs.peekable();
-    let Some(leading) = addrs.peek().map(SocketAddr::is_ipv4) else {
-        return Vec::new();
-    };
-    let (same, other): (Vec<_>, Vec<_>) = addrs.partition(|addr| addr.is_ipv4() == leading);
-    let mut order = Vec::with_capacity(same.len() + other.len());
-    let (mut same, mut other) = (same.into_iter(), other.into_iter());
-    loop {
-        match (same.next(), other.next()) {
-            (None, None) => return order,
-            (one, another) => order.extend(one.into_iter().chain(another)),
+/// The addresses still to try, the families taking turns, the first
+/// address's family first (RFC 8305, section 4), and each family's in the
+/// order found.
+#[derive(Debug, Default)]
+struct Candidates {
+    /// Each family's addresses: IPv6's, then IPv4's.
+    families: [VecDeque<SocketAddr>; 2],
+    /// The family whose address is tried next, once one is found: at first
+    /// the first address's.
+    turn: Option<usize>,
+}
+
+impl Candidates {
+    fn is_empty(&self) -> bool {
+        self.families.iter().all(VecDeque::is_empty)
+    }
+
+    /// The address to try next, if one is left: of the family whose turn it
+    /// is, or else of the other, whose turn is next.
+    fn next(&mut self) -> Option<SocketAddr> {
+        let turn = self.turn?;
+        let addr = self.families[turn]
+            .pop_front()
+            .or_else(|| self.families[1 - turn].pop_front())?;
+        self.turn = Some(1 - family(addr));
+        Some(addr)
+    }
+}
+
+impl Extend<SocketAddr> for Candidates {
+    fn extend<I: IntoIterator<Item = SocketAddr>>(&mut self, addrs: I) {
+        for addr in addrs {
+            self.turn.get_or_insert(family(addr));
+            self.families[family(addr)].push_back(addr);
         }
     }
+}
+
+/// Where [`Candidates`] keeps an address of `addr`'s family.
+fn family(addr: SocketAddr) -> usize {
+    usize::from(addr.is_ipv4())
 }
 
 #[cfg(test)]
@@ -135,16 +172,31 @@ mod tests {
         }
     }
 
+    /// The addresses `candidates` gives, in turn, until none is left.
+    fn turns(candidates: &mut Candidates) -> Vec<SocketAddr> {
+        std::iter::from_fn(|| candidates.next()).collect()
+    }
+
     #[test]
     fn the_address_families_take_turns_the_first_address_first() {
-        let sorted = [v6(1), v6(2), v4(1), v4(2), v4(3)];
-        let turns = [v6(1), v4(1), v6(2), v4(2), v4(3)];
-        assert_eq!(interleave(sorted.into_iter()), turns);
-        assert_eq!(
-            interleave([v4(1), v4(2), v6(1)].into_iter()),
-            [v4(1), v6(1), v4(2)]
-        );
-        assert_eq!(interleave(std::iter::empty()), []);
+        let mut candidates = Candidates::default();
+        candidates.extend([v6(1), v6(2), v4(1), v4(2), v4(3)]);
+        assert_eq!(turns(&mut candidates), [v6(1), v4(1), v6(2), v4(2), v4(3)]);
+        let mut candidates = Candidates::default();
+        candidates.extend([v4(1), v4(2), v6(1)]);
+        assert_eq!(turns(&mut candidates), [v4(1), v6(1), v4(2)]);
+        assert_eq!(turns(&mut Candidates::default()), []);
+    }
+
+    /// Addresses found once the attempts have begun take their turns with
+    /// those left.
+    #[test]
+    fn addresses_found_later_take_their_turns() {
+        let mut candidates = Candidates::default();
+        candidates.extend([v6(1)]);
+        assert_eq!(candidates.next(), Some(v6(1)));
+        candidates.extend([v4(1), v4(2), v6(2)]);
+        assert_eq!(turns(&mut candidates), [v4(1), v6(2), v4(2)]);
     }
 
     /// The first address never answers: the second is tried beside it once

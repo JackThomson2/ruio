@@ -111,7 +111,10 @@ TCP connects, local and portable, race the addresses a host name resolves
 to as Happy Eyeballs does (RFC 8305): IPv6 and IPv4 take turns, and the
 next address starts once the latest has gone unanswered for 250 ms, so an
 address that never answers holds a connect up a quarter of a second
-rather than over a minute.
+rather than over a minute. On macOS, iOS and watchOS the first attempt
+starts on the first address the lookup finds, an IPv6 one or, once IPv6
+has been waited for 50 ms, an IPv4 one, and the addresses found later
+join the race.
 
 On macOS, iOS and watchOS the default engine is kqueue. TCP connects
 resolve hostnames through mDNSResponder, waited on by the runtime's kqueue

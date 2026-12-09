@@ -17,6 +17,7 @@ use std::vec;
 
 use ruio_executor::blocking::BlockingHandle;
 
+pub(crate) use self::sealed::Addrs;
 use self::sealed::{Internal, Sealed};
 #[cfg(ruio_kqueue)]
 use super::dns::{self, Lookup};
@@ -37,8 +38,9 @@ use super::dns::{self, Lookup};
 /// looked up while the thread's tasks run. On macOS, iOS and watchOS the
 /// system's resolver, mDNSResponder, looks it up with
 /// `DNSServiceGetAddrInfo`, whose replies the runtime's kqueue waits for
-/// with no thread; a host that the system reads as a numeric address, such
-/// as `127.1`, resolves at once.
+/// with no thread: a connect starts on the first addresses found, and
+/// [`lookup_host`] gives them all, IPv6's first. A host that the system
+/// reads as a numeric address, such as `127.1`, resolves at once.
 /// Elsewhere, and on a thread with no runtime, a host name goes to the
 /// blocking pool, where `getaddrinfo(3)` resolves it on a thread of its own
 /// ([`spawn_blocking`](crate::spawn_blocking)); the lookup costs the
@@ -210,6 +212,14 @@ impl MaybeReady {
     fn invalid(why: &'static str) -> Self {
         MaybeReady::Ready(Some(Err(io::Error::new(io::ErrorKind::InvalidInput, why))))
     }
+
+    /// Turns a lookup on the runtime's kqueue to the blocking pool, as the
+    /// future has moved to a thread with no runtime to wait on.
+    fn fall_back_to_pool(&mut self) {
+        if let MaybeReady::Query { host, .. } = self {
+            *self = MaybeReady::lookup(mem::take(host));
+        }
+    }
 }
 
 impl Future for MaybeReady {
@@ -234,25 +244,53 @@ impl Future for MaybeReady {
                 Poll::Ready(found.map(OneOrMore::More))
             }
             #[cfg(ruio_kqueue)]
-            MaybeReady::Query {
-                lookup,
-                found,
-                host,
-            } => match ready!(lookup.poll_addrs(cx, found)) {
+            MaybeReady::Query { lookup, found, .. } => match ready!(lookup.poll_addrs(cx, found)) {
                 Ok(()) => {
                     // IPv6 first, where RFC 8305 (section 4) starts, and each
                     // family in the order the resolver reported it.
                     found.sort_by_key(SocketAddr::is_ipv4);
                     Poll::Ready(Ok(OneOrMore::More(mem::take(found).into_iter())))
                 }
-                // The future moved to a thread with no runtime to wait on.
                 Err(err) if err.kind() == io::ErrorKind::Unsupported => {
-                    *this = MaybeReady::lookup(mem::take(host));
+                    this.fall_back_to_pool();
                     Pin::new(this).poll(cx)
                 }
                 Err(err) => Poll::Ready(Err(err)),
             },
         }
+    }
+}
+
+impl Addrs for MaybeReady {
+    /// The addresses of a lookup on the runtime's kqueue as it hands them
+    /// over, and otherwise all at once.
+    fn poll_addrs(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        found: &mut Vec<SocketAddr>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        #[cfg(ruio_kqueue)]
+        if let MaybeReady::Query { lookup, .. } = this {
+            match ready!(lookup.poll_addrs(cx, found)) {
+                Err(err) if err.kind() == io::ErrorKind::Unsupported => this.fall_back_to_pool(),
+                outcome => return Poll::Ready(outcome),
+            }
+        }
+        found.extend(ready!(Pin::new(this).poll(cx))?);
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// A literal's addresses, all at once.
+impl<I: Iterator<Item = SocketAddr>> Addrs for Ready<io::Result<I>> {
+    fn poll_addrs(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        found: &mut Vec<SocketAddr>,
+    ) -> Poll<io::Result<()>> {
+        found.extend(ready!(self.poll(cx))?);
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -373,6 +411,8 @@ mod sealed {
     use std::future::Future;
     use std::io;
     use std::net::SocketAddr;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
 
     /// How a [`ToSocketAddrs`](super::ToSocketAddrs) resolves: the addresses
     /// it resolves to, and the future that resolves them.
@@ -381,10 +421,22 @@ mod sealed {
         type Iter: Iterator<Item = SocketAddr>;
         /// Resolves them: ready at once for a literal, or awaiting the
         /// lookup of a host name.
-        type Future: Future<Output = io::Result<Self::Iter>>;
+        type Future: Future<Output = io::Result<Self::Iter>> + Addrs;
         /// Starts resolving. Only this crate can name [`Internal`], so only
         /// this crate can call it.
         fn to_socket_addrs(&self, _: Internal) -> Self::Future;
+    }
+
+    /// A resolving future as a connect takes its addresses: as they are
+    /// found, which may be before all are.
+    pub trait Addrs {
+        /// Moves into `found` the addresses found since the last call, and
+        /// is ready once the lookup is over, with its outcome.
+        fn poll_addrs(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            found: &mut Vec<SocketAddr>,
+        ) -> Poll<io::Result<()>>;
     }
 
     /// The token [`Sealed::to_socket_addrs`] takes, which nothing outside
