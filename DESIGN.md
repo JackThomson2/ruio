@@ -796,9 +796,14 @@ baseline are used only when probed.
   reference frees its header.
 - Each loop pass runs up to 64 ready tasks, fires due timers, then turns the
   ring: it submits without waiting if anything is runnable, and otherwise
-  parks until a completion, a wake or the next timer. A task woken by the
-  running task takes a LIFO slot and runs next, at most three in a row;
-  everything else queues in FIFO order.
+  parks until a completion, a wake or the next timer. If a worker takes
+  a single remote wake or spawn while local work is still runnable, the
+  next pass runs up to eight tasks: a peer may already be sending its
+  reply. The limit doubles back to 64 without another handoff. A batch of
+  remote tasks, or one taken by an idle worker, restores 64 immediately.
+  The shorter turn does not give remote tasks priority. A task woken by
+  the running task takes a LIFO slot and runs next, at most three in a
+  row; everything else queues in FIFO order.
 - A runtime may spin before it parks (`Builder::spin`, off unless set):
   with nothing runnable it submits what the pass queued, then polls, for
   up to the budget given, the ring's flags (`IORING_SQ_TASKRUN`, overflow),
@@ -4062,6 +4067,35 @@ which inside the benchmark gives only the CPU its main thread is pinned
 to: a first version did, ran both cores on one CPU without knowing, and
 read 10k a second, the two threads taking the CPU in turns of the spin
 budget.
+
+`taskset -c 34,36 cargo bench -p ruio-executor --bench cross_worker`
+splits a `Handle::spawn` round trip at the remote task's only poll.
+The first leg starts just before spawn; the second ends when the
+ordinary task awaiting the handle resumes. An idle worker is free to
+park. A busy worker has one other task doing 16 spin hints per yield.
+Runtime startup and the first 1,024 handoffs are outside the samples.
+
+On Linux 7.0, io_uring, Xeon Platinum 8488C, these are microseconds
+(p50 / p99), comparing a fixed 64-poll budget with the shorter turns
+after a handoff. Each column takes the median of four invocations per
+build, interleaved ABBA then BAAB, with 32,768 handoffs per case:
+
+| Busy worker | Submit → poll, fixed | Submit → poll, adaptive | Poll → joined, fixed | Poll → joined, adaptive |
+|---|---:|---:|---:|---:|
+| Neither | 2.70 / 2.97 | 2.69 / 2.98 | 2.89 / 3.15 | 2.78 / 3.06 |
+| Target | 8.15 / 8.79 | 2.00 / 2.07 | 2.82 / 10.38 | 2.72 / 2.89 |
+| Waiter | 2.58 / 14.17 | 2.51 / 2.73 | 8.43 / 9.25 | 2.27 / 2.52 |
+| Both | 5.64 / 10.48 | 1.89 / 3.17 | 5.83 / 10.75 | 1.93 / 3.27 |
+
+The gain is in repeated handoffs. A first arrival can still wait out a
+full turn, and the scheduler cannot preempt a long poll. The local
+`task yield 1`, `task yield 64`, `task handoff` and `local channel` micro
+rates on CPU 32 changed by −1.6% to +2.8%. Fan-in is a different trade:
+with four producers on CPUs 25–28 each issuing 64 tasks to CPU 24 and
+waiting for all to run before sending again, wake throughput went from
+2.67 to 2.53 million/s and spawn throughput from 2.16 to 2.29 million/s.
+For a single producer the p99 time just to issue 64 wakes rose from
+5.35 to 8.52 µs in that set and from 4.75 to 4.98 µs in a repeat.
 
 `recv from`, `recv from stream`, `datagrams in`, `datagrams in stream` and
 `datagrams in without senders`, added with `recv_from_stream`, measure
