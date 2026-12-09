@@ -2885,6 +2885,11 @@ sketch's `send_all(chunk).timeout(d)` is `write_all(chunk).timeout(d)`;
   and raw wakers with strict provenance, without issuing native I/O.
   Install `rustup toolchain install nightly --component miri --component rust-src`;
   `RUIO_NIGHTLY` selects a different nightly.
+- **Loom.** `bash ci/loom.sh` races one blocking job against the first poll,
+  waker replacement, or drop of its handle. The tests run the worker's
+  completion and the handle's real `poll` and `drop` with a Loom atomic
+  state word and checked cells. The pool queue, OS threads and native I/O
+  engines are outside this model. Only this test build needs Loom.
 - **Fault injection.** `ENOBUFS`, `EAGAIN` and `ECANCELED` completions, and
   tiny rings to force a full submission queue and completion overflow, and
   to end multishot accepts with a burst of connections. Tiny file tables

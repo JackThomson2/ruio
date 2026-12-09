@@ -10,6 +10,7 @@ use std::env;
 fn main() {
     println!("cargo::rerun-if-changed=build.rs");
     println!("cargo::rustc-check-cfg=cfg(ruio_uring, ruio_iocp, ruio_kqueue)");
+    println!("cargo::rustc-check-cfg=cfg(ruio_loom)");
     let os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let park = env::var("CARGO_CFG_RUIO_ENGINE")
         .is_ok_and(|engines| engines.split(',').any(|engine| engine == "park"));

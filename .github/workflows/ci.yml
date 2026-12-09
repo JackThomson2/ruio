@@ -76,6 +76,17 @@ jobs:
       - name: Check portable async components under Miri
         run: bash ci/miri.sh
 
+  loom:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Model blocking job completion races
+        run: bash ci/loom.sh
+
   macos:
     runs-on: macos-latest
     timeout-minutes: 30

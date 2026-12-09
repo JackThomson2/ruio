@@ -613,6 +613,7 @@ payload admission limits have not changed.
 ci/check.sh     formatting, clippy, tests and documentation, as CI runs them
 ci/asan.sh      the tests under AddressSanitizer with leak detection (nightly)
 bash ci/miri.sh    task, oneshot and buffer lifetimes on the portable core (nightly with miri and rust-src)
+bash ci/loom.sh    interleavings of blocking job completion, polling and handle drop
 ci/simulator.sh ios|watchos    the macos job's tests on the iOS or watchOS simulator (a Mac with Xcode)
 cargo run -p ruio-driver --example probe    what the kernel supports
 cargo run --release -p ruio-bench -- echo   the echo benchmark; also http, randread, scale, micro, cold-read
