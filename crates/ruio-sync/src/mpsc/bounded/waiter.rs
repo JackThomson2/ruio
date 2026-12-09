@@ -5,8 +5,9 @@ use std::cell::UnsafeCell;
 use std::marker::PhantomPinned;
 use std::ptr::NonNull;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
 use std::task::{Context, Poll, Wake, Waker};
+
+use crate::sync::atomic::{AtomicU8, Ordering};
 
 pub(super) const NODE_IDLE: u8 = 0;
 pub(super) const NODE_WAITING: u8 = 1;

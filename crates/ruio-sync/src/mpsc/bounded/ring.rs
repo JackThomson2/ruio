@@ -1,16 +1,20 @@
 //! Lock-free Vyukov bounded ring buffer for typical capacities (`2..=2048`).
 
+#[cfg(not(all(test, ruio_loom)))]
 use std::cell::UnsafeCell;
 use std::hint::spin_loop;
 use std::mem::MaybeUninit;
 use std::ptr::NonNull;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering, fence};
 use std::task::{Context, Poll, Waker, ready};
+
+#[cfg(all(test, ruio_loom))]
+use loom::cell::UnsafeCell;
 
 use super::super::error;
 use crate::notify::Notify;
-use crate::park::WaitMutex as Mutex;
+use crate::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering, fence};
+use crate::sync::lock::WaitMutex as Mutex;
 
 use super::super::wake;
 use super::waiter::{
@@ -72,6 +76,42 @@ fn s_dropped(seq: u64) -> u64 {
 pub(super) struct Slot<T> {
     pub(super) stamp: AtomicU64,
     value: UnsafeCell<MaybeUninit<T>>,
+}
+
+impl<T> Slot<T> {
+    /// # Safety
+    /// The caller owns the empty slot and is synchronized after its last read.
+    #[inline(always)]
+    unsafe fn write(&self, value: T) {
+        let write = |ptr: *mut MaybeUninit<T>| {
+            // SAFETY: The caller has exclusive access to the payload.
+            unsafe { (*ptr).write(value) };
+        };
+        #[cfg(all(test, ruio_loom))]
+        self.value.with_mut(write);
+        #[cfg(not(all(test, ruio_loom)))]
+        write(self.value.get());
+    }
+
+    /// # Safety
+    /// The caller exclusively owns the initialized payload.
+    #[inline(always)]
+    unsafe fn take(&self) -> T {
+        let read = |ptr: *const MaybeUninit<T>| {
+            // SAFETY: The caller has exclusive access to the payload.
+            let cell = unsafe { &*ptr };
+            // SAFETY: The caller owns the initialized value.
+            unsafe { cell.assume_init_read() }
+        };
+        #[cfg(all(test, ruio_loom))]
+        {
+            self.value.with(read)
+        }
+        #[cfg(not(all(test, ruio_loom)))]
+        {
+            read(self.value.get())
+        }
+    }
 }
 
 struct ReaderState {
@@ -203,10 +243,7 @@ impl<T> Ring<T> {
             fence(Ordering::Acquire);
             // SAFETY: We just wrote `slot.value`, and seeing `s_dropped(seq)`
             // guarantees `Receiver::drop` saw `!= s_ready(seq)` and skipped it.
-            let cell = unsafe { &*slot.value.get() };
-            // SAFETY: `cell` holds the initialized payload exclusively owned now.
-            let abandoned = unsafe { cell.assume_init_read() };
-            drop(abandoned);
+            drop(unsafe { slot.take() });
         }
     }
 
@@ -218,8 +255,8 @@ impl<T> Ring<T> {
     #[inline(always)]
     pub(super) unsafe fn write_slot(&self, seq: u64, item: T) {
         let slot = self.slot(seq);
-        // SAFETY: Caller has exclusive write access to `slot.value` for `seq`.
-        unsafe { (*slot.value.get()).write(item) };
+        // SAFETY: Caller owns the empty slot for `seq` after any prior read.
+        unsafe { slot.write(item) };
         let prev = slot.stamp.swap(s_ready(seq), Ordering::Release);
         if prev != s_empty(seq) {
             self.handle_publish_slow(seq, prev, slot);
@@ -795,10 +832,7 @@ impl<T> Ring<T> {
                     if slot.stamp.swap(s_dropped(h), Ordering::Acquire) == s_ready(h) {
                         // SAFETY: `s_ready(h)` transferred ownership of the
                         // initialized payload to the receiver.
-                        let cell = unsafe { &*slot.value.get() };
-                        // SAFETY: `cell` holds the initialized payload exclusively owned now.
-                        let val = unsafe { cell.assume_init_read() };
-                        drop(val);
+                        drop(unsafe { slot.take() });
                     }
                 }
             }
@@ -814,10 +848,7 @@ impl<T> Ring<T> {
             let slot = guard.ring.slot(h);
             if slot.stamp.swap(s_dropped(h), Ordering::Acquire) == s_ready(h) {
                 // SAFETY: `s_ready(h)` transferred ownership of `slot.value`.
-                let cell = unsafe { &*slot.value.get() };
-                // SAFETY: `cell` holds the initialized payload exclusively owned now.
-                let val = unsafe { cell.assume_init_read() };
-                drop(val);
+                drop(unsafe { slot.take() });
             }
         }
     }
@@ -827,9 +858,7 @@ impl<T> Ring<T> {
         let h = *head;
         let slot = self.slot(h);
         // SAFETY: Caller verified `slot.stamp == s_ready(h)` with Acquire.
-        let cell = unsafe { &*slot.value.get() };
-        // SAFETY: `cell` holds the initialized payload exclusively owned now.
-        let value = unsafe { cell.assume_init_read() };
+        let value = unsafe { slot.take() };
         slot.stamp
             .store(s_empty(seq_add(h, self.cap)), Ordering::Release);
         let next = seq_add(h, 1);
@@ -865,9 +894,7 @@ impl<T> Ring<T> {
         for (i, dst) in spare.iter_mut().take(count).enumerate() {
             let h = seq_add(start, i as u64);
             // SAFETY: `stamp == s_ready(h)` was observed before the Acquire fence.
-            let cell = unsafe { &*self.slot(h).value.get() };
-            // SAFETY: `cell` holds the initialized payload exclusively owned now.
-            dst.write(unsafe { cell.assume_init_read() });
+            dst.write(unsafe { self.slot(h).take() });
         }
         // SAFETY: All `count` elements in `base_len..base_len + count` were just
         // initialized without any possible panic in between.

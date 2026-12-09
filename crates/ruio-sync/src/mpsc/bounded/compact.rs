@@ -4,12 +4,12 @@
 use std::collections::VecDeque;
 use std::ptr::NonNull;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::task::{Context, Poll, Waker};
 
 use super::super::error;
 use crate::notify::Notify;
-use crate::park::WaitMutex as Mutex;
+use crate::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use crate::sync::lock::WaitMutex as Mutex;
 
 use super::super::wake;
 use super::waiter::{

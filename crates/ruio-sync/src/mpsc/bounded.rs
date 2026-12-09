@@ -18,12 +18,12 @@ use std::mem::ManuallyDrop;
 use std::pin::Pin;
 use std::ptr::{NonNull, addr_of};
 use std::sync::Arc;
-use std::sync::atomic::{Ordering, fence};
 use std::task::{Context, Poll, ready};
 
 use super::error;
 use crate::coop::poll_proceed;
 use crate::notify::Notify;
+use crate::sync::atomic::{Ordering, fence};
 
 use self::compact::Compact;
 use self::ring::{Ring, Slot, T_SHIFT, s_ready, seq_diff};
@@ -684,5 +684,7 @@ impl<T> Drop for Receiver<T> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, ruio_loom))]
+mod loom_tests;
+#[cfg(all(test, not(ruio_loom)))]
 mod tests;

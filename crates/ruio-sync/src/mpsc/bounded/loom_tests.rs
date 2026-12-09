@@ -1,0 +1,159 @@
+use std::future::{Future, poll_fn};
+use std::pin::{Pin, pin};
+use std::task::{Context, Waker};
+
+use loom::future::block_on;
+use loom::sync::Arc;
+use loom::sync::atomic::{AtomicUsize, Ordering};
+use loom::sync::mpsc;
+use loom::thread;
+
+use super::channel;
+use super::error::TrySendError;
+
+fn pending<F: Future>(future: F) -> Pin<Box<F>> {
+    let mut future = Box::pin(future);
+    assert!(
+        future
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+    future
+}
+
+fn block_on_with_race<F: Future>(future: F, race: impl FnOnce()) -> F::Output {
+    let mut future = pin!(future);
+    let mut race = Some(race);
+    block_on(poll_fn(|cx| {
+        let poll = future.as_mut().poll(cx);
+        if let Some(race) = race.take() {
+            assert!(poll.is_pending());
+            // Start the race with the real executor waker already installed.
+            // Even if cancellation transfers the grant synchronously, the
+            // executor needs a wake to poll again.
+            race();
+        }
+        poll
+    }))
+}
+
+#[test]
+fn cancel_reserve_races_dequeue() {
+    for cap in [1, 2] {
+        loom::model(move || {
+            let (tx, mut rx) = channel(cap);
+            for value in 0..cap {
+                tx.try_send(value).unwrap();
+            }
+            let first = pending(tx.reserve());
+            let mut reader = None;
+            let permit = block_on_with_race(tx.reserve(), || {
+                reader = Some(thread::spawn(move || {
+                    assert_eq!(block_on(rx.recv()), Some(0));
+                    rx
+                }));
+                // Either dequeue grants the successor directly, or it grants
+                // `first` and cancellation transfers the grant.
+                drop(first);
+            })
+            .unwrap();
+            assert_eq!(tx.capacity(), 0);
+            permit.send(cap);
+
+            let mut rx = reader.unwrap().join().unwrap();
+            for value in 1..=cap {
+                assert_eq!(block_on(rx.recv()), Some(value));
+            }
+            assert_eq!(tx.capacity(), cap);
+        });
+    }
+}
+
+#[test]
+fn cancel_reserve_races_permit_release() {
+    for cap in [1, 2] {
+        loom::model(move || {
+            let (tx, mut rx) = channel(cap);
+            for value in 0..cap - 1 {
+                tx.try_send(value).unwrap();
+            }
+            let held = tx.try_reserve().unwrap();
+            let producer = tx.clone();
+            let (registered, wait_for_registration) = mpsc::channel();
+            let worker = thread::spawn(move || {
+                let first = pending(producer.reserve());
+                let permit = block_on_with_race(producer.reserve(), || {
+                    registered.send(()).unwrap();
+                    drop(first);
+                })
+                .unwrap();
+                assert_eq!(producer.capacity(), 0);
+                drop(permit);
+            });
+
+            // Release only after both waiters are linked, but don't order
+            // release against cancellation. Only the channel wakes `next`.
+            wait_for_registration.recv().unwrap();
+            drop(held);
+            worker.join().unwrap();
+
+            assert_eq!(tx.capacity(), 1);
+            for value in 0..cap - 1 {
+                assert_eq!(block_on(rx.recv()), Some(value));
+            }
+            assert_eq!(tx.capacity(), cap);
+        });
+    }
+}
+
+#[derive(Debug)]
+struct Counted(Arc<AtomicUsize>);
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        assert_eq!(self.0.fetch_add(1, Ordering::Relaxed), 0);
+    }
+}
+
+#[test]
+fn ring_permit_publication_precedes_eof() {
+    loom::model(|| {
+        let (tx, mut rx) = channel(2);
+        let permit = tx.try_reserve().unwrap();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let value = Counted(drops.clone());
+        let reader = thread::spawn(move || {
+            rx.close();
+            let value = block_on(rx.recv()).expect("EOF before the reserved value");
+            drop(value);
+            assert!(block_on(rx.recv()).is_none());
+        });
+
+        // Keep the sender alive: only publishing the permit can complete the
+        // receive; EOF comes from draining the closed receiver.
+        permit.send(value);
+        reader.join().unwrap();
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+    });
+}
+
+#[test]
+fn ring_publication_races_receiver_drop() {
+    loom::model(|| {
+        let (tx, rx) = channel(2);
+        let drops = Arc::new(AtomicUsize::new(0));
+        let value = Counted(drops.clone());
+        let producer = thread::spawn(move || match tx.try_send(value) {
+            Ok(()) => {}
+            Err(TrySendError::Closed(value)) => drop(value),
+            Err(TrySendError::Full(_)) => panic!("empty ring was full"),
+        });
+
+        // Closing can reject the claim, race it between claim and publication,
+        // or drain an already published value. Exactly one owner drops it.
+        drop(rx);
+        producer.join().unwrap();
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+    });
+}
