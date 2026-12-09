@@ -16,6 +16,9 @@
 //! coalesced` publishes with a permit already stored and no consumer.
 //! `notify wake` parks the waiter before `notify_one`; `notify broadcast`
 //! observes a `notify_waiters` between creation and first poll.
+//! Each `broadcast` step publishes one value. `ready` reads it back on one
+//! subscription, `fanout` on four, and `wake` parks the reader before the
+//! send. `overwrite` keeps a subscriber alive but never drains the ring.
 //! `oneshot` includes creating the channel. `watch send` replaces the value
 //! with no waiter; `watch wake` parks a receiver before the send.
 //! `cancel rearm` repeatedly registers and drops a wait on one token. The
@@ -32,7 +35,7 @@ use futures_util::FutureExt;
 use super::{Load, Micro, rate};
 
 mod tokio_sync {
-    pub(super) use tokio::sync::{Mutex, Notify, RwLock, Semaphore, oneshot, watch};
+    pub(super) use tokio::sync::{Mutex, Notify, RwLock, Semaphore, broadcast, oneshot, watch};
     pub(super) use tokio_util::sync::CancellationToken;
 }
 
@@ -61,6 +64,31 @@ fn measure(load: &Load, step: impl AsyncFnMut()) -> io::Result<f64> {
 
 fn park(wait: impl Future) {
     assert!(wait.now_or_never().is_none(), "waiter did not park");
+}
+
+// This row belongs to `micro`, not the single-threaded `sync` suite.
+pub(super) const BROADCAST_PUBLISHERS: Micro = pair!("broadcast publishers", |sync, load| {
+    let (tx, _lagging) = sync::broadcast::channel(16);
+    publisher_rate(load, || tx.send(1_u64).unwrap())
+});
+
+fn publisher_rate(load: &Load, send: impl Fn() -> usize + Sync) -> io::Result<f64> {
+    let gate = std::sync::Barrier::new(2);
+    let publish = || {
+        gate.wait();
+        super::entry_rate(load, &send)
+    };
+    std::thread::scope(|scope| {
+        let peer = scope.spawn(|| {
+            let _ = crate::sys::pin(&[super::remote_cpu(load)]);
+            publish()
+        });
+        let local = publish()?;
+        let remote = peer
+            .join()
+            .map_err(|_| io::Error::other("publisher panicked"))??;
+        Ok(local + remote)
+    })
 }
 
 pub(crate) const ALL: &[Micro] = &[
@@ -218,6 +246,38 @@ pub(crate) const ALL: &[Micro] = &[
             let (tx, rx) = sync::oneshot::channel();
             tx.send(1_u64).unwrap();
             black_box(rx.await.unwrap());
+        })
+    }),
+    pair!("broadcast ready", |sync, load| {
+        let (tx, mut rx) = sync::broadcast::channel(16);
+        measure(load, async || {
+            tx.send(1_u64).unwrap();
+            black_box(rx.recv().await.unwrap());
+        })
+    }),
+    pair!("broadcast fanout", |sync, load| {
+        let (tx, first) = sync::broadcast::channel(16);
+        let mut readers = [first, tx.subscribe(), tx.subscribe(), tx.subscribe()];
+        measure(load, async || {
+            tx.send(1_u64).unwrap();
+            for rx in &mut readers {
+                black_box(rx.recv().await.unwrap());
+            }
+        })
+    }),
+    pair!("broadcast wake", |sync, load| {
+        let (tx, mut rx) = sync::broadcast::channel(16);
+        measure(load, async || {
+            let mut wait = pin!(rx.recv());
+            park(wait.as_mut());
+            tx.send(1_u64).unwrap();
+            black_box(wait.await.unwrap());
+        })
+    }),
+    pair!("broadcast overwrite", |sync, load| {
+        let (tx, _lagging) = sync::broadcast::channel(16);
+        measure(load, async || {
+            black_box(tx.send(1_u64).unwrap());
         })
     }),
     pair!("watch send", |sync, load| {

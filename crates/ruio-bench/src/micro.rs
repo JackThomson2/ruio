@@ -60,6 +60,8 @@
 //!   plain, and its option a system call, in both rows.
 //! - `broadcast`: a value to another task and one back through broadcast
 //!   channels with one receiver each.
+//! - `broadcast publishers`: aggregate sends by two threads to one broadcast
+//!   ring with a lagging subscriber. The peer uses `--cpu` + 2 if available.
 //! - `watch`: a value to another task and one back through watch channels:
 //!   each way a send, and a wait for the change.
 //! - `remote`: a value sent to a thread of its own, which sends one back
@@ -403,6 +405,7 @@ pub(crate) const ALL: &[Micro] = &[
         ruio: ruio_broadcast,
         tokio: Some(tokio_broadcast),
     },
+    sync::BROADCAST_PUBLISHERS,
     Micro {
         name: "watch",
         ruio: ruio_watch,
