@@ -25,6 +25,7 @@ pub mod mutex;
 pub mod notify;
 pub mod once_cell;
 pub mod oneshot;
+#[cfg(not(all(test, ruio_loom)))]
 pub(crate) mod park;
 pub mod rwlock;
 pub mod semaphore;
@@ -71,7 +72,7 @@ impl fmt::Display for TryLockError {
 
 impl std::error::Error for TryLockError {}
 
-#[cfg(all(test, not(target_family = "wasm")))]
+#[cfg(all(test, not(ruio_loom), not(target_family = "wasm")))]
 macro_rules! poll_once {
     ($fut:expr) => {{
         let mut fut = $fut;
@@ -82,7 +83,7 @@ macro_rules! poll_once {
     }};
 }
 
-#[cfg(all(test, not(target_family = "wasm")))]
+#[cfg(all(test, not(ruio_loom), not(target_family = "wasm")))]
 pub(crate) use poll_once;
 
 #[cfg(all(test, not(target_family = "wasm")))]
@@ -93,10 +94,12 @@ pub(crate) mod test_rt {
 
     /// Keep the same participants and assertions while doing less work in
     /// the interpreter.
+    #[cfg(not(ruio_loom))]
     pub(crate) const fn repetitions<T: Copy>(native: T, interpreted: T) -> T {
         if cfg!(miri) { interpreted } else { native }
     }
 
+    #[cfg(not(ruio_loom))]
     pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
         tokio::runtime::Builder::new_current_thread()
             .enable_time()
@@ -105,6 +108,7 @@ pub(crate) mod test_rt {
             .block_on(future)
     }
 
+    #[cfg(not(ruio_loom))]
     pub(crate) fn block_on_mt<F: Future>(workers: usize, future: F) -> F::Output {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(workers)
@@ -139,6 +143,7 @@ pub(crate) mod test_rt {
         .await
     }
 
+    #[cfg(not(ruio_loom))]
     pub(crate) async fn race_biased<A: Future, B: Future>(
         a: A,
         b: B,

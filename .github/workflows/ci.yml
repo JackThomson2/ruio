@@ -67,7 +67,7 @@ jobs:
 
   miri:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - name: Install nightly with Miri
@@ -84,7 +84,7 @@ jobs:
       - name: Install the toolchain from rust-toolchain.toml
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
-      - name: Model task completion and park/unpark races
+      - name: Model synchronization, task completion and park/unpark races
         run: bash ci/loom.sh
 
   macos:

@@ -2876,19 +2876,32 @@ sketch's `send_all(chunk).timeout(d)` is `write_all(chunk).timeout(d)`;
   has finished with it. `ci/asan.sh` runs every test under AddressSanitizer
   with leak detection (nightly, `-Zbuild-std`). Miri cannot model io_uring,
   so this is the main safety net for kernel-owned memory.
-- **Miri.** `bash ci/miri.sh` runs the runtime, join-handle and abort tests
-  on the park engine, the buffer tests including the local pool, and the
-  oneshot ownership and waker tests. It checks the actual task allocations
-  and raw wakers with strict provenance, without issuing native I/O.
+- **Miri.** `bash ci/miri.sh` interprets the whole `ruio-sync` unit suite
+  with all features, including cancellation, intrusive waiter unlinking,
+  contended locks, payload drops, pool reuse and cooperative yielding.
+  The park engine runs the local channel, stream, task, join-set and
+  timer tests without native I/O; the portable buffer suite includes the
+  local pool. The interpreter keeps isolation, borrow and leak checks
+  and uses strict provenance. Stress tests run fewer iterations than in
+  native CI, not a mock implementation.
   Install `rustup toolchain install nightly --component miri --component rust-src`;
   `RUIO_NIGHTLY` selects a different nightly.
-- **Loom.** `bash ci/loom.sh` races one blocking job against the first poll,
-  waker replacement, or drop of its handle. The tests run the worker's
-  completion and the handle's real `poll` and `drop` with a Loom atomic
-  state word and checked cells. A separate model races the park engine's
-  condition-variable wait against a remote unpark; no timeout can mask a
-  lost wake. The pool queue, OS threads and native I/O engines are outside
-  these models. Only this test build needs Loom.
+- **Loom.** `bash ci/loom.sh` exercises the real handoff protocols with
+  modeled synchronization. For channels (oneshot, bounded and unbounded
+  MPSC, watch and broadcast) the models check registration versus
+  publication or close, reservation transfer, final values and payload
+  ownership. For `Mutex`, `RwLock`, `Semaphore`, `Notify`, `Barrier`,
+  `OnceCell`, `CancellationToken` and `TaskTracker` they check selected
+  races such as dropping a waiter during a grant, publishing initial
+  data, cancelling a child and observing a completed generation. Other
+  models check blocking-job completion and the park engine's unpark
+  handshake. To run just the semaphore models, for example:
+  `RUSTFLAGS='--cfg ruio_loom' cargo test --locked -p ruio-sync --lib semaphore::loom_tests::`.
+  These are small, bounded schedules, not exhaustive verification of each
+  API. Local-only channels and cooperative budgets belong to the Miri and
+  native suites. Models assume the acquire/release contract of internal
+  wait-list locks; native parking, allocator reuse and OS I/O are not
+  simulated. Normal builds do not depend on Loom.
 - **Fault injection.** `ENOBUFS`, `EAGAIN` and `ECANCELED` completions, and
   tiny rings to force a full submission queue and completion overflow, and
   to end multishot accepts with a burst of connections. Tiny file tables

@@ -163,7 +163,7 @@ impl<F: Future> Future for Cooperative<F> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(ruio_loom)))]
 mod tests {
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::task::Waker;
