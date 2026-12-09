@@ -17,8 +17,9 @@ use std::path::Path;
 
 use ruio_sys as sys;
 
-use super::Install;
-use crate::{Completion, Descriptor, Driver, Fd, Operation, PolledFd};
+use super::{Install, Read};
+use crate::buf::{BufResult, IoBufMut};
+use crate::{Completion, Descriptor, DirectFd, Driver, Fd, Operation, PolledFd};
 
 /// A path as the kernel reads it, ending in a nul byte.
 fn c_path(path: &Path) -> io::Result<CString> {
@@ -105,21 +106,51 @@ impl OpenAt {
         self.install = Install::Direct(driver.id());
         self
     }
-}
 
-// SAFETY: the entry points to the path and to the boxed `open_how`, which the
-// operation owns and which stay put when it moves. An open posts one
-// completion.
-unsafe impl Operation for OpenAt {
-    type Output = io::Result<Descriptor>;
+    /// Opens the file in place of `slot` and reads its start into `buf`.
+    /// The open and read are linked on the slot's own ring. The kernel
+    /// releases the old file as it installs the new one; there is no
+    /// intervening close request or wait to learn the descriptor number.
+    ///
+    /// Returns the same slot, now owning the new file, and the number of
+    /// bytes read. As for [`Read`], the buffer comes back on error too.
+    ///
+    /// # Errors
+    ///
+    /// What the open or read reports, or `EBADF` if the slot's ring is gone.
+    /// A failed open cancels the read; it never reads the previous file.
+    /// Error and cancellation leave closing the slot to the usual
+    /// best-effort drop of a [`DirectFd`].
+    pub async fn replace_and_read<B: IoBufMut>(
+        self,
+        slot: DirectFd,
+        buf: B,
+    ) -> BufResult<(DirectFd, usize), B> {
+        let Some(driver) = slot.driver() else {
+            return (Err(io::Error::from_raw_os_error(libc::EBADF)), buf);
+        };
+        let open = OpenInSlot {
+            open: self,
+            index: slot.slot(),
+        };
+        let read = SlotRead {
+            read: Read::at(slot.fd(), buf, 0),
+            slot,
+        };
+        // IORING_FEAT_LINKED_FILE is part of the baseline: the read looks
+        // up its fixed file when it issues, not when the SQEs are submitted.
+        let (opened, (slot, (read, buf))) = driver.op(open).link(driver.op(read)).await;
+        (opened.and(read).map(|n| (slot, n)), buf)
+    }
 
-    fn prepare(&mut self, sqe: &mut sys::io_uring_sqe) {
+    fn prepare_open(&mut self, sqe: &mut sys::io_uring_sqe, file_index: u32) {
         // The kernel refuses close-on-exec for a direct descriptor, which has
         // nothing to close.
         let cloexec = libc::O_CLOEXEC as u64;
-        match self.install {
-            Install::Plain => self.how.flags |= cloexec,
-            Install::Direct(_) => self.how.flags &= !cloexec,
+        if file_index == 0 {
+            self.how.flags |= cloexec;
+        } else {
+            self.how.flags &= !cloexec;
         }
         let tmpfile = libc::O_TMPFILE as u64;
         let creates =
@@ -132,11 +163,62 @@ unsafe impl Operation for OpenAt {
         sqe.addr = path_addr(&self.path);
         sqe.off = (&raw const *self.how).expose_provenance() as u64;
         sqe.len = mem::size_of::<libc::open_how>() as u32;
-        sqe.file_index = self.install.file_index();
+        sqe.file_index = file_index;
+    }
+}
+
+// SAFETY: the entry points to the path and to the boxed `open_how`, which the
+// operation owns and which stay put when it moves. An open posts one
+// completion.
+unsafe impl Operation for OpenAt {
+    type Output = io::Result<Descriptor>;
+
+    fn prepare(&mut self, sqe: &mut sys::io_uring_sqe) {
+        self.prepare_open(sqe, self.install.file_index());
     }
 
     fn complete(self, completion: Completion) -> Self::Output {
         completion.result().map(|res| self.install.descriptor(res))
+    }
+}
+
+/// The destination is already owned by the linked read. A successful
+/// open in a specific slot returns zero, not a newly allocated descriptor.
+struct OpenInSlot {
+    open: OpenAt,
+    index: u32,
+}
+
+// SAFETY: as for `OpenAt`; only the destination index differs.
+unsafe impl Operation for OpenInSlot {
+    type Output = io::Result<()>;
+
+    fn prepare(&mut self, sqe: &mut sys::io_uring_sqe) {
+        self.open.prepare_open(sqe, self.index + 1);
+    }
+
+    fn complete(self, completion: Completion) -> Self::Output {
+        completion.result().map(drop)
+    }
+}
+
+/// Keep the slot in the last member of the link: even if the future is
+/// dropped, the slot cannot be reused while the kernel can still read it.
+struct SlotRead<B> {
+    read: Read<B>,
+    slot: DirectFd,
+}
+
+// SAFETY: `Read` owns the buffer and prepares and completes the only SQE.
+unsafe impl<B: IoBufMut> Operation for SlotRead<B> {
+    type Output = (DirectFd, BufResult<usize, B>);
+
+    fn prepare(&mut self, sqe: &mut sys::io_uring_sqe) {
+        self.read.prepare(sqe);
+    }
+
+    fn complete(self, completion: Completion) -> Self::Output {
+        (self.slot, self.read.complete(completion))
     }
 }
 

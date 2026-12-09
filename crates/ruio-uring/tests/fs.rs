@@ -120,6 +120,55 @@ fn files_open_as_direct_descriptors() {
 }
 
 #[test]
+fn replacing_a_direct_file_reads_only_the_new_file() {
+    let driver = Driver::builder().files(2).build().unwrap();
+    let scratch = Scratch::new("replace");
+    let old = scratch.path("old");
+    let new = scratch.path("new");
+    fs::write(&old, b"old").unwrap();
+    fs::write(&new, b"new file").unwrap();
+    let open = || {
+        let op = OpenAt::new(&old).unwrap().direct(&driver);
+        let Descriptor::Direct(file) = block_on(&driver, driver.op(op)).unwrap() else {
+            panic!("expected a direct descriptor");
+        };
+        file
+    };
+    // Replace a nonzero slot: the open's zero CQE is not its index.
+    let (a, b) = (open(), open());
+    let (_occupied, slot) = if a.slot() == 0 { (a, b) } else { (b, a) };
+    let index = slot.slot();
+
+    let read = OpenAt::new(&new)
+        .unwrap()
+        .replace_and_read(slot, Vec::with_capacity(3));
+    let (result, buf) = block_on(&driver, read);
+    let (slot, n) = result.unwrap();
+    assert_eq!(slot.slot(), index);
+    assert_eq!((n, buf.as_slice()), (3, &b"new"[..]));
+    let (rest, buf) = block_on(&driver, driver.op(Read::at(slot.fd(), buf, 3)));
+    assert_eq!(rest.unwrap(), 3);
+    assert_eq!(buf, b" fi");
+
+    let missing = OpenAt::new(scratch.path("missing")).unwrap();
+    let (result, buf) = block_on(&driver, missing.replace_and_read(slot, buf));
+    assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::ENOENT));
+    assert_eq!(buf, b" fi", "the cancelled read left the buffer alone");
+
+    // A read error after the replacement and a future abandoned in flight
+    // must also leave the slot available to the next open.
+    let write_only = OpenAt::new(&new).unwrap().flags(libc::O_WRONLY);
+    let (result, buf) = block_on(&driver, write_only.replace_and_read(open(), buf));
+    assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EBADF));
+    let mut abandoned = Box::pin(OpenAt::new(&new).unwrap().replace_and_read(open(), buf));
+    assert!(poll_once(&mut abandoned).is_pending());
+    driver.submit().unwrap();
+    drop(abandoned);
+    settle(&driver);
+    drop(open());
+}
+
+#[test]
 fn statx_reports_on_files_by_path_and_by_descriptor() {
     let driver = Driver::new().unwrap();
     let scratch = Scratch::new("statx");
