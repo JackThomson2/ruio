@@ -1,6 +1,6 @@
 //! Pooled socket reads through the local adapter, on either backend.
 
-#![cfg(all(feature = "tokio", any(ruio_iocp, ruio_uring)))]
+#![cfg(all(feature = "tokio", any(ruio_compat_ring, ruio_compat_generic)))]
 
 mod support;
 

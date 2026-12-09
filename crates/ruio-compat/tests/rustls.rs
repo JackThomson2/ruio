@@ -80,7 +80,7 @@ fn serve_one(
 #[ruio::test]
 async fn hyper_serves_https_through_the_adapters() -> io::Result<()> {
     let (server_config, client_config) = configs();
-    #[cfg(any(ruio_uring, ruio_iocp))]
+    #[cfg(any(ruio_compat_ring, ruio_compat_generic))]
     let reads = Reads::Pool(8, 4096);
     #[cfg(ruio_kqueue)]
     let reads = Reads::Buffer(4096);

@@ -191,7 +191,7 @@ mod tokio_io {
 }
 
 /// Files through the local completion-based adapters.
-#[cfg(any(ruio_uring, ruio_iocp))]
+#[cfg(any(ruio_compat_ring, ruio_compat_generic))]
 mod files {
     use std::path::PathBuf;
 
@@ -418,7 +418,7 @@ mod futures_io {
 
     /// A write that fails, as the peer has closed the connection, fails the
     /// writes after it, and the flush of a completion-based adapter.
-    #[cfg(any(ruio_uring, ruio_iocp))]
+    #[cfg(any(ruio_compat_ring, ruio_compat_generic))]
     #[ruio::test]
     async fn a_failed_write_fails_what_comes_after() -> io::Result<()> {
         let (client, server) = connected().await?;
