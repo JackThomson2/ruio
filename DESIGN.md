@@ -892,8 +892,10 @@ baseline are used only when probed.
   deadline moves the timers down through every level on the way. Woken at
   each slot instead, a task sleeping a second at a time woke its runtime
   2.6 times a sleep, 100 ms 2.1 times and 10 ms 1.5 times; now once. A
-  slot of more than 64 timers still reports its start. The wheel holds a task
-  of the thread's runtime by a local reference, as a task holds the one
+  slot known to share one deadline and slack reports that window from
+  its head; otherwise a slot of more than 64 timers reports its start.
+  The wheel holds a task of the thread's runtime by a local reference,
+  as a task holds the one
   awaiting its handle, so arming and firing a timer take no atomic
   operation; and a sleep polled inside the runtime takes the clock as the
   pass read it, which the scheduler reads at most once a pass, so one that

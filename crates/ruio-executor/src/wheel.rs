@@ -37,7 +37,7 @@ const MAX_DISTANCE: u64 = 1 << (SLOT_BITS * LEVELS as u32);
 const NONE: u32 = u32::MAX;
 
 /// How many timers of a slot the wheel looks through for the earliest
-/// deadline among them. A slot with more reports its start, where its
+/// deadline among them. A mixed slot with more reports its start, where its
 /// timers move down a level, as the earliest bound the wheel knows in
 /// constant time, and no slack. The wheel looks through as many more, in
 /// the slots that follow, for their slack.
@@ -87,6 +87,9 @@ pub(crate) struct Wheel {
 struct Level {
     /// Bit `n` is set when slot `n` holds a timer.
     occupied: u64,
+    /// A set bit means all timers in the slot have the head's deadline
+    /// and slack. A removal need not rediscover uniformity.
+    uniform: u64,
     /// The first timer of each slot's list.
     heads: [u32; SLOTS],
 }
@@ -129,6 +132,7 @@ impl Wheel {
             elapsed: 0,
             levels: [(); LEVELS].map(|()| Level {
                 occupied: 0,
+                uniform: 0,
                 heads: [NONE; SLOTS],
             }),
             entries: Vec::new(),
@@ -174,7 +178,7 @@ impl Wheel {
     pub(crate) fn retime(&mut self, key: Key, deadline: u64) -> Option<bool> {
         let deadline = self.within_reach(deadline);
         let entry = self.entry_mut(key)?;
-        let State::Queued { level, .. } = entry.state else {
+        let State::Queued { level, slot, .. } = entry.state else {
             return None;
         };
         let old = entry.deadline;
@@ -188,6 +192,8 @@ impl Wheel {
         if old >> shift != deadline >> shift {
             self.unlink(key.index);
             self.link(key.index);
+        } else {
+            self.levels[level as usize].uniform &= !(1 << slot);
         }
         Some(true)
     }
@@ -227,9 +233,9 @@ impl Wheel {
     }
 
     /// When the wheel next has timers due, if it has any. They are due at
-    /// the earliest deadline of the first slot's timers, or, for a slot with
-    /// more than [`SCAN_LIMIT`] timers, at the tick its timers move down a
-    /// level at, or fire, which is before any of them is due. Waking at a
+    /// the earliest deadline of the first slot's timers. If inspecting
+    /// [`SCAN_LIMIT`] entries does not establish that deadline, use the
+    /// start of the slot, when its timers move down or fire. Waking at a
     /// timer's deadline rather than at each slot it moves down through
     /// spares a sleeper a wake-up per level: [`advance`](Self::advance)
     /// moves the timers down as it goes.
@@ -262,11 +268,12 @@ impl Wheel {
         Some(due)
     }
 
-    /// When the timers of a slot are due, if it holds no more than `left`
-    /// of them, which it counts off: at the earliest of their deadlines,
-    /// and by the earliest of their deadlines with their slack added.
+    /// When the timers of a slot are due, inspecting at most `left`
+    /// entries. In a uniform slot the head represents the whole list.
     fn scan(&self, level: usize, slot: usize, left: &mut usize) -> Option<Expiration> {
-        let mut index = self.levels[level].heads[slot];
+        let level = &self.levels[level];
+        let uniform = level.uniform & (1 << slot) != 0;
+        let mut index = level.heads[slot];
         let mut due = Expiration::at(u64::MAX);
         while *left != 0 {
             *left -= 1;
@@ -278,7 +285,7 @@ impl Wheel {
             let latest = entry.deadline.saturating_add(entry.slack.into());
             due.latest = due.latest.min(latest);
             index = next;
-            if index == NONE {
+            if uniform || index == NONE {
                 return Some(due);
             }
         }
@@ -363,6 +370,14 @@ impl Wheel {
         let level = level_for(self.elapsed, deadline);
         let slot = slot_for(deadline, level);
         let head = self.levels[level].heads[slot];
+        if head == NONE {
+            self.levels[level].uniform |= 1 << slot;
+        } else if self.levels[level].uniform & (1 << slot) != 0 {
+            let first = &self.entries[head as usize];
+            if first.deadline != deadline || first.slack != self.entries[index as usize].slack {
+                self.levels[level].uniform &= !(1 << slot);
+            }
+        }
         if let Some(State::Queued { prev, .. }) = self
             .entries
             .get_mut(head as usize)
@@ -565,6 +580,28 @@ mod tests {
         assert_eq!(wheel.next_expiration(), Some(Expiration::at(4096)));
         wheel.remove(keys[0]);
         assert_eq!(wheel.next_expiration(), Some(Expiration::at(4100)));
+    }
+
+    #[test]
+    fn a_crowded_uniform_slot_needs_no_wake_to_move_its_timers_down() {
+        let mut wheel = Wheel::new();
+        let (_, waker) = flag();
+        let due = 4164;
+        let keys: Vec<_> = (0..=SCAN_LIMIT)
+            .map(|_| wheel.insert(due, 5, held(&waker)))
+            .collect();
+        assert_eq!(
+            wheel.next_expiration(),
+            Some(Expiration {
+                earliest: due,
+                latest: due + 5
+            })
+        );
+        // Reset the tail, not the head that represented the whole slot.
+        wheel.retime(keys[0], due - 1).unwrap();
+        assert_eq!(wheel.next_expiration(), Some(Expiration::at(4096)));
+        assert_eq!(advance(&mut wheel, due - 1), 1);
+        assert_eq!(advance(&mut wheel, due), SCAN_LIMIT);
     }
 
     #[test]
