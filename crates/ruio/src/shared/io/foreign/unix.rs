@@ -1,15 +1,6 @@
 use std::io;
 use std::os::fd::AsRawFd;
 
-#[cfg(ruio_uring)]
-pub(crate) fn interest(events: u32) -> super::Interest {
-    if events & libc::POLLOUT as u32 != 0 {
-        super::Interest::WRITABLE
-    } else {
-        super::Interest::READABLE
-    }
-}
-
 /// The level now, including error and hangup. A stale readiness hint must
 /// yield WouldBlock so the reactor clears it and waits for the next edge.
 pub(crate) fn level(fd: &impl AsRawFd, events: u32) -> io::Result<usize> {

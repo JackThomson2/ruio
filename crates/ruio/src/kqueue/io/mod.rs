@@ -5,6 +5,8 @@ use std::future::poll_fn;
 use std::io;
 use std::os::fd::AsFd;
 
+// The engine's runtime on its thread, which `foreign` asks for.
+use ruio_kqueue::Handle as Native;
 use ruio_kqueue::{Handle, Interest, Registration as NativeRegistration};
 
 mod descriptor;

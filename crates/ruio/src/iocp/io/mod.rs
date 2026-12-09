@@ -62,6 +62,9 @@
 //! through a pipe in the kernel, and the two `AsyncFd`s, which wait for a
 //! descriptor of any kind to be ready.
 
+// The engine's runtime on its thread, which `foreign` asks for.
+use ruio_iocp::Iocp as Native;
+
 use crate::buf::{IoBuf, IoBufMut};
 use crate::fs::{self, File};
 use crate::net::{self, TcpStream};

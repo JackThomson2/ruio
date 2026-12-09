@@ -23,13 +23,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::task::{Context, Poll, Wake, Waker};
 
-#[cfg(ruio_iocp)]
-use ruio_iocp::Iocp as Native;
-#[cfg(ruio_kqueue)]
-use ruio_kqueue::Handle as Native;
-#[cfg(ruio_uring)]
-use ruio_uring::Driver as Native;
-
+// The engine's runtime on a thread, whose `current` says whether one runs
+// there: the `io` module that includes this file names it for its engine.
+use super::Native;
 use super::portable::Interest;
 
 #[cfg(unix)]
@@ -38,8 +34,6 @@ mod platform;
 #[cfg(windows)]
 #[path = "foreign/windows.rs"]
 mod platform;
-#[cfg(not(ruio_kqueue))]
-pub(crate) use platform::interest;
 pub(crate) use platform::level;
 
 /// An executor's reactor, used by portable sockets and listeners (and on

@@ -66,7 +66,8 @@ use std::task::{Context, Poll, ready};
 
 use ruio_iocp::portable::{HandleWait, Pipe, ReadyWait, Socket, events};
 
-use super::foreign::{Foreign, Subscription, Task, interest};
+use super::foreign::{Foreign, Subscription, Task};
+use super::portable::Interest;
 use crate::buf::{BufResult, IoBufs};
 use crate::coop;
 
@@ -80,6 +81,15 @@ pub(crate) const READABLE: u32 = events::READABLE;
 
 /// The events a write, and a connect, wait for.
 pub(crate) const WRITABLE: u32 = events::WRITABLE;
+
+/// The interest the foreign reactor is asked for, for a wait for `events`.
+fn interest(events: u32) -> Interest {
+    if events & events::SEND != 0 {
+        Interest::WRITABLE
+    } else {
+        Interest::READABLE
+    }
+}
 
 /// The most buffers of an owned vector one write of
 /// [`PortableWriteAllVectored`] takes, from the stack: a vector of more is

@@ -56,7 +56,8 @@ use std::task::{Context, Poll, ready};
 use ruio_uring::buf::{BufResult, IoBufs};
 use ruio_uring::{PortableFd, ReadyWait};
 
-use super::foreign::{Foreign, Subscription, Task, interest};
+use super::foreign::{Foreign, Subscription, Task};
+use super::portable::Interest;
 use crate::coop;
 
 #[path = "../../shared/io/portable_scalar.rs"]
@@ -71,6 +72,15 @@ pub(crate) const READABLE: u32 = libc::POLLIN as u32;
 
 /// The events a write waits for.
 pub(crate) const WRITABLE: u32 = libc::POLLOUT as u32;
+
+/// The interest the foreign reactor is asked for, for a wait for `events`.
+fn interest(events: u32) -> Interest {
+    if events & WRITABLE != 0 {
+        Interest::WRITABLE
+    } else {
+        Interest::READABLE
+    }
+}
 
 /// The most buffers one vectored write takes, as Linux's `IOV_MAX`; a write
 /// given more writes what the first of them hold.

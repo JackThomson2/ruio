@@ -56,6 +56,9 @@
 //! }
 //! ```
 
+// The engine's runtime on its thread, which `foreign` asks for.
+use ruio_uring::Driver as Native;
+
 use crate::buf::{IoBuf, IoBufMut};
 use crate::fs::{self, File};
 use crate::net::{self, TcpStream, UnixStream};
