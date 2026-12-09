@@ -778,6 +778,17 @@ unsafe fn drop_notified(notify: &Notify, stage: u8, node: NonNull<Waiter>) {
         // Already unlinked by `notify_waiters()`; no permit to forward.
         return;
     }
+    // SAFETY: The future owns the pinned node and entered a waiting stage.
+    unsafe { cancel_waiter(notify, node) };
+}
+
+/// Withdraw the waiter or forward its unconsumed single notification.
+///
+/// # Safety
+/// `node` is the dropping future's pinned waiter. It was linked under
+/// `notify.waiters` and may since have been removed by a notifier.
+#[inline(never)]
+unsafe fn cancel_waiter(notify: &Notify, node: NonNull<Waiter>) {
     let (old_waker, next_waker) = {
         let mut list = notify.waiters.lock();
         // SAFETY: Holding `notify.waiters`.
