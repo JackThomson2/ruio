@@ -20,13 +20,19 @@ use crate::orphan::Payload;
 pub struct Completion {
     res: i32,
     flags: u32,
+    /// First extension word on a CQE32 ring, zero on ordinary rings.
+    pub(crate) extra: u64,
 }
 
 impl Completion {
     /// A completion with the given result and `IORING_CQE_F_*` flags.
     #[inline]
     pub const fn new(res: i32, flags: u32) -> Self {
-        Self { res, flags }
+        Self {
+            res,
+            flags,
+            extra: 0,
+        }
     }
 
     /// A completion reporting `err`, as for an operation that could not be

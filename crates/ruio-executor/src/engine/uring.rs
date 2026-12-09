@@ -75,6 +75,13 @@ impl Builder {
         self
     }
 
+    /// Registers a NIC receive queue for TCP zero-copy receive; see
+    /// [`ruio_uring::Builder::zc_rx`]. Disabled by default.
+    pub fn zc_rx(mut self, config: ruio_uring::ZcRxConfig) -> Self {
+        self.engine = self.engine.zc_rx(config);
+        self
+    }
+
     /// Sets the number of slots in the ring's registered file table, which
     /// holds direct descriptors; see [`ruio_uring::Builder::files`].
     pub fn files(mut self, slots: u32) -> Self {

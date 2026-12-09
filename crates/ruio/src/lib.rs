@@ -304,8 +304,9 @@ pub mod uring {
     pub use ruio_sys as sys;
     pub use ruio_uring::{
         BaselineError, Chain, Completion, Descriptor, DirectFd, Driver, Entered, Fd, Link, MultiOp,
-        Multishot, NapiConfig, Op, Operation, PortableFd, PortableOp, Probe, ReadyWait, RemoteRing,
-        SentFd, SockAddr, Stats, Unparker, clear_foreign_ring, foreign_ring, ops, set_foreign_ring,
+        Multishot, NapiConfig, Op, Operation, PortableFd, PortableOp, Probe, ReadyWait,
+        RecvZcStream, RemoteRing, SentFd, SockAddr, Stats, Unparker, ZcRxChunk, ZcRxConfig,
+        clear_foreign_ring, foreign_ring, ops, set_foreign_ring,
     };
 }
 

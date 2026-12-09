@@ -216,6 +216,25 @@ const LAYOUTS: &[Layout] = &[
         tv_sec => tv_sec,
         tv_nsec => tv_nsec,
     }),
+    layout!(io_uring_napi, in_header: true, {
+        busy_poll_to => busy_poll_to, prefer_busy_poll => prefer_busy_poll,
+    }),
+    layout!(io_uring_region_desc, in_header: true, {
+        user_addr => user_addr, size => size, flags => flags, mmap_offset => mmap_offset,
+    }),
+    layout!(io_uring_zcrx_rqe, in_header: true, {
+        off => off, len => len,
+    }),
+    layout!(io_uring_zcrx_offsets, in_header: true, {
+        head => head, tail => tail, rqes => rqes,
+    }),
+    layout!(io_uring_zcrx_area_reg, in_header: true, {
+        addr => addr, len => len, rq_area_token => rq_area_token, flags => flags,
+    }),
+    layout!(io_uring_zcrx_ifq_reg, in_header: true, {
+        if_idx => if_idx, if_rxq => if_rxq, rq_entries => rq_entries, flags => flags,
+        area_ptr => area_ptr, region_ptr => region_ptr, offsets => offsets, zcrx_id => zcrx_id,
+    }),
 ];
 
 /// Lists constant tables by name, with their values widened to `u64`.
@@ -363,11 +382,16 @@ fn abi_matches_kernel_header() {
             &format!("sizeof({ty})"),
             layout.size as u64,
         );
-        program.check(
-            format!("align {name}"),
-            &format!("_Alignof({ty})"),
-            layout.align as u64,
-        );
+        // The original NAPI ABI ended in a reserved u64. Its size and used
+        // offsets are unchanged; newer headers split it into two u32s.
+        if name != "io_uring_napi" || contains_word(&header_text, "IO_URING_NAPI_TRACKING_DYNAMIC")
+        {
+            program.check(
+                format!("align {name}"),
+                &format!("_Alignof({ty})"),
+                layout.align as u64,
+            );
+        }
         for &(field, offset) in layout.fields {
             if program.present(field, !layout.in_header) {
                 let key = format!("offset {name}.{field}");
@@ -445,11 +469,15 @@ fn abi_matches_kernel_header() {
     );
 }
 
-/// Every structure and constant table in `src/abi.rs` must be covered above,
+/// Every structure and constant table in the ABI modules must be covered above,
 /// so that a new definition cannot escape the header check.
 #[test]
 fn every_definition_is_checked() {
-    let source = include_str!("../src/abi.rs");
+    let source = concat!(
+        include_str!("../src/abi.rs"),
+        "\n",
+        include_str!("../src/net.rs")
+    );
     let declared = |prefix: &str, suffix: &str| -> Vec<String> {
         source
             .lines()

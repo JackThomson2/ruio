@@ -105,6 +105,10 @@ impl<T: Multishot> MultiOp<T> {
         }
     }
 
+    pub(crate) fn driver(&self) -> &Driver {
+        &self.driver
+    }
+
     /// The next item, submitting the request first if it is not armed, or
     /// `None` if the request has ended.
     pub fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<T::Item>> {

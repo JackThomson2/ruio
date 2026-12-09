@@ -561,6 +561,15 @@ runs and as it shuts down.
   Over loopback the kernel copies the data when it reaches the peer's
   socket, so the threshold for choosing it automatically waits for a
   [benchmark across two machines](#comparing-copied-and-zero-copy-tcp-sends).
+- TCP zero-copy receive (6.15) is opt-in. `Builder::zc_rx` registers a
+  dedicated NIC queue and pinned payload area on the main ring; this ring
+  alone uses 32-byte completions. `Driver::recv_zc` takes ownership of the
+  socket, and each positive receive completion lends its byte range until
+  the last use of the returned chunk. Each chunk keeps the ring alive and
+  returns one refill entry on drop, even if other chunks share the page.
+  This requires a suitable NIC, queue steering and `CAP_NET_ADMIN`;
+  ordinary multishot receives need none of these. Loopback data can be
+  copied into the area and is not evidence of NIC zero-copy.
 - Registered buffers for file I/O (`READ_FIXED`, `WRITE_FIXED`).
 - Polled I/O (`IORING_SETUP_IOPOLL`), on a second ring: a read or a write
   of a file opened for direct I/O on a block device with poll queues can

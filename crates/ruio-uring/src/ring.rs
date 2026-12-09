@@ -16,7 +16,6 @@ use crate::mem::Mapping;
 /// any other, and polls as it is entered; see [`Ring::enter`].
 const UNSUPPORTED_FLAGS: u32 = sys::IORING_SETUP_SQPOLL
     | sys::IORING_SETUP_SQE128
-    | sys::IORING_SETUP_CQE32
     | sys::IORING_SETUP_NO_MMAP
     | sys::IORING_SETUP_REGISTERED_FD_ONLY
     | sys::IORING_SETUP_CQE_MIXED
@@ -109,6 +108,8 @@ struct CompletionQueue {
     tail: *mut u32,
     mask: u32,
     cqes: *const sys::io_uring_cqe,
+    /// Fixed-width 32-byte entries, as required for zero-copy receive.
+    wide: bool,
     /// One past the last entry read. The kernel may reuse entries up to here
     /// once the [`Completions`] that read them, as it is dropped, publishes
     /// the head.
@@ -150,8 +151,9 @@ impl Ring {
         } else {
             0
         };
-        let cq_len =
-            cq_off.cqes as usize + params.cq_entries as usize * size_of::<sys::io_uring_cqe>();
+        let wide = params.flags & sys::IORING_SETUP_CQE32 != 0;
+        let stride = size_of::<sys::io_uring_cqe>() << usize::from(wide);
+        let cq_len = cq_off.cqes as usize + params.cq_entries as usize * stride;
         let rings = Mapping::shared(fd.as_fd(), sys::IORING_OFF_SQ_RING, sq_len.max(cq_len))?;
         let sqes = Mapping::shared(
             fd.as_fd(),
@@ -192,6 +194,7 @@ impl Ring {
             tail: field(cq_off.tail),
             mask: params.cq_entries - 1,
             cqes: rings.ptr().wrapping_byte_add(cq_off.cqes as usize).cast(),
+            wide,
             local_head: 0,
         };
         let (enter_fd, enter_flags) = match register(&fd) {
@@ -539,23 +542,45 @@ impl Completions<'_> {
     }
 }
 
+/// A completion copied out before its slot is returned to the kernel.
+pub(crate) struct Cqe {
+    pub(crate) user_data: u64,
+    pub(crate) res: i32,
+    pub(crate) flags: u32,
+    pub(crate) extra: u64,
+}
+
 impl Iterator for Completions<'_> {
-    type Item = sys::io_uring_cqe;
+    type Item = Cqe;
 
     #[inline]
-    fn next(&mut self) -> Option<sys::io_uring_cqe> {
+    fn next(&mut self) -> Option<Cqe> {
         if self.cq.local_head == self.tail {
             return None;
         }
+        let index = (self.cq.local_head & self.cq.mask) as usize;
         let cqe = self
             .cq
             .cqes
-            .wrapping_add((self.cq.local_head & self.cq.mask) as usize);
+            .wrapping_add(index << usize::from(self.cq.wide));
         self.cq.local_head = self.cq.local_head.wrapping_add(1);
         // SAFETY: the entry lies before the tail the kernel published, so the
         // acquire load that read the tail makes its contents visible, and the
         // kernel does not reuse it until the head is released past it.
-        Some(unsafe { cqe.read() })
+        let base = unsafe { cqe.read() };
+        let extra = if self.cq.wide {
+            // SAFETY: the mapping and stride include a second 16 bytes in
+            // each slot. They are published and returned with the base CQE.
+            unsafe { cqe.wrapping_add(1).cast::<u64>().read() }
+        } else {
+            0
+        };
+        Some(Cqe {
+            user_data: base.user_data,
+            res: base.res,
+            flags: base.flags,
+            extra,
+        })
     }
 }
 
@@ -675,7 +700,7 @@ mod tests {
 
     #[test]
     fn no_ops_complete_with_their_user_data() {
-        let mut variants = vec![FLAGS];
+        let mut variants = vec![FLAGS, FLAGS | sys::IORING_SETUP_CQE32];
         if crate::Probe::detect()
             .unwrap()
             .supports_setup_flags(sys::IORING_SETUP_NO_SQARRAY)
@@ -692,6 +717,27 @@ mod tests {
             assert_eq!(ring.queued(), 0);
             assert_eq!(ring.completions().next().map(|cqe| cqe.user_data), None);
         }
+    }
+
+    #[test]
+    fn wide_completions_keep_their_extensions_across_wrap() {
+        // Each entry is two pairs of words: the base CQE, then its extension.
+        let slots = [[1_u64, 0, 0xa012, 0], [2, 0, 0xbeef, 0]];
+        let mut head = u32::MAX;
+        let mut tail = 1;
+        let mut cq = CompletionQueue {
+            head: &raw mut head,
+            tail: &raw mut tail,
+            mask: 1,
+            cqes: slots.as_ptr().cast(),
+            wide: true,
+            local_head: head,
+        };
+        let read: Vec<_> = Completions { cq: &mut cq, tail }
+            .map(|entry| (entry.user_data, entry.extra))
+            .collect();
+        assert_eq!(read, [(2, 0xbeef), (1, 0xa012)]);
+        assert_eq!(head, tail);
     }
 
     #[test]

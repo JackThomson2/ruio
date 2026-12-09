@@ -28,10 +28,11 @@ use crate::ops::InstallPolled;
 use crate::orphan::Payload;
 use crate::portable;
 use crate::remote::{Remote, RemoteRing, Request};
-use crate::ring::Ring;
+use crate::ring::{Cqe, Ring};
 use crate::stream::{MultiOp, Multishot, Stranded};
 use crate::table::{IGNORED, Outcome, StreamQueue, Table};
 use crate::unpark::{Notify, Unparker};
+use crate::zcrx::{Area, ZcRxConfig};
 
 /// The `user_data` of the poll on the eventfd that unparkers write to.
 const WAKE: u64 = IGNORED - 1;
@@ -98,6 +99,7 @@ pub struct Builder {
     files: Option<u32>,
     /// Whether the polled ring is created with the driver.
     polled: bool,
+    zcrx: Option<ZcRxConfig>,
 }
 
 impl Builder {
@@ -111,6 +113,7 @@ impl Builder {
             shutdown_timeout: Duration::from_secs(1),
             files: None,
             polled: false,
+            zcrx: None,
         }
     }
 
@@ -159,6 +162,15 @@ impl Builder {
         self
     }
 
+    /// Dedicates a network interface's RX queue to this ring for TCP
+    /// zero-copy receive. Only this configuration uses 32-byte CQEs.
+    /// Building the driver fails if the registration is refused; see
+    /// [`ZcRxConfig`] for device and privilege requirements.
+    pub fn zc_rx(mut self, config: ZcRxConfig) -> Self {
+        self.zcrx = Some(config);
+        self
+    }
+
     /// Creates the driver.
     ///
     /// # Errors
@@ -175,7 +187,20 @@ impl Builder {
             .map_err(|err| io::Error::new(io::ErrorKind::Unsupported, err))?;
         let entries = self.entries.max(2);
         let cq_entries = entries.saturating_mul(4);
-        let ring = Ring::new(entries, cq_entries, SETUP_FLAGS)?;
+        let flags = if self.zcrx.is_some() {
+            if !probe.supports_opcode(sys::IORING_OP_RECV_ZC)
+                || !probe.supports_setup_flags(sys::IORING_SETUP_CQE32)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "no zero-copy receive",
+                ));
+            }
+            SETUP_FLAGS | sys::IORING_SETUP_CQE32
+        } else {
+            SETUP_FLAGS
+        };
+        let ring = Ring::new(entries, cq_entries, flags)?;
         let files = match self.files {
             Some(0) => 0,
             Some(slots) => {
@@ -196,6 +221,10 @@ impl Builder {
             None
         };
         let notify = Arc::new(Notify::new()?);
+        let zcrx = self
+            .zcrx
+            .map(|config| Area::register(&ring, config))
+            .transpose()?;
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let remote = Remote::new(id, ring.raw_fd(), Unparker::new(Arc::clone(&notify)));
         let state = RefCell::new(Inner {
@@ -229,6 +258,7 @@ impl Builder {
                 ..Timer::default()
             },
             state,
+            zcrx,
         });
         DRIVERS.with(|drivers| {
             let mut drivers = drivers.borrow_mut();
@@ -391,6 +421,8 @@ struct Shared {
     notify: Arc<Notify>,
     timer: Timer,
     state: RefCell<Inner>,
+    /// Dropped after the ring: it pins both mappings until it closes.
+    zcrx: Option<Rc<Area>>,
 }
 
 /// The wake timer's state; see [`Driver::wake_at`].
@@ -595,6 +627,15 @@ impl Driver {
     /// polled.
     pub fn stream<T: Multishot>(&self, request: T) -> MultiOp<T> {
         MultiOp::new(self.clone(), request)
+    }
+
+    pub(crate) fn zcrx_area(&self) -> io::Result<&Rc<Area>> {
+        self.inner.zcrx.as_ref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                "no RX queue registered on this ring",
+            )
+        })
     }
 
     /// Leaves `operations` to finish as a chain with nobody waiting for them:
@@ -2273,9 +2314,10 @@ fn route(
     wakers: &mut Vec<Waker>,
     released: &mut Vec<(Payload, Completion)>,
     deliveries: &mut Vec<u64>,
-    cqe: sys::io_uring_cqe,
+    cqe: Cqe,
 ) {
-    let completion = Completion::new(cqe.res, cqe.flags);
+    let mut completion = Completion::new(cqe.res, cqe.flags);
+    completion.extra = cqe.extra;
     match table.complete(cqe.user_data, completion) {
         Outcome::Wake(Some(waker)) => wakers.push(waker),
         Outcome::Wake(None) | Outcome::Ignore => {}

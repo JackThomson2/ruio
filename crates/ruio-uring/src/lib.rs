@@ -85,6 +85,7 @@ mod sockaddr;
 mod stream;
 mod table;
 mod unpark;
+mod zcrx;
 
 pub use ruio_engine::LocalWaker;
 
@@ -100,3 +101,4 @@ pub use remote::{RemoteRing, SentFd};
 pub use sockaddr::SockAddr;
 pub use stream::{MultiOp, Multishot};
 pub use unpark::Unparker;
+pub use zcrx::{RecvZcStream, ZcRxChunk, ZcRxConfig};

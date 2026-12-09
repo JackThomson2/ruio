@@ -17,7 +17,7 @@ use futures_core::stream::{FusedStream, Stream};
 
 use crate::buf::{BufBundle, BufLease};
 use crate::ops::{AcceptStream, Datagram, PollStream, ReadStream, RecvFromStream, RecvStream};
-use crate::{Descriptor, MultiOp, Multishot};
+use crate::{Descriptor, MultiOp, Multishot, RecvZcStream, ZcRxChunk};
 
 impl<T: Multishot> Stream for MultiOp<T> {
     type Item = T::Item;
@@ -66,6 +66,20 @@ impl Stream for RecvStream {
 /// Terminated once the peer has shut down or an error has been yielded.
 impl FusedStream for RecvStream {
     #[inline]
+    fn is_terminated(&self) -> bool {
+        self.is_ended()
+    }
+}
+
+impl Stream for RecvZcStream {
+    type Item = io::Result<ZcRxChunk>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        RecvZcStream::poll_next(self.get_mut(), cx)
+    }
+}
+
+impl FusedStream for RecvZcStream {
     fn is_terminated(&self) -> bool {
         self.is_ended()
     }
