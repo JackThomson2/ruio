@@ -24,12 +24,11 @@ use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::pin::Pin;
 use std::ptr::NonNull;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
 use std::task::{Context, Poll, Waker, ready};
 
-use crate::park::{WaitMutex, WaitMutexGuard};
-
 use crate::notify::{WakeBatch, waker_eq};
+use crate::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
+use crate::sync::lock::{WaitMutex, WaitMutexGuard};
 
 const CLOSED: isize = 1 << 0;
 const HAS_WAITERS: isize = 1 << 1;
@@ -234,32 +233,36 @@ impl Semaphore {
     /// Maximum number of permits a semaphore may hold (`usize::MAX >> 3`).
     pub const MAX_PERMITS: usize = usize::MAX >> 3;
 
-    /// Creates a new semaphore with `permits` initial permits.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `permits > Semaphore::MAX_PERMITS`.
-    #[inline]
-    pub const fn new(permits: usize) -> Self {
-        assert!(
-            permits <= Self::MAX_PERMITS,
-            "a semaphore may not have more than MAX_PERMITS permits"
-        );
-        Self::const_new(permits)
+    crate::sync::const_fn! {
+        /// Creates a new semaphore with `permits` initial permits.
+        ///
+        /// # Panics
+        ///
+        /// Panics if `permits > Semaphore::MAX_PERMITS`.
+        #[inline]
+        pub const fn new(permits: usize) -> Self {
+            assert!(
+                permits <= Self::MAX_PERMITS,
+                "a semaphore may not have more than MAX_PERMITS permits"
+            );
+            Self::const_new(permits)
+        }
     }
 
-    /// Creates a new semaphore with `permits` initial permits in a `const`
-    /// context.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `permits > Semaphore::MAX_PERMITS`.
-    #[inline]
-    pub const fn const_new(permits: usize) -> Self {
-        assert!(permits <= Self::MAX_PERMITS);
-        Self {
-            state: AtomicIsize::new((permits as isize) << PERMIT_SHIFT),
-            waiters: WaitMutex::new(WaitQueue::new()),
+    crate::sync::const_fn! {
+        /// Creates a new semaphore with `permits` initial permits in a `const`
+        /// context.
+        ///
+        /// # Panics
+        ///
+        /// Panics if `permits > Semaphore::MAX_PERMITS`.
+        #[inline]
+        pub const fn const_new(permits: usize) -> Self {
+            assert!(permits <= Self::MAX_PERMITS);
+            Self {
+                state: AtomicIsize::new((permits as isize) << PERMIT_SHIFT),
+                waiters: WaitMutex::new(WaitQueue::new()),
+            }
         }
     }
 
@@ -1273,5 +1276,7 @@ impl Drop for OwnedSemaphorePermit {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, ruio_loom))]
+mod loom_tests;
+#[cfg(all(test, not(ruio_loom)))]
 mod tests;
