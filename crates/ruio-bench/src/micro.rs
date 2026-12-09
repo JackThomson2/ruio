@@ -204,6 +204,7 @@
 //! - `hyper get 16`: the same from 16 tasks at once through one client and
 //!   its pool, the server a thread a connection over eight other cores.
 
+pub(crate) mod portable_tcp;
 mod pty;
 pub(crate) mod sync;
 

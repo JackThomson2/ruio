@@ -37,6 +37,10 @@
 //! implementations are polled on the same thread with the same no-op waker;
 //! ready operations and operations with a parked waiter have separate rows.
 //!
+//! `ruio-bench portable-tcp` times hostname lookup, fresh TCP connect and
+//! small reads on a reused connection. It compares the polling worker's ring,
+//! a foreign ring, and the polling Tokio thread's reactor.
+//!
 //! `ruio-bench randread` compares random reads with direct I/O against fio's,
 //! on a file or block device: for each queue depth, ruio's reader and fio's
 //! io_uring engine each run in a process of their own on the same CPU, with
@@ -72,6 +76,7 @@
 //! ruio-bench scale-run ruio|tokio [--cores N] [--connections N] [--size BYTES] [--seconds S]
 //!                                 [--warmup S]
 //! ruio-bench micro|sync [--only LIST] [--runs N] [--seconds S] [--cpu N]
+//! ruio-bench portable-tcp [--samples N] [--cpu N]
 //! ruio-bench cold-read DIR [--runs N] [--cpu N]
 //! ```
 
@@ -120,6 +125,7 @@ const USAGE: &str =
        ruio-bench scale-run ruio|tokio [--cores N] [--connections N] [--size BYTES] \
                      [--seconds S] [--warmup S]
        ruio-bench micro|sync [--only LIST] [--runs N] [--seconds S] [--cpu N]
+       ruio-bench portable-tcp [--samples N] [--cpu N]
        ruio-bench cold-read DIR [--runs N] [--cpu N]";
 
 fn main() {
@@ -141,6 +147,10 @@ fn main() {
         Some("scale-run") => scale_run(&options),
         Some("micro") => micro(&options, micro::ALL),
         Some("sync") => micro(&options, micro::sync::ALL),
+        Some("portable-tcp") => {
+            micro::portable_tcp::run(options.get("cpu", 0)?, options.get("samples", 2000)?)
+                .map_err(|err| err.to_string())
+        }
         Some("cold-read") => cold_read(&options),
         _ => Err(USAGE.to_owned()),
     });
