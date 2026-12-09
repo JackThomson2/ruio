@@ -163,6 +163,49 @@ fn fifo_handoff_cancel_forwarding_repoll_and_waker_replace() {
 }
 
 #[test]
+#[should_panic(expected = "Lock polled after completion")]
+fn completed_wait_cannot_return_a_second_guard() {
+    let lock = Mutex::new(());
+    let held = lock.try_lock().unwrap();
+    let mut wait = std::pin::pin!(lock.lock());
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(wait.as_mut().poll(&mut cx).is_pending());
+    drop(held);
+    let Poll::Ready(_guard) = wait.as_mut().poll(&mut cx) else {
+        panic!("expected handoff");
+    };
+    let _ = wait.poll(&mut cx);
+}
+
+#[test]
+fn budget_yields_before_acquire_but_preserves_a_fifo_grant() {
+    let lock = Mutex::new(());
+    let held = lock.try_lock().unwrap();
+    let mut head = Box::pin(lock.lock());
+    let mut next = std::pin::pin!(lock.lock());
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(head.as_mut().poll(&mut cx).is_pending());
+    assert!(next.as_mut().poll(&mut cx).is_pending());
+    drop(held);
+
+    let free = Mutex::new(());
+    crate::coop::budgeted(|| {
+        for _ in 0..u8::MAX {
+            let Poll::Ready(step) = crate::coop::poll_proceed(&mut cx) else {
+                break;
+            };
+            step.made_progress();
+        }
+        assert!(std::pin::pin!(free.lock()).poll(&mut cx).is_pending());
+        assert!(free.try_lock().is_ok());
+        assert!(head.as_mut().poll(&mut cx).is_pending());
+        assert!(lock.try_lock().is_err());
+    });
+    drop(head);
+    assert!(next.poll(&mut cx).is_ready());
+}
+
+#[test]
 fn blocking_lock_and_blocking_lock_owned_across_threads() {
     let m = Arc::new(Mutex::new(0u32));
     let guard = m.try_lock().unwrap();

@@ -286,6 +286,16 @@ unsafe fn finish_waiter(node: NonNull<Waiter>) -> Waker {
     waker
 }
 
+/// The future already owns the lock. Keep that grant if the budget makes
+/// it yield; its next poll or its destructor will pick it up.
+#[inline]
+fn poll_granted(stage: &mut u8, cx: &mut Context<'_>) -> Poll<()> {
+    let coop = ready!(crate::coop::poll_proceed(cx));
+    coop.made_progress();
+    *stage = STAGE_DONE;
+    Poll::Ready(())
+}
+
 #[inline(always)]
 unsafe fn poll_lock_common(
     core: &MutexCore,
@@ -293,8 +303,8 @@ unsafe fn poll_lock_common(
     node: NonNull<Waiter>,
     cx: &mut Context<'_>,
 ) -> Poll<()> {
-    if *stage == STAGE_INIT {
-        if core.state.load(Ordering::Relaxed) == UNLOCKED {
+    match *stage {
+        STAGE_INIT if core.state.load(Ordering::Relaxed) == UNLOCKED => {
             let coop = ready!(crate::coop::poll_proceed(cx));
             if core.try_lock() {
                 coop.made_progress();
@@ -302,34 +312,24 @@ unsafe fn poll_lock_common(
                 return Poll::Ready(());
             }
         }
-        // SAFETY: Caller guarantees `node` points to pinned waiter storage for this future.
-        return unsafe { poll_lock_slow(core, stage, node, cx) };
+        STAGE_INIT => {}
+        STAGE_PARKED => {
+            // SAFETY: The parked future keeps its initialized waiter pinned.
+            let waiter = unsafe { node.as_ref() };
+            if waiter.granted.load(Ordering::Acquire) != 0 {
+                *stage = STAGE_GRANTED;
+                return poll_granted(stage, cx);
+            }
+            // SAFETY: The poller is the sole writer of the waker slot;
+            // a racing handoff reads it without changing its contents.
+            if unsafe { waker_eq(waiter.waker.get().cast::<Waker>(), cx.waker()) } {
+                return Poll::Pending;
+            }
+        }
+        STAGE_GRANTED => return poll_granted(stage, cx),
+        _ => panic!("Lock polled after completion"),
     }
-
-    if *stage == STAGE_GRANTED {
-        let coop = ready!(crate::coop::poll_proceed(cx));
-        coop.made_progress();
-        *stage = STAGE_DONE;
-        return Poll::Ready(());
-    }
-
-    // `STAGE_PARKED`
-    // SAFETY: `node` is pinned, initialized while parked, and alive while polled.
-    let waiter = unsafe { node.as_ref() };
-    if waiter.granted.load(Ordering::Acquire) != 0 {
-        *stage = STAGE_GRANTED;
-        let coop = ready!(crate::coop::poll_proceed(cx));
-        coop.made_progress();
-        *stage = STAGE_DONE;
-        return Poll::Ready(());
-    }
-    // Zero-lock same-waker re-poll.
-    // SAFETY: While parked (`granted == 0`), `waker` is initialized and
-    // releasers only perform read-only `ptr::read` under `wait_lock`.
-    if unsafe { waker_eq(waiter.waker.get().cast::<Waker>().cast_const(), cx.waker()) } {
-        return Poll::Pending;
-    }
-    // SAFETY: Caller guarantees `node` points to pinned, initialized waiter storage.
+    // SAFETY: `node` is pinned storage, initialized only for the parked case.
     unsafe { poll_lock_slow(core, stage, node, cx) }
 }
 
@@ -351,10 +351,7 @@ unsafe fn poll_lock_slow(
             *stage = STAGE_GRANTED;
             drop(guard);
             drop(cloned);
-            let coop = ready!(crate::coop::poll_proceed(cx));
-            coop.made_progress();
-            *stage = STAGE_DONE;
-            return Poll::Ready(());
+            return poll_granted(stage, cx);
         }
         let waker_ptr = waiter.waker.get().cast::<Waker>();
         // SAFETY: Still queued under `wait_lock`; `waker` is initialized and exclusively accessed.
@@ -378,10 +375,7 @@ unsafe fn poll_lock_slow(
         *stage = STAGE_GRANTED;
         drop(q);
         drop(cloned);
-        let coop = ready!(crate::coop::poll_proceed(cx));
-        coop.made_progress();
-        *stage = STAGE_DONE;
-        return Poll::Ready(());
+        return poll_granted(stage, cx);
     }
 
     // Initialize `Waiter` lazily here so the uncontended fast path never
