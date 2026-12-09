@@ -6,5 +6,8 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[target.'cfg(ruio_loom)'.dev-dependencies]
+loom.workspace = true
+
 [lints]
 workspace = true

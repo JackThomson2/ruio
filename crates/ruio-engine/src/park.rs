@@ -12,9 +12,14 @@ use std::fmt;
 use std::io;
 use std::marker::PhantomData;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{OnceLock, PoisonError};
 use std::time::{Duration, Instant};
+
+#[cfg(all(test, ruio_loom))]
+use loom::sync::{Arc, Condvar, Mutex, atomic::AtomicBool};
+#[cfg(not(all(test, ruio_loom)))]
+use std::sync::{Arc, Condvar, Mutex, atomic::AtomicBool};
 
 use crate::{Build, Engine, LocalWaker, Unpark};
 
@@ -229,7 +234,26 @@ pub struct Entered {
     _thread: PhantomData<Rc<()>>,
 }
 
-#[cfg(test)]
+#[cfg(all(test, ruio_loom))]
+mod loom_tests {
+    use super::Parker;
+    use crate::{Engine, Unpark};
+
+    #[test]
+    fn an_unpark_is_not_lost_between_checking_and_waiting() {
+        loom::model(|| {
+            let parker = Parker::new();
+            let remote = parker.unparker();
+            let worker = loom::thread::spawn(move || remote.unpark());
+            // With no timer or timeout, a missed notification deadlocks.
+            parker.park(None).unwrap();
+            worker.join().unwrap();
+            assert!(!parker.has_work(), "the park consumed the notification");
+        });
+    }
+}
+
+#[cfg(all(test, not(ruio_loom)))]
 mod tests {
     use std::time::{Duration, Instant};
 

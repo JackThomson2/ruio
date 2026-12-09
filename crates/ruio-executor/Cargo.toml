@@ -43,7 +43,7 @@ libc.workspace = true
 futures-util = { version = "0.3.34", default-features = false }
 
 [target.'cfg(ruio_loom)'.dev-dependencies]
-loom = { version = "0.7.3", features = ["futures"] }
+loom = { workspace = true, features = ["futures"] }
 
 [[bench]]
 name = "timers"
