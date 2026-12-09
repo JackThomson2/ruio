@@ -17,6 +17,8 @@ use super::File;
 pub(super) enum Call {
     SyncAll,
     SyncData,
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "watchos"))]
+    SyncBarrier,
     SetLen(u64),
     Allocate(u64, u64),
 }
@@ -69,6 +71,8 @@ impl<F> Future for FileCall<'_, F> {
                     let job = ruio_executor::spawn_blocking(move || match call {
                         Call::SyncAll => file.sync_all(),
                         Call::SyncData => file.sync_data(),
+                        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "watchos"))]
+                        Call::SyncBarrier => super::barrier(&file),
                         Call::SetLen(len) => file.set_len(len),
                         Call::Allocate(offset, len) => super::allocate(&file, offset, len),
                     });
@@ -108,5 +112,8 @@ impl<F> fmt::Debug for FileCall<'_, F> {
 pub type SyncAll<'a> = FileCall<'a>;
 /// The future of [`File::sync_data`].
 pub type SyncData<'a> = FileCall<'a>;
+/// The future of [`File::sync_barrier`].
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "watchos"))]
+pub type SyncBarrier<'a> = FileCall<'a>;
 /// The future of [`File::set_len`].
 pub type SetLen<'a> = FileCall<'a>;

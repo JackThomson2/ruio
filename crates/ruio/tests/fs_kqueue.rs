@@ -6,6 +6,7 @@ mod support;
 use std::io;
 use std::marker::PhantomData;
 use std::rc::Rc;
+use std::time::Duration;
 
 use ruio::buf::{BufPool, IoBuf, IoBufMut};
 use ruio::fs::{self, File};
@@ -69,6 +70,28 @@ async fn positioned_io_preserves_the_sequential_position() -> io::Result<()> {
     assert_eq!(tail.0, b"XY");
     file.sync_data().await?;
     file.sync_all().await
+}
+
+/// A barrier between two writes, the second timed as the other calls on
+/// the blocking pool can be: the file keeps both.
+#[ruio::test]
+async fn a_barrier_between_two_writes_keeps_both() -> io::Result<()> {
+    let path = std::env::temp_dir().join(format!("ruio-fs-barrier-{}", std::process::id()));
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .await?;
+    std::fs::remove_file(path)?;
+    file.write_all_at("journal", 0).await.0?;
+    within(file.sync_barrier()).await?;
+    file.write_all_at(" change", 7).await.0?;
+    within(file.sync_barrier().timeout(Duration::from_secs(10))).await?;
+    let (n, read) = file.read_at(Vec::with_capacity(14), 0).await;
+    assert_eq!(n?, 14);
+    assert_eq!(read, b"journal change");
+    Ok(())
 }
 
 // Query aligned offsets well inside each region under test. Never infer

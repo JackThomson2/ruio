@@ -29,7 +29,7 @@ pub use kqueue_transfer::{Read, Write};
 #[path = "pool_call.rs"]
 mod pool_call;
 use pool_call::Call;
-pub use pool_call::{FileCall, SetLen, SyncAll, SyncData};
+pub use pool_call::{FileCall, SetLen, SyncAll, SyncBarrier, SyncData};
 #[path = "pool_dir.rs"]
 mod pool_dir;
 pub use pool_dir::{
@@ -52,7 +52,7 @@ use pool_poll::Polling;
 /// pending operations and seek to the logical position before switching
 /// from buffered reads to sequential I/O through another interface.
 pub mod portable {
-    pub use super::{Allocate, File, Read, SetLen, SyncAll, SyncData, Write};
+    pub use super::{Allocate, File, Read, SetLen, SyncAll, SyncBarrier, SyncData, Write};
 }
 
 /// The future of [`File::allocate`], which is `Send`.
@@ -94,6 +94,22 @@ fn read_into_spare(
     // SAFETY: the call initialized the first `n` bytes of the spare capacity.
     unsafe { buf.set_len(buf.len() + n) };
     Ok(n)
+}
+
+/// Flushes `file`'s writes to its device and has the device keep them ahead
+/// of every write that follows, as `fcntl(F_BARRIERFSYNC)` does.
+fn barrier(file: &fs::File) -> io::Result<()> {
+    loop {
+        // SAFETY: the descriptor is open for the call, and F_BARRIERFSYNC
+        // takes no argument.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_BARRIERFSYNC) } != -1 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
 }
 
 /// An open file. Sequential operations share its position; await each in
@@ -218,14 +234,31 @@ impl File {
         Write::new(&self.inner, buf, None)
     }
 
-    /// Flushes the file's data and metadata to its device.
+    /// Flushes the file's data and metadata to its device, and has the
+    /// device flush its cache, with `fcntl(F_FULLFSYNC)`, as the standard
+    /// library does. That drains the device's whole queue, which costs time
+    /// and, on a phone, energy and wear: writes that need only reach the
+    /// device in order take [`Self::sync_barrier`] instead.
     pub fn sync_all(&self) -> SyncAll<'_> {
         FileCall::new(self.inner.clone(), Call::SyncAll)
     }
 
-    /// Flushes the file's data and the metadata needed to retrieve it.
+    /// Flushes the file's data and the metadata needed to retrieve it, as
+    /// [`Self::sync_all`] does: `fcntl(F_FULLFSYNC)` flushes both.
     pub fn sync_data(&self) -> SyncData<'_> {
         FileCall::new(self.inner.clone(), Call::SyncData)
+    }
+
+    /// Flushes the file's writes to its device, and has the device keep them,
+    /// and those of every file flushed before on it, ahead of every write
+    /// that follows, with `fcntl(F_BARRIERFSYNC)`. It does not wait for the
+    /// writes to be durable: when it returns, nothing is known of which
+    /// are. Writes that need only land in order, a journal's before the
+    /// change it records, say, take this rather than [`Self::sync_all`],
+    /// whose flush of the device's cache costs far more, as Apple has iOS
+    /// apps do unless they need their data durable.
+    pub fn sync_barrier(&self) -> SyncBarrier<'_> {
+        FileCall::new(self.inner.clone(), Call::SyncBarrier)
     }
 
     /// Truncates or extends this file without changing its position.

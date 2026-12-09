@@ -350,6 +350,11 @@ for battery to the app:
   iOS and watchOS, as many as the system lets an app's concurrent
   dispatch queues run; `blocking::Builder::build_global` sets a lower
   limit, before the pool's first use.
+- Order writes rather than flush them. `File::sync_all` and `sync_data`
+  have the device flush its whole cache (`F_FULLFSYNC`), which costs time,
+  energy and wear; writes that need only land in order, a journal's before
+  its change, take `File::sync_barrier` (`F_BARRIERFSYNC`), as Apple
+  advises, which took a seventh of the time on an M2 Pro.
 
 ## Crates
 

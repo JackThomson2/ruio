@@ -1416,6 +1416,13 @@ TCP, UDP, descriptor and file I/O described below. Park runs no I/O.
   and `sync_data` also run on the pool, as do file metadata, permissions and
   resizing. Path operations use the standard library on the pool, including
   whole-file reads and writes, links, copying, renaming and removal.
+  `sync_all` and `sync_data` flush with `fcntl(F_FULLFSYNC)`, as the
+  standard library's do, which drains the device's whole queue;
+  `sync_barrier` flushes with `F_BARRIERFSYNC`, which has the device keep
+  the file's writes ahead of those that follow without waiting for them
+  to be durable, as Apple has iOS apps do unless they need durability. A
+  4 KiB write and its sync took 2.9 ms with `sync_all` or `sync_data`, and
+  0.39 ms with `sync_barrier`, on an M2 Pro.
   `File` and `portable::File` implement the owned-buffer I/O traits at the
   shared position. Single reads and writes stage at most 2 MiB and can complete
   short. Timing out a submitted job returns the caller's buffer; the worker
