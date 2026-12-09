@@ -29,13 +29,13 @@ use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
 use std::ptr::NonNull;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::task::{Context, Poll, Waker, ready};
 
 use crate::TryLockError;
 use crate::blocking::{assert_not_in_async_context, block_on_sync_future};
 use crate::notify::{WakeBatch, waker_eq};
-use crate::park::RawWaitLock;
+use crate::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use crate::sync::lock::RawWaitLock;
 
 const DEFAULT_MAX_READERS: u32 = u32::MAX >> 3;
 
@@ -48,6 +48,7 @@ const KIND_READ: u8 = 0;
 const KIND_WRITE: u8 = 1;
 
 const STAGE_INIT: u8 = 0;
+// Only a parked future owns an initialized waiter; a granted future owns just the reservation.
 const STAGE_PARKED: u8 = 1;
 const STAGE_GRANTED: u8 = 2;
 const STAGE_DONE: u8 = 3;
@@ -297,13 +298,15 @@ unsafe fn count_front_readers(mut cur: Option<NonNull<Waiter>>, limit: u64) -> (
 }
 
 impl RwLockCore {
-    #[inline]
-    const fn new(max_readers: u32) -> Self {
-        Self {
-            state: AtomicU64::new(0),
-            max_readers,
-            wait_lock: RawWaitLock::new(),
-            waiters: UnsafeCell::new(WaitQueue::new()),
+    crate::sync::const_fn! {
+        #[inline]
+        const fn new(max_readers: u32) -> Self {
+            Self {
+                state: AtomicU64::new(0),
+                max_readers,
+                wait_lock: RawWaitLock::new(),
+                waiters: UnsafeCell::new(WaitQueue::new()),
+            }
         }
     }
 
@@ -605,7 +608,11 @@ unsafe fn poll_wait_common(
         return unsafe { poll_wait_slow(core, kind, stage, node, cx) };
     }
 
-    if *stage == STAGE_GRANTED {
+    if *stage >= STAGE_GRANTED {
+        assert!(
+            *stage == STAGE_GRANTED,
+            "RwLock future polled after completion"
+        );
         let coop = ready!(crate::coop::poll_proceed(cx));
         coop.made_progress();
         *stage = STAGE_DONE;
@@ -616,6 +623,9 @@ unsafe fn poll_wait_common(
     // SAFETY: `node` is pinned, initialized while parked, and alive while polled.
     let waiter = unsafe { node.as_ref() };
     if waiter.granted.load(Ordering::Acquire) != 0 {
+        // SAFETY: The release store to `granted` was the last access by the releaser.
+        // The waker has been taken and the initialized waiter is now ours to drop.
+        unsafe { node.as_ptr().drop_in_place() };
         *stage = STAGE_GRANTED;
         let coop = ready!(crate::coop::poll_proceed(cx));
         coop.made_progress();
@@ -649,8 +659,11 @@ unsafe fn poll_wait_slow(
         let waiter = unsafe { node.as_ref() };
         if waiter.granted.load(Ordering::Relaxed) != 0 {
             drop(guard);
-            drop(cloned);
+            // SAFETY: The queue lock synchronizes with the releaser's last node access.
+            // The waker has been taken and the initialized waiter is now ours to drop.
+            unsafe { node.as_ptr().drop_in_place() };
             *stage = STAGE_GRANTED;
+            drop(cloned);
             let coop = ready!(crate::coop::poll_proceed(cx));
             coop.made_progress();
             *stage = STAGE_DONE;
@@ -762,32 +775,37 @@ unsafe fn poll_wait_slow(
 #[cold]
 #[inline(never)]
 unsafe fn drop_wait_common(core: &RwLockCore, kind: u8, stage: u8, node: NonNull<Waiter>) {
-    let release = |c: &RwLockCore| {
-        if kind == KIND_READ {
-            c.unlock_read();
-        } else {
-            c.unlock_write();
+    if stage == STAGE_PARKED {
+        // SAFETY: The future owns the pinned, initialized node while parked.
+        if unsafe { cancel_parked_waiter(core, node) } {
+            return;
         }
-    };
-
-    if stage == STAGE_GRANTED {
-        release(core);
-        return;
+        // SAFETY: The releaser has unlinked the node and taken its waker.
+        // No one else can access it after publishing the grant.
+        unsafe { node.as_ptr().drop_in_place() };
     }
 
-    // `STAGE_PARKED`: fast lock-free check first.
+    if kind == KIND_READ {
+        core.unlock_read();
+    } else {
+        core.unlock_write();
+    }
+}
+
+/// Unlink and drop a cancelled node, or return false if it has already been granted.
+///
+/// # Safety
+/// `node` is pinned, initialized, and owned by the cancelled future.
+unsafe fn cancel_parked_waiter(core: &RwLockCore, node: NonNull<Waiter>) -> bool {
     // SAFETY: `node` is initialized while parked and owned by caller for the duration of drop.
     let waiter = unsafe { node.as_ref() };
     if waiter.granted.load(Ordering::Acquire) != 0 {
-        release(core);
-        return;
+        return false;
     }
 
     let mut q = core.lock_waiters();
     if waiter.granted.load(Ordering::Relaxed) != 0 {
-        drop(q);
-        release(core);
-        return;
+        return false;
     }
 
     let was_head = q.head == Some(node);
@@ -803,12 +821,15 @@ unsafe fn drop_wait_common(core: &RwLockCore, kind: u8, stage: u8, node: NonNull
     } else {
         None
     };
+    // SAFETY: We unlinked the node and took its waker while holding `wait_lock`.
+    unsafe { node.as_ptr().drop_in_place() };
     if was_head || q.is_empty() {
         core.wake_waiters_locked(q);
     } else {
         drop(q);
     }
     drop(waker);
+    true
 }
 
 /// Asynchronous write-preferring reader-writer lock.
@@ -824,10 +845,12 @@ unsafe impl<T: ?Sized + Send> Send for RwLock<T> {}
 unsafe impl<T: ?Sized + Send + Sync> Sync for RwLock<T> {}
 
 impl<T: Sized> RwLock<T> {
-    /// Creates a new `RwLock` wrapping `value`.
-    #[inline]
-    pub const fn new(value: T) -> Self {
-        Self::const_new(value)
+    crate::sync::const_fn! {
+        /// Creates a new `RwLock` wrapping `value`.
+        #[inline]
+        pub const fn new(value: T) -> Self {
+            Self::const_new(value)
+        }
     }
 
     /// Creates a new `RwLock` wrapping `value` with at most `max_reads`
@@ -845,24 +868,28 @@ impl<T: Sized> RwLock<T> {
         Self::const_with_max_readers(value, max_reads)
     }
 
-    /// Creates a new `RwLock` wrapping `value` in a `const` context.
-    #[inline]
-    pub const fn const_new(value: T) -> Self {
-        Self::const_with_max_readers(value, DEFAULT_MAX_READERS)
+    crate::sync::const_fn! {
+        /// Creates a new `RwLock` wrapping `value` in a `const` context.
+        #[inline]
+        pub const fn const_new(value: T) -> Self {
+            Self::const_with_max_readers(value, DEFAULT_MAX_READERS)
+        }
     }
 
-    /// Creates a new `RwLock` wrapping `value` with at most `max_reads`
-    /// concurrent readers in a `const` context.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `max_reads > u32::MAX >> 3`.
-    #[inline]
-    pub const fn const_with_max_readers(value: T, max_reads: u32) -> Self {
-        assert!(max_reads <= DEFAULT_MAX_READERS);
-        Self {
-            core: RwLockCore::new(max_reads),
-            value: UnsafeCell::new(value),
+    crate::sync::const_fn! {
+        /// Creates a new `RwLock` wrapping `value` with at most `max_reads`
+        /// concurrent readers in a `const` context.
+        ///
+        /// # Panics
+        ///
+        /// Panics if `max_reads > u32::MAX >> 3`.
+        #[inline]
+        pub const fn const_with_max_readers(value: T, max_reads: u32) -> Self {
+            assert!(max_reads <= DEFAULT_MAX_READERS);
+            Self {
+                core: RwLockCore::new(max_reads),
+                value: UnsafeCell::new(value),
+            }
         }
     }
 
@@ -1129,7 +1156,8 @@ impl<T: ?Sized> Drop for Read<'_, T> {
         if self.stage == STAGE_INIT || self.stage == STAGE_DONE {
             return;
         }
-        let node = NonNull::from(&self.waiter).cast::<Waiter>();
+        // SAFETY: The address of the waiter field cannot be null.
+        let node = unsafe { NonNull::new_unchecked((&raw mut self.waiter).cast::<Waiter>()) };
         // SAFETY: `self` was pinned whenever `stage` left `STAGE_INIT`.
         unsafe { drop_wait_common(&self.lock.core, KIND_READ, self.stage, node) };
     }
@@ -1184,7 +1212,8 @@ impl<T: ?Sized> Drop for ReadOwned<T> {
             return;
         }
         if let Some(lock) = self.lock.as_deref() {
-            let node = NonNull::from(&self.waiter).cast::<Waiter>();
+            // SAFETY: The address of the waiter field cannot be null.
+            let node = unsafe { NonNull::new_unchecked((&raw mut self.waiter).cast::<Waiter>()) };
             // SAFETY: `self` was pinned whenever `stage` left `STAGE_INIT`.
             unsafe { drop_wait_common(&lock.core, KIND_READ, self.stage, node) };
         }
@@ -1228,7 +1257,8 @@ impl<T: ?Sized> Drop for Write<'_, T> {
         if self.stage == STAGE_INIT || self.stage == STAGE_DONE {
             return;
         }
-        let node = NonNull::from(&self.waiter).cast::<Waiter>();
+        // SAFETY: The address of the waiter field cannot be null.
+        let node = unsafe { NonNull::new_unchecked((&raw mut self.waiter).cast::<Waiter>()) };
         // SAFETY: `self` was pinned whenever `stage` left `STAGE_INIT`.
         unsafe { drop_wait_common(&self.lock.core, KIND_WRITE, self.stage, node) };
     }
@@ -1277,7 +1307,8 @@ impl<T: ?Sized> Drop for WriteOwned<T> {
             return;
         }
         if let Some(lock) = self.lock.as_deref() {
-            let node = NonNull::from(&self.waiter).cast::<Waiter>();
+            // SAFETY: The address of the waiter field cannot be null.
+            let node = unsafe { NonNull::new_unchecked((&raw mut self.waiter).cast::<Waiter>()) };
             // SAFETY: `self` was pinned whenever `stage` left `STAGE_INIT`.
             unsafe { drop_wait_common(&lock.core, KIND_WRITE, self.stage, node) };
         }
@@ -1971,5 +2002,7 @@ impl<T: ?Sized, U: ?Sized + fmt::Display> fmt::Display for OwnedRwLockMappedWrit
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, ruio_loom))]
+mod loom_tests;
+#[cfg(all(test, not(ruio_loom)))]
 mod tests;
