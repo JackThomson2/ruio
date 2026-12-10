@@ -397,10 +397,14 @@ impl<T> Sender<T> {
     }
 
     /// Completes when the receiver is closed or dropped (sticky across callers).
+    #[inline]
     pub async fn closed(&self) {
+        if self.is_closed() {
+            return;
+        }
+        // The flag is set before the broadcast. Snapshot its generation
+        // before rechecking the flag so no close in between can be missed.
         let notified = self.inner.receiver_closed().notified();
-        let mut notified = std::pin::pin!(notified);
-        notified.as_mut().enable();
         if !self.is_closed() {
             notified.await;
         }

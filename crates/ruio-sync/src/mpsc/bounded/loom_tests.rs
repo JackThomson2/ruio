@@ -54,6 +54,19 @@ fn first_full_sender_races_one_free_slot() {
 }
 
 #[test]
+fn receiver_drop_races_close_wait_registration() {
+    for cap in [1, 2] {
+        loom::model(move || {
+            let (tx, rx) = channel::<()>(cap);
+            let receiver = thread::spawn(move || drop(rx));
+            // There is only one broadcast. Missing it would park forever.
+            block_on(tx.closed());
+            receiver.join().unwrap();
+        });
+    }
+}
+
+#[test]
 fn cancel_reserve_races_dequeue() {
     for cap in [1, 2] {
         loom::model(move || {

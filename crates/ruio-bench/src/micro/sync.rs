@@ -24,6 +24,8 @@
 //! receives one and completes the send. Each MPSC `batch` step enqueues
 //! 64 messages and takes them with `recv_many` into a reused buffer;
 //! `unbounded backlog` receives that batch one message at a time.
+//! `bounded closed` waits on an already-closed channel; `bounded closed
+//! rearm` registers and drops that wait while the channel is open.
 //! `blocking` pairs an immediate send with an already-ready `blocking_recv`.
 //! `oneshot` includes creating the channel. `watch send` replaces the value
 //! with no waiter; `watch wake` parks a receiver before the send.
@@ -325,6 +327,15 @@ pub(crate) const ALL: &[Micro] = &[
             black_box(rx.recv().await.unwrap());
             send.await.unwrap();
         })
+    }),
+    pair!("bounded closed", |sync, load| {
+        let (tx, mut rx) = sync::mpsc::channel::<()>(64);
+        rx.close();
+        measure(load, async || black_box(&tx).closed().await)
+    }),
+    pair!("bounded closed rearm", |sync, load| {
+        let (tx, _rx) = sync::mpsc::channel::<()>(64);
+        measure(load, async || park(black_box(&tx).closed()))
     }),
     pair!("bounded batch", |sync, load| {
         let (tx, mut rx) = sync::mpsc::channel(MPSC_BATCH);

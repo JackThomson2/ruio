@@ -392,11 +392,16 @@ fn permits_close_eof_and_drop_semantics() {
             let clone = tx.clone();
             let mut c1 = pin!(tx.closed());
             let mut c2 = pin!(clone.closed());
-            assert!(crate::poll_once!(&mut c1).is_pending());
-            assert!(crate::poll_once!(&mut c2).is_pending());
+            let wakes = [c1.as_mut(), c2.as_mut()].map(|wait| {
+                let counter = Arc::new(WakeCounter::default());
+                let waker = Waker::from(counter.clone());
+                assert!(wait.poll(&mut Context::from_waker(&waker)).is_pending());
+                counter
+            });
 
             rx.close();
             assert!(tx.is_closed() && rx.is_closed());
+            assert!(wakes.iter().all(|w| w.0.load(Ordering::Relaxed) != 0));
             assert!(crate::poll_once!(c1).is_ready());
             assert!(crate::poll_once!(c2).is_ready());
             // Sticky notification for late callers.
