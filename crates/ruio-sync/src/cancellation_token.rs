@@ -963,32 +963,25 @@ impl CancellationToken {
     /// Runs `fut` to completion and returns `Some(output)` unless this token is
     /// cancelled, in which case `fut` is dropped and `None` is returned.
     ///
-    /// Calling this on an already-cancelled token immediately returns `None`.
+    /// If the token is already cancelled on the first poll, this returns
+    /// `None` without polling `fut`.
     /// On subsequent polls, if `fut` and cancellation become ready together,
     /// completion of `fut` takes precedence.
     #[inline]
-    pub async fn run_until_cancelled<F>(&self, fut: F) -> Option<F::Output>
+    pub fn run_until_cancelled<F>(&self, fut: F) -> impl Future<Output = Option<F::Output>>
     where
         F: Future,
     {
-        if self.is_cancelled() {
-            None
-        } else {
-            RunUntilCancelledFuture {
-                cancellation: self.cancelled(),
-                future: fut,
-            }
-            .await
-        }
+        until_cancelled(self.cancelled(), fut)
     }
 
     /// Owned counterpart to [`CancellationToken::run_until_cancelled`].
     #[inline]
-    pub async fn run_until_cancelled_owned<F>(self, fut: F) -> Option<F::Output>
+    pub fn run_until_cancelled_owned<F>(self, fut: F) -> impl Future<Output = Option<F::Output>>
     where
         F: Future,
     {
-        self.run_until_cancelled(fut).await
+        until_cancelled(self.cancelled_owned(), fut)
     }
 }
 
@@ -1082,32 +1075,62 @@ impl Drop for WaitForCancellationFutureOwned {
     }
 }
 
-#[must_use = "futures do nothing unless polled"]
-struct RunUntilCancelledFuture<'a, F> {
-    cancellation: WaitForCancellationFuture<'a>,
-    future: F,
+trait CancellationWait: Future<Output = ()> {
+    fn token(&self) -> &CancellationToken;
 }
 
-impl<F: Future> Future for RunUntilCancelledFuture<'_, F> {
+impl CancellationWait for WaitForCancellationFuture<'_> {
+    #[inline]
+    fn token(&self) -> &CancellationToken {
+        self.token
+    }
+}
+
+impl CancellationWait for WaitForCancellationFutureOwned {
+    #[inline]
+    fn token(&self) -> &CancellationToken {
+        &self.token
+    }
+}
+
+/// Work and waiter each occupy one slot from construction through completion.
+/// Keep the waiter first so it unlinks before running the work's destructor.
+struct RunUntilCancelled<C, F> {
+    cancellation: C,
+    future: F,
+    started: bool,
+}
+
+#[inline]
+fn until_cancelled<C: CancellationWait, F: Future>(
+    cancellation: C,
+    future: F,
+) -> impl Future<Output = Option<F::Output>> {
+    crate::future::complete(RunUntilCancelled {
+        cancellation,
+        future,
+        started: false,
+    })
+}
+
+impl<C: CancellationWait, F: Future> Future for RunUntilCancelled<C, F> {
     type Output = Option<F::Output>;
 
     #[inline]
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        // SAFETY: Structural pin projection of both `future` and
-        // `cancellation`; neither field is moved or swapped.
+        // SAFETY: both futures are pinned with the wrapper and neither moves.
         let this = unsafe { self.get_unchecked_mut() };
-        // SAFETY: `future` is structurally pinned inside `self`.
+        if !std::mem::replace(&mut this.started, true) && this.cancellation.token().is_cancelled() {
+            return Poll::Ready(None);
+        }
+        // SAFETY: `future` is structurally pinned.
         let future = unsafe { Pin::new_unchecked(&mut this.future) };
-        if let Poll::Ready(res) = future.poll(cx) {
-            return Poll::Ready(Some(res));
+        if let Poll::Ready(output) = future.poll(cx) {
+            return Poll::Ready(Some(output));
         }
-        // SAFETY: `cancellation` is structurally pinned inside `self`.
+        // SAFETY: the waiter stays pinned until dropped and unlinked.
         let cancellation = unsafe { Pin::new_unchecked(&mut this.cancellation) };
-        if cancellation.poll(cx).is_ready() {
-            Poll::Ready(None)
-        } else {
-            Poll::Pending
-        }
+        cancellation.poll(cx).map(|()| None)
     }
 }
 

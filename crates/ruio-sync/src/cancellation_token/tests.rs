@@ -1,7 +1,9 @@
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::future::Future;
+use std::marker::PhantomPinned;
 use std::panic::{RefUnwindSafe, UnwindSafe};
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll, Wake, Waker};
@@ -302,10 +304,31 @@ fn cancelled_owned_keeps_tree_link_alive() {
 }
 
 #[test]
-fn run_until_cancelled_bias_and_drop() {
-    // Already-cancelled token returns None without ever polling `fut`.
+fn run_until_cancelled_stores_work_once() {
+    struct Work<const N: usize>([u8; N]);
+
+    impl<const N: usize> Future for Work<N> {
+        type Output = u8;
+
+        fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<u8> {
+            Poll::Ready(self.0[0])
+        }
+    }
+
+    let token = CancellationToken::new();
+    let small = token.run_until_cancelled(Work([0; 1]));
+    let large = token.run_until_cancelled(Work([0; 1025]));
+    assert_eq!(size_of_val(&large), size_of_val(&small) + 1024);
+
+    let small = CancellationToken::new().run_until_cancelled_owned(Work([0; 1]));
+    let large = CancellationToken::new().run_until_cancelled_owned(Work([0; 1025]));
+    assert_eq!(size_of_val(&large), size_of_val(&small) + 1024);
+}
+
+#[test]
+fn run_until_cancelled_bias() {
+    // Cancellation after construction but before the first poll skips work.
     let cancelled = CancellationToken::new();
-    cancelled.cancel();
     let polled = Arc::new(AtomicBool::new(false));
     let polled_clone = Arc::clone(&polled);
     let (_, waker) = counting_waker();
@@ -314,6 +337,7 @@ fn run_until_cancelled_bias_and_drop() {
         polled_clone.store(true, Ordering::Relaxed);
         42
     }));
+    cancelled.cancel();
     assert_eq!(run.as_mut().poll(&mut cx), Poll::Ready(None));
     assert!(!polled.load(Ordering::Relaxed));
 
@@ -323,7 +347,7 @@ fn run_until_cancelled_bias_and_drop() {
     }
     impl Future for ReadyAfterOnce {
         type Output = usize;
-        fn poll(self: std::pin::Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<usize> {
+        fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<usize> {
             if self.ready.load(Ordering::Acquire) {
                 Poll::Ready(7)
             } else {
@@ -354,6 +378,67 @@ fn run_until_cancelled_bias_and_drop() {
     assert_eq!(run2.as_mut().poll(&mut cx), Poll::Pending);
     token2.cancel();
     assert_eq!(run2.as_mut().poll(&mut cx), Poll::Ready(None));
+}
+
+#[test]
+fn run_until_cancelled_owned_retires_both_halves() {
+    struct Work<'a> {
+        first_poll: Cell<Option<*const Self>>,
+        dropped: &'a Cell<bool>,
+        panic_on_ready: bool,
+        _pin: PhantomPinned,
+    }
+
+    impl Future for Work<'_> {
+        type Output = ();
+
+        fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
+            let addr = std::ptr::from_ref(&*self);
+            match self.first_poll.replace(Some(addr)) {
+                None => Poll::Pending,
+                Some(first) => {
+                    assert_eq!(addr, first);
+                    assert!(!self.panic_on_ready, "work panicked");
+                    Poll::Ready(())
+                }
+            }
+        }
+    }
+
+    impl Drop for Work<'_> {
+        fn drop(&mut self) {
+            assert_eq!(self.first_poll.get(), Some(std::ptr::from_ref(self)));
+            self.dropped.set(true);
+        }
+    }
+
+    for panic_on_ready in [false, true] {
+        let parent = CancellationToken::new();
+        let dropped = Cell::new(false);
+        let mut run = pin!(parent.child_token().run_until_cancelled_owned(Work {
+            first_poll: Cell::new(None),
+            dropped: &dropped,
+            panic_on_ready,
+            _pin: PhantomPinned,
+        }));
+        let (counter, waker) = counting_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert_eq!(run.as_mut().poll(&mut cx), Poll::Pending);
+        assert_eq!(Arc::strong_count(&counter), 3);
+
+        if panic_on_ready {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run.as_mut().poll(&mut cx)
+            }));
+            assert!(result.is_err());
+        } else {
+            assert_eq!(run.as_mut().poll(&mut cx), Poll::Ready(Some(())));
+        }
+        // The still-live wrapper no longer owns the work, waiter, or child.
+        assert!(dropped.get());
+        assert_eq!(Arc::strong_count(&counter), 2);
+        assert!(parent.node().lock().children.is_empty());
+    }
 }
 
 #[test]
