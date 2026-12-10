@@ -4,7 +4,11 @@ use std::fs::File;
 use std::io::{self, Write as _};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+
+use crate::sync::atomic::{AtomicU8, Ordering};
+
+#[cfg(all(test, ruio_loom))]
+mod loom_tests;
 
 const EMPTY: u8 = 0;
 const PARKED: u8 = 1;
@@ -20,13 +24,20 @@ const NOTIFIED: u8 = 2;
 /// which are totally ordered, so one of the two always sees the other: an
 /// unparker that finds the driver parked writes the eventfd, and a driver
 /// that finds an unpark waiting does not wait. A park that ends puts the
-/// state back with a plain store; an unpark that came meanwhile has written
-/// the eventfd already, and what it announces, work queued elsewhere, has a
+/// state back with a plain store; the unparker that found it parked writes
+/// the eventfd even if delayed past that reset. Work queued elsewhere has a
 /// flag of its own that the driver's loop checks before it parks again.
 #[derive(Debug)]
 pub(crate) struct Notify {
     state: AtomicU8,
-    eventfd: File,
+    eventfd: WakeFd,
+}
+
+#[derive(Debug)]
+enum WakeFd {
+    File(File),
+    #[cfg(all(test, ruio_loom))]
+    Model(Arc<loom::sync::Notify>),
 }
 
 impl Notify {
@@ -40,13 +51,25 @@ impl Notify {
         let eventfd = File::from(unsafe { OwnedFd::from_raw_fd(fd) });
         Ok(Self {
             state: AtomicU8::new(EMPTY),
-            eventfd,
+            eventfd: WakeFd::File(eventfd),
         })
+    }
+
+    #[cfg(all(test, ruio_loom))]
+    pub(crate) fn modeled(event: Arc<loom::sync::Notify>) -> Self {
+        Self {
+            state: AtomicU8::new(EMPTY),
+            eventfd: WakeFd::Model(event),
+        }
     }
 
     #[inline]
     pub(crate) fn eventfd(&self) -> RawFd {
-        self.eventfd.as_raw_fd()
+        match &self.eventfd {
+            WakeFd::File(file) => file.as_raw_fd(),
+            #[cfg(all(test, ruio_loom))]
+            WakeFd::Model(_) => unreachable!("the model does not submit to the kernel"),
+        }
     }
 
     /// Records that the driver is about to park, and returns `true`; or, if
@@ -71,8 +94,8 @@ impl Notify {
         self.state.load(Ordering::Acquire) == NOTIFIED
     }
 
-    /// Records that the driver is no longer parked. An unpark that arrived
-    /// meanwhile found it parked, and has written the eventfd.
+    /// Records that the driver is no longer parked. The unparker that
+    /// found it parked is committed to writing the eventfd.
     #[inline]
     pub(crate) fn end_park(&self) {
         self.state.store(EMPTY, Ordering::Release);
@@ -86,7 +109,14 @@ impl Notify {
             // The write completes the driver's poll on the eventfd. It can
             // fail only once the counter is full, when the eventfd stays
             // readable anyway.
-            let _ = (&self.eventfd).write(&1u64.to_ne_bytes());
+            match &self.eventfd {
+                WakeFd::File(file) => {
+                    let mut file = file;
+                    let _ = file.write(&1u64.to_ne_bytes());
+                }
+                #[cfg(all(test, ruio_loom))]
+                WakeFd::Model(event) => event.notify(),
+            }
         }
     }
 }

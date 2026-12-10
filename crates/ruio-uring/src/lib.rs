@@ -83,6 +83,7 @@ mod remote;
 mod ring;
 mod sockaddr;
 mod stream;
+mod sync;
 mod table;
 mod unpark;
 mod zcrx;
