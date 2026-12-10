@@ -355,22 +355,34 @@ impl ReadyQueue {
         self.tail.borrow_mut().extend(tasks);
     }
 
-    /// Give the FIFO its turn, ending the streak even if no task is waiting.
+    /// Give the FIFO its turn. Only reset the LIFO streak once the FIFO
+    /// drains, so a task woken repeatedly by queued siblings (such as an
+    /// HTTP/2 connection woken by each stream task) cannot preempt every
+    /// remaining task in the burst.
     #[inline]
     fn pop_fifo(&self) -> Option<LocalRef> {
-        self.lifo_streak.set(0);
         if Self::vacant(&self.head) {
+            self.lifo_streak.set(0);
             return None;
         }
-        self.head.replace(self.tail.borrow_mut().pop_front())
+        let next = self.tail.borrow_mut().pop_front();
+        if next.is_none() {
+            self.lifo_streak.set(0);
+        }
+        self.head.replace(next)
     }
 
-    /// Prefer the LIFO slot for at most `LIFO_LIMIT` consecutive turns.
+    /// Prefer the LIFO slot for at most `LIFO_LIMIT` turns while FIFO work is
+    /// queued.
     #[inline]
     fn pop(&self) -> Option<LocalRef> {
         let Some(task) = self.lifo.take() else {
             return self.pop_fifo();
         };
+        if Self::vacant(&self.head) {
+            self.lifo_streak.set(0);
+            return Some(task);
+        }
         let streak = self.lifo_streak.get();
         if streak < LIFO_LIMIT {
             self.lifo_streak.set(streak + 1);
@@ -378,9 +390,7 @@ impl ReadyQueue {
         }
         // Pop before appending a deferred task, so yielding the slot to
         // a full FIFO need not grow it.
-        let Some(first) = self.pop_fifo() else {
-            return Some(task);
-        };
+        let first = self.pop_fifo().expect("FIFO head checked non-empty");
         self.push_back(task);
         Some(first)
     }

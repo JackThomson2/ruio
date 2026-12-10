@@ -159,3 +159,58 @@ fn tasks_waking_each_other_do_not_starve_the_queue() {
         "the deferred task passed the FIFO tail"
     );
 }
+
+#[test]
+fn a_task_woken_by_each_sibling_in_a_burst_does_not_preempt_them_all() {
+    let runtime = Runtime::new().unwrap();
+    let signal = Rc::new(Signal::default());
+    let pending = Rc::new(Cell::new(0usize));
+    let flushes = Rc::new(Cell::new(0usize));
+    let done = Rc::new(Cell::new(false));
+    runtime.block_on(async {
+        let consumer = {
+            let (signal, pending, flushes, done) = (
+                signal.clone(),
+                pending.clone(),
+                flushes.clone(),
+                done.clone(),
+            );
+            spawn(async move {
+                loop {
+                    signal.wait().await;
+                    if pending.replace(0) > 0 {
+                        flushes.set(flushes.get() + 1);
+                    }
+                    if done.get() {
+                        break;
+                    }
+                }
+            })
+        };
+        // Park the consumer first.
+        yield_now().await;
+        // Queue a burst of 16 sibling producers (like HTTP/2 stream tasks),
+        // each adding one item and waking the shared consumer.
+        let mut producers = Vec::new();
+        for _ in 0..16 {
+            let (signal, pending) = (signal.clone(), pending.clone());
+            producers.push(spawn(async move {
+                pending.set(pending.get() + 1);
+                signal.notify();
+            }));
+        }
+        for producer in producers {
+            producer.await.unwrap();
+        }
+        done.set(true);
+        signal.notify();
+        consumer.await.unwrap();
+    });
+    // At most the LIFO limit (3) preemptions plus one batched flush for the
+    // rest of the burst, rather than flushing after every single producer.
+    assert!(
+        flushes.get() <= 5,
+        "expected batched flushes, got {}",
+        flushes.get()
+    );
+}
