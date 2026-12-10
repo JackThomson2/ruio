@@ -123,6 +123,21 @@ pub fn try_handle() -> Option<Handle> {
     context::with_current(|scheduler| Handle::new(Arc::clone(scheduler.shared())))
 }
 
+/// Whether the calling thread is inside [`Runtime::block_on`].
+///
+/// ```
+/// use ruio_executor::Runtime;
+///
+/// assert!(!ruio_executor::in_runtime());
+/// let runtime = Runtime::new()?;
+/// runtime.block_on(async { assert!(ruio_executor::in_runtime()) });
+/// # Ok::<(), std::io::Error>(())
+/// ```
+#[inline]
+pub fn in_runtime() -> bool {
+    context::is_active()
+}
+
 const OUTSIDE: &str = "must be called from inside a ruio runtime";
 
 /// Spawns a task on the thread's runtime.

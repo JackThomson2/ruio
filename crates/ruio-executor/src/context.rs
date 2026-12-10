@@ -54,6 +54,14 @@ impl Drop for Enter {
     }
 }
 
+/// Whether the current thread is inside a runtime.
+#[inline]
+pub(crate) fn is_active() -> bool {
+    ACTIVE
+        .try_with(|slot| !slot.get().is_null())
+        .unwrap_or(false)
+}
+
 /// Runs `f` with the thread's current scheduler, if the thread is inside a
 /// runtime.
 #[inline]
