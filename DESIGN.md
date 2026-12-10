@@ -2954,18 +2954,38 @@ sketch's `send_all(chunk).timeout(d)` is `write_all(chunk).timeout(d)`;
   modeled synchronization. For channels (oneshot, bounded and unbounded
   MPSC, watch and broadcast) the models check registration versus
   publication or close, reservation transfer, final values and payload
-  ownership. For `Mutex`, `RwLock`, `Semaphore`, `Notify`, `Barrier`,
-  `OnceCell`, `CancellationToken` and `TaskTracker` they check selected
-  races such as dropping a waiter during a grant, publishing initial
-  data, cancelling a child and observing a completed generation. Other
-  models check blocking-job completion and the park engine's unpark
-  handshake. To run just the semaphore models, for example:
+  ownership; for the bounded and striped MPSC also batch drains against
+  producers reusing slots, closing against a cancelled sender, and a
+  stripe promotion against a competing sender. For `Mutex`, `RwLock`,
+  `Semaphore`, `Notify`, `Barrier`, `OnceCell`, `CancellationToken` and
+  `TaskTracker` they check selected races such as dropping a waiter
+  during a grant, publishing initial data, cancelling a child and
+  observing a completed generation. These assume the acquire/release
+  contract of the internal wait-list lock; separate models run the real
+  adaptive lock and its reader-to-writer handoff. The executor's models
+  run a real runtime on a modelled park engine, with another thread on
+  its remote task state word (replacing a join waker, dropping a handle,
+  aborting), its task reference counts (the last reference going
+  elsewhere), its remote wakes (coalesced against the poll that clears
+  the flag), a spawn against shutdown, and the timers a remote sleep
+  posts against the owner's turn and the clock's publication against
+  shutdown. Others check the blocking pool's queue (idle wake credits
+  against retirement, the spinner's handoff) and job completion, the
+  park engine's unpark handshake, the sticky unpark permit that the
+  kqueue and completion port engines share, the io_uring driver's unpark
+  handshake with its work flag, its remote queue and foreign tickets,
+  and `ruio`'s foreign registrations against reactor wakes and its
+  signal handler's pending bits and eventfd. The first group runs on the
+  park engine, the io_uring driver's and `ruio`'s on io_uring's, with
+  fakes for the eventfd, signals and the ring. To run just the semaphore
+  models, for example:
   `RUSTFLAGS='--cfg ruio_loom' cargo test --locked -p ruio-sync --lib semaphore::loom_tests::`.
   These are small, bounded schedules, not exhaustive verification of each
-  API. Local-only channels and cooperative budgets belong to the Miri and
-  native suites. Models assume the acquire/release contract of internal
-  wait-list locks; native parking, allocator reuse and OS I/O are not
-  simulated. Normal builds do not depend on Loom.
+  API: the runtime's models allow two or three preemptions, as a turn has
+  many scheduling points. Local-only channels and cooperative budgets
+  belong to the Miri and native suites. Native parking, allocator reuse,
+  time, which Loom lacks, so that a timer is registered but never fires,
+  and OS I/O are not simulated. Normal builds do not depend on Loom.
 - **Fault injection.** `ENOBUFS`, `EAGAIN` and `ECANCELED` completions, and
   tiny rings to force a full submission queue and completion overflow, and
   to end multishot accepts with a burst of connections. Tiny file tables
