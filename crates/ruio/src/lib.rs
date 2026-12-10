@@ -217,6 +217,8 @@ pub use ruio_executor::{blocking, coop, sync, time};
 pub use ruio_macros::{main, test};
 
 pub mod buf;
+#[cfg(ruio_io)]
+mod facade;
 
 // The io_uring driver's own API.
 #[cfg(ruio_uring)]

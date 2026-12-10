@@ -19,9 +19,11 @@ use std::mem;
 use std::os::fd::BorrowedFd as Borrowed;
 #[cfg(windows)]
 use std::os::windows::io::BorrowedSocket as Borrowed;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::task::{Context, Poll, Wake, Waker};
+
+use crate::facade::atomic::{AtomicU64, Ordering};
+use crate::facade::{Mutex as WaiterMutex, MutexGuard as WaiterGuard};
 
 // The engine's runtime on a thread, whose `current` says whether one runs
 // there: the `io` module that includes this file names it for its engine.
@@ -292,7 +294,7 @@ struct Waiters {
 impl Waiters {
     fn new() -> Self {
         let tasks = Arc::new(Tasks {
-            waiting: Mutex::new(Waiting::default()),
+            waiting: WaiterMutex::new(Waiting::default()),
             wakes: AtomicU64::new(0),
         });
         let waker = Waker::from(Arc::clone(&tasks));
@@ -302,7 +304,7 @@ impl Waiters {
 
 /// The tasks waiting one way, which the reactor's wake wakes, all of them.
 struct Tasks {
-    waiting: Mutex<Waiting>,
+    waiting: WaiterMutex<Waiting>,
     /// How many times the reactor has woken them, so that a task that comes
     /// to wait just after a wake knows it missed one.
     wakes: AtomicU64,
@@ -374,7 +376,7 @@ struct Waiting {
 }
 
 impl Tasks {
-    fn lock(&self) -> MutexGuard<'_, Waiting> {
+    fn lock(&self) -> WaiterGuard<'_, Waiting> {
         self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -430,7 +432,11 @@ impl Wake for Tasks {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, ruio_loom))]
+#[path = "foreign/loom_tests.rs"]
+mod loom_tests;
+
+#[cfg(all(test, not(ruio_loom)))]
 mod tests {
     use std::sync::Barrier;
     use std::thread;
