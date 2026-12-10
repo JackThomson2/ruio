@@ -156,11 +156,14 @@ struct Header {
 }
 
 /// Number of distinct [`Slot`] layouts cached per engine thread.
+#[cfg(not(ruio_allocator = "fast"))]
 const CACHED_LAYOUTS: usize = 8;
 
 /// Maximum raw slot allocations retained per layout bucket.
+#[cfg(not(ruio_allocator = "fast"))]
 const MAX_CACHED_SLOTS: usize = 128;
 
+#[cfg(not(ruio_allocator = "fast"))]
 #[derive(Default)]
 struct SlotBucket {
     layout: Option<Layout>,
@@ -169,10 +172,13 @@ struct SlotBucket {
 
 /// Thread-local free lists of raw [`Slot`] allocations keyed by [`Layout`],
 /// avoiding Windows heap allocation and deallocation on steady-state I/O.
+/// Becomes a zero-sized pass-through to the global allocator when
+/// `--cfg ruio_allocator="fast"` is set.
 #[derive(Default)]
 pub(crate) struct SlotCache {
     /// Never borrowed across user code or re-entrant calls; thread-local to
     /// the owning `Iocp` engine.
+    #[cfg(not(ruio_allocator = "fast"))]
     buckets: UnsafeCell<[SlotBucket; CACHED_LAYOUTS]>,
 }
 
@@ -180,22 +186,25 @@ impl SlotCache {
     #[inline]
     fn alloc_raw(&self, layout: Layout) -> NonNull<u8> {
         debug_assert!(layout.size() > 0);
-        // SAFETY: `SlotCache` is thread-local to `Iocp` and never accessed
-        // re-entrantly during `alloc_raw`.
-        let buckets = unsafe { &mut *self.buckets.get() };
-        if buckets[0].layout == Some(layout)
-            && let Some(block) = buckets[0].blocks.pop()
+        #[cfg(not(ruio_allocator = "fast"))]
         {
-            return block;
-        }
-        for i in 1..CACHED_LAYOUTS {
-            if buckets[i].layout == Some(layout) {
-                let cached = buckets[i].blocks.pop();
-                buckets.swap(0, i);
-                if let Some(block) = cached {
-                    return block;
+            // SAFETY: `SlotCache` is thread-local to `Iocp` and never accessed
+            // re-entrantly during `alloc_raw`.
+            let buckets = unsafe { &mut *self.buckets.get() };
+            if buckets[0].layout == Some(layout)
+                && let Some(block) = buckets[0].blocks.pop()
+            {
+                return block;
+            }
+            for i in 1..CACHED_LAYOUTS {
+                if buckets[i].layout == Some(layout) {
+                    let cached = buckets[i].blocks.pop();
+                    buckets.swap(0, i);
+                    if let Some(block) = cached {
+                        return block;
+                    }
+                    break;
                 }
-                break;
             }
         }
         // SAFETY: `Slot<T>` begins with `Header`, so `layout.size() > 0`.
@@ -242,22 +251,25 @@ impl SlotCache {
     /// and must no longer be read or written by anything else.
     #[inline]
     unsafe fn free_raw(&self, block: NonNull<u8>, layout: Layout) {
-        // SAFETY: `SlotCache` is thread-local to `Iocp` and never accessed
-        // re-entrantly during `free_raw`.
-        let buckets = unsafe { &mut *self.buckets.get() };
-        if buckets[0].layout == Some(layout) {
-            if buckets[0].blocks.len() < MAX_CACHED_SLOTS {
-                buckets[0].blocks.push(block);
+        #[cfg(not(ruio_allocator = "fast"))]
+        {
+            // SAFETY: `SlotCache` is thread-local to `Iocp` and never accessed
+            // re-entrantly during `free_raw`.
+            let buckets = unsafe { &mut *self.buckets.get() };
+            if buckets[0].layout == Some(layout) {
+                if buckets[0].blocks.len() < MAX_CACHED_SLOTS {
+                    buckets[0].blocks.push(block);
+                    return;
+                }
+            } else if let Some(bucket) = buckets
+                .iter_mut()
+                .find(|bucket| bucket.layout.is_none_or(|kept| kept == layout))
+                && bucket.blocks.len() < MAX_CACHED_SLOTS
+            {
+                bucket.layout = Some(layout);
+                bucket.blocks.push(block);
                 return;
             }
-        } else if let Some(bucket) = buckets
-            .iter_mut()
-            .find(|bucket| bucket.layout.is_none_or(|kept| kept == layout))
-            && bucket.blocks.len() < MAX_CACHED_SLOTS
-        {
-            bucket.layout = Some(layout);
-            bucket.blocks.push(block);
-            return;
         }
         // SAFETY: caller guarantees `block` was allocated with `layout`.
         unsafe { alloc::dealloc(block.as_ptr(), layout) };
@@ -298,6 +310,7 @@ impl SlotCache {
     }
 }
 
+#[cfg(not(ruio_allocator = "fast"))]
 impl Drop for SlotCache {
     fn drop(&mut self) {
         for bucket in self.buckets.get_mut() {

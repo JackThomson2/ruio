@@ -1,5 +1,6 @@
 //! Storage for the owned writes of both adapters.
 
+#[cfg(not(ruio_allocator = "fast"))]
 use std::cell::RefCell;
 use std::io::IoSlice;
 use std::mem;
@@ -14,19 +15,26 @@ const KEPT_WRITE: usize = 16 << 10;
 
 /// Cache at most a max-sized write's worth of spare capacity per thread.
 /// A few slots let smaller buffers coexist without allocating metadata.
+/// Omitted when `--cfg ruio_allocator="fast"` delegates `(16 KiB..=256 KiB]`
+/// caching directly to the process allocator's thread-local slabs.
+#[cfg(not(ruio_allocator = "fast"))]
 const CACHE_BYTES: usize = MAX_WRITE;
+#[cfg(not(ruio_allocator = "fast"))]
 const CACHE_SLOTS: usize = 4;
 
+#[cfg(not(ruio_allocator = "fast"))]
 thread_local! {
     static LARGE: RefCell<Cache> = const { RefCell::new(Cache::new()) };
 }
 
+#[cfg(not(ruio_allocator = "fast"))]
 struct Cache {
     // Empty slots have zero capacity. Occupied slots have zero length and
     // their capacities sum to at most CACHE_BYTES.
     slots: [Vec<u8>; CACHE_SLOTS],
 }
 
+#[cfg(not(ruio_allocator = "fast"))]
 impl Cache {
     const fn new() -> Self {
         Self {
@@ -67,20 +75,27 @@ impl WriteBuf {
     #[inline]
     pub(crate) fn copy_from(spare: &mut Vec<u8>, bufs: &[IoSlice<'_>], len: usize) -> Self {
         let mut data = if len > KEPT_WRITE {
-            let mut data = LARGE
-                .try_with(|cache| cache.borrow_mut().take(len))
-                .ok()
-                .flatten()
-                .unwrap_or_default();
-            debug_assert!(data.is_empty());
-            if data.capacity() < len {
-                // Allocate fresh instead of calling `realloc` on an empty
-                // buffer, which would copy dead bytes and look like
-                // incremental growth to custom allocators.
-                drop(data);
-                data = Vec::with_capacity(len);
+            #[cfg(ruio_allocator = "fast")]
+            {
+                Vec::with_capacity(len)
             }
-            data
+            #[cfg(not(ruio_allocator = "fast"))]
+            {
+                let mut data = LARGE
+                    .try_with(|cache| cache.borrow_mut().take(len))
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                debug_assert!(data.is_empty());
+                if data.capacity() < len {
+                    // Allocate fresh instead of calling `realloc` on an empty
+                    // buffer, which would copy dead bytes and look like
+                    // incremental growth to custom allocators.
+                    drop(data);
+                    data = Vec::with_capacity(len);
+                }
+                data
+            }
         } else {
             let mut data = mem::take(spare);
             debug_assert!(data.is_empty());
@@ -143,6 +158,7 @@ unsafe impl IoBuf for WriteBuf {
     }
 }
 
+#[cfg(not(ruio_allocator = "fast"))]
 impl Drop for WriteBuf {
     #[inline]
     fn drop(&mut self) {
@@ -170,6 +186,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(ruio_allocator = "fast"))]
     #[test]
     fn large_buffers_return_empty_and_can_be_reused_by_another_writer() {
         let mut first_spare = Vec::with_capacity(KEPT_WRITE);
@@ -194,6 +211,7 @@ mod tests {
         assert_eq!(buf.0.as_slice(), second);
     }
 
+    #[cfg(not(ruio_allocator = "fast"))]
     #[test]
     fn large_cache_is_bounded_by_capacity_and_takes_the_smallest_fit() {
         let mut cache = Cache::new();
@@ -215,6 +233,7 @@ mod tests {
         assert!(cache.take(KEPT_WRITE + 1).is_none());
     }
 
+    #[cfg(not(ruio_allocator = "fast"))]
     #[test]
     fn undersized_large_buffer_is_replaced_without_losing_cache_capacity() {
         let mut spare = Vec::new();

@@ -32,21 +32,25 @@ const LIFO_LIMIT: u32 = 3;
 
 /// How many freed tasks' allocations a scheduler keeps for spawns to reuse,
 /// of each of the layouts it keeps them for.
+#[cfg(not(ruio_allocator = "fast"))]
 const CACHED_TASKS: usize = 64;
 
 /// How many layouts of task a scheduler keeps freed allocations of.
+#[cfg(not(ruio_allocator = "fast"))]
 const CACHED_LAYOUTS: usize = 8;
 
 /// The allocations of tasks freed on the scheduler's thread, kept for spawns
 /// of tasks of the same layout, which then take no call into the allocator,
 /// as the frees did not. A task's layout is its future's, so a program has
 /// few.
+#[cfg(not(ruio_allocator = "fast"))]
 #[derive(Default)]
 struct TaskCache {
     buckets: [Bucket; CACHED_LAYOUTS],
 }
 
 /// The kept blocks of one layout.
+#[cfg(not(ruio_allocator = "fast"))]
 #[derive(Default)]
 struct Bucket {
     /// The layout the blocks have, once a task of it has been freed.
@@ -54,6 +58,7 @@ struct Bucket {
     blocks: Vec<NonNull<u8>>,
 }
 
+#[cfg(not(ruio_allocator = "fast"))]
 impl TaskCache {
     /// The bucket of `layout`, if a task of it has been freed.
     #[inline]
@@ -528,7 +533,9 @@ pub(crate) struct Scheduler {
     now: Cell<Option<Instant>>,
     /// Freed tasks' allocations, for spawns to reuse; boxed, so that the
     /// scheduler's own fields keep their places in the cache lines a pass
-    /// reads.
+    /// reads. Omitted when `--cfg ruio_allocator="fast"` delegates task
+    /// caching directly to the process allocator.
+    #[cfg(not(ruio_allocator = "fast"))]
     tasks_freed: Box<RefCell<TaskCache>>,
     /// Scratch buffers swapped into `Shared::remote` during `take_pending`.
     remote_scratch: Box<RefCell<RemoteScratch>>,
@@ -586,6 +593,7 @@ impl Scheduler {
             },
             last_wait: Cell::new(Duration::ZERO),
             now: Cell::new(None),
+            #[cfg(not(ruio_allocator = "fast"))]
             tasks_freed: Box::new(RefCell::new(TaskCache::default())),
             remote_scratch: Box::new(RefCell::new(RemoteScratch::default())),
         }
@@ -595,6 +603,7 @@ impl Scheduler {
     /// is kept, and otherwise the allocator's.
     #[inline]
     pub(crate) fn alloc_task(&self, layout: Layout) -> NonNull<u8> {
+        #[cfg(not(ruio_allocator = "fast"))]
         if let Some(block) = self
             .tasks_freed
             .borrow_mut()
@@ -616,6 +625,7 @@ impl Scheduler {
     ///
     /// `block` must be memory of `layout` that the allocator gave, with
     /// nothing in it any more.
+    #[cfg(not(ruio_allocator = "fast"))]
     #[inline]
     pub(crate) unsafe fn free_task(&self, block: NonNull<u8>, layout: Layout) {
         if let Some(bucket) = self.tasks_freed.borrow_mut().bucket_for(layout)
@@ -1059,6 +1069,7 @@ impl Scheduler {
 
 impl Drop for Scheduler {
     fn drop(&mut self) {
+        #[cfg(not(ruio_allocator = "fast"))]
         for bucket in &mut self.tasks_freed.get_mut().buckets {
             let Some(layout) = bucket.layout else {
                 continue;
@@ -1164,6 +1175,7 @@ mod tests {
 
     /// Freed blocks come back for the next task of their layout, each
     /// layout apart, up to the kept count; the rest go to the allocator.
+    #[cfg(not(ruio_allocator = "fast"))]
     #[test]
     fn freed_tasks_are_kept_for_their_layout() {
         let runtime = Runtime::new().unwrap();
@@ -1216,6 +1228,7 @@ mod tests {
         assert!(Shared::find(u64::MAX).is_none());
     }
 
+    #[cfg(not(ruio_allocator = "fast"))]
     #[test]
     fn task_cache_reclaims_empty_buckets_for_new_layouts() {
         let runtime = Runtime::new().unwrap();
@@ -1336,7 +1349,7 @@ mod tests {
         });
     }
 
-    #[cfg(not(ruio_single_threaded))]
+    #[cfg(all(not(ruio_single_threaded), not(ruio_allocator = "fast")))]
     #[test]
     fn detached_remote_task_from_other_thread_does_not_enter_worker_task_cache() {
         use std::sync::atomic::AtomicBool;

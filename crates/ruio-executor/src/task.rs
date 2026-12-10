@@ -1068,6 +1068,7 @@ where
         // SAFETY: the vtable's contract, and the header is the first field
         // of the `#[repr(C)]` task, so its address is the task's.
         let task = unsafe { Self::get(header.as_ptr()) };
+        #[cfg(not(ruio_allocator = "fast"))]
         let owner = task.header.owner();
         // A task finishes, and wakes its awaiter, before its last reference
         // can go. Were one still held, it is a reference of the awaiter's
@@ -1080,18 +1081,27 @@ where
         // allocation pointer, not through the shared borrow of the task.
         unsafe { header.cast::<Self>().drop_in_place() };
         let block = header.cast::<u8>();
-        // The memory goes back to the scheduler on the runtime's thread,
-        // which the owner it was spawned by names, and to the allocator
-        // anywhere else.
         let layout = Layout::new::<Self>();
-        // SAFETY: the block is the allocator's, of `layout`, and the task
-        // in it is dropped.
-        let kept = context::with_owner(owner, |scheduler| unsafe {
-            scheduler.free_task(block, layout)
-        });
-        if kept.is_none() {
-            // SAFETY: as above.
+        #[cfg(ruio_allocator = "fast")]
+        {
+            // SAFETY: the block is the allocator's, of `layout`, and the task
+            // in it is dropped.
             unsafe { alloc::dealloc(block.as_ptr(), layout) };
+        }
+        #[cfg(not(ruio_allocator = "fast"))]
+        {
+            // The memory goes back to the scheduler on the runtime's thread,
+            // which the owner it was spawned by names, and to the allocator
+            // anywhere else.
+            // SAFETY: the block is the allocator's, of `layout`, and the task
+            // in it is dropped.
+            let kept = context::with_owner(owner, |scheduler| unsafe {
+                scheduler.free_task(block, layout)
+            });
+            if kept.is_none() {
+                // SAFETY: as above.
+                unsafe { alloc::dealloc(block.as_ptr(), layout) };
+            }
         }
     }
 

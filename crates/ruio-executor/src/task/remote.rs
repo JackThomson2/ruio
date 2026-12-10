@@ -27,10 +27,12 @@ use std::sync::Arc;
 use std::task::{Context, Poll, RawWaker, Waker, ready};
 
 use super::{Header, Hold, JoinError, LocalRef, RemoteRef, UNADOPTED, Vtable, WAKER, wake_by_ref};
+#[cfg(not(ruio_allocator = "fast"))]
+use crate::context;
+use crate::coop;
 use crate::facade::UnsafeCell;
 use crate::facade::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use crate::scheduler::{Scheduler, Shared};
-use crate::{context, coop};
 
 /// The task has finished: the stage holds its output, or nothing, and is
 /// the handle's from then on.
@@ -50,6 +52,7 @@ pub(crate) struct RemoteTask<M, F: Future> {
     /// allocated outside a runtime. Returning a block only to its allocating
     /// scheduler's `TaskCache` prevents pinning one thread's allocator pages
     /// inside another worker's cache.
+    #[cfg(not(ruio_allocator = "fast"))]
     allocator_id: u64,
     /// Set by the handle's abort, from whichever thread, before the wake
     /// that has the task's thread read it.
@@ -113,9 +116,16 @@ where
     /// cancelled, which its handle reports.
     pub(crate) fn spawn(make: M, shared: &Arc<Shared>) -> RemoteJoinHandle<F::Output> {
         let layout = Layout::new::<Self>();
+        #[cfg(ruio_allocator = "fast")]
+        let block = {
+            // SAFETY: a task has a size, its header's at the least.
+            let block = unsafe { alloc::alloc(layout) };
+            NonNull::new(block).unwrap_or_else(|| alloc::handle_alloc_error(layout))
+        };
         // The runtime running on this thread, if any, may have a freed task's
         // memory of the layout to spare: the handles of the tasks it spawns
         // elsewhere are mostly dropped here, where their tasks are freed.
+        #[cfg(not(ruio_allocator = "fast"))]
         let (allocator_id, block) = context::with_current(|scheduler| {
             (scheduler.shared().id(), scheduler.alloc_task(layout))
         })
@@ -147,6 +157,7 @@ where
                 next_ready: Cell::new(None),
                 index: Cell::new(UNADOPTED),
             },
+            #[cfg(not(ruio_allocator = "fast"))]
             allocator_id,
             aborted: AtomicBool::new(false),
             state: AtomicU8::new(0),
@@ -334,34 +345,46 @@ where
             // SAFETY: nothing reaches the task again.
             matches!(unsafe { &*stage }, RemoteStage::Consumed)
         }));
+        #[cfg(not(ruio_allocator = "fast"))]
         let allocator_id = task.allocator_id;
+        #[cfg(ruio_allocator = "fast")]
+        let _ = task;
         // SAFETY: nothing reaches the task again. Drop it through the
         // allocation pointer, not through the shared borrow of the task.
         unsafe { header.cast::<Self>().drop_in_place() };
         let block = header.cast::<u8>();
-        // Only cache the block if it is freed on the same runtime thread that
-        // allocated it; cross-thread frees go straight to the global allocator
-        // so one thread's pages are not trapped in another worker's cache.
         let layout = Layout::new::<Self>();
-        let kept = if allocator_id != 0 {
-            context::with_current(|scheduler| {
-                if scheduler.shared().id() == allocator_id {
-                    // SAFETY: the block is the allocator's, of `layout`,
-                    // allocated on this scheduler's thread, and dropped.
-                    unsafe { scheduler.free_task(block, layout) };
-                    true
-                } else {
-                    false
-                }
-            })
-            .unwrap_or(false)
-        } else {
-            false
-        };
-        if !kept {
+        #[cfg(ruio_allocator = "fast")]
+        {
             // SAFETY: the block is the allocator's, of `layout`, and the task
             // in it is dropped.
             unsafe { alloc::dealloc(block.as_ptr(), layout) };
+        }
+        #[cfg(not(ruio_allocator = "fast"))]
+        {
+            // Only cache the block if it is freed on the same runtime thread that
+            // allocated it; cross-thread frees go straight to the global allocator
+            // so one thread's pages are not trapped in another worker's cache.
+            let kept = if allocator_id != 0 {
+                context::with_current(|scheduler| {
+                    if scheduler.shared().id() == allocator_id {
+                        // SAFETY: the block is the allocator's, of `layout`,
+                        // allocated on this scheduler's thread, and dropped.
+                        unsafe { scheduler.free_task(block, layout) };
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false)
+            } else {
+                false
+            };
+            if !kept {
+                // SAFETY: the block is the allocator's, of `layout`, and the task
+                // in it is dropped.
+                unsafe { alloc::dealloc(block.as_ptr(), layout) };
+            }
         }
     }
 
