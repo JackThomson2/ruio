@@ -46,6 +46,11 @@ ruio-wasip1.workspace = true
 [target.'cfg(all(target_os = "wasi", target_env = "p2", not(ruio_engine = "park")))'.dependencies]
 ruio-wasip2.workspace = true
 
+# The browser/JS host event-loop engine on wasm32-unknown-unknown when built
+# with `--cfg ruio_engine="js"`, selected as `cfg(ruio_wasm_js)` by build.rs.
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown", ruio_engine = "js"))'.dependencies]
+ruio-wasm-js.workspace = true
+
 # CPU pinning on Linux, advisory Mach affinity on macOS and quality-of-service
 # classes on macOS, iOS and watchOS, regardless of the I/O engine. On Windows
 # the executor declares its affinity and quality-of-service calls.

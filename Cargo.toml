@@ -27,6 +27,7 @@ ruio-udp = { path = "crates/ruio-udp", version = "0.0.0" }
 ruio-uring = { path = "crates/ruio-uring", version = "0.0.0" }
 ruio-wasip1 = { path = "crates/ruio-wasip1", version = "0.0.0" }
 ruio-wasip2 = { path = "crates/ruio-wasip2", version = "0.0.0" }
+ruio-wasm-js = { path = "crates/ruio-wasm-js", version = "0.0.0" }
 
 [workspace.lints.rust]
 missing_debug_implementations = "warn"

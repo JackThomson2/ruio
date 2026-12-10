@@ -21,14 +21,14 @@ for reads and writes that skip mapping the memory on every operation, as
 [`FixedBuf`]s, or any [`FixedIoBuf`]."#
 )]
 #![cfg_attr(
-    any(ruio_iocp, ruio_kqueue, ruio_wasip1, ruio_wasip2),
+    any(ruio_iocp, ruio_kqueue, ruio_wasip1, ruio_wasip2, ruio_wasm_js),
     doc = r#"
 On kqueue, the I/O completion port and WASI, a [`BufPool`] holds thread-local
 buffers. Data comes back as a [`BufLease`] or a [`BufBundle`] of leases.
 Dropping the leases makes the buffers available to other readers."#
 )]
 
-#[cfg(any(ruio_kqueue, ruio_wasip1, ruio_wasip2))]
+#[cfg(any(ruio_kqueue, ruio_wasip1, ruio_wasip2, ruio_wasm_js))]
 pub use ruio_buf::pool::{BufBundle, BufLease, BufPool};
 pub use ruio_buf::{AlignedBuf, BufResult, IoBuf, IoBufMut, IoBufs, Slice};
 

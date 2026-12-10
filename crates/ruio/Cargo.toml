@@ -59,6 +59,13 @@ ruio-wasip1.workspace = true
 ruio-buf = { workspace = true, features = ["local-pool"] }
 ruio-wasip2.workspace = true
 
+# The browser/JS host event-loop engine on wasm32-unknown-unknown when built
+# with `--cfg ruio_engine="js"`, selected as `cfg(ruio_wasm_js)` by build.rs.
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown", ruio_engine = "js"))'.dependencies]
+ruio-buf = { workspace = true, features = ["local-pool"] }
+ruio-engine.workspace = true
+ruio-wasm-js.workspace = true
+
 [dev-dependencies]
 # For the tests and examples of portable I/O polled where no runtime runs:
 # `futures::executor::block_on` on a plain thread, and tokio's own
@@ -68,6 +75,9 @@ futures-util = { version = "0.3.34", default-features = false }
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 tokio = { version = "1.53.1", default-features = false, features = ["rt-multi-thread", "time"] }
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown", ruio_engine = "js"))'.dev-dependencies]
+wasm-bindgen-test = "0.3.80"
 
 # Models of the cross-thread handoffs, run by ci/loom.sh with `--cfg ruio_loom`.
 [target.'cfg(ruio_loom)'.dev-dependencies]

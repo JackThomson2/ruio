@@ -240,12 +240,13 @@ pub mod fs;
 #[cfg(all(feature = "futures", any(ruio_uring, ruio_kqueue)))]
 #[path = "shared/futures_impls.rs"]
 mod futures_impls;
-#[cfg(any(ruio_io, ruio_wasip1, ruio_wasip2))]
+#[cfg(any(ruio_io, ruio_wasip1, ruio_wasip2, ruio_wasm_js))]
 #[cfg_attr(ruio_uring, path = "uring/io/mod.rs")]
 #[cfg_attr(ruio_iocp, path = "iocp/io/mod.rs")]
 #[cfg_attr(ruio_kqueue, path = "kqueue/io/mod.rs")]
 #[cfg_attr(ruio_wasip1, path = "wasip1/io/mod.rs")]
 #[cfg_attr(ruio_wasip2, path = "wasip2/io/mod.rs")]
+#[cfg_attr(ruio_wasm_js, path = "wasm_js/io/mod.rs")]
 pub mod io;
 #[cfg(any(ruio_io, ruio_wasip1, ruio_wasip2))]
 #[cfg_attr(ruio_uring, path = "uring/net/mod.rs")]
@@ -267,6 +268,9 @@ pub mod process;
 #[cfg_attr(ruio_iocp, path = "iocp/signal/mod.rs")]
 #[cfg_attr(ruio_kqueue, path = "kqueue/signal/mod.rs")]
 pub mod signal;
+#[cfg(ruio_wasm_js)]
+#[path = "wasm_js/mod.rs"]
+pub mod wasm;
 
 /// The io_uring driver: operations, the futures that run them, and the types
 /// for writing new ones, down to the kernel's own structures in
