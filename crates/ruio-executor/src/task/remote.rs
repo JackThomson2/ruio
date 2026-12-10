@@ -135,6 +135,7 @@ where
                 // it in from the spawns, and runs it, whatever woke it.
                 woken: AtomicBool::new(true),
                 queued: Cell::new(false),
+                next_ready: Cell::new(None),
                 index: Cell::new(UNADOPTED),
             },
             aborted: AtomicBool::new(false),

@@ -186,13 +186,14 @@ impl Runtime {
     fn run_main<F: Future>(&self, main: &Main, future: F) -> F::Output {
         let mut future = pin!(future);
         loop {
-            if main.take_wake()
-                && let Poll::Ready(output) =
-                    main.poll(|cx| coop::budgeted(|| future.as_mut().poll(cx)))
-            {
+            if let Some(output) = self.scheduler.tick_with_main(main, || {
+                match main.poll(|cx| coop::budgeted(|| future.as_mut().poll(cx))) {
+                    Poll::Ready(output) => Some(output),
+                    Poll::Pending => None,
+                }
+            }) {
                 return output;
             }
-            self.scheduler.tick(main);
         }
     }
 

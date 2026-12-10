@@ -27,18 +27,13 @@ pub(crate) fn enter(scheduler: Rc<Scheduler>) -> Enter {
 /// Like [`enter`], but does nothing if the thread is running a runtime.
 #[inline]
 pub(crate) fn enter_if_idle(scheduler: Rc<Scheduler>) -> Option<Enter> {
-    ACTIVE
-        .try_with(|slot| {
-            if !slot.get().is_null() {
-                return None;
-            }
-            slot.set(Rc::as_ptr(&scheduler));
-            Some(Enter {
-                _scheduler: scheduler,
-            })
-        })
-        .ok()
-        .flatten()
+    if !ACTIVE.get().is_null() {
+        return None;
+    }
+    ACTIVE.set(Rc::as_ptr(&scheduler));
+    Some(Enter {
+        _scheduler: scheduler,
+    })
 }
 
 /// Restores the thread to running no runtime when dropped.
@@ -50,23 +45,21 @@ impl Drop for Enter {
     #[inline]
     fn drop(&mut self) {
         // Clear the pointer before the guard releases its reference.
-        let _ = ACTIVE.try_with(|slot| slot.set(ptr::null()));
+        ACTIVE.set(ptr::null());
     }
 }
 
 /// Whether the current thread is inside a runtime.
 #[inline]
 pub(crate) fn is_active() -> bool {
-    ACTIVE
-        .try_with(|slot| !slot.get().is_null())
-        .unwrap_or(false)
+    !ACTIVE.get().is_null()
 }
 
 /// Runs `f` with the thread's current scheduler, if the thread is inside a
 /// runtime.
 #[inline]
 pub(crate) fn with_current<R>(f: impl FnOnce(&Scheduler) -> R) -> Option<R> {
-    let scheduler = ACTIVE.try_with(Cell::get).unwrap_or(ptr::null());
+    let scheduler = ACTIVE.get();
     if scheduler.is_null() {
         return None;
     }
@@ -83,4 +76,25 @@ pub(crate) fn with_current<R>(f: impl FnOnce(&Scheduler) -> R) -> Option<R> {
 pub(crate) fn with_owner<R>(owner: *const Shared, f: impl FnOnce(&Scheduler) -> R) -> Option<R> {
     with_current(|scheduler| ptr::eq(Arc::as_ptr(scheduler.shared()), owner).then(|| f(scheduler)))
         .flatten()
+}
+
+/// Passes `value` to `on_owner` if the current thread is running the scheduler
+/// whose shared part is at `owner`, and to `on_other` otherwise.
+#[inline]
+pub(crate) fn with_owner_or<T, R>(
+    owner: *const Shared,
+    value: T,
+    on_owner: impl FnOnce(&Scheduler, T) -> R,
+    on_other: impl FnOnce(T) -> R,
+) -> R {
+    let scheduler = ACTIVE.get();
+    if !scheduler.is_null() {
+        // SAFETY: the thread's block_on or shutdown holds the entry guard
+        // around its callbacks. Its `Rc` keeps the scheduler alive throughout.
+        let scheduler = unsafe { &*scheduler };
+        if ptr::eq(Arc::as_ptr(scheduler.shared()), owner) {
+            return on_owner(scheduler, value);
+        }
+    }
+    on_other(value)
 }

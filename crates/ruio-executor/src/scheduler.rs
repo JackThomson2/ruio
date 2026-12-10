@@ -3,7 +3,6 @@
 
 use std::alloc::{self, Layout};
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
 use std::hint;
 use std::io;
 use std::mem;
@@ -15,7 +14,7 @@ use std::time::{Duration, Instant};
 use ruio_engine::Window;
 
 use crate::engine::{self, Engine, Native};
-use crate::task::{self, JoinHandle, LocalRef, Main, RemoteRef, Task};
+use crate::task::{self, Header, JoinHandle, LocalRef, Main, RemoteRef, Task};
 use crate::time::{RemoteClock, Timers};
 use crate::wheel::Key;
 
@@ -34,9 +33,8 @@ const LIFO_LIMIT: u32 = 3;
 /// of each of the layouts it keeps them for.
 const CACHED_TASKS: usize = 64;
 
-/// How many layouts of task a scheduler keeps freed allocations of: the
-/// first that many whose tasks are freed on its thread.
-const CACHED_LAYOUTS: usize = 4;
+/// How many layouts of task a scheduler keeps freed allocations of.
+const CACHED_LAYOUTS: usize = 8;
 
 /// The allocations of tasks freed on the scheduler's thread, kept for spawns
 /// of tasks of the same layout, which then take no call into the allocator,
@@ -64,13 +62,21 @@ impl TaskCache {
             .find(|bucket| bucket.layout == Some(layout))
     }
 
-    /// The bucket of `layout`, or an empty one claimed for it, if any is.
+    /// The bucket of `layout`, or an empty or unclaimed one claimed for it,
+    /// so one-off startup layouts cannot permanently starve hot task layouts.
     #[inline]
     fn bucket_for(&mut self, layout: Layout) -> Option<&mut Bucket> {
+        if let Some(index) = self
+            .buckets
+            .iter()
+            .position(|bucket| bucket.layout == Some(layout))
+        {
+            return Some(&mut self.buckets[index]);
+        }
         let bucket = self
             .buckets
             .iter_mut()
-            .find(|bucket| bucket.layout.is_none_or(|kept| kept == layout))?;
+            .find(|bucket| bucket.layout.is_none() || bucket.blocks.is_empty())?;
         bucket.layout = Some(layout);
         Some(bucket)
     }
@@ -264,95 +270,142 @@ impl Shared {
     }
 }
 
+/// Sentinel for the end of `Tasks`'s intrusive free list; tagged with bit 0
+/// as `(NO_FREE_SLOT << 1) | 1 == usize::MAX`.
+const NO_FREE_SLOT: usize = usize::MAX >> 1;
+
+/// Low-bit tag distinguishing a vacant next-index entry from a live
+/// `NonNull<Header>` pointer (which is aligned to at least 2 bytes).
+const VACANT_TAG: usize = 1;
+
 /// The tasks a scheduler owns, each at a fixed index until it finishes.
-#[derive(Default)]
+/// Vacant slots form an intrusive free list in the same pointer array,
+/// avoiding a second heap allocation for free indices.
 struct Tasks {
-    slots: Vec<Option<LocalRef>>,
-    free: Vec<usize>,
+    slots: Vec<*mut Header>,
+    free: usize,
+}
+
+impl Default for Tasks {
+    fn default() -> Self {
+        Self {
+            slots: Vec::new(),
+            free: NO_FREE_SLOT,
+        }
+    }
 }
 
 impl Tasks {
     #[inline]
+    fn vacant(next: usize) -> *mut Header {
+        ptr::without_provenance_mut((next << 1) | VACANT_TAG)
+    }
+
+    #[inline]
+    fn is_vacant(slot: *mut Header) -> bool {
+        slot.addr() & VACANT_TAG != 0
+    }
+
+    #[inline]
     fn insert(&mut self, task: LocalRef) -> usize {
-        match self.free.pop() {
-            Some(index) => {
-                self.slots[index] = Some(task);
-                index
-            }
-            None => {
-                self.slots.push(Some(task));
-                self.slots.len() - 1
-            }
+        const { assert!(align_of::<Header>() >= 2) };
+        let ptr = task.into_raw().as_ptr();
+        if self.free != NO_FREE_SLOT {
+            let index = self.free;
+            self.free = self.slots[index].addr() >> 1;
+            self.slots[index] = ptr;
+            index
+        } else {
+            let index = self.slots.len();
+            self.slots.push(ptr);
+            index
         }
     }
 
     #[inline]
     fn remove(&mut self, index: usize) -> Option<LocalRef> {
-        let task = self.slots.get_mut(index)?.take()?;
-        self.free.push(index);
-        Some(task)
+        let slot = self.slots.get_mut(index)?;
+        let ptr = *slot;
+        if Self::is_vacant(ptr) {
+            return None;
+        }
+        *slot = Self::vacant(self.free);
+        self.free = index;
+        // SAFETY: an occupied slot owns one `LocalRef` counted in the task's
+        // local reference count on this thread.
+        Some(unsafe { LocalRef::from_raw(ptr) })
     }
 
     fn take_all(&mut self) -> Vec<LocalRef> {
-        self.free.clear();
-        self.slots.drain(..).flatten().collect()
+        self.free = NO_FREE_SLOT;
+        self.slots
+            .drain(..)
+            .filter(|&slot| !Self::is_vacant(slot))
+            // SAFETY: each occupied slot owns one `LocalRef` on this thread.
+            .map(|slot| unsafe { LocalRef::from_raw(slot) })
+            .collect()
     }
 }
 
-/// Ready tasks. The FIFO is `head` followed by `tail`, which is empty
-/// whenever `head` is absent. A lone FIFO task needs no buffer, and a wake
-/// that fills the LIFO slot need not borrow the FIFO.
+impl Drop for Tasks {
+    fn drop(&mut self) {
+        self.free = NO_FREE_SLOT;
+        for slot in self.slots.drain(..) {
+            if !Self::is_vacant(slot) {
+                // SAFETY: each occupied slot owns one `LocalRef` on this thread.
+                drop(unsafe { LocalRef::from_raw(slot) });
+            }
+        }
+    }
+}
+
+/// Ready tasks. The FIFO is an intrusive singly-linked list threaded through
+/// `Header::next_ready`, requiring no heap allocation or `RefCell` borrow.
+/// Each queued pointer owns one `LocalRef` counted in `Header::local`.
 #[derive(Default)]
 struct ReadyQueue {
-    head: Cell<Option<LocalRef>>,
-    tail: RefCell<VecDeque<LocalRef>>,
+    head: Cell<Option<NonNull<Header>>>,
+    tail: Cell<Option<NonNull<Header>>>,
     /// The task most recently woken by the running task.
-    lifo: Cell<Option<LocalRef>>,
+    lifo: Cell<Option<NonNull<Header>>>,
     /// How many tasks in a row came from the LIFO slot.
     lifo_streak: Cell<u32>,
 }
 
 impl ReadyQueue {
-    /// Inspect a slot without cloning or releasing its task reference.
-    #[inline]
-    fn vacant(slot: &Cell<Option<LocalRef>>) -> bool {
-        let task = slot.take();
-        let vacant = task.is_none();
-        slot.set(task);
-        vacant
-    }
-
     #[inline]
     fn is_empty(&self) -> bool {
-        Self::vacant(&self.head) && Self::vacant(&self.lifo)
+        self.head.get().is_none() && self.lifo.get().is_none()
+    }
+
+    /// The last task currently queued, used to let `main` yield behind every
+    /// task that was already ready when it yielded.
+    #[inline]
+    fn last_queued(&self) -> Option<NonNull<Header>> {
+        self.tail.get().or_else(|| self.lifo.get())
     }
 
     #[inline]
     fn push_back(&self, task: LocalRef) {
-        if Self::vacant(&self.head) {
-            self.head.set(Some(task));
+        let ptr = task.into_raw();
+        // SAFETY: `ptr` owns a `LocalRef` to a live task on this thread, and
+        // `Header::queued` ensures it is not already linked into the FIFO.
+        unsafe { ptr.as_ref().next_ready.set(None) };
+        if let Some(tail) = self.tail.replace(Some(ptr)) {
+            // SAFETY: `tail` is linked in the FIFO, so it is alive on this thread.
+            unsafe { tail.as_ref().next_ready.set(Some(ptr)) };
         } else {
-            self.push_tail(task);
+            self.head.set(Some(ptr));
         }
-    }
-
-    /// Keep the deque's borrow and possible growth out of an inline-slot wake.
-    #[inline(never)]
-    fn push_tail(&self, task: LocalRef) {
-        self.tail.borrow_mut().push_back(task);
     }
 
     #[inline]
     fn push_lifo(&self, task: LocalRef) {
-        if let Some(displaced) = self.lifo.replace(Some(task)) {
-            self.push_back(displaced);
+        let ptr = task.into_raw();
+        if let Some(displaced) = self.lifo.replace(Some(ptr)) {
+            // SAFETY: `displaced` owned one `LocalRef` in `self.lifo`.
+            self.push_back(unsafe { LocalRef::from_non_null(displaced) });
         }
-    }
-
-    fn extend(&self, mut tasks: impl Iterator<Item = LocalRef>) {
-        let Some(first) = tasks.next() else { return };
-        self.push_back(first);
-        self.tail.borrow_mut().extend(tasks);
     }
 
     /// Give the FIFO its turn. Only reset the LIFO streak once the FIFO
@@ -361,45 +414,76 @@ impl ReadyQueue {
     /// remaining task in the burst.
     #[inline]
     fn pop_fifo(&self) -> Option<LocalRef> {
-        if Self::vacant(&self.head) {
+        let Some(ptr) = self.head.get() else {
             self.lifo_streak.set(0);
             return None;
-        }
-        let next = self.tail.borrow_mut().pop_front();
+        };
+        // SAFETY: `ptr` is the FIFO head, alive on this thread.
+        let next = unsafe { ptr.as_ref().next_ready.replace(None) };
+        self.head.set(next);
         if next.is_none() {
+            self.tail.set(None);
             self.lifo_streak.set(0);
         }
-        self.head.replace(next)
+        // SAFETY: unlinked from the FIFO, transferring its `LocalRef` out.
+        Some(unsafe { LocalRef::from_non_null(ptr) })
     }
 
     /// Prefer the LIFO slot for at most `LIFO_LIMIT` turns while FIFO work is
     /// queued.
     #[inline]
     fn pop(&self) -> Option<LocalRef> {
-        let Some(task) = self.lifo.take() else {
+        let Some(lifo) = self.lifo.take() else {
             return self.pop_fifo();
         };
-        if Self::vacant(&self.head) {
+        if self.head.get().is_none() {
             self.lifo_streak.set(0);
-            return Some(task);
+            // SAFETY: removed from `self.lifo`, transferring its `LocalRef` out.
+            return Some(unsafe { LocalRef::from_non_null(lifo) });
         }
         let streak = self.lifo_streak.get();
         if streak < LIFO_LIMIT {
             self.lifo_streak.set(streak + 1);
-            return Some(task);
+            // SAFETY: removed from `self.lifo`, transferring its `LocalRef` out.
+            return Some(unsafe { LocalRef::from_non_null(lifo) });
         }
-        // Pop before appending a deferred task, so yielding the slot to
-        // a full FIFO need not grow it.
         let first = self.pop_fifo().expect("FIFO head checked non-empty");
-        self.push_back(task);
+        // SAFETY: removed from `self.lifo`, transferring its `LocalRef` to FIFO.
+        self.push_back(unsafe { LocalRef::from_non_null(lifo) });
         Some(first)
     }
 
     fn clear(&self) {
         self.lifo_streak.set(0);
-        // Empty the whole queue before releasing any of its task references.
-        drop((self.head.take(), self.tail.take(), self.lifo.take()));
+        // Detach the whole queue before releasing any of its task references.
+        let lifo = self.lifo.take();
+        let mut current = self.head.take();
+        self.tail.set(None);
+        if let Some(ptr) = lifo {
+            // SAFETY: `ptr` owned one `LocalRef` in `self.lifo`.
+            drop(unsafe { LocalRef::from_non_null(ptr) });
+        }
+        while let Some(ptr) = current {
+            // SAFETY: `ptr` owned one `LocalRef` in the detached FIFO chain.
+            current = unsafe { ptr.as_ref().next_ready.replace(None) };
+            // SAFETY: `ptr` has been detached from the chain.
+            drop(unsafe { LocalRef::from_non_null(ptr) });
+        }
     }
+}
+
+impl Drop for ReadyQueue {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+/// Reusable buffers swapped into `Shared::remote` so task adoption and remote
+/// ref drops happen outside the cross-thread mutex.
+#[derive(Default)]
+struct RemoteScratch {
+    tasks: Vec<RemoteRef>,
+    spawns: Vec<RemoteRef>,
 }
 
 /// Runs the tasks of one thread, and its engine.
@@ -434,6 +518,8 @@ pub(crate) struct Scheduler {
     /// scheduler's own fields keep their places in the cache lines a pass
     /// reads.
     tasks_freed: Box<RefCell<TaskCache>>,
+    /// Scratch buffers swapped into `Shared::remote` during `take_pending`.
+    remote_scratch: Box<RefCell<RemoteScratch>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -489,6 +575,7 @@ impl Scheduler {
             last_wait: Cell::new(Duration::ZERO),
             now: Cell::new(None),
             tasks_freed: Box::new(RefCell::new(TaskCache::default())),
+            remote_scratch: Box::new(RefCell::new(RemoteScratch::default())),
         }
     }
 
@@ -605,27 +692,115 @@ impl Scheduler {
         !self.queue.is_empty()
     }
 
-    /// Runs up to [`BUDGET`] ready tasks and fires the due timers, then turns
-    /// the engine: without waiting if anything is ready to run, otherwise
-    /// parking until a completion arrives, another thread wakes a task, or the
-    /// next timer is due.
+    /// Runs up to [`BUDGET`] ready polls across `main` and spawned tasks,
+    /// returning immediately if `main` completes, then turns the engine:
+    /// without waiting if anything is ready to run, otherwise parking until a
+    /// completion arrives, another thread wakes a task, or the next timer is
+    /// due.
     ///
     /// # Panics
     ///
     /// If the engine fails, which means events were lost.
-    pub(crate) fn tick(&self, main: &Main) {
+    #[inline]
+    pub(crate) fn tick_with_main<R>(
+        &self,
+        main: &Main,
+        mut poll_main: impl FnMut() -> Option<R>,
+    ) -> Option<R> {
+        let budget = self.take_budget();
+        let mut ran = 0;
+        let mut wait_for: Option<NonNull<Header>> = None;
+        while ran < budget {
+            if wait_for.is_none() && main.take_wake() {
+                if let Some(output) = poll_main() {
+                    return Some(output);
+                }
+                ran += 1;
+                if main.is_woken() {
+                    // `main` woke itself (`yield_now` or coop budget). Yield
+                    // to the engine/remote queue if no local task is ready or
+                    // remote work is pending; otherwise let every currently
+                    // queued task run before polling `main` again.
+                    if self.shared.pending.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let Some(marker) = self.queue.last_queued() else {
+                        break;
+                    };
+                    wait_for = Some(marker);
+                }
+                continue;
+            }
+            if !self.run_ready_tasks(main, &mut ran, budget, &mut wait_for) {
+                break;
+            }
+        }
+        self.finish_tick(main);
+        None
+    }
+
+    #[inline]
+    fn take_budget(&self) -> usize {
         let budget = self.budget.get();
         if budget < BUDGET {
             self.budget.set((budget * 2).min(BUDGET));
         }
-        for _ in 0..budget {
+        budget
+    }
+
+    /// Runs ready spawned tasks in a tight non-generic loop until the budget
+    /// expires, the queue drains, or `main` is eligible to be polled. Returns
+    /// `true` if `main` should be polled next, or `false` if this tick's poll
+    /// phase is done.
+    fn run_ready_tasks(
+        &self,
+        main: &Main,
+        ran: &mut usize,
+        budget: usize,
+        wait_for: &mut Option<NonNull<Header>>,
+    ) -> bool {
+        let mut count = *ran;
+        if let Some(marker) = *wait_for {
+            while count < budget {
+                let Some(task) = self.queue.pop() else {
+                    *wait_for = None;
+                    *ran = count;
+                    return main.is_woken();
+                };
+                let reached = ptr::eq(task.as_ptr(), marker.as_ptr());
+                self.running.set(task.as_ptr().cast());
+                task.run(self);
+                self.running.set(ptr::null());
+                count += 1;
+                if reached {
+                    *wait_for = None;
+                    *ran = count;
+                    return main.is_woken();
+                }
+            }
+            *ran = count;
+            return false;
+        }
+        while count < budget {
+            if main.is_woken() {
+                *ran = count;
+                return true;
+            }
             let Some(task) = self.queue.pop() else {
-                break;
+                *ran = count;
+                return main.is_woken();
             };
             self.running.set(task.as_ptr().cast());
             task.run(self);
             self.running.set(ptr::null());
+            count += 1;
         }
+        *ran = count;
+        false
+    }
+
+    /// Drains remote work, fires due timers, and turns or parks the engine.
+    fn finish_tick(&self, main: &Main) {
         self.take_remote();
         self.fire_timers();
         let turned = self.publish_wake().and_then(|()| {
@@ -641,7 +816,9 @@ impl Scheduler {
         self.take_remote();
         self.fire_timers();
         // The wait may have been long: the next pass reads the clock anew.
-        self.now.set(None);
+        if self.now.get().is_some() {
+            self.now.set(None);
+        }
     }
 
     /// Publish the result of a batch of edits, not its intermediate arms.
@@ -716,7 +893,7 @@ impl Scheduler {
     /// Fires the timers due, once the engine's timer has said some may be.
     #[inline]
     fn fire_timers(&self) {
-        if Engine::wheel_fired(&self.engine) {
+        if self.published.get() != WheelWake::Published(None) && Engine::wheel_fired(&self.engine) {
             self.published.set(WheelWake::Consumed);
             // Read anew, however stale the pass's reading, and kept for the
             // timers armed as the woken tasks run.
@@ -747,37 +924,49 @@ impl Scheduler {
     /// something may have been queued.
     fn take_pending(&self) {
         self.shared.pending.store(false, Ordering::Relaxed);
-        let (timers, clock_changed) = {
+        let mut scratch = self.remote_scratch.take();
+        scratch.tasks.clear();
+        scratch.spawns.clear();
+        let (incoming, timers, clock_changed) = {
             let mut remote = self.shared.lock();
             let incoming = remote.tasks.len() + remote.spawns.len();
-            if incoming != 0 {
-                // A lone task arriving while local work is runnable can
-                // be one leg of a handoff. Check for its follow-up sooner.
-                // An idle worker or a burst needs no shorter turn.
-                self.budget.set(if incoming == 1 && self.has_ready_tasks() {
-                    HANDOFF_BUDGET
-                } else {
-                    BUDGET
-                });
-            }
-            if !remote.tasks.is_empty() {
-                // A task woken here meanwhile is in the queue already.
-                let claimed = remote
-                    .tasks
-                    .drain(..)
-                    .filter(RemoteRef::claim)
-                    .map(LocalRef::adopt);
-                self.queue.extend(claimed);
-            }
-            // Taking a task in runs no code but the scheduler's own.
-            for spawned in remote.spawns.drain(..) {
-                task::adopt_spawned(spawned, self);
-            }
+            mem::swap(&mut remote.tasks, &mut scratch.tasks);
+            mem::swap(&mut remote.spawns, &mut scratch.spawns);
             (
+                incoming,
                 mem::take(&mut remote.timers),
                 mem::take(&mut remote.clock_changed),
             )
         };
+        if incoming != 0 {
+            // A lone task arriving while local work is runnable can
+            // be one leg of a handoff. Check for its follow-up sooner.
+            // An idle worker or a burst needs no shorter turn.
+            self.budget.set(if incoming == 1 && self.has_ready_tasks() {
+                HANDOFF_BUDGET
+            } else {
+                BUDGET
+            });
+        }
+        // Outside the lock: adopting tasks and dropping remote refs can touch
+        // the task slab, run queue, or deallocator without blocking senders.
+        for remote in scratch.tasks.drain(..) {
+            if remote.claim() {
+                self.queue.push_back(LocalRef::adopt(remote));
+            }
+        }
+        for spawned in scratch.spawns.drain(..) {
+            task::adopt_spawned(spawned, self);
+        }
+        // Keep the scratch buffers' allocations for subsequent remote turns.
+        let mut slot = self.remote_scratch.borrow_mut();
+        if slot.tasks.capacity() < scratch.tasks.capacity() {
+            slot.tasks = scratch.tasks;
+        }
+        if slot.spawns.capacity() < scratch.spawns.capacity() {
+            slot.spawns = scratch.spawns;
+        }
+        drop(slot);
         // Outside the lock: dropping a waker can drop a task, which can reach
         // this runtime or another.
         for key in timers {
@@ -972,5 +1161,124 @@ mod tests {
             "a dropped runtime is struck off"
         );
         assert!(Shared::find(u64::MAX).is_none());
+    }
+
+    #[test]
+    fn task_cache_reclaims_empty_buckets_for_new_layouts() {
+        let runtime = Runtime::new().unwrap();
+        runtime.block_on(async {
+            crate::context::with_current(|scheduler| {
+                // Claim every bucket with a distinct layout, then drain them.
+                let layouts: Vec<_> = (0..CACHED_LAYOUTS)
+                    .map(|i| Layout::from_size_align(64 + i * 16, 8).unwrap())
+                    .collect();
+                for &layout in &layouts {
+                    let block = scheduler.alloc_task(layout);
+                    // SAFETY: allocated by `alloc_task` of `layout`, unused.
+                    unsafe { scheduler.free_task(block, layout) };
+                    let reused = scheduler.alloc_task(layout);
+                    assert_eq!(reused, block);
+                    // SAFETY: as above; free directly back to allocator so the
+                    // bucket stays empty after testing reclamation below.
+                    unsafe { alloc::dealloc(reused.as_ptr(), layout) };
+                }
+                // A layout past `CACHED_LAYOUTS` reclaims an empty bucket.
+                let extra = Layout::from_size_align(64 + CACHED_LAYOUTS * 16, 8).unwrap();
+                let block = scheduler.alloc_task(extra);
+                // SAFETY: allocated by `alloc_task` of `extra`, unused.
+                unsafe { scheduler.free_task(block, extra) };
+                let reused = scheduler.alloc_task(extra);
+                assert_eq!(reused, block);
+                // SAFETY: as above.
+                unsafe { alloc::dealloc(reused.as_ptr(), extra) };
+            })
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn tasks_slab_reuses_vacant_slots_via_intrusive_free_list() {
+        let runtime = Runtime::new().unwrap();
+        runtime.block_on(async {
+            crate::context::with_current(|scheduler| {
+                let mut slab = Tasks::default();
+                let m0 = Main::new(scheduler);
+                let m1 = Main::new(scheduler);
+                let m2 = Main::new(scheduler);
+                let p0 = m0.as_ptr();
+                let p1 = m1.as_ptr();
+                let p2 = m2.as_ptr();
+                // SAFETY: each `Main` header is live on this thread.
+                let i0 = slab.insert(unsafe { LocalRef::from_raw(p0) });
+                // SAFETY: as above.
+                let i1 = slab.insert(unsafe { LocalRef::from_raw(p1) });
+                // SAFETY: as above.
+                let i2 = slab.insert(unsafe { LocalRef::from_raw(p2) });
+                assert_eq!((i0, i1, i2), (0, 1, 2));
+                // Prevent `m0..m2` from double-releasing the local ref transferred
+                // into `slab`.
+                mem::forget((m0, m1, m2));
+
+                let r1 = slab.remove(i1).unwrap();
+                assert_eq!(r1.as_ptr(), p1);
+                assert!(slab.remove(i1).is_none());
+                let r0 = slab.remove(i0).unwrap();
+                assert_eq!(r0.as_ptr(), p0);
+
+                // LIFO reuse of freed slots without growing `slots`.
+                assert_eq!(slab.insert(r0), i0);
+                assert_eq!(slab.insert(r1), i1);
+                assert_eq!(slab.slots.len(), 3);
+
+                let remaining = slab.take_all();
+                assert_eq!(remaining.len(), 3);
+                assert!(slab.remove(i2).is_none());
+            })
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn tls_helpers_are_safe_during_thread_exit() {
+        use std::task::{Context, Waker};
+
+        struct OnExit;
+        impl Drop for OnExit {
+            fn drop(&mut self) {
+                assert!(!crate::context::is_active());
+                let mut cx = Context::from_waker(Waker::noop());
+                assert!(crate::coop::poll_proceed(&mut cx).is_ready());
+            }
+        }
+        thread_local! {
+            static GUARD: OnExit = const { OnExit };
+        }
+        std::thread::spawn(|| {
+            GUARD.with(|_| {});
+            let rt = Runtime::new().unwrap();
+            rt.block_on(async {
+                crate::yield_now().await;
+            });
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn main_yield_runs_all_queued_tasks_before_resuming() {
+        use std::rc::Rc;
+
+        let runtime = Runtime::new().unwrap();
+        let ran = Rc::new(Cell::new(0usize));
+        runtime.block_on(async {
+            for _ in 0..8 {
+                let ran = Rc::clone(&ran);
+                drop(crate::spawn(async move {
+                    ran.set(ran.get() + 1);
+                }));
+            }
+            crate::yield_now().await;
+            assert_eq!(ran.get(), 8);
+        });
     }
 }

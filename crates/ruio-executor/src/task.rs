@@ -22,7 +22,7 @@
 
 use std::alloc::{self, Layout};
 use std::any::Any;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, UnsafeCell};
 use std::error::Error;
 use std::fmt;
 use std::future::Future;
@@ -60,7 +60,9 @@ pub(crate) struct Task<F: Future> {
     /// Set when the `JoinHandle` is dropped: the output has no one to go to.
     detached: Cell<bool>,
     join_waker: Cell<HeldWaker>,
-    stage: RefCell<Stage<F>>,
+    /// Owned exclusively by the task's thread while `status != Finished`,
+    /// and read by the handle only once `status == Finished`.
+    stage: UnsafeCell<Stage<F>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -107,6 +109,9 @@ pub(crate) struct Header {
     /// The owner's wake flag. For an adopted task it records a run-queue
     /// entry; for the main future it tells `block_on` to poll.
     queued: Cell<bool>,
+    /// Next task in the scheduler's intrusive FIFO run queue. Touched only on
+    /// the owning runtime's thread while the queue holds a `LocalRef`.
+    pub(crate) next_ready: Cell<Option<NonNull<Header>>>,
     /// The task's place in its scheduler's list of tasks.
     index: Cell<usize>,
 }
@@ -197,12 +202,35 @@ impl LocalRef {
     /// `header` must be the header of a live task on this thread, counting a
     /// local reference that nothing else lets go of.
     #[inline]
-    unsafe fn from_raw(header: *const Header) -> Self {
+    pub(crate) unsafe fn from_raw(header: *const Header) -> Self {
         Self {
             // SAFETY: a live task's header is not null.
             header: unsafe { NonNull::new_unchecked(header.cast_mut()) },
             _thread: PhantomData,
         }
+    }
+
+    /// Takes over one of the local references `header` counts.
+    ///
+    /// # Safety
+    ///
+    /// `header` must be the header of a live task on this thread, counting a
+    /// local reference that nothing else lets go of.
+    #[inline]
+    pub(crate) unsafe fn from_non_null(header: NonNull<Header>) -> Self {
+        Self {
+            header,
+            _thread: PhantomData,
+        }
+    }
+
+    /// Transfers ownership of this local reference out as a raw header pointer
+    /// without changing the local reference count.
+    #[inline]
+    pub(crate) fn into_raw(self) -> NonNull<Header> {
+        let header = self.header;
+        mem::forget(self);
+        header
     }
 
     /// Another local reference to the task at `header`. The first local
@@ -262,17 +290,19 @@ impl LocalRef {
     #[inline]
     fn wake(self) {
         let owner = self.header().owner();
-        let mut task = Some(self);
-        context::with_owner(owner, |scheduler| {
-            let task = task.take().expect("the reference is still held");
-            if task.header().claim() {
-                scheduler.schedule(task);
-            }
-        });
-        if let Some(task) = task {
-            // SAFETY: the local reference keeps the task alive for the call.
-            unsafe { RemoteRef::wake_remote_by_ref(task.as_ptr()) };
-        }
+        context::with_owner_or(
+            owner,
+            self,
+            |scheduler, task| {
+                if task.header().claim() {
+                    scheduler.schedule(task);
+                }
+            },
+            |task| {
+                // SAFETY: the local reference keeps the task alive for the call.
+                unsafe { RemoteRef::wake_remote_by_ref(task.as_ptr()) };
+            },
+        );
     }
 
     /// Polls the task, finishing it if its future completes or it was
@@ -402,22 +432,19 @@ impl RemoteRef {
     /// run queue if this is its thread, and on the remote queue otherwise.
     #[inline]
     fn wake(self) {
-        let header = self.header.as_ptr();
         // The owner's address alone: the reference may be let go of below,
         // which could free the task.
         let owner = self.header().owner();
-        let mut remote = Some(self);
-        let on_owner = context::with_owner(owner, |scheduler| {
-            let remote = remote.take().expect("the reference is still held");
-            if remote.claim() {
-                scheduler.schedule(LocalRef::adopt(remote));
-            }
-        });
-        if on_owner.is_none() {
-            let remote = remote.take().expect("the reference is still held");
-            debug_assert!(ptr::eq(remote.header.as_ptr(), header));
-            remote.wake_remote();
-        }
+        context::with_owner_or(
+            owner,
+            self,
+            |scheduler, remote| {
+                if remote.claim() {
+                    scheduler.schedule(LocalRef::adopt(remote));
+                }
+            },
+            RemoteRef::wake_remote,
+        );
     }
 
     /// Queues the task on its scheduler's remote queue, unless it is there
@@ -766,6 +793,7 @@ impl Main {
             local: Cell::new(1),
             woken: AtomicBool::new(false),
             queued: Cell::new(true),
+            next_ready: Cell::new(None),
             index: Cell::new(MAIN),
         });
         // SAFETY: the new header counts one local reference, taken here, and
@@ -794,14 +822,22 @@ impl Main {
     #[inline]
     pub(crate) fn take_wake(&self) -> bool {
         let header = self.task.header();
-        if !header.queued.replace(false) {
+        if !header.queued.get() {
             return false;
         }
+        header.queued.set(false);
         // As for a task's run.
         if header.woken.load(Ordering::Relaxed) {
             header.woken.swap(false, Ordering::SeqCst);
         }
         true
+    }
+
+    /// The main header pointer, used by scheduler unit tests.
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn as_ptr(&self) -> *const Header {
+        self.task.as_ptr()
     }
 
     /// Whether the future has been woken, and is to be polled.
@@ -855,12 +891,15 @@ where
                 shared: hold_owner(scheduler),
                 hold: Cell::new(Hold::Local),
                 strong: AtomicUsize::new(1),
-                local: Cell::new(1),
+                // Three initial local references: the handle, the scheduler's
+                // task table, and the run queue.
+                local: Cell::new(3),
                 woken: AtomicBool::new(false),
                 queued: Cell::new(true),
+                next_ready: Cell::new(None),
                 index: Cell::new(0),
             },
-            stage: RefCell::new(Stage::Running(future)),
+            stage: UnsafeCell::new(Stage::Running(future)),
             join_waker: Cell::new(HeldWaker::None),
             detached: Cell::new(false),
             status: Cell::new(Status::Running),
@@ -870,29 +909,46 @@ where
         // The header is the first field of the `#[repr(C)]` task, so its
         // address is the task's.
         let header: *const Header = block.as_ptr().cast_const().cast();
-        // SAFETY: the new task counts one local reference, taken here, and
-        // one atomic one, its share.
-        let task = unsafe { LocalRef::from_raw(header) };
-        let index = scheduler.adopt(task.clone());
-        task.header().index.set(index);
-        scheduler.schedule_new(task.clone());
+        // SAFETY: the new task counts three local references: one each for
+        // the handle, the task table, and the run queue.
+        let handle = unsafe { LocalRef::from_raw(header) };
+        // SAFETY: as above.
+        let table = unsafe { LocalRef::from_raw(header) };
+        // SAFETY: as above.
+        let queued = unsafe { LocalRef::from_raw(header) };
+        let index = scheduler.adopt(table);
+        handle.header().index.set(index);
+        scheduler.schedule_new(queued);
         JoinHandle {
-            task,
+            task: handle,
             poll_join: Self::poll_join,
         }
     }
 
     /// Stores the task's result and wakes whoever awaits it.
     fn complete(&self, result: Result<F::Output, JoinError>) {
+        let stage = self.stage.get();
+        // SAFETY: `complete` is only called while `status != Finished`, when
+        // `stage` holds `Stage::Running(future)` and no handle reaches it.
+        debug_assert!(matches!(unsafe { &*stage }, Stage::Running(_)));
         // Replacing the stage drops the future in place, and dropping runs
-        // code of the task's own, so a panic there is contained.
-        let _ = panic::catch_unwind(AssertUnwindSafe(|| {
-            let mut stage = self.stage.borrow_mut();
-            *stage = Stage::Consumed;
-            if !self.detached.get() {
-                *stage = Stage::Finished(result);
-            }
-        }));
+        // code of the task's own, so a panic there is contained. Skip the
+        // unwind guard when the future has no drop glue.
+        if mem::needs_drop::<F>() {
+            // SAFETY: `status` is not yet `Finished`, so no handle reaches
+            // `stage`, and `run` has ended its borrow before calling here.
+            // `stage` is written anew below before setting `Finished`.
+            let _ = panic::catch_unwind(AssertUnwindSafe(|| unsafe { ptr::drop_in_place(stage) }));
+        }
+        if self.detached.get() {
+            // SAFETY: `stage` is uniquely owned on this thread and ready for
+            // overwriting after the future was dropped.
+            unsafe { ptr::write(stage, Stage::Consumed) };
+            let _ = panic::catch_unwind(AssertUnwindSafe(|| drop(result)));
+        } else {
+            // SAFETY: as above.
+            unsafe { ptr::write(stage, Stage::Finished(result)) };
+        }
         self.status.set(Status::Finished);
         self.join_waker.take().wake();
     }
@@ -902,7 +958,9 @@ where
         if self.status.get() != Status::Finished {
             return None;
         }
-        match self.stage.replace(Stage::Consumed) {
+        // SAFETY: once `status` is `Finished`, `run` and `cancel` never touch
+        // `stage` again; this thread alone reads or consumes it.
+        match unsafe { ptr::replace(self.stage.get(), Stage::Consumed) } {
             Stage::Finished(result) => Some(result),
             Stage::Consumed => None,
             Stage::Running(_) => unreachable!("a finished task has no future"),
@@ -942,8 +1000,10 @@ where
         let waker = ManuallyDrop::new(unsafe { Waker::from_raw(raw) });
         let mut cx = Context::from_waker(&waker);
         let poll = {
-            let mut stage = this.stage.borrow_mut();
-            let Stage::Running(future) = &mut *stage else {
+            // SAFETY: `status` is `Running`, so no handle touches `stage`, and
+            // a task is never polled re-entrantly on its own thread.
+            let stage = unsafe { &mut *this.stage.get() };
+            let Stage::Running(future) = stage else {
                 unreachable!("an unfinished task has a future");
             };
             // SAFETY: the future stays where it is, in the task's allocation,
