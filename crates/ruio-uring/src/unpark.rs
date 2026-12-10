@@ -24,9 +24,12 @@ const NOTIFIED: u8 = 2;
 /// which are totally ordered, so one of the two always sees the other: an
 /// unparker that finds the driver parked writes the eventfd, and a driver
 /// that finds an unpark waiting does not wait. A park that ends puts the
-/// state back with a plain store; the unparker that found it parked writes
-/// the eventfd even if delayed past that reset. Work queued elsewhere has a
-/// flag of its own that the driver's loop checks before it parks again.
+/// state back with a read-modify-write too: an unpark that coalesced into the
+/// one that found the driver parked wrote nothing, so this is where the
+/// driver sees what that unpark published before it changed the state, such
+/// as the work queued elsewhere, which the driver's loop checks before it
+/// parks again. The unparker that found it parked writes the eventfd even if
+/// delayed past the reset.
 #[derive(Debug)]
 pub(crate) struct Notify {
     state: AtomicU8,
@@ -95,10 +98,11 @@ impl Notify {
     }
 
     /// Records that the driver is no longer parked. The unparker that
-    /// found it parked is committed to writing the eventfd.
+    /// found it parked is committed to writing the eventfd; one that came
+    /// after it left only the state, which this acquires.
     #[inline]
     pub(crate) fn end_park(&self) {
-        self.state.store(EMPTY, Ordering::Release);
+        self.state.swap(EMPTY, Ordering::AcqRel);
     }
 
     #[inline]
