@@ -20,7 +20,8 @@ mod udp;
 
 pub use engine::{Builder, Entered, Handle, Kqueue, Unparker};
 pub use portable::{
-    Interest, PortableReadiness, ReadinessEvent, clear_foreign_kqueue, set_foreign_kqueue,
+    Interest, PortableReadiness, PortableSource, PortableWait, ReadinessEvent,
+    clear_foreign_kqueue, set_foreign_kqueue,
 };
 pub use process::ProcessQueue;
 pub use readiness::{Readiness, Registration};

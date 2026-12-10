@@ -8,7 +8,7 @@ use std::os::fd::{AsFd, BorrowedFd};
 use std::slice;
 use std::task::{Context, Poll, ready};
 
-use ruio_kqueue::{Handle, Interest, PortableReadiness};
+use ruio_kqueue::{Handle, Interest, PortableSource, PortableWait};
 
 use crate::buf::{IoBuf, IoBufMut};
 use crate::io::foreign::{Foreign, Subscription};
@@ -23,7 +23,7 @@ fn foreign_interest(interest: Interest) -> (ForeignInterest, u32) {
 
 #[derive(Debug, Default)]
 pub(crate) struct Wait {
-    native: PortableReadiness,
+    native: PortableWait,
     foreign: Subscription,
 }
 
@@ -42,10 +42,10 @@ impl Wait {
     ) -> Poll<io::Result<()>> {
         if self.native.is_waiting() {
             if self.use_native() {
-                return self.native.poll_ready(cx, fd, interest);
+                return self.native.resume(cx, fd, interest);
             }
             // Disarm the old kqueue even if its runtime is not turning.
-            self.native = PortableReadiness::new();
+            self.native = PortableWait::new();
         }
         Poll::Ready(Ok(()))
     }
@@ -54,6 +54,7 @@ impl Wait {
 #[derive(Debug)]
 pub(crate) struct Portable<T> {
     // Deregister while the descriptor is still open and nonblocking.
+    native: PortableSource,
     foreign: Foreign,
     inner: T,
 }
@@ -61,13 +62,19 @@ pub(crate) struct Portable<T> {
 impl<T: AsFd> Portable<T> {
     pub(crate) fn new(inner: T) -> Self {
         Self {
+            native: PortableSource::new(),
             foreign: Foreign::new(),
             inner,
         }
     }
 
     pub(crate) fn into_inner(self) -> T {
-        let Self { foreign, inner } = self;
+        let Self {
+            native,
+            foreign,
+            inner,
+        } = self;
+        drop(native);
         drop(foreign);
         inner
     }
@@ -89,6 +96,7 @@ impl<T: AsFd> Portable<T> {
         let budget = ready!(crate::coop::poll_proceed(cx));
         let mut retry = wait.foreign.is_pending();
         loop {
+            let snapshot = self.native.snapshot(interest);
             if !retry {
                 match interrupted(&mut syscall) {
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
@@ -120,7 +128,10 @@ impl<T: AsFd> Portable<T> {
                 retry = false;
                 continue;
             }
-            ready!(wait.native.poll_ready(cx, fd, interest))?;
+            ready!(
+                wait.native
+                    .poll_after_would_block(cx, &self.native, fd, interest, snapshot)
+            )?;
         }
     }
 
@@ -149,9 +160,9 @@ impl<T: AsFd> Portable<T> {
         let fd = self.as_fd();
         if wait.use_native() {
             wait.foreign.clear();
-            return wait.native.poll_ready(cx, fd, interest);
+            return wait.native.poll_level(cx, fd, interest);
         }
-        wait.native = PortableReadiness::new();
+        wait.native = PortableWait::new();
         let (requested, events) = foreign_interest(interest);
         if let Some(result) = self
             .foreign
@@ -159,7 +170,7 @@ impl<T: AsFd> Portable<T> {
         {
             return result.map_ok(|_| ());
         }
-        wait.native.poll_ready(cx, fd, interest)
+        wait.native.poll_level(cx, fd, interest)
     }
 }
 
