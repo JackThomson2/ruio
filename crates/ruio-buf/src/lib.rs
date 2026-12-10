@@ -30,6 +30,8 @@ use std::rc::Rc;
 mod aligned;
 #[cfg(feature = "local-pool")]
 pub mod pool;
+#[cfg(kani)]
+mod proofs;
 
 pub use aligned::AlignedBuf;
 
