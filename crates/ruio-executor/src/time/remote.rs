@@ -7,9 +7,9 @@ use std::mem;
 use std::pin::Pin;
 use std::sync::{Arc, PoisonError, Weak};
 use std::task::{Context, Poll, Waker, ready};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use super::{Timers, deadline_after, foreign_callback};
+use super::{Instant, Timers, deadline_after, foreign_callback};
 use crate::facade::{Mutex, MutexGuard};
 use crate::scheduler::Shared;
 use crate::wheel::{Alarm, Key};
@@ -673,6 +673,7 @@ mod tests {
         assert_eq!(inbox.changed, [UPDATE_BATCH + 1]);
     }
 
+    #[cfg(not(ruio_single_threaded))]
     #[test]
     fn work_posted_during_delivery_survives_a_consumed_unpark() {
         use crate::{context, engine::Engine, sync::oneshot};

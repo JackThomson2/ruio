@@ -26,6 +26,7 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{Context, Poll, ready};
 
+#[cfg(not(ruio_single_threaded))]
 use crate::blocking::{self, BlockingHandle, Pool};
 use crate::cores::handle_of;
 use crate::handle::Handle;
@@ -386,6 +387,7 @@ impl<T: Send + 'static> JoinSet<T> {
     /// # Panics
     ///
     /// If the thread is not inside [`Runtime::block_on`](crate::Runtime).
+    #[cfg(not(ruio_single_threaded))]
     pub fn spawn_blocking<F>(&mut self, f: F) -> AbortHandle
     where
         F: FnOnce() -> T + Send + 'static,
@@ -399,6 +401,7 @@ impl<T: Send + 'static> JoinSet<T> {
     /// # Panics
     ///
     /// If the thread is not inside [`Runtime::block_on`](crate::Runtime).
+    #[cfg(not(ruio_single_threaded))]
     pub fn spawn_blocking_on<F>(&mut self, pool: &Pool, f: F) -> AbortHandle
     where
         F: FnOnce() -> T + Send + 'static,
@@ -493,11 +496,13 @@ impl<T> Drop for ReportRemote<T> {
 /// closure raised again as the task's, so that the set reports it as it
 /// reports a task's. Dropped before the job is done, as the task is aborted,
 /// it aborts the job, which then does not run if no thread has taken it.
+#[cfg(not(ruio_single_threaded))]
 struct Blocking<T> {
     handle: BlockingHandle<T>,
     done: bool,
 }
 
+#[cfg(not(ruio_single_threaded))]
 impl<T> Future for Blocking<T> {
     type Output = T;
 
@@ -512,6 +517,7 @@ impl<T> Future for Blocking<T> {
     }
 }
 
+#[cfg(not(ruio_single_threaded))]
 impl<T> Drop for Blocking<T> {
     fn drop(&mut self) {
         if !self.done {

@@ -153,20 +153,20 @@ TCP and Unix streams, listeners and child pipes wait on Tokio threads. This is n
 needed by the Hyper client on ruio's own runtime."#
 )]
 #![cfg_attr(
-    not(ruio_io),
+    all(not(ruio_io), not(ruio_compat_generic)),
     doc = r#"
 Built for an engine ruio offers no I/O on, as the park engine is, the
 crate has no stream to adapt: it has what asks nothing of an engine,
-[`Executor`] and [`Timer`], and the features that name an adapter add
-nothing."#
+[`Executor`] (and `Timer` where `std::time::Instant` is available), and
+the features that name an adapter add nothing."#
 )]
 //!
 //! With the `hyper` feature, on by default, an adapter has hyper's own I/O
 //! traits, `hyper::rt::Read` and `Write`, so hyper serves it, or connects
 //! through it, as it is, with nothing between them; [`Executor`] spawns
-//! the tasks hyper's HTTP/2 needs on the thread's runtime; and [`Timer`]
-//! gives hyper ruio's timers, which its timeouts need: that for reading a
-//! request's head, say.
+//! the tasks hyper's HTTP/2 needs on the thread's runtime; and `Timer`
+//! (on targets with `std::time::Instant`) gives hyper ruio's timers, which
+//! its timeouts need: that for reading a request's head, say.
 #![cfg_attr(
     all(feature = "tokio", ruio_io),
     doc = r#"
@@ -197,11 +197,11 @@ family's, or call through the trait, as in
 pub mod client;
 #[cfg(feature = "hyper")]
 mod executor;
-#[cfg(all(feature = "futures-io", ruio_io))]
+#[cfg(all(feature = "futures-io", any(ruio_io, ruio_compat_generic)))]
 mod futures_impls;
 #[cfg(ruio_compat_generic)]
 mod generic;
-#[cfg(all(feature = "hyper", ruio_io))]
+#[cfg(all(feature = "hyper", any(ruio_io, ruio_compat_generic)))]
 mod hyper_impls;
 #[cfg(ruio_kqueue)]
 mod kqueue;
@@ -216,9 +216,12 @@ mod ring;
     any(feature = "futures-io", feature = "hyper", feature = "tokio")
 ))]
 mod single_buffer;
-#[cfg(feature = "hyper")]
+#[cfg(all(
+    feature = "hyper",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
 mod timer;
-#[cfg(all(feature = "tokio", ruio_io))]
+#[cfg(all(feature = "tokio", any(ruio_io, ruio_compat_generic)))]
 mod tokio_impls;
 #[cfg(all(feature = "tokio-reactor", ruio_io))]
 mod tokio_reactor;
@@ -235,7 +238,10 @@ pub use kqueue::{Adaptable, Compat};
 pub use portable::{PortableCompat, PortableReader, PortableStream, PortableWriter};
 #[cfg(ruio_compat_ring)]
 pub use ring::{Adaptable, Compat, StreamSocket};
-#[cfg(feature = "hyper")]
+#[cfg(all(
+    feature = "hyper",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
 pub use timer::Timer;
 #[cfg(all(feature = "tokio-reactor", ruio_io))]
 pub use tokio_reactor::TokioReactor;

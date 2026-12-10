@@ -5,10 +5,12 @@
 //! A model creates its primitives inside the model, so what lives in a
 //! static keeps the standard library's type.
 
+#[cfg(all(not(all(test, ruio_loom)), not(ruio_single_threaded)))]
+pub(crate) use std::sync::Condvar;
 #[cfg(not(all(test, ruio_loom)))]
 pub(crate) use {
     cell::UnsafeCell,
-    std::sync::{Condvar, Mutex, MutexGuard, OnceLock, atomic},
+    std::sync::{Mutex, MutexGuard, OnceLock, atomic},
 };
 #[cfg(all(test, ruio_loom))]
 pub(crate) use {

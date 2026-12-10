@@ -115,11 +115,9 @@ impl Qos {
     /// underlying class and its live guards, and returns to its underlying
     /// class once the last guard is dropped.
     ///
-    /// Jobs handed to the blocking pool
-    /// ([`spawn_blocking`](crate::spawn_blocking), or
-    /// [`blocking::Pool::spawn`](crate::blocking::Pool::spawn) on a pool
-    /// without a fixed class) while the guard lives run in the raised
-    /// class. Raising a thread that already runs a
+    /// Jobs handed to the blocking pool (`spawn_blocking`, or
+    /// `blocking::Pool::spawn` on a pool without a fixed class) while the
+    /// guard lives run in the raised class. Raising a thread that already runs a
     /// [`Runtime`](crate::Runtime) changes the thread's class, not the
     /// timer coalescing the runtime's engine chose when it was built.
     ///
@@ -317,6 +315,7 @@ mod remembered {
 
         /// The class ruio last put the calling thread in, or the default
         /// class if it has put it in none.
+        #[cfg(not(ruio_single_threaded))]
         pub(crate) fn current() -> Self {
             Self(STATE.get().active)
         }

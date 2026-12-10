@@ -662,6 +662,7 @@ name = "ruio-engine"
 version = "0.0.0"
 dependencies = [
  "loom",
+ "ruio-build",
 ]
 
 [[package]]

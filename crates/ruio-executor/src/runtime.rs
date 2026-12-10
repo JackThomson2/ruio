@@ -199,12 +199,43 @@ impl Runtime {
 
     /// Spawns a task, which runs whenever this thread is inside
     /// [`Runtime::block_on`].
+    #[cfg_attr(
+        target_family = "wasm",
+        doc = "\n\nOn WebAssembly, spawned tasks also run when driven by [`Runtime::turn`]."
+    )]
     pub fn spawn<F>(&self, future: F) -> JoinHandle<F::Output>
     where
         F: Future + 'static,
         F::Output: 'static,
     {
         self.scheduler.spawn(future)
+    }
+
+    /// Drives up to one batch of ready tasks, due timers, and nonblocking
+    /// engine events without parking the thread.
+    ///
+    /// Returns whether additional tasks are already ready to run immediately
+    /// (for example because the poll budget was reached or new tasks were
+    /// woken during the turn) together with the next timing-wheel deadline
+    /// window on the engine's monotonic clock, if any.
+    ///
+    /// This lets host-driven environments (such as a browser JS event loop)
+    /// and manual-clock embedders drive a `Runtime` without blocking the
+    /// thread.
+    ///
+    /// # Errors
+    ///
+    /// If the engine reports an error while submitting or polling events.
+    ///
+    /// # Panics
+    ///
+    /// If the thread is already inside [`Runtime::block_on`] or another
+    /// [`Runtime::turn`].
+    #[cfg(target_family = "wasm")]
+    pub fn turn(&self) -> io::Result<(bool, Option<ruio_engine::Window>)> {
+        let _enter = context::enter(Rc::clone(&self.scheduler));
+        let _current = Engine::enter(self.scheduler.engine());
+        self.scheduler.run_turn()
     }
 
     /// A handle that spawns tasks onto this runtime from any thread; see

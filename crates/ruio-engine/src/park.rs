@@ -11,18 +11,31 @@ use std::fmt;
 use std::io;
 use std::marker::PhantomData;
 use std::rc::Rc;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+use std::sync::OnceLock;
+#[cfg(not(ruio_single_threaded))]
+use std::sync::PoisonError;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{OnceLock, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+use std::time::Instant;
 
-use crate::sync::{Arc, AtomicBool, Condvar, Mutex};
+use crate::sync::{Arc, AtomicBool};
+#[cfg(not(ruio_single_threaded))]
+use crate::sync::{Condvar, Mutex};
 use crate::{Build, Engine, Unpark, WakeTimers, Window};
 
 /// The ID of the next parker.
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// The point the parkers' clock counts from: its first reading.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 static EPOCH: OnceLock<Instant> = OnceLock::new();
+
+/// Manual monotonic clock for `wasm32-unknown-unknown` builds without a JS
+/// host clock (nanoseconds since start).
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+static MANUAL_CLOCK_NS: AtomicU64 = AtomicU64::new(0);
 
 /// An engine that parks the thread and runs no I/O; see the
 /// [module](self).
@@ -53,11 +66,14 @@ struct Inner {
 #[derive(Debug, Default)]
 struct Notify {
     notified: AtomicBool,
+    #[cfg(not(ruio_single_threaded))]
     lock: Mutex<()>,
+    #[cfg(not(ruio_single_threaded))]
     condvar: Condvar,
 }
 
 impl Notify {
+    #[cfg(not(ruio_single_threaded))]
     fn unpark(&self) {
         // Once the flag is set, the park that will clear it is either still
         // to look at it or has been signalled by whoever set it.
@@ -65,6 +81,11 @@ impl Notify {
             drop(self.lock.lock().unwrap_or_else(PoisonError::into_inner));
             self.condvar.notify_one();
         }
+    }
+
+    #[cfg(ruio_single_threaded)]
+    fn unpark(&self) {
+        self.notified.store(true, Ordering::SeqCst);
     }
 }
 
@@ -78,6 +99,16 @@ impl Parker {
             }),
         }
     }
+
+    /// Advances the manual monotonic clock used on `wasm32-unknown-unknown`
+    /// park builds, where `std::time::Instant` is unavailable.
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    pub fn advance_clock(delta: Duration) {
+        let nanos = u64::try_from(delta.as_nanos()).unwrap_or(u64::MAX);
+        let _ = MANUAL_CLOCK_NS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            Some(cur.saturating_add(nanos))
+        });
+    }
 }
 
 impl Engine for Parker {
@@ -89,9 +120,15 @@ impl Engine for Parker {
         self.inner.id
     }
 
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     fn monotonic_now() -> Duration {
         let epoch = *EPOCH.get_or_init(Instant::now);
         Instant::now().saturating_duration_since(epoch)
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    fn monotonic_now() -> Duration {
+        Duration::from_nanos(MANUAL_CLOCK_NS.load(Ordering::Relaxed))
     }
 
     fn submit(&self) -> io::Result<()> {
@@ -108,6 +145,7 @@ impl Engine for Parker {
                 .is_some_and(|w| w.earliest() <= Self::monotonic_now())
     }
 
+    #[cfg(not(ruio_single_threaded))]
     fn park(&self, timeout: Option<Duration>) -> io::Result<()> {
         let after = timeout.map(|timeout| Self::monotonic_now().saturating_add(timeout));
         let until = match (after, self.inner.timers.window().map(Window::roundest)) {
@@ -136,6 +174,51 @@ impl Engine for Parker {
             };
         }
         drop(guard);
+        self.inner.timers.fire_due(Self::monotonic_now);
+        Ok(())
+    }
+
+    #[cfg(ruio_single_threaded)]
+    fn park(&self, timeout: Option<Duration>) -> io::Result<()> {
+        let after = timeout.map(|timeout| Self::monotonic_now().saturating_add(timeout));
+        let until = match (after, self.inner.timers.window().map(Window::roundest)) {
+            (Some(after), Some(armed)) => Some(after.min(armed)),
+            (after, armed) => after.or(armed),
+        };
+        let notify = &self.inner.notify;
+        #[cfg(target_os = "wasi")]
+        {
+            if !notify.notified.swap(false, Ordering::SeqCst) {
+                match until {
+                    None => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            "cannot park indefinitely on single-threaded WASI without an armed timer",
+                        ));
+                    }
+                    Some(until) => {
+                        let left = until.saturating_sub(Self::monotonic_now());
+                        if !left.is_zero() {
+                            std::thread::sleep(left);
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_os = "wasi"))]
+        {
+            if !notify.notified.swap(false, Ordering::SeqCst) {
+                match until {
+                    Some(until) if until <= Self::monotonic_now() => {}
+                    _ => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            "cannot block-park on single-threaded wasm32-unknown-unknown",
+                        ));
+                    }
+                }
+            }
+        }
         self.inner.timers.fire_due(Self::monotonic_now);
         Ok(())
     }
@@ -237,7 +320,11 @@ mod loom_tests {
     }
 }
 
-#[cfg(all(test, not(ruio_loom)))]
+#[cfg(all(
+    test,
+    not(ruio_loom),
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
 mod tests {
     use std::time::{Duration, Instant};
 

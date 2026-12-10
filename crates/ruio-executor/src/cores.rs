@@ -1,12 +1,20 @@
 //! Running a runtime on each of several cores: thread per core.
 
 use std::cell::RefCell;
-use std::future::{Future, poll_fn};
+use std::future::Future;
+#[cfg(not(ruio_single_threaded))]
+use std::future::poll_fn;
 use std::io;
+#[cfg(not(ruio_single_threaded))]
 use std::mem;
+#[cfg(not(ruio_single_threaded))]
 use std::panic;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
+#[cfg(not(ruio_single_threaded))]
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+#[cfg(not(ruio_single_threaded))]
 use std::task::{Poll, Waker};
+#[cfg(not(ruio_single_threaded))]
 use std::thread;
 
 use crate::handle::Handle;
@@ -250,6 +258,7 @@ impl Cores {
     /// never do.
     ///
     /// [`Runtime::block_on`]: crate::Runtime::block_on
+    #[cfg(not(ruio_single_threaded))]
     pub fn run<F, Fut>(&self, main: F) -> io::Result<Vec<Fut::Output>>
     where
         F: Fn(Core) -> Fut + Sync,
@@ -296,15 +305,49 @@ impl Cores {
                 .collect()),
         }
     }
+
+    /// Runs `main` on the single logical core available on single-threaded
+    /// WebAssembly, returning an error if more than one core was requested.
+    ///
+    /// # Errors
+    ///
+    /// If more than one core was requested or the runtime cannot be built.
+    #[cfg(ruio_single_threaded)]
+    pub fn run<F, Fut>(&self, main: F) -> io::Result<Vec<Fut::Output>>
+    where
+        F: Fn(Core) -> Fut + Sync,
+        Fut: Future,
+        Fut::Output: Send,
+    {
+        if self.cpus.len() > 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "single-threaded WebAssembly supports at most one core",
+            ));
+        }
+        let core = Core {
+            index: 0,
+            cpu: self.cpus[0],
+        };
+        let _clear = Clear;
+        let runtime = self.build_on(core.cpu)?;
+        let registry = Arc::new(Registry {
+            cores: vec![(core, runtime.handle())],
+        });
+        CURRENT.with(|current| *current.borrow_mut() = Some((core, registry)));
+        Ok(vec![runtime.block_on(main(core))])
+    }
 }
 
 /// The cores' meeting point before any `main` starts: each puts its handle
 /// in, or the first error that keeps it from starting.
+#[cfg(not(ruio_single_threaded))]
 struct Start {
     state: Mutex<StartState>,
     ready: Condvar,
 }
 
+#[cfg(not(ruio_single_threaded))]
 struct StartState {
     handles: Vec<Option<(Core, Handle)>>,
     registered: usize,
@@ -312,6 +355,7 @@ struct StartState {
     error: Option<io::Error>,
 }
 
+#[cfg(not(ruio_single_threaded))]
 impl Start {
     fn new(cores: usize) -> Self {
         Self {
@@ -370,10 +414,12 @@ impl Start {
 
 /// The cores' meeting point after their `main`s: each keeps running until
 /// every one has returned, or panicked.
+#[cfg(not(ruio_single_threaded))]
 struct Finish {
     state: Mutex<FinishState>,
 }
 
+#[cfg(not(ruio_single_threaded))]
 struct FinishState {
     /// How many cores' `main`s have yet to return.
     running: usize,
@@ -381,6 +427,7 @@ struct FinishState {
     waiting: Vec<Option<Waker>>,
 }
 
+#[cfg(not(ruio_single_threaded))]
 impl Finish {
     fn new(cores: usize) -> Self {
         Self {
@@ -434,10 +481,12 @@ impl Finish {
 
 /// Counts its core as arrived when dropped, unless it has been: a `main`
 /// that panics counts too, so that the others do not wait for it.
+#[cfg(not(ruio_single_threaded))]
 struct Arrival<'a> {
     finish: Option<&'a Finish>,
 }
 
+#[cfg(not(ruio_single_threaded))]
 impl Arrival<'_> {
     fn arrive(&mut self) {
         if let Some(finish) = self.finish.take() {
@@ -446,6 +495,7 @@ impl Arrival<'_> {
     }
 }
 
+#[cfg(not(ruio_single_threaded))]
 impl Drop for Arrival<'_> {
     fn drop(&mut self) {
         self.arrive();
@@ -455,6 +505,7 @@ impl Drop for Arrival<'_> {
 /// What a core's thread does: sets its placement, builds its runtime, meets the
 /// others, runs `main`, and serves the others until they are done. `None`
 /// if the run cannot start.
+#[cfg(not(ruio_single_threaded))]
 fn run_core<F, Fut>(
     core: Core,
     run: &Cores,
@@ -664,8 +715,61 @@ mod affinity {
     }
 }
 
+/// Single-threaded WebAssembly exposes a single logical core (`0`).
+#[cfg(ruio_single_threaded)]
+mod affinity {
+    use std::io;
+
+    pub(super) fn allowed_cpus() -> io::Result<Vec<usize>> {
+        Ok(vec![0])
+    }
+
+    pub(super) fn validate(cpu: usize) -> io::Result<()> {
+        if cpu != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("no CPU {cpu}, of the 1 logical core available on single-threaded wasm"),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Threaded WebAssembly exposes logical slots and falls back to `[0]` if the
+/// host does not report `available_parallelism`.
+#[cfg(ruio_wasm_threads)]
+mod affinity {
+    use std::io;
+    use std::thread;
+
+    pub(super) fn allowed_cpus() -> io::Result<Vec<usize>> {
+        match thread::available_parallelism() {
+            Ok(n) => Ok((0..n.get()).collect()),
+            Err(err) if err.kind() == io::ErrorKind::Unsupported => Ok(vec![0]),
+            Err(err) => Err(err),
+        }
+    }
+
+    pub(super) fn validate(cpu: usize) -> io::Result<()> {
+        match thread::available_parallelism() {
+            Ok(n) => {
+                let count = n.get();
+                if cpu >= count {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("no CPU {cpu}, of the {count} the process can use"),
+                    ));
+                }
+                Ok(())
+            }
+            Err(err) if err.kind() == io::ErrorKind::Unsupported => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+}
+
 /// Select logical slots where the OS does not expose hard CPU pinning.
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "linux", windows, target_family = "wasm")))]
 mod affinity {
     use std::io;
     use std::thread;

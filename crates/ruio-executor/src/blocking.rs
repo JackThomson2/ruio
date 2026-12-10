@@ -83,8 +83,12 @@ const SUBMIT_CHUNK: usize = 128;
 /// otherwise make.
 #[cfg(any(target_os = "ios", target_os = "watchos"))]
 const THREADS: usize = 64;
+/// On 32-bit WebAssembly with threads, every worker stack comes out of the
+/// single 4 GiB linear address space, so cap the default pool conservatively.
+#[cfg(ruio_wasm_threads)]
+const THREADS: usize = 32;
 /// How many threads a pool may have unless set.
-#[cfg(not(any(target_os = "ios", target_os = "watchos")))]
+#[cfg(not(any(target_os = "ios", target_os = "watchos", ruio_wasm_threads)))]
 const THREADS: usize = 512;
 
 /// Runs `f` on a thread of the process's pool of threads for blocking work,

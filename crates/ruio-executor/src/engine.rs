@@ -31,7 +31,7 @@ pub(crate) use iocp::for_qos;
 #[cfg(ruio_uring)]
 pub(crate) use uring::{Native, Remote, public};
 
-#[cfg(not(ruio_io))]
+#[cfg(ruio_park)]
 pub(crate) use ruio_engine::park::Parker as Native;
 pub(crate) use ruio_engine::{Build, Engine};
 #[cfg(ruio_iocp)]

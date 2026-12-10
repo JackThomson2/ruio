@@ -26,9 +26,17 @@
 //!
 //! Wakers are `Send + Sync`: a task woken on another thread goes to its
 //! runtime's queue of remote wakes, and the runtime's engine is unparked.
-//! [`spawn_blocking`] runs a closure that would block, a name lookup or
-//! long work, on a thread of a pool ([`blocking`]), and hands its output
-//! back so.
+#![cfg_attr(
+    not(ruio_single_threaded),
+    doc = "[`spawn_blocking`] runs a closure that would block, a name lookup or \
+long work, on a thread of a pool ([`blocking`]), and hands its output \
+back so."
+)]
+#![cfg_attr(
+    ruio_single_threaded,
+    doc = "On single-threaded WebAssembly targets without OS threads, the blocking \
+thread pool (`blocking`, `spawn_blocking`) is omitted."
+)]
 //!
 //! Timers ([`time`]), sleeps, timeouts and intervals, live in a timing wheel
 //! in user space; the engine sees a single timer, for the next deadline.
@@ -63,6 +71,7 @@
 //! stream through [`sync::watch::WatchStream`], so they compose with
 //! futures-util's combinators.
 
+#[cfg(not(ruio_single_threaded))]
 pub mod blocking;
 mod context;
 pub mod coop;
@@ -88,6 +97,7 @@ use std::future::{self, Future};
 use std::sync::Arc;
 use std::task::Poll;
 
+#[cfg(not(ruio_single_threaded))]
 pub use blocking::spawn_blocking;
 pub use cores::{Core, Cores, core, core_count, handle_of, spawn_on};
 // The engine's own API, which only io_uring's has so far.

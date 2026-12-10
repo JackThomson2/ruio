@@ -1,7 +1,10 @@
 //! A check that an engine keeps the contract, for the engine's own tests.
 
+#[cfg(not(ruio_single_threaded))]
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(not(target_family = "wasm"))]
+use std::time::Instant;
 
 use crate::{Build, Engine, Unpark};
 
@@ -40,19 +43,31 @@ pub fn check<E: Engine>(builder: &E::Builder) {
     unparker.unpark();
     assert!(engine.has_work(), "an unpark is work for the next park");
     engine.park(None).unwrap();
-    let started = Instant::now();
-    engine.park(Some(SHORT)).unwrap();
-    let waited = started.elapsed();
+    #[cfg(not(target_family = "wasm"))]
+    let waited = {
+        let started = Instant::now();
+        engine.park(Some(SHORT)).unwrap();
+        started.elapsed()
+    };
+    #[cfg(target_family = "wasm")]
+    let waited = {
+        let started = E::monotonic_now();
+        engine.park(Some(SHORT)).unwrap();
+        E::monotonic_now().saturating_sub(started)
+    };
     assert!(waited >= SHORT, "unparks do not add up: waited {waited:?}");
 
     // An unpark from another thread ends a park.
-    let remote = engine.unparker();
-    let unparking = thread::spawn(move || {
-        thread::sleep(SHORT);
-        remote.unpark();
-    });
-    engine.park(None).unwrap();
-    unparking.join().unwrap();
+    #[cfg(not(ruio_single_threaded))]
+    {
+        let remote = engine.unparker();
+        let unparking = thread::spawn(move || {
+            thread::sleep(SHORT);
+            remote.unpark();
+        });
+        engine.park(None).unwrap();
+        unparking.join().unwrap();
+    }
 
     // The timer ends a park by its deadline, and says so once.
     assert!(!engine.timer_fired(), "no timer was armed");
@@ -97,9 +112,16 @@ pub fn check<E: Engine>(builder: &E::Builder) {
 /// Parks until the armed timer fires, failing if it has not by
 /// [`PATIENCE`].
 fn park_until_the_timer_fires<E: Engine>(engine: &E) {
+    #[cfg(not(target_family = "wasm"))]
     let started = Instant::now();
+    #[cfg(target_family = "wasm")]
+    let started = E::monotonic_now();
     while !engine.timer_fired() {
-        assert!(started.elapsed() < PATIENCE, "the timer never fired");
+        #[cfg(not(target_family = "wasm"))]
+        let elapsed = started.elapsed();
+        #[cfg(target_family = "wasm")]
+        let elapsed = E::monotonic_now().saturating_sub(started);
+        assert!(elapsed < PATIENCE, "the timer never fired");
         engine.park(Some(PATIENCE)).unwrap();
     }
 }

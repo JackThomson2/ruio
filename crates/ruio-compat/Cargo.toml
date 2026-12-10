@@ -58,6 +58,10 @@ socket2 = { version = "0.6.5", optional = true }
 futures-util = { version = "0.3.34", default-features = false, features = ["io"] }
 http-body-util = "0.1.5"
 hyper = { version = "1.11.1", features = ["client", "http1", "http2", "server"] }
+# For the client's tests, whose TLS connector wraps the plain one.
+tower-service = "0.3.3"
+
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 # For `TokioIo`, which gives hyper's traits to types with tokio's, and
 # HTTP/2 for the client's tests.
 hyper-util = { version = "0.1.21", features = ["http2", "tokio"] }
@@ -68,8 +72,9 @@ rustls = { version = "0.23.45", default-features = false, features = ["ring", "s
 # I/O from tokio's workers.
 tokio = { version = "1.53.1", features = ["io-util", "rt-multi-thread", "time"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }
-# For the client's tests, whose TLS connector wraps the plain one.
-tower-service = "0.3.3"
+
+[target.'cfg(target_family = "wasm")'.dev-dependencies]
+tokio = { version = "1.53.1", default-features = false, features = ["io-util"] }
 
 [[example]]
 name = "hyper"

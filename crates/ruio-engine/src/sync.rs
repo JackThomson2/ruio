@@ -9,6 +9,8 @@ pub(crate) use loom::sync::{
 };
 #[cfg(not(ruio_loom))]
 pub(crate) use std::sync::{
-    Arc, Condvar, Mutex,
+    Arc,
     atomic::{AtomicBool, AtomicU8},
 };
+#[cfg(all(not(ruio_loom), not(ruio_single_threaded)))]
+pub(crate) use std::sync::{Condvar, Mutex};

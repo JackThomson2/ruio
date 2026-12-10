@@ -32,6 +32,11 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Waker, ready};
 use std::time::Duration;
 
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+mod instant;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub use instant::Instant;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub use std::time::Instant;
 
 use crate::context;

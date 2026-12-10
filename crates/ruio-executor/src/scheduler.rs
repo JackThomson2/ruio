@@ -8,7 +8,7 @@ use std::io;
 use std::mem;
 use std::ptr::{self, NonNull};
 use std::sync::{Arc, PoisonError, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ruio_engine::Window;
 
@@ -16,7 +16,7 @@ use crate::engine::{self, Engine, Native};
 use crate::facade::atomic::{AtomicBool, Ordering};
 use crate::facade::{Mutex, MutexGuard, OnceLock, UnsafeCell};
 use crate::task::{self, Header, JoinHandle, LocalRef, Main, RemoteRef, Task};
-use crate::time::{RemoteClock, Timers};
+use crate::time::{Instant, RemoteClock, Timers};
 use crate::wheel::Key;
 
 /// How many tasks may run between turns of the engine, so that a flood of
@@ -704,6 +704,43 @@ impl Scheduler {
         !self.queue.is_empty()
     }
 
+    /// Runs up to [`BUDGET`] ready spawned tasks without parking the engine,
+    /// drains remote work, fires due timers, turns the engine non-blockingly,
+    /// and reports whether more work is immediately ready and when the timing
+    /// wheel next needs to wake.
+    ///
+    /// Used by host-driven runtimes (such as a browser JS event loop) and
+    /// manual stepping on targets where blocking the thread is unsupported.
+    #[cfg(target_family = "wasm")]
+    pub(crate) fn run_turn(&self) -> io::Result<(bool, Option<Window>)> {
+        self.take_remote();
+        self.fire_timers();
+        let budget = self.take_budget();
+        let mut ran = 0;
+        while ran < budget {
+            let Some(task) = self.queue.pop() else {
+                break;
+            };
+            self.running.set(task.as_ptr().cast());
+            task.run(self);
+            self.running.set(ptr::null());
+            ran += 1;
+        }
+        self.take_remote();
+        self.fire_timers();
+        self.publish_wake()?;
+        Engine::submit(&self.engine)?;
+        self.take_remote();
+        self.fire_timers();
+        self.publish_wake()?;
+        if self.now.get().is_some() {
+            self.now.set(None);
+        }
+        let has_ready = self.has_ready_tasks() || self.shared.pending.load(Ordering::Acquire);
+        let next_wake = self.timers.next_wake().map(|(a, b)| Window::new(a, b));
+        Ok((has_ready, next_wake))
+    }
+
     /// Runs up to [`BUDGET`] ready polls across `main` and spawned tasks,
     /// returning immediately if `main` completes, then turns the engine:
     /// without waiting if anything is ready to run, otherwise parking until a
@@ -1055,7 +1092,7 @@ mod tests {
     use super::*;
     use crate::Runtime;
 
-    #[cfg(not(ruio_io))]
+    #[cfg(all(ruio_park, not(all(target_arch = "wasm32", target_os = "unknown"))))]
     #[test]
     fn the_submit_before_spinning_cannot_consume_the_wheels_wake() {
         use std::future::Future;
@@ -1082,6 +1119,7 @@ mod tests {
         });
     }
 
+    #[cfg(not(ruio_single_threaded))]
     #[test]
     fn consecutive_remote_spawns_do_not_wait_out_a_busy_budget() {
         use std::sync::atomic::AtomicUsize;
@@ -1253,6 +1291,7 @@ mod tests {
         });
     }
 
+    #[cfg(not(ruio_single_threaded))]
     #[test]
     fn tls_helpers_are_safe_during_thread_exit() {
         use std::task::{Context, Waker};

@@ -18,11 +18,13 @@ futures = ["dep:futures-core", "ruio-executor/futures", "ruio-uring/futures"]
 
 [dependencies]
 futures-core = { workspace = true, optional = true }
-libc.workspace = true
 ruio-buf.workspace = true
 ruio-executor.workspace = true
 ruio-macros.workspace = true
 ruio-udp.workspace = true
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+libc.workspace = true
 
 # The io_uring driver and the kernel's ABI, which the I/O runs on: on Linux,
 # unless built with `--cfg ruio_engine="park"`. build.rs tells the code the
@@ -51,6 +53,8 @@ socket2 = "0.6.5"
 # multi-threaded runtime.
 futures-executor = { version = "0.3.34", default-features = false, features = ["std"] }
 futures-util = { version = "0.3.34", default-features = false }
+
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 tokio = { version = "1.53.1", default-features = false, features = ["rt-multi-thread", "time"] }
 
 # Models of the cross-thread handoffs, run by ci/loom.sh with `--cfg ruio_loom`.

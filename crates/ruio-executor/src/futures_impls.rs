@@ -5,11 +5,10 @@
 
 use std::pin::Pin;
 use std::task::{Context, Poll};
-use std::time::Instant;
 
 use futures_core::stream::{FusedStream, Stream};
 
-use crate::time::Interval;
+use crate::time::{Instant, Interval};
 
 /// Each item is a tick's deadline; the stream never ends.
 impl Stream for Interval {
