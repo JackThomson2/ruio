@@ -210,8 +210,8 @@ registered buffers, `uring` or `driver`. With the
 
 pub use ruio_executor::{
     AbortHandle, Builder, Core, Cores, Handle, JoinError, JoinHandle, JoinSet, Qos, QosGuard,
-    RemoteAbortHandle, RemoteJoinHandle, Runtime, core, core_count, handle, handle_of, spawn,
-    spawn_on, try_handle, yield_now,
+    RemoteAbortHandle, RemoteJoinHandle, Runtime, ThreadInfo, core, core_count, handle, handle_of,
+    spawn, spawn_on, try_handle, yield_now,
 };
 #[cfg(not(ruio_single_threaded))]
 pub use ruio_executor::{blocking, spawn_blocking};

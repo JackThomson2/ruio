@@ -106,7 +106,7 @@ pub use engine::public::*;
 pub use handle::Handle;
 pub use join_set::JoinSet;
 pub use qos::{Qos, QosGuard};
-pub use runtime::{Builder, Runtime};
+pub use runtime::{Builder, Runtime, ThreadInfo};
 pub use task::{AbortHandle, JoinError, JoinHandle, RemoteAbortHandle, RemoteJoinHandle};
 
 /// A handle that spawns tasks onto the thread's runtime from any thread;

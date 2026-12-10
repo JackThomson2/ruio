@@ -16,12 +16,50 @@ use crate::scheduler::Scheduler;
 use crate::task::{JoinHandle, Main};
 use crate::{context, coop};
 
+/// Information about the runtime thread passed to [`Builder::on_thread_start`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThreadInfo {
+    core: Option<crate::Core>,
+    qos: Option<crate::Qos>,
+}
+
+impl ThreadInfo {
+    /// The [`Cores`](crate::Cores) worker identity if this thread was started
+    /// by `Cores::run`, or `None` for a standalone [`Builder::build`].
+    pub fn core(self) -> Option<crate::Core> {
+        self.core
+    }
+
+    /// The selected CPU number, if this thread was started by
+    /// [`Cores::run`](crate::Cores::run).
+    pub fn cpu(self) -> Option<usize> {
+        self.core.map(crate::Core::cpu)
+    }
+
+    /// The quality-of-service class requested on [`Builder::qos`], if any.
+    pub fn qos(self) -> Option<crate::Qos> {
+        self.qos
+    }
+}
+
 /// Configures and creates a [`Runtime`].
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct Builder {
     pub(crate) engine: NativeBuilder,
     spin: Duration,
     qos: Option<crate::Qos>,
+    on_thread_start: Option<Arc<dyn Fn(ThreadInfo) + Send + Sync>>,
+}
+
+impl fmt::Debug for Builder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Builder")
+            .field("engine", &self.engine)
+            .field("spin", &self.spin)
+            .field("qos", &self.qos)
+            .field("on_thread_start", &self.on_thread_start.is_some())
+            .finish()
+    }
 }
 
 impl Builder {
@@ -107,6 +145,23 @@ impl Builder {
         self
     }
 
+    /// Runs `hook` on the runtime thread as it starts, after CPU placement
+    /// (when started by [`Cores`](crate::Cores)) and [`Builder::qos`] have
+    /// been applied, and before the I/O engine is created.
+    ///
+    /// Use this for per-thread setup such as configuring a thread-local
+    /// allocator domain, initializing tracing context, or recording worker
+    /// placement before the engine allocates its rings and buffers.
+    ///
+    /// Calling this again replaces any previously installed hook.
+    pub fn on_thread_start<F>(mut self, hook: F) -> Self
+    where
+        F: Fn(ThreadInfo) + Send + Sync + 'static,
+    {
+        self.on_thread_start = Some(Arc::new(hook));
+        self
+    }
+
     /// Creates the runtime, and its engine on the calling thread.
     ///
     /// # Errors
@@ -115,8 +170,20 @@ impl Builder {
     /// `ruio_uring::Builder::build`; or if the thread cannot be put in the
     /// requested quality-of-service class.
     pub fn build(&self) -> io::Result<Runtime> {
+        self.build_with_core(None)
+    }
+
+    /// Builds a runtime on the calling thread, reporting `core` to any
+    /// installed [`Builder::on_thread_start`] hook.
+    pub(crate) fn build_with_core(&self, core: Option<crate::Core>) -> io::Result<Runtime> {
         if let Some(qos) = self.qos {
             qos.apply()?;
+        }
+        if let Some(hook) = &self.on_thread_start {
+            hook(ThreadInfo {
+                core,
+                qos: self.qos,
+            });
         }
         let engine = Build::build(&self.engine)?;
         Ok(Runtime {

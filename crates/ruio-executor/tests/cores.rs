@@ -526,3 +526,66 @@ fn a_panic_on_a_core_ends_the_run() {
     assert!(result.is_err());
     assert_eq!(finished.load(Ordering::Relaxed), cores.count() - 1);
 }
+
+/// `Builder::on_thread_start` runs once on the runtime thread for a standalone
+/// `Builder::build`, reporting no `Core` and the configured `Qos`.
+#[test]
+fn on_thread_start_runs_on_standalone_build() {
+    use ruio_executor::{Builder, Qos, ThreadInfo};
+
+    let seen = Arc::new(Mutex::new(Vec::<(std::thread::ThreadId, ThreadInfo)>::new()));
+    let seen_hook = Arc::clone(&seen);
+    let builder = Builder::new()
+        .qos(Qos::Default)
+        .on_thread_start(move |info| {
+            seen_hook
+                .lock()
+                .unwrap()
+                .push((std::thread::current().id(), info));
+        });
+    assert!(format!("{builder:?}").contains("on_thread_start: true"));
+    let _rt = builder.build().unwrap();
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].0, std::thread::current().id());
+    assert_eq!(seen[0].1.core(), None);
+    assert_eq!(seen[0].1.cpu(), None);
+    assert_eq!(seen[0].1.qos(), Some(Qos::Default));
+}
+
+/// `Builder::on_thread_start` runs on each worker thread started by `Cores::run`,
+/// passing that worker's `Core`, CPU, and `Qos` before `main` begins.
+#[test]
+fn on_thread_start_runs_on_each_core_thread() {
+    use ruio_executor::{Builder, Qos, ThreadInfo};
+    use std::cell::Cell;
+
+    thread_local! {
+        static HOOK_INFO: Cell<Option<ThreadInfo>> = const { Cell::new(None) };
+    }
+
+    let cores = few().builder(
+        Builder::new()
+            .qos(Qos::Default)
+            .on_thread_start(|info| HOOK_INFO.with(|cell| cell.set(Some(info)))),
+    );
+
+    let observed = cores
+        .run(|core| async move {
+            let info = HOOK_INFO
+                .with(Cell::get)
+                .expect("on_thread_start must have run on this worker thread");
+            (core, info)
+        })
+        .unwrap();
+
+    assert_eq!(observed.len(), cores.count());
+    for (i, (core, info)) in observed.into_iter().enumerate() {
+        assert_eq!(core.index(), i);
+        assert_eq!(core.cpu(), cores.cpu_list()[i]);
+        assert_eq!(info.core(), Some(core));
+        assert_eq!(info.cpu(), Some(core.cpu()));
+        assert_eq!(info.qos(), Some(Qos::Default));
+    }
+}

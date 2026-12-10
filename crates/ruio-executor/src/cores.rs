@@ -224,7 +224,8 @@ impl Cores {
     }
 
     /// Set placement before allocating the worker's runtime and its engine.
-    fn build_on(&self, cpu: usize) -> io::Result<crate::Runtime> {
+    fn build_on(&self, core: Core) -> io::Result<crate::Runtime> {
+        let cpu = core.cpu;
         #[cfg(any(target_os = "linux", windows))]
         affinity::pin(cpu)?;
         #[cfg(not(any(target_os = "linux", windows)))]
@@ -233,7 +234,7 @@ impl Cores {
         if self.affinity_hints {
             mach_affinity::hint(cpu)?;
         }
-        self.builder.build()
+        self.builder.build_with_core(Some(core))
     }
 
     /// Runs `main` on each core, and returns their outputs in core order
@@ -330,7 +331,7 @@ impl Cores {
             cpu: self.cpus[0],
         };
         let _clear = Clear;
-        let runtime = self.build_on(core.cpu)?;
+        let runtime = self.build_on(core)?;
         let registry = Arc::new(Registry {
             cores: vec![(core, runtime.handle())],
         });
@@ -520,7 +521,7 @@ where
     // Dropped last, however the thread ends: the thread is still its core
     // while its runtime drops the tasks, whose destructors may reach others.
     let _clear = Clear;
-    let runtime = match run.build_on(core.cpu) {
+    let runtime = match run.build_on(core) {
         Ok(runtime) => runtime,
         Err(err) => {
             start.fail(err);
