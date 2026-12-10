@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use ruio_engine::{Build, Engine, LocalWaker, ParkPermit, Unpark, WakeTimers, Window};
 
 use crate::portable::{PORTABLE, PortableWaits};
-use crate::readiness::Waits;
+use crate::readiness::{ADD_BATCH, Waits};
 use crate::sys::{self, Event};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -20,6 +20,26 @@ static EPOCH: OnceLock<Instant> = OnceLock::new();
 
 thread_local! {
     static CURRENT: RefCell<Vec<Rc<Handle>>> = const { RefCell::new(Vec::new()) };
+    static CURRENT_ID: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Refreshes `CURRENT_ID` from the top live entry on `CURRENT`.
+fn refresh_current_id() {
+    let id = CURRENT
+        .try_with(|c| {
+            c.borrow()
+                .iter()
+                .rev()
+                .find_map(|h| h.0.upgrade().map(|inner| inner.id))
+                .unwrap_or(0)
+        })
+        .unwrap_or(0);
+    CURRENT_ID.set(id);
+}
+
+#[inline]
+fn is_local_descriptor_filter(filter: i16) -> bool {
+    filter == libc::EVFILT_READ || filter == libc::EVFILT_WRITE
 }
 
 /// The driver of one thread's kqueue. Dropping it wakes outstanding waits;
@@ -111,6 +131,11 @@ impl fmt::Debug for Kqueue {
 }
 
 impl Inner {
+    #[inline]
+    pub(crate) fn is_current(&self) -> bool {
+        CURRENT_ID.get() == self.id
+    }
+
     pub(crate) fn queue(&self) -> &OwnedFd {
         &self.shared.queue
     }
@@ -122,7 +147,7 @@ impl Inner {
     }
 
     fn finish_arms(&self) {
-        if self.waits.end_burst() {
+        if self.waits.has_staged() {
             self.flush_local();
         }
     }
@@ -146,22 +171,27 @@ impl Inner {
         !self.ready.borrow().is_empty() || self.shared.permit.is_notified() || self.timer_due()
     }
 
-    /// Polls or waits on the kqueue, optionally applying a native timer
-    /// change in the same `kevent64` call.
+    /// Polls or waits on the kqueue, piggybacking any staged local filter
+    /// changes and an optional native timer change onto the same `kevent64`
+    /// call.
     fn wait_events<'a>(
         &self,
         timeout: Option<Duration>,
         timer_change: Option<(Event, Option<Window>)>,
         buf: &'a mut [MaybeUninit<Event>; EVENT_BATCH],
     ) -> io::Result<&'a [Event]> {
-        let change_buf;
-        let changes: &[Event] = match timer_change {
-            Some((event, _)) => {
-                change_buf = [event];
-                &change_buf
-            }
-            None => &[],
-        };
+        if !self.waits.has_staged() && timer_change.is_none() {
+            return sys::wait_with_changes(self.queue(), &[], buf, timeout);
+        }
+        let mut change_buf = [MaybeUninit::<Event>::uninit(); ADD_BATCH + 1];
+        let mut count = self.waits.take_staged(&mut change_buf);
+        if let Some((event, _)) = timer_change {
+            change_buf[count].write(event);
+            count += 1;
+        }
+        // SAFETY: `take_staged` and the optional timer change initialized the
+        // first `count` entries of `change_buf`.
+        let changes = unsafe { change_buf[..count].assume_init_ref() };
         let events = sys::wait_with_changes(self.queue(), changes, buf, timeout)?;
         if let Some((_, target_window)) = timer_change {
             self.deadline_wake.set.set(target_window);
@@ -193,9 +223,20 @@ impl Inner {
                     // Only the clock can say which current alarms are due.
                     self.deadline_wake.set.set(None);
                 }
+            } else if event.filter == libc::EVFILT_USER && event.udata & PORTABLE == 0 {
+                if event.flags & libc::EV_ERROR != 0 {
+                    push(Err(io::Error::from_raw_os_error(event.data as i32)));
+                }
             } else if event.udata & PORTABLE == 0 && event.flags & libc::EV_ERROR != 0 {
-                push(Err(io::Error::from_raw_os_error(event.data as i32)));
-            } else if event.filter != libc::EVFILT_USER {
+                if event.data == 0 {
+                    continue;
+                }
+                if is_local_descriptor_filter(event.filter) {
+                    push(Ok(event));
+                } else {
+                    push(Err(io::Error::from_raw_os_error(event.data as i32)));
+                }
+            } else {
                 push(Ok(event));
             }
         }
@@ -252,10 +293,21 @@ impl Inner {
                 continue;
             }
             if event.filter == libc::EVFILT_USER && event.udata & PORTABLE == 0 {
+                if event.flags & libc::EV_ERROR != 0 {
+                    begin(self, &mut began, &mut consume_notified);
+                    let _ = self.push_events(&events[index + 1..]);
+                    return Err(io::Error::from_raw_os_error(event.data as i32));
+                }
+                continue;
+            }
+            if event.udata & PORTABLE == 0 && event.flags & libc::EV_ERROR != 0 && event.data == 0 {
                 continue;
             }
             begin(self, &mut began, &mut consume_notified);
-            if event.udata & PORTABLE == 0 && event.flags & libc::EV_ERROR != 0 {
+            if event.udata & PORTABLE == 0
+                && event.flags & libc::EV_ERROR != 0
+                && !is_local_descriptor_filter(event.filter)
+            {
                 let _ = self.push_events(&events[index + 1..]);
                 return Err(io::Error::from_raw_os_error(event.data as i32));
             }
@@ -276,7 +328,6 @@ impl Inner {
     }
 
     fn turn(&self, parking: bool, until: Option<Duration>) -> io::Result<()> {
-        self.finish_arms();
         let mut consumed = false;
         if self.ready.borrow().is_empty() {
             let mut events = [MaybeUninit::uninit(); EVENT_BATCH];
@@ -296,7 +347,7 @@ impl Inner {
                 }
                 let wait_timeout = if blocking { left } else { Some(Duration::ZERO) };
                 let timer_change = if blocking { self.timer_change() } else { None };
-                let waited = if blocking || self.has_kernel_filters() {
+                let waited = if blocking || self.waits.has_staged() || self.has_kernel_filters() {
                     self.wait_events(wait_timeout, timer_change, &mut events)
                 } else {
                     Ok(&[][..])
@@ -336,6 +387,8 @@ impl Inner {
                 }
                 // Interrupted, timed out early, or saw only a stale event.
             }
+        } else {
+            self.finish_arms();
         }
         if parking && !consumed {
             self.shared.permit.consume_notified();
@@ -393,6 +446,9 @@ impl Inner {
 impl Drop for Inner {
     fn drop(&mut self) {
         self.shared.portable.close();
+        if CURRENT_ID.get() == self.id {
+            refresh_current_id();
+        }
     }
 }
 
@@ -424,7 +480,10 @@ impl Engine for Kqueue {
     // inlined into it here, and would be calls from the caller's crate.
     fn turn_while_busy(&self) -> io::Result<()> {
         let inner = &self.inner;
-        if inner.waits.has_pending() || inner.shared.portable.has_pending() {
+        if inner.waits.has_pending()
+            || inner.waits.has_staged()
+            || inner.shared.portable.has_pending()
+        {
             self.submit()
         } else {
             // No descriptor filter needs a probe. An arm racing this check
@@ -436,11 +495,11 @@ impl Engine for Kqueue {
 
     fn has_work(&self) -> bool {
         let inner = &self.inner;
-        inner.finish_arms();
         if inner.has_ready_work() {
+            inner.finish_arms();
             return true;
         }
-        if inner.has_kernel_filters() {
+        if inner.waits.has_staged() || inner.has_kernel_filters() {
             inner.receive(Some(Duration::ZERO));
         }
         inner.has_ready_work()
@@ -505,6 +564,7 @@ impl Engine for Kqueue {
         }
         self.inner.finish_arms();
         CURRENT.with_borrow_mut(|stack| stack.push(entry.clone()));
+        CURRENT_ID.set(self.inner.id);
         Entered(entry)
     }
 
@@ -577,15 +637,16 @@ impl Handle {
     /// Whether a live engine is currently entered on this thread.
     #[inline]
     pub fn has_current() -> bool {
-        CURRENT
-            .try_with(|c| c.borrow().iter().rev().any(|h| h.0.strong_count() != 0))
-            .unwrap_or(false)
+        CURRENT_ID.get() != 0
     }
 
     /// The live engine most recently entered on this thread, without cloning
     /// an intermediate weak handle.
     #[inline]
     pub(crate) fn current_engine() -> Option<Rc<Inner>> {
+        if CURRENT_ID.get() == 0 {
+            return None;
+        }
         CURRENT
             .try_with(|c| c.borrow().iter().rev().find_map(|h| h.0.upgrade()))
             .ok()
@@ -594,15 +655,11 @@ impl Handle {
 
     #[inline]
     pub(crate) fn is_current(&self) -> bool {
-        CURRENT
-            .try_with(|c| {
-                c.borrow()
-                    .iter()
-                    .rev()
-                    .find(|h| h.0.strong_count() != 0)
-                    .is_some_and(|current| Weak::ptr_eq(&self.0, &current.0))
-            })
-            .unwrap_or(false)
+        let current = CURRENT_ID.get();
+        if current == 0 {
+            return false;
+        }
+        self.0.upgrade().is_some_and(|inner| inner.id == current)
     }
 
     fn finish_arms(&self) {
@@ -628,6 +685,7 @@ impl Drop for Entered {
         // The outer future can finish its poll without another engine turn.
         self.0.finish_arms();
         let _ = CURRENT.try_with(|c| c.borrow_mut().retain(|h| !Rc::ptr_eq(h, &self.0)));
+        refresh_current_id();
     }
 }
 

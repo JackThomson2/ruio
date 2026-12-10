@@ -1,7 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::io;
-use std::mem;
+use std::mem::{self, MaybeUninit};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::pin::Pin;
 use std::ptr;
@@ -16,7 +16,7 @@ use crate::sys::{self, Event};
 use crate::{Handle, Interest};
 
 // Bound the time an arm or engine turn spends installing earlier changes.
-const ADD_BATCH: usize = 32;
+pub(crate) const ADD_BATCH: usize = 32;
 
 /// Sentinel for the end of the free-slot list in [`SourceTable`].
 const NO_FREE: u32 = u32::MAX;
@@ -166,11 +166,20 @@ impl Registration {
             fd,
         } = Rc::try_unwrap(self.0).map_err(Self)?;
         let installed = reader.installed.get();
+        let key = reader.key.get();
         let engine = reader.handle.engine();
+        let was_staged = installed
+            && engine
+                .as_ref()
+                .is_ok_and(|engine| engine.waits.unstage(libc::EVFILT_READ, key));
         drop(reader);
         // Another engine may register the descriptor; this one must not go
-        // on reporting it. ENOENT is normal for an install still staged.
-        if installed && let Ok(engine) = engine {
+        // on reporting it. If the install was still staged and just unstaged,
+        // it never reached the kernel and needs no EV_DELETE.
+        if installed
+            && !was_staged
+            && let Ok(engine) = engine
+        {
             let _ = sys::change(
                 engine.queue(),
                 Event {
@@ -285,9 +294,10 @@ impl Registration {
 /// registration; a second outstanding wait in the same direction fails
 /// with [`io::ErrorKind::AlreadyExists`] rather than displacing the first.
 /// Dropping this future cancels only its own wait; the read filter stays
-/// installed. The first install or re-arm in a turn is made immediately.
-/// During a burst, the entered engine makes later ones together and
-/// returns each installation error to its own wait.
+/// installed. When the engine is entered on the current thread, filter
+/// installs and one-shot write re-arms are staged and piggybacked onto the
+/// next `kevent64` turn (or flushed in batches of 32), returning each
+/// installation error to its own wait.
 #[derive(Debug)]
 #[must_use = "readiness is only requested when the future is polled"]
 pub struct Readiness {
@@ -425,7 +435,7 @@ impl Readiness {
         };
         let full = if install {
             let event = self.event(libc::EV_ADD | libc::EV_CLEAR, reader.key.get());
-            match waits.arm(engine.queue(), event, self.registration.is_current()) {
+            match waits.arm(engine.queue(), event, engine.is_current()) {
                 Ok(full) => {
                     if !reader.installed.replace(true) {
                         waits
@@ -490,39 +500,52 @@ impl Readiness {
             }
             return Poll::Pending;
         }
-        if writer.waiter.borrow().is_some() {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "another readiness wait is pending in this direction",
-            )));
-        }
-        // Clone outside the borrow: an arbitrary foreign waker can re-enter.
-        let wake = waits.wake_of(cx.waker());
-        if writer.waiter.borrow().is_some() {
-            drop(waits.release(wake));
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "another readiness wait is pending in this direction",
-            )));
-        }
-        let ticket = match waits.next_write_ticket(source.reader.slot) {
-            Ok(ticket) => ticket,
-            Err(err) => {
-                drop(waits.release(wake));
-                return Poll::Ready(Err(err));
+        // Fast path: local executor waker cannot re-enter user code, so one
+        // borrow suffices to check occupancy and install the waiter.
+        let wake = if let Some(wake) = waits.try_local_wake(cx.waker()) {
+            wake
+        } else {
+            if writer.waiter.borrow().is_some() {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "another readiness wait is pending in this direction",
+                )));
             }
+            // Clone outside the borrow: an arbitrary foreign waker can re-enter.
+            waits.wake_of(cx.waker())
         };
-        let event = self.event(libc::EV_ADD | libc::EV_ONESHOT, ticket);
-        let full = match waits.arm(engine.queue(), event, self.registration.is_current()) {
-            Ok(full) => full,
-            Err(err) => {
+        let full = {
+            let mut slot = writer.waiter.borrow_mut();
+            if slot.is_some() {
+                drop(slot);
                 drop(waits.release(wake));
-                return Poll::Ready(Err(err));
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "another readiness wait is pending in this direction",
+                )));
             }
+            let ticket = match waits.next_write_ticket(source.reader.slot) {
+                Ok(ticket) => ticket,
+                Err(err) => {
+                    drop(slot);
+                    drop(waits.release(wake));
+                    return Poll::Ready(Err(err));
+                }
+            };
+            let event = self.event(libc::EV_ADD | libc::EV_ONESHOT, ticket);
+            let full = match waits.arm(engine.queue(), event, engine.is_current()) {
+                Ok(full) => full,
+                Err(err) => {
+                    drop(slot);
+                    drop(waits.release(wake));
+                    return Poll::Ready(Err(err));
+                }
+            };
+            *slot = Some(Pending { ticket, wake });
+            waits.write_waiters.set(waits.write_waiters.get() + 1);
+            self.ticket = Some(ticket);
+            full
         };
-        *writer.waiter.borrow_mut() = Some(Pending { ticket, wake });
-        waits.write_waiters.set(waits.write_waiters.get() + 1);
-        self.ticket = Some(ticket);
         if full {
             engine.flush_local();
         }
@@ -668,7 +691,8 @@ pub(crate) struct Waits {
     write_waiters: Cell<usize>,
     /// The executor's thread-local waker hooks, when registered.
     local: Cell<Option<LocalWaker>>,
-    saw_arm: Cell<bool>,
+    /// Number of staged changes currently queued in `adds`.
+    staged: Cell<usize>,
     /// Each queued change is reserved by its wait or registration, which
     /// owns the fd and removes the change before that fd can be dropped or
     /// reused.
@@ -689,6 +713,11 @@ impl Waits {
     #[inline]
     pub(crate) fn has_installed_filters(&self) -> bool {
         self.installed_readers.get() != 0 || self.write_waiters.get() != 0
+    }
+
+    #[inline]
+    pub(crate) fn has_staged(&self) -> bool {
+        self.staged.get() != 0
     }
 
     #[inline]
@@ -788,15 +817,14 @@ impl Waits {
         self.unstage(libc::EVFILT_READ, read_key);
     }
 
-    /// Installs a change at once if it is the first of the burst, and
-    /// otherwise stages it with the burst's others. Returns whether the
-    /// staged batch is full and must be flushed.
+    /// Stages a change for the entered engine's next `kevent64` call (or
+    /// installs it synchronously when polled outside an entered engine).
+    /// Returns whether the staged batch is full and must be flushed now.
     fn arm(&self, queue: &OwnedFd, event: Event, current: bool) -> io::Result<bool> {
-        if self.saw_arm.get() && self.has_pending() && current {
+        if current {
             return Ok(self.stage(event));
         }
         sys::change(queue, event)?;
-        self.saw_arm.set(true);
         Ok(false)
     }
 
@@ -807,23 +835,42 @@ impl Waits {
         }
         event.flags |= libc::EV_RECEIPT;
         adds.push(event);
-        adds.len() == ADD_BATCH
+        let len = adds.len();
+        self.staged.set(len);
+        len == ADD_BATCH
     }
 
     fn unstage(&self, filter: i16, udata: u64) -> bool {
+        if self.staged.get() == 0 {
+            return false;
+        }
         let mut adds = self.adds.borrow_mut();
         if let Some(index) = adds
             .iter()
             .position(|add| add.filter == filter && add.udata == udata)
         {
             adds.remove(index);
+            self.staged.set(adds.len());
             return true;
         }
         false
     }
 
-    pub(crate) fn end_burst(&self) -> bool {
-        self.saw_arm.replace(false)
+    /// Moves all staged filter changes into `out`, clearing `EV_RECEIPT` so
+    /// the engine can submit them directly in its `kevent64` wait call.
+    pub(crate) fn take_staged(&self, out: &mut [MaybeUninit<Event>]) -> usize {
+        if self.staged.get() == 0 {
+            return 0;
+        }
+        let mut adds = self.adds.borrow_mut();
+        let count = adds.len();
+        debug_assert!(count <= out.len());
+        for (dst, mut event) in out[..count].iter_mut().zip(adds.drain(..)) {
+            event.flags &= !libc::EV_RECEIPT;
+            dst.write(event);
+        }
+        self.staged.set(0);
+        count
     }
 
     /// Publish errors to the engine's delivery queue, never directly to a
@@ -835,9 +882,12 @@ impl Waits {
             add
         }
 
+        if self.staged.get() == 0 {
+            return;
+        }
         let mut adds = self.adds.borrow_mut();
         match adds.as_slice() {
-            [] => return,
+            [] => {}
             [one] => {
                 let mut add = *one;
                 add.flags &= !libc::EV_RECEIPT;
@@ -873,6 +923,7 @@ impl Waits {
             }
         }
         adds.clear();
+        self.staged.set(0);
     }
 
     pub(crate) fn deliver(&self, event: Event) {
@@ -1060,22 +1111,47 @@ mod tests {
     }
 
     #[test]
-    fn a_burst_pays_one_eager_change_and_one_call_per_tail_batch() -> io::Result<()> {
+    fn staged_arms_piggyback_onto_the_turn_kevent64_call() -> io::Result<()> {
         let engine = crate::Builder::new().build()?;
         let _entered = engine.enter();
         let handle = engine.handle();
         let (input, _writer) = io::pipe()?;
-        for (width, expected) in [(1, 1), (16, 2), (128, 5)] {
+        for (width, expected_changes, expected_kevents) in [(1, 1, 1), (16, 1, 1), (128, 4, 5)] {
             let mut waits = (0..width)
                 .map(|_| Ok(handle.register(input.as_fd())?.readable()))
                 .collect::<io::Result<Vec<_>>>()?;
-            let before = sys::CHANGE_CALLS.get();
+            let before_changes = sys::CHANGE_CALLS.get();
+            let before_kevents = sys::KEVENT_CALLS.get();
             for wait in &mut waits {
                 assert!(poll(wait).is_pending());
             }
             engine.submit()?;
-            assert_eq!(sys::CHANGE_CALLS.get() - before, expected, "{width} arms");
+            assert_eq!(
+                sys::CHANGE_CALLS.get() - before_changes,
+                expected_changes,
+                "{width} arms change calls"
+            );
+            assert_eq!(
+                sys::KEVENT_CALLS.get() - before_kevents,
+                expected_kevents,
+                "{width} arms total kevent64 calls"
+            );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn cancelling_a_staged_arm_before_turn_makes_zero_syscalls() -> io::Result<()> {
+        let engine = crate::Builder::new().build()?;
+        let _entered = engine.enter();
+        let handle = engine.handle();
+        let (_input, output) = io::pipe()?;
+        let reg = handle.register(output.as_fd())?;
+        let before = sys::KEVENT_CALLS.get();
+        let mut wait = reg.writable();
+        assert!(poll(&mut wait).is_pending());
+        drop(wait);
+        assert_eq!(sys::KEVENT_CALLS.get() - before, 0);
         Ok(())
     }
 
@@ -1095,11 +1171,16 @@ mod tests {
             assert!(reg.is_read_drained());
             assert_eq!(
                 sys::CHANGE_CALLS.get() - before,
-                usize::from(round == 0),
-                "only the first wait installs the read filter"
+                0,
+                "polling while entered stages the install until the turn"
             );
             output.write_all(b"x")?;
             complete(&engine, &mut wait)?;
+            assert_eq!(
+                sys::CHANGE_CALLS.get() - before,
+                usize::from(round == 0),
+                "only the first wait installs the read filter"
+            );
             assert!(reg.is_ready(Interest::Readable));
             assert!(!reg.is_read_drained());
             io::Read::read_exact(&mut &input, &mut [0])?;
@@ -1146,13 +1227,14 @@ mod tests {
     #[test]
     fn a_failed_add_in_a_burst_reaches_only_its_own_wait() -> io::Result<()> {
         let engine = crate::Builder::new().build()?;
-        let _entered = engine.enter();
         let handle = engine.handle();
         // A kqueue cannot watch itself, even through a different fd number.
         let invalid = handle.register(handle.engine()?.queue().as_fd())?;
+        // Polled outside an entered scope, an invalid add fails synchronously.
         let Poll::Ready(Err(expected)) = poll(&mut invalid.readable()) else {
-            panic!("a singleton add must report the kernel's error immediately");
+            panic!("an off-engine add must report the kernel's error immediately");
         };
+        let _entered = engine.enter();
         let (input, mut output) = io::pipe()?;
         let reader = handle.register(input.as_fd())?;
         let writer = handle.register(output.as_fd())?;
@@ -1163,7 +1245,7 @@ mod tests {
             assert!(poll(wait).is_pending());
         }
         output.write_all(b"x")?;
-        assert!(engine.has_work()); // Flush mixed changes without delivering.
+        assert!(engine.has_work()); // Submit mixed changes without delivering.
         assert!(poll(&mut bad).is_pending());
         engine.submit()?;
         let Poll::Ready(Err(error)) = poll(&mut bad) else {
@@ -1215,8 +1297,8 @@ mod tests {
             assert!(poll(&mut next).is_pending());
             let inner = handle.engine()?;
             let adds = inner.waits.adds.borrow();
-            assert_eq!(adds.len(), 1);
-            assert_eq!(Some(adds[0].udata), next.ticket);
+            assert_eq!(adds.len(), 2);
+            assert_eq!(Some(adds[1].udata), next.ticket);
         }
         // Leaving an entered scope submits its tail even without a tick.
         assert!(handle.engine()?.waits.adds.borrow().is_empty());

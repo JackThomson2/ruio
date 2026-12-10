@@ -92,6 +92,7 @@ pub(crate) fn open() -> io::Result<OwnedFd> {
 #[cfg(test)]
 thread_local! {
     pub(crate) static CHANGE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static KEVENT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn apply(queue: &OwnedFd, changes: &[Event], out: &mut [Event]) -> io::Result<usize> {
@@ -117,7 +118,10 @@ fn apply(queue: &OwnedFd, changes: &[Event], out: &mut [Event]) -> io::Result<us
         return Err(io::Error::last_os_error());
     }
     #[cfg(test)]
-    CHANGE_CALLS.set(CHANGE_CALLS.get() + 1);
+    {
+        CHANGE_CALLS.set(CHANGE_CALLS.get() + 1);
+        KEVENT_CALLS.set(KEVENT_CALLS.get() + 1);
+    }
     Ok(n as usize)
 }
 
@@ -190,8 +194,11 @@ pub(crate) fn wait_with_changes<'a>(
     };
     let n = usize::try_from(n).map_err(|_| io::Error::last_os_error())?;
     #[cfg(test)]
-    if !changes.is_empty() {
-        CHANGE_CALLS.set(CHANGE_CALLS.get() + 1);
+    {
+        KEVENT_CALLS.set(KEVENT_CALLS.get() + 1);
+        if !changes.is_empty() {
+            CHANGE_CALLS.set(CHANGE_CALLS.get() + 1);
+        }
     }
     // SAFETY: the kernel wrote the first `n` events.
     Ok(unsafe { events[..n].assume_init_ref() })
