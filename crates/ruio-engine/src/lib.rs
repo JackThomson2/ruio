@@ -29,6 +29,7 @@
 
 pub mod conformance;
 pub mod park;
+mod permit;
 mod sync;
 mod wake;
 
@@ -37,6 +38,7 @@ use std::io;
 use std::task::RawWakerVTable;
 use std::time::Duration;
 
+pub use permit::ParkPermit;
 pub use wake::WakeTimers;
 
 /// A thread's I/O engine, as the executor running on the thread drives it.
