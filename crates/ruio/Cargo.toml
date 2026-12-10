@@ -53,5 +53,9 @@ futures-executor = { version = "0.3.34", default-features = false, features = ["
 futures-util = { version = "0.3.34", default-features = false }
 tokio = { version = "1.53.1", default-features = false, features = ["rt-multi-thread", "time"] }
 
+# Models of the cross-thread handoffs, run by ci/loom.sh with `--cfg ruio_loom`.
+[target.'cfg(ruio_loom)'.dev-dependencies]
+loom = { workspace = true, features = ["futures"] }
+
 [lints]
 workspace = true

@@ -22,5 +22,9 @@ ruio-udp.workspace = true
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 futures-util = { version = "0.3.34", default-features = false }
 
+# Models of the cross-thread handoffs, run by ci/loom.sh with `--cfg ruio_loom`.
+[target.'cfg(ruio_loom)'.dev-dependencies]
+loom = { workspace = true, features = ["futures"] }
+
 [lints]
 workspace = true
