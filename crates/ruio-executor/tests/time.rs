@@ -1,17 +1,18 @@
 //! Timers: sleep, sleep_until and timeout.
 
 use std::cell::{Cell, RefCell};
-use std::future::{Future, pending};
+use std::future::{Future, pending, ready};
 use std::io;
-use std::pin::Pin;
+use std::mem::size_of_val;
+use std::pin::{Pin, pin};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::task::{Context, Wake, Waker};
+use std::task::{Context, Poll, Wake, Waker};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ruio_executor::time::{Elapsed, Sleep, sleep, sleep_until, timeout};
+use ruio_executor::time::{Elapsed, Sleep, sleep, sleep_until, timeout, timeout_at};
 use ruio_executor::{Runtime, spawn, yield_now};
 
 /// How late a timer may fire on a loaded machine before a test fails.
@@ -58,10 +59,43 @@ fn sleeps_end_in_deadline_order() {
 }
 
 #[test]
-fn a_timeout_returns_the_output_in_time() {
+fn a_timeout_has_only_one_slot_for_the_wrapped_future() {
+    let deadline = Instant::now();
+    let small = timeout_at(deadline, ready([0u8; 1]));
+    let large = timeout_at(deadline, ready([0u8; 1025]));
+    // Same alignment: the extra KiB lives inline, exactly once.
+    assert_eq!(size_of_val(&large), size_of_val(&small) + 1024);
+}
+
+#[test]
+fn ready_work_wins_over_an_elapsed_timeout() {
     let runtime = Runtime::new().unwrap();
-    let result = runtime.block_on(timeout(Duration::from_secs(10), async { 5 }));
+    let result = runtime.block_on(timeout(Duration::ZERO, async { 5 }));
     assert_eq!(result, Ok(5));
+}
+
+#[test]
+fn finishing_before_the_timeout_releases_the_timer_waker() {
+    let runtime = Runtime::new().unwrap();
+    let count = Arc::new(Count::default());
+    let waker = Waker::from(count.clone());
+    let work = async {
+        // Keep a borrow into the wrapped future across the pending poll.
+        let mut value = 0;
+        let slot = &mut value;
+        yield_now().await;
+        *slot = 5;
+        value
+    };
+    let mut timed = pin!(timeout(Duration::from_secs(60), work));
+    runtime.block_on(async {
+        let mut cx = Context::from_waker(&waker);
+        assert!(timed.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(timed.as_mut().poll(&mut cx), Poll::Ready(Ok(5)));
+    });
+    drop(waker);
+    // The completed timeout is still alive, but its timer must not be.
+    assert_eq!(Arc::strong_count(&count), 1);
 }
 
 #[test]
@@ -76,11 +110,11 @@ fn a_timeout_drops_the_future_when_time_runs_out() {
     }
     let flag = Flag(dropped.clone());
     let start = Instant::now();
-    let result = runtime.block_on(timeout(Duration::from_millis(20), async move {
+    let mut timed = pin!(timeout(Duration::from_millis(20), async move {
         let _flag = flag;
         pending::<()>().await;
     }));
-    let elapsed: Elapsed = result.unwrap_err();
+    let elapsed: Elapsed = runtime.block_on(timed.as_mut()).unwrap_err();
     assert_eq!(elapsed.to_string(), "deadline has elapsed");
     assert!(dropped.get());
     assert!(start.elapsed() >= Duration::from_millis(20));

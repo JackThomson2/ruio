@@ -955,6 +955,13 @@ baseline are used only when probed.
   allocates nothing. A tick the task is late for by more than a period is
   made up at once, waited for a period from now, or skipped to the
   cadence, as its `MissedTickBehavior` says.
+- `time::timeout` and `time::timeout_at` use a private `Future` with one
+  slot for the input beside its `Sleep`. It polls the input in place first:
+  ready work wins a tie, and a first poll that finishes never arms a timer.
+  Both are dropped in place before the caller sees `Ready`, even if it
+  keeps the completed timeout. On x86-64 Linux with Rust 1.97.1, a timeout
+  around a `Sleep` is 96 bytes, compared with 192 for an `async` block
+  that captures the input and moves it into `pin!` on first poll.
 - A sleep is `Send` and `Sync`, so that a future given to `spawn_on`, or a
   sleep hyper asks of a timer, can hold one. Its timer is in the wheel of
   the runtime that polls it, which it names by the address of the runtime's

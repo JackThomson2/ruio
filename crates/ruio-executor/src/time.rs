@@ -24,12 +24,12 @@
 use std::cell::{Cell, RefCell};
 use std::error::Error;
 use std::fmt;
-use std::future::{Future, IntoFuture, poll_fn};
+use std::future::{Future, IntoFuture};
 use std::io;
-use std::pin::{Pin, pin};
+use std::pin::Pin;
 use std::ptr::{self, NonNull};
 use std::sync::Arc;
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll, Waker, ready};
 use std::time::Duration;
 
 pub use std::time::Instant;
@@ -466,19 +466,42 @@ pub fn timeout_at<F: IntoFuture>(
     deadline: Instant,
     future: F,
 ) -> impl Future<Output = Result<F::Output, Elapsed>> {
-    let future = future.into_future();
-    async move {
-        let mut future = pin!(future);
-        let mut sleep = sleep_until(deadline);
-        // The future goes first, so one that is ready wins over a deadline
-        // that has just passed.
-        poll_fn(|cx| {
-            if let Poll::Ready(output) = future.as_mut().poll(cx) {
-                return Poll::Ready(Ok(output));
+    Timeout::Running {
+        sleep: sleep_until(deadline),
+        future: future.into_future(),
+    }
+}
+
+/// One slot for the future, from construction through its last poll. The
+/// sleep is armed only if the future yields, and drops before the future.
+enum Timeout<F> {
+    Running { sleep: Sleep, future: F },
+    Done,
+}
+
+impl<F: Future> Future for Timeout<F> {
+    type Output = Result<F::Output, Elapsed>;
+
+    #[inline]
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        // SAFETY: neither field moves through this reference. The only
+        // change of variant uses Pin::set, which drops both in place.
+        let this = unsafe { self.as_mut().get_unchecked_mut() };
+        let Self::Running { sleep, future } = this else {
+            panic!("polled a completed timeout");
+        };
+        // SAFETY: the future is pinned with the enclosing timeout.
+        let future = unsafe { Pin::new_unchecked(future) };
+        // Ready work wins even when the deadline has already passed.
+        let result = match future.poll(cx) {
+            Poll::Ready(output) => Ok(output),
+            Poll::Pending => {
+                ready!(Pin::new(sleep).poll(cx));
+                Err(Elapsed(()))
             }
-            Pin::new(&mut sleep).poll(cx).map(|()| Err(Elapsed(())))
-        })
-        .await
+        };
+        self.set(Self::Done);
+        Poll::Ready(result)
     }
 }
 
