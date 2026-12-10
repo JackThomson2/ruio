@@ -608,6 +608,7 @@ dependencies = [
  "ruio-sys",
  "ruio-udp",
  "ruio-uring",
+ "ruio-wasip1",
  "socket2",
  "tokio",
 ]
@@ -680,6 +681,7 @@ dependencies = [
  "ruio-kqueue",
  "ruio-sync",
  "ruio-uring",
+ "ruio-wasip1",
 ]
 
 [[package]]
@@ -738,6 +740,14 @@ dependencies = [
  "ruio-engine",
  "ruio-sys",
  "ruio-udp",
+]
+
+[[package]]
+name = "ruio-wasip1"
+version = "0.0.0"
+dependencies = [
+ "ruio-build",
+ "ruio-engine",
 ]
 
 [[package]]

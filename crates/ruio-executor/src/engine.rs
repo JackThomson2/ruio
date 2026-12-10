@@ -38,6 +38,8 @@ pub(crate) use ruio_engine::{Build, Engine};
 pub(crate) use ruio_iocp::Iocp as Native;
 #[cfg(ruio_kqueue)]
 pub(crate) use ruio_kqueue::Kqueue as Native;
+#[cfg(ruio_wasip1)]
+pub(crate) use ruio_wasip1::WasiP1 as Native;
 
 #[cfg(not(ruio_uring))]
 pub(crate) struct Remote {

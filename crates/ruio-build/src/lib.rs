@@ -11,6 +11,8 @@ pub enum Engine {
     Iocp,
     /// Apple kqueue.
     Kqueue,
+    /// WASI Preview 1 (`poll_oneoff`).
+    WasiP1,
     /// Tasks and timers without I/O.
     Park,
 }
@@ -48,23 +50,29 @@ pub fn configure_target() {
 /// as the fallback for a target without an engine, emits `cfg(ruio_park)`.
 pub fn configure_engine() -> Engine {
     println!("cargo::rerun-if-changed=build.rs");
-    println!("cargo::rustc-check-cfg=cfg(ruio_uring, ruio_iocp, ruio_kqueue, ruio_park, ruio_io)");
+    println!(
+        "cargo::rustc-check-cfg=cfg(ruio_uring, ruio_iocp, ruio_kqueue, ruio_wasip1, ruio_park, ruio_io)"
+    );
     configure_target();
     if cfg_contains("CARGO_CFG_RUIO_ENGINE", "park") {
         println!("cargo::rustc-cfg=ruio_park");
         return Engine::Park;
     }
     let os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    let (engine, cfg) = match os.as_str() {
-        "linux" => (Engine::Uring, "ruio_uring"),
-        "windows" => (Engine::Iocp, "ruio_iocp"),
-        "macos" | "ios" | "watchos" => (Engine::Kqueue, "ruio_kqueue"),
+    let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    let (engine, cfg, full_io) = match (os.as_str(), target_env.as_str()) {
+        ("linux", _) => (Engine::Uring, "ruio_uring", true),
+        ("windows", _) => (Engine::Iocp, "ruio_iocp", true),
+        ("macos" | "ios" | "watchos", _) => (Engine::Kqueue, "ruio_kqueue", true),
+        ("wasi", "p1") => (Engine::WasiP1, "ruio_wasip1", false),
         _ => {
             println!("cargo::rustc-cfg=ruio_park");
             return Engine::Park;
         }
     };
     println!("cargo::rustc-cfg={cfg}");
-    println!("cargo::rustc-cfg=ruio_io");
+    if full_io {
+        println!("cargo::rustc-cfg=ruio_io");
+    }
     engine
 }

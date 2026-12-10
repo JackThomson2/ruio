@@ -36,6 +36,11 @@ ruio-iocp.workspace = true
 [target.'cfg(all(any(target_os = "macos", target_os = "ios", target_os = "watchos"), not(ruio_engine = "park")))'.dependencies]
 ruio-kqueue.workspace = true
 
+# The WASI Preview 1 poll_oneoff engine on wasm32-wasip1 and
+# wasm32-wasip1-threads, selected as `cfg(ruio_wasip1)` by build.rs.
+[target.'cfg(all(target_os = "wasi", target_env = "p1", not(ruio_engine = "park")))'.dependencies]
+ruio-wasip1.workspace = true
+
 # CPU pinning on Linux, advisory Mach affinity on macOS and quality-of-service
 # classes on macOS, iOS and watchOS, regardless of the I/O engine. On Windows
 # the executor declares its affinity and quality-of-service calls.
