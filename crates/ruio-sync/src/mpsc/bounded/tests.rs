@@ -1,5 +1,6 @@
 use std::cell::Cell;
 use std::future::Future;
+use std::mem::size_of_val;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -32,6 +33,67 @@ fn types_are_send_and_sync_when_payload_is_send_only() {
     assert_send_sync::<Sender<Cell<u64>>>();
     assert_send_sync::<Receiver<Cell<u64>>>();
     assert_send_sync::<Permit<'_, Cell<u64>>>();
+}
+
+#[test]
+fn send_stores_the_message_inline_once() {
+    fn frame<const N: usize>() -> usize {
+        let (tx, _rx) = channel(1);
+        size_of_val(&tx.send([0u8; N]))
+    }
+    assert_eq!(frame::<1025>(), frame::<1>() + 1024);
+}
+
+#[test]
+fn a_completed_send_cannot_rejoin_the_waitlist() {
+    let mut cx = Context::from_waker(Waker::noop());
+    for capacity in [1, 2] {
+        let (tx, mut rx) = channel(capacity);
+        for _ in 0..capacity {
+            tx.try_send(()).unwrap();
+        }
+        let mut send = pin!(tx.send(()));
+        assert!(send.as_mut().poll(&mut cx).is_pending());
+        rx.try_recv().unwrap();
+        assert_eq!(send.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
+        assert!(catch_unwind(AssertUnwindSafe(|| send.as_mut().poll(&mut cx))).is_err());
+        rx.try_recv().unwrap();
+        tx.try_send(()).unwrap();
+    }
+}
+
+#[test]
+fn an_unwinding_send_releases_its_message_and_queue_position() {
+    struct PanicsOnDrop;
+    #[expect(
+        clippy::manual_noop_waker,
+        reason = "replacement must run the custom destructor"
+    )]
+    impl Wake for PanicsOnDrop {
+        fn wake(self: Arc<Self>) {}
+    }
+    impl Drop for PanicsOnDrop {
+        fn drop(&mut self) {
+            panic!("replacing the waiter's waker");
+        }
+    }
+
+    let (tx, mut rx) = channel(1);
+    tx.try_send(Arc::new(())).unwrap();
+    let message = Arc::new(());
+    let mut send = pin!(tx.send(message.clone()));
+    let waker = Waker::from(Arc::new(PanicsOnDrop));
+    assert!(
+        send.as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    drop(waker);
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(catch_unwind(AssertUnwindSafe(|| send.as_mut().poll(&mut cx))).is_err());
+    assert_eq!(Arc::strong_count(&message), 1);
+    rx.try_recv().unwrap();
+    tx.try_send(message).unwrap();
 }
 
 #[test]

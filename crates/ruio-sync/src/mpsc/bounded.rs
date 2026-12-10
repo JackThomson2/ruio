@@ -337,13 +337,12 @@ impl<T> Sender<T> {
     ///
     /// Cancellation safe: if dropped before completing, the value is not sent.
     #[inline]
-    pub async fn send(&self, value: T) -> Result<(), error::SendError<T>> {
-        SendFuture::<T, true> {
+    pub fn send(&self, value: T) -> impl Future<Output = Result<(), error::SendError<T>>> {
+        crate::future::complete(SendFuture::<T, true> {
             sender: self,
             value: Some(value),
             node: None,
-        }
-        .await
+        })
     }
 
     /// Attempt to send immediately without waiting for capacity.

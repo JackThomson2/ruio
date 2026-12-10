@@ -17,6 +17,7 @@ pub(crate) mod blocking;
 pub mod broadcast;
 pub mod cancellation_token;
 pub mod coop;
+mod future;
 #[cfg(feature = "futures")]
 mod futures_impls;
 pub mod local;
