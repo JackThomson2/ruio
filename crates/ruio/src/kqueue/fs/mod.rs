@@ -10,10 +10,11 @@ use std::ffi::OsString;
 use std::fmt;
 use std::fs;
 use std::io;
+use std::mem;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, IntoRawFd, RawFd};
 use std::os::unix::fs::{DirEntryExt, FileExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::buf::{BufResult, IoBuf, IoBufMut};
 
@@ -110,6 +111,9 @@ fn barrier(file: &fs::File) -> io::Result<()> {
 /// turn if their order matters.
 pub struct File {
     inner: Arc<fs::File>,
+    /// Reusable staging allocation for owned-buffer transfers, avoiding a
+    /// large `malloc`/`free` and macOS `madvise` page-fault cycle per chunk.
+    staging: Mutex<Vec<u8>>,
     polling: Polling,
 }
 
@@ -146,7 +150,40 @@ impl File {
     pub fn from_std(file: fs::File) -> Self {
         Self {
             inner: Arc::new(file),
+            staging: Mutex::new(Vec::new()),
             polling: Polling::default(),
+        }
+    }
+
+    pub(super) fn take_staging(&self, cap: usize) -> Vec<u8> {
+        let mut buf = mem::take(&mut *self.staging.lock().unwrap_or_else(PoisonError::into_inner));
+        buf.clear();
+        if buf.capacity() < cap {
+            buf.reserve(cap);
+        }
+        buf
+    }
+
+    pub(super) fn stage_bytes<B: IoBuf>(&self, buf: &B, limit: usize) -> Vec<u8> {
+        let len = buf.bytes_init().min(limit);
+        if len == 0 {
+            return Vec::new();
+        }
+        let mut staged = self.take_staging(len);
+        // SAFETY: IoBuf provides `len` initialized bytes for this borrow.
+        let src = unsafe { std::slice::from_raw_parts(buf.stable_ptr(), len) };
+        staged.extend_from_slice(src);
+        staged
+    }
+
+    pub(super) fn return_staging(&self, mut buf: Vec<u8>) {
+        if buf.capacity() == 0 || buf.capacity() > pool_poll::MAX_BUF {
+            return;
+        }
+        buf.clear();
+        let mut slot = self.staging.lock().unwrap_or_else(PoisonError::into_inner);
+        if buf.capacity() >= slot.capacity() {
+            *slot = buf;
         }
     }
 
@@ -159,7 +196,7 @@ impl File {
     /// Reads from `offset` into the start of `buf`, up to its capacity,
     /// without changing the file position.
     pub fn read_at<B: IoBufMut>(&self, buf: B, offset: u64) -> Read<'_, B> {
-        Read::new(&self.inner, buf, Some(offset))
+        Read::new(self, buf, Some(offset))
     }
 
     /// Fills the spare capacity of `buf` from `offset`, preserving its
@@ -186,13 +223,13 @@ impl File {
 
     /// Reads into `buf` at the file position and advances it.
     pub fn read<B: IoBufMut>(&self, buf: B) -> Read<'_, B> {
-        Read::new(&self.inner, buf, None)
+        Read::new(self, buf, None)
     }
 
     /// Writes `buf`'s initialized bytes at `offset` without advancing the
     /// file position. The write may be short.
     pub fn write_at<B: IoBuf>(&self, buf: B, offset: u64) -> Write<'_, B> {
-        Write::new(&self.inner, buf, Some(offset))
+        Write::new(self, buf, Some(offset))
     }
 
     /// Writes all initialized bytes from `offset`, returning the original
@@ -203,7 +240,7 @@ impl File {
             return (Ok(()), buf);
         }
         let file = self.inner.clone();
-        let bytes = pool_path::staged(&buf, buf.bytes_init());
+        let bytes = self.stage_bytes(&buf, buf.bytes_init());
         let result = pooled(move || {
             let mut done = 0;
             while done < bytes.len() {
@@ -217,15 +254,21 @@ impl File {
                     Err(err) => return Err(err),
                 }
             }
-            Ok(())
+            Ok(bytes)
         })
         .await;
-        (result, buf)
+        match result {
+            Ok(bytes) => {
+                self.return_staging(bytes);
+                (Ok(()), buf)
+            }
+            Err(err) => (Err(err), buf),
+        }
     }
 
     /// Writes `buf`'s initialized bytes at the file position and advances it.
     pub fn write<B: IoBuf>(&self, buf: B) -> Write<'_, B> {
-        Write::new(&self.inner, buf, None)
+        Write::new(self, buf, None)
     }
 
     /// Flushes the file's data and metadata to its device, and has the

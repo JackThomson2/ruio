@@ -1,7 +1,6 @@
 //! A single file transfer on a blocking worker. The caller's buffer may be
 //! thread-local; only the bounded staging allocation crosses threads.
 
-use std::fs;
 use std::io::{self, Write as _};
 use std::os::unix::fs::FileExt;
 use std::pin::Pin;
@@ -11,20 +10,21 @@ use std::time::Duration;
 
 use ruio_executor::blocking::BlockingHandle;
 
-use super::{File, pool_path::staged, pool_poll::MAX_BUF, read_into_spare};
+use super::{File, pool_poll::MAX_BUF, read_into_spare};
 use crate::buf::{BufResult, IoBuf, IoBufMut};
 use crate::io::{AsyncRead, AsyncWrite};
 use crate::time::{Sleep, sleep};
 
 #[derive(Debug)]
 struct Transfer<'a, B, R> {
+    file: &'a File,
     buf: Option<B>,
-    state: State<'a, R>,
+    state: State<R>,
 }
 
 #[derive(Debug)]
-enum State<'a, R> {
-    Start(&'a Arc<fs::File>, Option<u64>, Option<Duration>),
+enum State<R> {
+    Start(Option<u64>, Option<Duration>),
     Running(BlockingHandle<io::Result<R>>, Option<Sleep>),
     Finished,
 }
@@ -33,15 +33,16 @@ enum State<'a, R> {
 impl<B, R> Unpin for Transfer<'_, B, R> {}
 
 impl<'a, B, R> Transfer<'a, B, R> {
-    fn new(file: &'a Arc<fs::File>, buf: B, offset: Option<u64>) -> Self {
+    fn new(file: &'a File, buf: B, offset: Option<u64>) -> Self {
         Self {
+            file,
             buf: Some(buf),
-            state: State::Start(file, offset, None),
+            state: State::Start(offset, None),
         }
     }
 
     fn timeout(&mut self, duration: Duration) {
-        if let State::Start(_, _, limit) = &mut self.state {
+        if let State::Start(_, limit) = &mut self.state {
             *limit = Some(duration);
         }
     }
@@ -49,13 +50,13 @@ impl<'a, B, R> Transfer<'a, B, R> {
     fn poll(
         &mut self,
         cx: &mut Context<'_>,
-        start: impl FnOnce(Arc<fs::File>, Option<u64>, &B) -> BlockingHandle<io::Result<R>>,
-        finish: impl FnOnce(&mut B, R) -> usize,
+        start: impl FnOnce(&File, Option<u64>, &B) -> BlockingHandle<io::Result<R>>,
+        finish: impl FnOnce(&File, &mut B, R) -> usize,
     ) -> Poll<BufResult<usize, B>> {
-        if let State::Start(file, offset, limit) = self.state {
+        if let State::Start(offset, limit) = self.state {
             let timer = limit.map(sleep);
             let job = start(
-                Arc::clone(file),
+                self.file,
                 offset,
                 self.buf.as_ref().expect("unstarted transfer"),
             );
@@ -76,7 +77,8 @@ impl<'a, B, R> Transfer<'a, B, R> {
         };
         self.state = State::Finished;
         let mut buf = self.buf.take().expect("running transfer");
-        Poll::Ready((result.map(|r| finish(&mut buf, r)), buf))
+        let file = self.file;
+        Poll::Ready((result.map(|r| finish(file, &mut buf, r)), buf))
     }
 }
 
@@ -87,7 +89,7 @@ impl<'a, B, R> Transfer<'a, B, R> {
 pub struct Read<'a, B>(Transfer<'a, B, Vec<u8>>);
 
 impl<'a, B> Read<'a, B> {
-    pub(super) fn new(file: &'a Arc<fs::File>, buf: B, offset: Option<u64>) -> Self {
+    pub(super) fn new(file: &'a File, buf: B, offset: Option<u64>) -> Self {
         Self(Transfer::new(file, buf, offset))
     }
 
@@ -105,13 +107,18 @@ impl<B: IoBufMut> Future for Read<'_, B> {
             cx,
             |file, offset, buf| {
                 let len = buf.bytes_total().min(MAX_BUF);
+                let mut bytes = if len == 0 {
+                    Vec::new()
+                } else {
+                    file.take_staging(len)
+                };
+                let inner = Arc::clone(&file.inner);
                 crate::spawn_blocking(move || {
-                    let mut bytes = Vec::with_capacity(len);
-                    read_into_spare(&file, &mut bytes, len, offset)?;
+                    read_into_spare(&inner, &mut bytes, len, offset)?;
                     Ok(bytes)
                 })
             },
-            |buf, bytes| {
+            |file, buf, bytes| {
                 let n = bytes.len();
                 if n != 0 {
                     // SAFETY: the worker read at most bytes_total() bytes into
@@ -123,6 +130,7 @@ impl<B: IoBufMut> Future for Read<'_, B> {
                     // SAFETY: the copy initialized this prefix.
                     unsafe { buf.set_init(n) };
                 }
+                file.return_staging(bytes);
                 n
             },
         )
@@ -133,10 +141,10 @@ impl<B: IoBufMut> Future for Read<'_, B> {
 /// worker may still write its staged bytes.
 #[must_use = "a file write does nothing until polled"]
 #[derive(Debug)]
-pub struct Write<'a, B>(Transfer<'a, B, usize>);
+pub struct Write<'a, B>(Transfer<'a, B, (usize, Vec<u8>)>);
 
 impl<'a, B> Write<'a, B> {
-    pub(super) fn new(file: &'a Arc<fs::File>, buf: B, offset: Option<u64>) -> Self {
+    pub(super) fn new(file: &'a File, buf: B, offset: Option<u64>) -> Self {
         Self(Transfer::new(file, buf, offset))
     }
 
@@ -153,13 +161,20 @@ impl<B: IoBuf> Future for Write<'_, B> {
         self.get_mut().0.poll(
             cx,
             |file, offset, buf| {
-                let bytes = staged(buf, MAX_BUF);
-                crate::spawn_blocking(move || match offset {
-                    Some(at) => file.write_at(&bytes, at),
-                    None => (&*file).write(&bytes),
+                let bytes = file.stage_bytes(buf, MAX_BUF);
+                let inner = Arc::clone(&file.inner);
+                crate::spawn_blocking(move || {
+                    let n = match offset {
+                        Some(at) => inner.write_at(&bytes, at),
+                        None => (&*inner).write(&bytes),
+                    }?;
+                    Ok((n, bytes))
                 })
             },
-            |_, n| n,
+            |file, _, (n, bytes)| {
+                file.return_staging(bytes);
+                n
+            },
         )
     }
 }
