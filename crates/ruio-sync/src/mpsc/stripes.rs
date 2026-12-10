@@ -18,7 +18,10 @@ const CLOSED: u64 = 2;
 const STEP: u64 = 4;
 const POSITION: u64 = !(ACTIVE | CLOSED);
 
-#[repr(align(64))]
+// 128-byte cache lines on Apple Silicon / aarch64 avoid false sharing across
+// adjacent stripes and the shared ticket counter.
+#[cfg_attr(target_arch = "aarch64", repr(align(128)))]
+#[cfg_attr(not(target_arch = "aarch64"), repr(align(64)))]
 struct Aligned<T>(T);
 
 struct Lane<T> {
