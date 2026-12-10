@@ -176,6 +176,14 @@ const LAYOUTS: &[Layout] = &[
         resv => resv,
         data => data,
     }),
+    layout!(io_uring_rsrc_update2, in_header: true, {
+        offset => offset,
+        resv => resv,
+        data => data,
+        tags => tags,
+        nr => nr,
+        resv2 => resv2,
+    }),
     layout!(io_uring_buf, in_header: true, {
         addr => addr,
         len => len,

@@ -250,6 +250,27 @@ pub struct io_uring_rsrc_update {
     pub data: u64,
 }
 
+/// Entries of a registered resource table to set or clear, with optional
+/// release tags, for [`IORING_REGISTER_FILES_UPDATE2`] and
+/// [`IORING_REGISTER_BUFFERS_UPDATE`], whose size argument is the size of
+/// this structure.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct io_uring_rsrc_update2 {
+    /// First slot in the table to update.
+    pub offset: u32,
+    /// Reserved; must be zero.
+    pub resv: u32,
+    /// Address of `nr` file descriptors or iovecs to install, or 0.
+    pub data: u64,
+    /// Address of `nr` tags to report when the resources are released, or 0.
+    pub tags: u64,
+    /// Number of entries to update.
+    pub nr: u32,
+    /// Reserved; must be zero.
+    pub resv2: u32,
+}
+
 /// A buffer in a provided-buffer ring.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]

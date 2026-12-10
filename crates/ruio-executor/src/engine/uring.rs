@@ -88,6 +88,26 @@ impl Builder {
         self.engine = self.engine.files(slots);
         self
     }
+
+    /// Sets the number of slots in a sparse registered buffer table created
+    /// with the ring; see [`ruio_uring::Builder::fixed_buffer_slots`].
+    pub fn fixed_buffer_slots(mut self, slots: u32) -> Self {
+        self.engine = self.engine.fixed_buffer_slots(slots);
+        self
+    }
+
+    /// Installs a hook that resolves buffer ranges to registered buffer
+    /// indices on the submission path; see
+    /// [`ruio_uring::Builder::fixed_buf_resolver`].
+    ///
+    /// # Safety
+    ///
+    /// As for [`ruio_uring::Builder::fixed_buf_resolver`].
+    pub unsafe fn fixed_buf_resolver(mut self, resolver: ruio_uring::FixedBufResolver) -> Self {
+        // SAFETY: the caller upholds the contract of `ruio_uring::Builder::fixed_buf_resolver`.
+        self.engine = unsafe { self.engine.fixed_buf_resolver(resolver) };
+        self
+    }
 }
 
 impl Runtime {

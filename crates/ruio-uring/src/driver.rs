@@ -7,7 +7,7 @@ use std::ffi::c_void;
 use std::fmt;
 use std::io;
 use std::mem;
-use std::os::fd::{IntoRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::panic::{self, AssertUnwindSafe};
 use std::ptr;
 use std::rc::{Rc, Weak};
@@ -90,6 +90,22 @@ thread_local! {
     static CURRENT: Cell<*const Shared> = const { Cell::new(ptr::null()) };
 }
 
+/// Resolves an arbitrary buffer range `(ptr, len)` to a registered buffer
+/// slot index on the ring identified by `ring_id` (see [`Driver::id`]).
+///
+/// Installed via [`Builder::fixed_buf_resolver`] or
+/// [`Driver::set_fixed_buf_resolver`], this hook lets a ring upgrade ordinary
+/// [`IORING_OP_READ`](sys::IORING_OP_READ),
+/// [`IORING_OP_WRITE`](sys::IORING_OP_WRITE), and
+/// [`IORING_OP_SEND_ZC`](sys::IORING_OP_SEND_ZC) entries to their
+/// fixed-buffer equivalents transparently when the buffer lies inside a
+/// region registered on that ring.
+///
+/// The resolver is called on the submission path while the driver is
+/// borrowed: it must be fast, must not panic, and must not re-enter the
+/// driver.
+pub type FixedBufResolver = unsafe fn(ring_id: u64, ptr: *const u8, len: usize) -> Option<u16>;
+
 /// Configures and creates a [`Driver`].
 #[derive(Clone, Debug)]
 pub struct Builder {
@@ -97,6 +113,10 @@ pub struct Builder {
     shutdown_timeout: Duration,
     /// The size of the registered file table, if set.
     files: Option<u32>,
+    /// The size of the sparse registered buffer table, if requested.
+    buffer_slots: u32,
+    /// Optional resolver for transparent fixed-buffer SQE promotion.
+    fixed_resolver: Option<FixedBufResolver>,
     /// Whether the polled ring is created with the driver.
     polled: bool,
     zcrx: Option<ZcRxConfig>,
@@ -105,13 +125,15 @@ pub struct Builder {
 impl Builder {
     /// A builder with the default configuration: 256 submission queue
     /// entries, a one-second shutdown timeout, a registered file table of
-    /// the default size, and no polled ring until an operation asks for
-    /// one.
+    /// the default size, no pre-allocated sparse buffer table, and no polled
+    /// ring until an operation asks for one.
     pub fn new() -> Self {
         Self {
             entries: 256,
             shutdown_timeout: Duration::from_secs(1),
             files: None,
+            buffer_slots: 0,
+            fixed_resolver: None,
             polled: false,
             zcrx: None,
         }
@@ -151,6 +173,42 @@ impl Builder {
     /// without one.
     pub fn files(mut self, slots: u32) -> Self {
         self.files = Some(slots);
+        self
+    }
+
+    /// Sets the number of slots in a sparse registered buffer table created
+    /// with the ring (`IORING_REGISTER_BUFFERS2` with
+    /// `IORING_RSRC_REGISTER_SPARSE`), for incremental updates via
+    /// [`Driver::register_buffer_region`] and
+    /// [`Driver::unregister_buffer_region`].
+    ///
+    /// Defaults to `0`, which leaves the ring without a pre-allocated buffer
+    /// table so [`FixedBuffers::new`](crate::buf::FixedBuffers::new) or
+    /// [`Driver::clone_buffers_from`] may register one later.
+    pub fn fixed_buffer_slots(mut self, slots: u32) -> Self {
+        self.buffer_slots = slots;
+        self
+    }
+
+    /// Installs a hook that resolves buffer ranges to registered buffer
+    /// indices on the submission path; see [`FixedBufResolver`].
+    ///
+    /// When `resolver` returns `Some(index)` for `(driver.id(), ptr, len)`,
+    /// ordinary [`IORING_OP_READ`](sys::IORING_OP_READ) (without
+    /// `IOSQE_BUFFER_SELECT`), [`IORING_OP_WRITE`](sys::IORING_OP_WRITE), and
+    /// [`IORING_OP_SEND_ZC`](sys::IORING_OP_SEND_ZC) entries are promoted to
+    /// fixed-buffer operations using `index`.
+    ///
+    /// # Safety
+    ///
+    /// Whenever `resolver(ring_id, ptr, len)` returns `Some(index)`, the
+    /// byte range `[ptr, ptr + len)` must lie entirely within the memory
+    /// region currently registered at slot `index` on the ring with ID
+    /// `ring_id`, and that region must stay registered and mapped until any
+    /// operation submitted with it has completed. `resolver` must not panic
+    /// and must not re-enter the driver.
+    pub unsafe fn fixed_buf_resolver(mut self, resolver: FixedBufResolver) -> Self {
+        self.fixed_resolver = Some(resolver);
         self
     }
 
@@ -215,8 +273,14 @@ impl Builder {
                 }
             }
         };
+        let (buffers, buffer_slots) = if self.buffer_slots > 0 {
+            register_sparse_buffers(&ring, self.buffer_slots)?;
+            (true, self.buffer_slots)
+        } else {
+            (false, 0)
+        };
         let polled = if self.polled {
-            Some(Polled::new(&ring, entries, cq_entries, files, false)?)
+            Some(Polled::new(&ring, entries, cq_entries, files, buffers)?)
         } else {
             None
         };
@@ -227,6 +291,9 @@ impl Builder {
             .transpose()?;
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let remote = Remote::new(id, ring.raw_fd(), Unparker::new(Arc::clone(&notify)));
+        if buffer_slots > 0 {
+            remote.set_buffer_slots(buffer_slots);
+        }
         let state = RefCell::new(Inner {
             id,
             table: Table::with_capacity(cq_entries as usize),
@@ -234,7 +301,9 @@ impl Builder {
             polled,
             entries,
             cq_entries,
-            buffers: false,
+            buffers,
+            buffer_slots,
+            fixed_resolver: self.fixed_resolver,
             files,
             remote,
             wake_armed: false,
@@ -283,6 +352,55 @@ fn register_files(ring: &Ring, slots: u32) -> io::Result<()> {
         ring.register(
             sys::IORING_REGISTER_FILES2,
             ptr::from_mut(&mut table).cast(),
+            size,
+        )
+    }?;
+    Ok(())
+}
+
+/// Registers a sparse table of `slots` empty fixed-buffer slots.
+fn register_sparse_buffers(ring: &Ring, slots: u32) -> io::Result<()> {
+    let mut table = sys::io_uring_rsrc_register {
+        nr: slots,
+        flags: sys::IORING_RSRC_REGISTER_SPARSE,
+        ..Default::default()
+    };
+    let size = size_of::<sys::io_uring_rsrc_register>() as u32;
+    // SAFETY: `table` is one valid registration for the kernel to read, and
+    // a sparse table takes no buffer memory of ours.
+    unsafe {
+        ring.register(
+            sys::IORING_REGISTER_BUFFERS2,
+            ptr::from_mut(&mut table).cast(),
+            size,
+        )
+    }?;
+    Ok(())
+}
+
+/// Installs or clears one slot of `ring`'s registered buffer table.
+///
+/// # Safety
+///
+/// If `iovec.iov_len > 0`, `[iovec.iov_base, iovec.iov_base + iovec.iov_len)`
+/// must refer to valid, mapped readable/writable memory that remains mapped
+/// until the slot is cleared and any in-flight operations using it complete.
+unsafe fn update_buffer_slot(ring: &Ring, slot: u16, iovec: &libc::iovec) -> io::Result<()> {
+    let mut update = sys::io_uring_rsrc_update2 {
+        offset: u32::from(slot),
+        resv: 0,
+        data: ptr::from_ref(iovec).expose_provenance() as u64,
+        tags: 0,
+        nr: 1,
+        resv2: 0,
+    };
+    let size = size_of::<sys::io_uring_rsrc_update2>() as u32;
+    // SAFETY: `update` is valid for the duration of the syscall and points to
+    // `iovec`, whose contract the caller upholds.
+    unsafe {
+        ring.register(
+            sys::IORING_REGISTER_BUFFERS_UPDATE,
+            ptr::from_mut(&mut update).cast(),
             size,
         )
     }?;
@@ -482,6 +600,10 @@ struct Inner {
     /// Whether the main ring has buffers registered, for the polled ring to
     /// share.
     buffers: bool,
+    /// The number of slots in the registered buffer table, or 0 if none.
+    buffer_slots: u32,
+    /// Optional resolver that promotes eligible SQEs to fixed-buffer variants.
+    fixed_resolver: Option<FixedBufResolver>,
     /// The number of slots in the registered file table.
     files: u32,
     /// Every operation the kernel may still own.
@@ -571,8 +693,13 @@ impl Polled {
 /// each, at the same index, and the memory stays registered until both have
 /// let go of it.
 fn clone_buffers(from: &Ring, to: &Ring) -> io::Result<()> {
+    clone_buffers_fd(from.raw_fd(), to)
+}
+
+/// Shares the registered buffers of the ring descriptor `src_fd` with `to`.
+fn clone_buffers_fd(src_fd: RawFd, to: &Ring) -> io::Result<()> {
     let mut clone = sys::io_uring_clone_buffers {
-        src_fd: from.raw_fd().cast_unsigned(),
+        src_fd: src_fd.cast_unsigned(),
         ..Default::default()
     };
     // SAFETY: `clone` is one valid argument for the kernel to read, and
@@ -589,7 +716,7 @@ fn clone_buffers(from: &Ring, to: &Ring) -> io::Result<()> {
         // An older kernel refuses the opcode.
         Err(err) if err.raw_os_error() == Some(libc::EINVAL) => Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "the kernel cannot share registered buffers with a polled ring",
+            "the kernel cannot share registered buffers with another ring",
         )),
         Err(err) => Err(err),
     }
@@ -944,6 +1071,187 @@ impl Driver {
         self.inner.state.borrow().files
     }
 
+    /// The number of slots in the ring's registered buffer table, or `0` if
+    /// no buffer table is registered; see [`Builder::fixed_buffer_slots`].
+    #[inline]
+    pub fn fixed_buffer_slots(&self) -> u32 {
+        self.inner.state.borrow().buffer_slots
+    }
+
+    /// Installs the memory region `[base, base + len)` at slot `slot` of the
+    /// ring's registered buffer table (`IORING_REGISTER_BUFFERS_UPDATE`),
+    /// updating the polled ring in lockstep if one exists.
+    ///
+    /// # Safety
+    ///
+    /// `[base, base + len)` must be valid, mapped, readable and writable
+    /// memory that stays mapped until `slot` is cleared with
+    /// [`Driver::unregister_buffer_region`] (or the driver is dropped) and
+    /// every operation submitted against that slot has completed.
+    ///
+    /// # Errors
+    ///
+    /// - `EBUSY` if called from code running inside the driver.
+    /// - `ENXIO` if the ring has no registered buffer table.
+    /// - [`io::ErrorKind::InvalidInput`] if `slot` is out of range, `base` is
+    ///   null, or `len` is zero.
+    /// - Any error reported by `io_uring_register(2)`. If updating the polled
+    ///   ring fails, the main ring's slot is cleared before returning the
+    ///   error.
+    pub unsafe fn register_buffer_region(
+        &self,
+        slot: u16,
+        base: *mut u8,
+        len: usize,
+    ) -> io::Result<()> {
+        let inner = self
+            .inner
+            .state
+            .try_borrow_mut()
+            .map_err(|_| io::Error::from_raw_os_error(libc::EBUSY))?;
+        if !inner.buffers {
+            return Err(io::Error::from_raw_os_error(libc::ENXIO));
+        }
+        if u32::from(slot) >= inner.buffer_slots || base.is_null() || len == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid fixed-buffer slot or empty/null region",
+            ));
+        }
+        let iovec = libc::iovec {
+            iov_base: base.cast(),
+            iov_len: len,
+        };
+        // SAFETY: the caller guarantees `[base, base + len)` is valid mapped
+        // memory for the lifetime of the registration.
+        unsafe { update_buffer_slot(&inner.ring, slot, &iovec) }?;
+        if let Some(polled) = &inner.polled {
+            // SAFETY: as above.
+            if let Err(err) = unsafe { update_buffer_slot(&polled.ring, slot, &iovec) } {
+                let empty = libc::iovec {
+                    iov_base: ptr::null_mut(),
+                    iov_len: 0,
+                };
+                // SAFETY: clearing a slot takes no user buffer memory.
+                let _ = unsafe { update_buffer_slot(&inner.ring, slot, &empty) };
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    /// Clears slot `slot` of the ring's registered buffer table
+    /// (`IORING_REGISTER_BUFFERS_UPDATE` with an empty iovec), updating the
+    /// polled ring in lockstep if one exists.
+    ///
+    /// Clearing a slot prevents future operations from using it and drops the
+    /// ring's pinned reference to the region once any in-flight operations
+    /// referencing it have completed.
+    ///
+    /// # Errors
+    ///
+    /// - `EBUSY` if called from code running inside the driver.
+    /// - `ENXIO` if the ring has no registered buffer table.
+    /// - [`io::ErrorKind::InvalidInput`] if `slot` is out of range.
+    /// - Any error reported by `io_uring_register(2)`.
+    pub fn unregister_buffer_region(&self, slot: u16) -> io::Result<()> {
+        let inner = self
+            .inner
+            .state
+            .try_borrow_mut()
+            .map_err(|_| io::Error::from_raw_os_error(libc::EBUSY))?;
+        if !inner.buffers {
+            return Err(io::Error::from_raw_os_error(libc::ENXIO));
+        }
+        if u32::from(slot) >= inner.buffer_slots {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "fixed-buffer slot out of range",
+            ));
+        }
+        let empty = libc::iovec {
+            iov_base: ptr::null_mut(),
+            iov_len: 0,
+        };
+        // SAFETY: clearing a slot passes a zeroed iovec and takes no memory.
+        unsafe { update_buffer_slot(&inner.ring, slot, &empty) }?;
+        if let Some(polled) = &inner.polled {
+            // SAFETY: as above.
+            unsafe { update_buffer_slot(&polled.ring, slot, &empty) }?;
+        }
+        Ok(())
+    }
+
+    /// Clones the registered buffer table of `source` onto this ring
+    /// (`IORING_REGISTER_CLONE_BUFFERS`, Linux 6.12), sharing the pinned
+    /// buffer references with this ring (and its polled ring, if present).
+    ///
+    /// Note that cloning snapshots the source table's entries at the time of
+    /// the call; subsequent [`register_buffer_region`](Self::register_buffer_region)
+    /// updates on `source` are not automatically reflected on this ring.
+    ///
+    /// # Errors
+    ///
+    /// - `EINVAL` if `source` names this driver's own ring.
+    /// - `EBUSY` if called from code running inside the driver or if this
+    ///   ring already has registered buffers.
+    /// - `EBADF` if `source` has already closed.
+    /// - [`io::ErrorKind::Unsupported`] if the kernel does not support
+    ///   `IORING_REGISTER_CLONE_BUFFERS`.
+    /// - Any other error reported by duplicating `source`'s descriptor or by
+    ///   `io_uring_register(2)`.
+    pub fn clone_buffers_from(&self, source: &RemoteRing) -> io::Result<()> {
+        if source.id() == self.inner.id {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        let mut inner = self
+            .inner
+            .state
+            .try_borrow_mut()
+            .map_err(|_| io::Error::from_raw_os_error(libc::EBUSY))?;
+        let (src_fd, slots) = source.duplicate_for_clone()?;
+        clone_buffers_fd(src_fd.as_raw_fd(), &inner.ring)?;
+        if let Some(polled) = &inner.polled
+            && let Err(err) = clone_buffers_fd(src_fd.as_raw_fd(), &polled.ring)
+        {
+            // SAFETY: unregistering takes no memory.
+            let _ = unsafe {
+                inner
+                    .ring
+                    .register(sys::IORING_UNREGISTER_BUFFERS, ptr::null_mut(), 0)
+            };
+            return Err(err);
+        }
+        inner.buffers = true;
+        inner.buffer_slots = slots;
+        inner.remote.set_buffer_slots(slots);
+        Ok(())
+    }
+
+    /// Replaces or clears the ring's transparent fixed-buffer resolver hook;
+    /// see [`Builder::fixed_buf_resolver`].
+    ///
+    /// # Safety
+    ///
+    /// If `resolver` is `Some`, it must satisfy the safety contract of
+    /// [`Builder::fixed_buf_resolver`].
+    ///
+    /// # Errors
+    ///
+    /// `EBUSY` if called from code running inside the driver.
+    pub unsafe fn set_fixed_buf_resolver(
+        &self,
+        resolver: Option<FixedBufResolver>,
+    ) -> io::Result<()> {
+        let mut inner = self
+            .inner
+            .state
+            .try_borrow_mut()
+            .map_err(|_| io::Error::from_raw_os_error(libc::EBUSY))?;
+        inner.fixed_resolver = resolver;
+        Ok(())
+    }
+
     /// The number of entries in the ring's submission queue; see
     /// [`Builder::entries`]. A chain can have no more.
     #[inline]
@@ -1104,7 +1412,7 @@ impl Driver {
             .map_err(|_| io::Error::from_raw_os_error(libc::EBUSY))?;
         // SAFETY: the caller upholds the contract of `io_uring_register`.
         let registered = unsafe { inner.ring.register(opcode, arg, nr_args) }?;
-        inner.share_buffers(opcode)?;
+        inner.share_buffers(opcode, nr_args)?;
         Ok(registered)
     }
 
@@ -1464,12 +1772,16 @@ impl Inner {
             return Err((err, carried));
         }
         let Inner {
+            id,
             ring,
             polled: polled_ring,
+            fixed_resolver,
             table,
             stats,
             ..
         } = self;
+        let id = *id;
+        let fixed_resolver = *fixed_resolver;
         let mut unpolled = 0;
         let (ring, pending) = match polled_ring.as_mut() {
             Some(polled_ring) if polled => (&mut polled_ring.ring, &mut polled_ring.pending),
@@ -1488,6 +1800,7 @@ impl Inner {
         prepare(&mut carried, entry.sqe);
         debug_assert_eq!(entry.sqe.flags & FORBIDDEN_SQE_FLAGS, 0);
         entry.sqe.flags &= !FORBIDDEN_SQE_FLAGS;
+        promote_fixed_sqe(id, fixed_resolver, entry.sqe);
         if timeout.is_some() {
             entry.sqe.flags |= sys::IOSQE_IO_LINK;
         }
@@ -1598,14 +1911,23 @@ impl Inner {
     /// shared with it, and buffers unregistered are unregistered there too.
     /// Buffers the polled ring cannot share are unregistered from the main
     /// ring again, with the sharing's error.
-    fn share_buffers(&mut self, opcode: u32) -> io::Result<()> {
+    fn share_buffers(&mut self, opcode: u32, nr_args: u32) -> io::Result<()> {
         match opcode {
             sys::IORING_REGISTER_BUFFERS | sys::IORING_REGISTER_BUFFERS2 => {
+                let slots = if opcode == sys::IORING_REGISTER_BUFFERS {
+                    nr_args
+                } else {
+                    self.buffer_slots
+                };
                 self.buffers = true;
+                self.buffer_slots = slots;
+                self.remote.set_buffer_slots(slots);
                 if let Some(polled) = &self.polled
                     && let Err(err) = clone_buffers(&self.ring, &polled.ring)
                 {
                     self.buffers = false;
+                    self.buffer_slots = 0;
+                    self.remote.set_buffer_slots(0);
                     // SAFETY: unregistering takes no memory.
                     let _ = unsafe {
                         self.ring
@@ -1616,6 +1938,8 @@ impl Inner {
             }
             sys::IORING_UNREGISTER_BUFFERS => {
                 self.buffers = false;
+                self.buffer_slots = 0;
+                self.remote.set_buffer_slots(0);
                 if let Some(polled) = &self.polled {
                     // SAFETY: unregistering takes no memory.
                     let _ = unsafe {
@@ -1666,6 +1990,8 @@ impl Inner {
             }
             return false;
         }
+        let id = self.id;
+        let fixed_resolver = self.fixed_resolver;
         let mut entries: Staged<_, 4> = members
             .iter_mut()
             .map(|m| {
@@ -1673,6 +1999,7 @@ impl Inner {
                 member(m).prepare(&mut sqe);
                 debug_assert_eq!(sqe.flags & FORBIDDEN_SQE_FLAGS, 0);
                 sqe.flags &= !FORBIDDEN_SQE_FLAGS;
+                promote_fixed_sqe(id, fixed_resolver, &mut sqe);
                 (sqe, None)
             })
             .collect();
@@ -2411,6 +2738,59 @@ impl Drop for Entry<'_> {
     }
 }
 
+/// Transparently upgrades an eligible SQE to its fixed-buffer equivalent when
+/// `resolver` maps its `(addr, len)` buffer range to a registered slot on
+/// `ring_id`.
+#[inline]
+fn promote_fixed_sqe(
+    ring_id: u64,
+    resolver: Option<FixedBufResolver>,
+    sqe: &mut sys::io_uring_sqe,
+) {
+    let Some(resolver) = resolver else {
+        return;
+    };
+    if sqe.addr == 0 || sqe.len == 0 {
+        return;
+    }
+    let Ok(addr) = usize::try_from(sqe.addr) else {
+        return;
+    };
+    let ptr = ptr::with_exposed_provenance::<u8>(addr);
+    let len = sqe.len as usize;
+    match sqe.opcode {
+        sys::IORING_OP_READ if sqe.flags & sys::IOSQE_BUFFER_SELECT == 0 => {
+            // SAFETY: `resolver` was installed via an unsafe builder or driver
+            // method whose contract permits calling it on the submission path.
+            if let Some(index) = unsafe { resolver(ring_id, ptr, len) } {
+                sqe.opcode = sys::IORING_OP_READ_FIXED;
+                sqe.buf_index = index;
+            }
+        }
+        sys::IORING_OP_WRITE => {
+            // SAFETY: as above.
+            if let Some(index) = unsafe { resolver(ring_id, ptr, len) } {
+                sqe.opcode = sys::IORING_OP_WRITE_FIXED;
+                sqe.buf_index = index;
+            }
+        }
+        sys::IORING_OP_SEND_ZC
+            if sqe.ioprio
+                & (sys::IORING_RECVSEND_FIXED_BUF
+                    | sys::IORING_SEND_VECTORIZED
+                    | sys::IORING_RECVSEND_BUNDLE)
+                == 0 =>
+        {
+            // SAFETY: as above.
+            if let Some(index) = unsafe { resolver(ring_id, ptr, len) } {
+                sqe.ioprio |= sys::IORING_RECVSEND_FIXED_BUF;
+                sqe.buf_index = index;
+            }
+        }
+        _ => {}
+    }
+}
+
 #[inline]
 pub(crate) fn timespec(duration: Duration) -> sys::__kernel_timespec {
     sys::__kernel_timespec {
@@ -2516,5 +2896,110 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    unsafe fn test_resolver(ring_id: u64, ptr: *const u8, len: usize) -> Option<u16> {
+        if ring_id == 7 && ptr.addr() >= 0x1000 && len <= 4096 {
+            Some(42)
+        } else {
+            None
+        }
+    }
+
+    #[test]
+    fn promote_fixed_sqe_upgrades_eligible_ops_only() {
+        let resolver: FixedBufResolver = test_resolver;
+
+        // Plain READ -> READ_FIXED.
+        let mut read = sys::io_uring_sqe {
+            opcode: sys::IORING_OP_READ,
+            addr: 0x2000,
+            len: 512,
+            ..Default::default()
+        };
+        promote_fixed_sqe(7, Some(resolver), &mut read);
+        assert_eq!(read.opcode, sys::IORING_OP_READ_FIXED);
+        assert_eq!(read.buf_index, 42);
+
+        // Provided-buffer READ must NOT be promoted.
+        let mut pooled_read = sys::io_uring_sqe {
+            opcode: sys::IORING_OP_READ,
+            flags: sys::IOSQE_BUFFER_SELECT,
+            addr: 0x2000,
+            len: 512,
+            buf_index: 3,
+            ..Default::default()
+        };
+        promote_fixed_sqe(7, Some(resolver), &mut pooled_read);
+        assert_eq!(pooled_read.opcode, sys::IORING_OP_READ);
+        assert_eq!(pooled_read.buf_index, 3);
+
+        // Plain WRITE -> WRITE_FIXED.
+        let mut write = sys::io_uring_sqe {
+            opcode: sys::IORING_OP_WRITE,
+            addr: 0x2000,
+            len: 1024,
+            ..Default::default()
+        };
+        promote_fixed_sqe(7, Some(resolver), &mut write);
+        assert_eq!(write.opcode, sys::IORING_OP_WRITE_FIXED);
+        assert_eq!(write.buf_index, 42);
+
+        // SEND_ZC -> IORING_RECVSEND_FIXED_BUF, preserving existing ioprio bits.
+        let mut send_zc = sys::io_uring_sqe {
+            opcode: sys::IORING_OP_SEND_ZC,
+            ioprio: sys::IORING_SEND_ZC_REPORT_USAGE,
+            addr: 0x2000,
+            len: 2048,
+            ..Default::default()
+        };
+        promote_fixed_sqe(7, Some(resolver), &mut send_zc);
+        assert_eq!(send_zc.opcode, sys::IORING_OP_SEND_ZC);
+        assert_eq!(
+            send_zc.ioprio,
+            sys::IORING_SEND_ZC_REPORT_USAGE | sys::IORING_RECVSEND_FIXED_BUF
+        );
+        assert_eq!(send_zc.buf_index, 42);
+
+        // SEND_ZC already fixed is untouched.
+        let mut send_zc_fixed = sys::io_uring_sqe {
+            opcode: sys::IORING_OP_SEND_ZC,
+            ioprio: sys::IORING_RECVSEND_FIXED_BUF,
+            addr: 0x2000,
+            len: 2048,
+            buf_index: 9,
+            ..Default::default()
+        };
+        promote_fixed_sqe(7, Some(resolver), &mut send_zc_fixed);
+        assert_eq!(send_zc_fixed.buf_index, 9);
+
+        // Plain SEND is untouched.
+        let mut send = sys::io_uring_sqe {
+            opcode: sys::IORING_OP_SEND,
+            addr: 0x2000,
+            len: 512,
+            ..Default::default()
+        };
+        promote_fixed_sqe(7, Some(resolver), &mut send);
+        assert_eq!(send.opcode, sys::IORING_OP_SEND);
+        assert_eq!(send.buf_index, 0);
+
+        // Wrong ring ID, empty length, null addr, or None resolver are untouched.
+        for (ring_id, res, addr, len) in [
+            (8, Some(resolver), 0x2000, 512),
+            (7, Some(resolver), 0x2000, 0),
+            (7, Some(resolver), 0, 512),
+            (7, None, 0x2000, 512),
+        ] {
+            let mut sqe = sys::io_uring_sqe {
+                opcode: sys::IORING_OP_WRITE,
+                addr,
+                len,
+                ..Default::default()
+            };
+            promote_fixed_sqe(ring_id, res, &mut sqe);
+            assert_eq!(sqe.opcode, sys::IORING_OP_WRITE);
+            assert_eq!(sqe.buf_index, 0);
+        }
     }
 }

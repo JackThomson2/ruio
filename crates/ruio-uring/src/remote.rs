@@ -48,6 +48,8 @@ pub(crate) struct Remote {
 struct RemoteState {
     /// The ring's descriptor, until the ring closes.
     fd: Option<RawFd>,
+    /// The number of slots currently registered in the ring's buffer table.
+    buffer_slots: u32,
     /// The slots of descriptors sent to the ring and dropped on other
     /// threads, which the ring closes at its next turn.
     closes: Vec<u32>,
@@ -102,6 +104,7 @@ impl Remote {
             id,
             state: Mutex::new(RemoteState {
                 fd: Some(fd),
+                buffer_slots: 0,
                 closes: Vec::new(),
                 requests: Vec::new(),
             }),
@@ -128,6 +131,12 @@ impl Remote {
 
     fn lock(&self) -> MutexGuard<'_, RemoteState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Updates the recorded slot count of the ring's registered buffer table
+    /// so another ring cloning its buffers learns the table size.
+    pub(crate) fn set_buffer_slots(&self, slots: u32) {
+        self.lock().buffer_slots = slots;
     }
 
     /// Forgets the ring's descriptor, before the ring closes it: senders
@@ -222,6 +231,29 @@ impl RemoteRing {
         self.shared.id
     }
 
+    /// A duplicate of the ring's descriptor and its registered buffer slot
+    /// count, for [`Driver::clone_buffers_from`].
+    ///
+    /// # Errors
+    ///
+    /// `EBADF` if the ring is closed, and what duplicating the descriptor
+    /// reports.
+    pub(crate) fn duplicate_for_clone(&self) -> io::Result<(OwnedFd, u32)> {
+        let state = self.shared.lock();
+        let fd = state
+            .fd
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::EBADF))?;
+        let slots = state.buffer_slots;
+        // SAFETY: `fcntl` touches no memory, and the ring closes the
+        // descriptor only once it has taken the lock held here.
+        let duplicate = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+        if duplicate < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the duplicate is new, and nothing else owns it.
+        Ok((unsafe { OwnedFd::from_raw_fd(duplicate) }, slots))
+    }
+
     /// A duplicate of the ring's descriptor, which stays open, and its number
     /// that ring's, however soon the ring closes.
     ///
@@ -230,18 +262,7 @@ impl RemoteRing {
     /// `EBADF` if the ring is closed, and what duplicating the descriptor
     /// reports.
     fn duplicate(&self) -> io::Result<OwnedFd> {
-        let state = self.shared.lock();
-        let fd = state
-            .fd
-            .ok_or_else(|| io::Error::from_raw_os_error(libc::EBADF))?;
-        // SAFETY: `fcntl` touches no memory, and the ring closes the
-        // descriptor only once it has taken the lock held here.
-        let duplicate = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
-        if duplicate < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: the duplicate is new, and nothing else owns it.
-        Ok(unsafe { OwnedFd::from_raw_fd(duplicate) })
+        self.duplicate_for_clone().map(|(fd, _)| fd)
     }
 }
 
