@@ -192,8 +192,10 @@ impl Timers {
     /// for the caller to drop after releasing the wheel.
     #[inline]
     pub(crate) fn remove(&self, key: Key) -> Option<Alarm> {
-        self.next.set(Some(Next::Dirty));
-        self.wheel.borrow_mut().remove(key)
+        let mut wheel = self.wheel.borrow_mut();
+        let removed = wheel.remove(key);
+        self.next.set((!wheel.is_empty()).then_some(Next::Dirty));
+        removed
     }
 
     pub(crate) fn remove_from_queue(&self, key: Key) {
@@ -219,7 +221,7 @@ impl Timers {
             let mut wheel = self.wheel.borrow_mut();
             let tick = self.tick_at(now);
             wheel.advance(tick, &mut fired);
-            self.next.set(Some(Next::Dirty));
+            self.next.set((!wheel.is_empty()).then_some(Next::Dirty));
         }
         // Woken after the wheel is released: waking can run code that uses it.
         for alarm in fired.drain(..) {

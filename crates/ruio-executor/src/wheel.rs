@@ -82,6 +82,8 @@ pub(crate) struct Wheel {
     scratch: Vec<u32>,
     /// How many queued timers have a slack.
     tolerant: usize,
+    /// Number of timers currently queued in the wheel.
+    queued: usize,
 }
 
 struct Level {
@@ -139,7 +141,14 @@ impl Wheel {
             free: NONE,
             scratch: Vec::new(),
             tolerant: 0,
+            queued: 0,
         }
+    }
+
+    /// Whether no timers are currently queued in the wheel.
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.queued == 0
     }
 
     /// The current tick.
@@ -168,6 +177,7 @@ impl Wheel {
             generation: entry.generation,
         };
         self.tolerant += usize::from(slack != 0);
+        self.queued += 1;
         self.link(index);
         key
     }
@@ -222,8 +232,10 @@ impl Wheel {
     /// for the caller to drop after releasing the wheel.
     pub(crate) fn remove(&mut self, key: Key) -> Option<Alarm> {
         let entry = self.entry(key)?;
-        let tolerant = entry.slack != 0 && matches!(entry.state, State::Queued { .. });
+        let queued = matches!(entry.state, State::Queued { .. });
+        let tolerant = entry.slack != 0 && queued;
         self.tolerant -= usize::from(tolerant);
+        self.queued -= usize::from(queued);
         self.unlink(key.index);
         let entry = &mut self.entries[key.index as usize];
         entry.generation = entry.generation.wrapping_add(1);
@@ -316,6 +328,7 @@ impl Wheel {
                 let entry = &mut self.entries[index as usize];
                 if entry.deadline <= tick {
                     self.tolerant -= usize::from(entry.slack != 0);
+                    self.queued -= 1;
                     entry.state = State::Fired;
                     wakers.extend(entry.waker.take());
                 } else {
