@@ -46,6 +46,11 @@ const RX_CLOSED: u8 = 4;
 #[repr(C)]
 pub(crate) struct RemoteTask<M, F: Future> {
     header: Header,
+    /// Runtime ID of the scheduler whose thread allocated this task, or `0` if
+    /// allocated outside a runtime. Returning a block only to its allocating
+    /// scheduler's `TaskCache` prevents pinning one thread's allocator pages
+    /// inside another worker's cache.
+    allocator_id: u64,
     /// Set by the handle's abort, from whichever thread, before the wake
     /// that has the task's thread read it.
     aborted: AtomicBool,
@@ -111,13 +116,16 @@ where
         // The runtime running on this thread, if any, may have a freed task's
         // memory of the layout to spare: the handles of the tasks it spawns
         // elsewhere are mostly dropped here, where their tasks are freed.
-        let block = context::with_current(|scheduler| scheduler.alloc_task(layout))
-            .unwrap_or_else(|| {
-                // SAFETY: a task has a size, its header's at the least.
-                let block = unsafe { alloc::alloc(layout) };
-                NonNull::new(block).unwrap_or_else(|| alloc::handle_alloc_error(layout))
-            })
-            .cast::<Self>();
+        let (allocator_id, block) = context::with_current(|scheduler| {
+            (scheduler.shared().id(), scheduler.alloc_task(layout))
+        })
+        .unwrap_or_else(|| {
+            // SAFETY: a task has a size, its header's at the least.
+            let block = unsafe { alloc::alloc(layout) };
+            let block = NonNull::new(block).unwrap_or_else(|| alloc::handle_alloc_error(layout));
+            (0, block)
+        });
+        let block = block.cast::<Self>();
         // SAFETY: the `Arc` keeps the part alive, and the pointer is the one
         // it gives; the task lets the reference go as it is freed.
         unsafe { Arc::increment_strong_count(Arc::as_ptr(shared)) };
@@ -139,6 +147,7 @@ where
                 next_ready: Cell::new(None),
                 index: Cell::new(UNADOPTED),
             },
+            allocator_id,
             aborted: AtomicBool::new(false),
             state: AtomicU8::new(0),
             waker: UnsafeCell::new(None),
@@ -325,19 +334,33 @@ where
             // SAFETY: nothing reaches the task again.
             matches!(unsafe { &*stage }, RemoteStage::Consumed)
         }));
+        let allocator_id = task.allocator_id;
         // SAFETY: nothing reaches the task again. Drop it through the
         // allocation pointer, not through the shared borrow of the task.
         unsafe { header.cast::<Self>().drop_in_place() };
         let block = header.cast::<u8>();
-        // The memory goes to the runtime running on this thread, if there is
-        // one, for its next spawn of the layout, and to the allocator
-        // otherwise.
+        // Only cache the block if it is freed on the same runtime thread that
+        // allocated it; cross-thread frees go straight to the global allocator
+        // so one thread's pages are not trapped in another worker's cache.
         let layout = Layout::new::<Self>();
-        // SAFETY: the block is the allocator's, of `layout`, and the task
-        // in it is dropped.
-        let kept = context::with_current(|scheduler| unsafe { scheduler.free_task(block, layout) });
-        if kept.is_none() {
-            // SAFETY: as above.
+        let kept = if allocator_id != 0 {
+            context::with_current(|scheduler| {
+                if scheduler.shared().id() == allocator_id {
+                    // SAFETY: the block is the allocator's, of `layout`,
+                    // allocated on this scheduler's thread, and dropped.
+                    unsafe { scheduler.free_task(block, layout) };
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false)
+        } else {
+            false
+        };
+        if !kept {
+            // SAFETY: the block is the allocator's, of `layout`, and the task
+            // in it is dropped.
             unsafe { alloc::dealloc(block.as_ptr(), layout) };
         }
     }

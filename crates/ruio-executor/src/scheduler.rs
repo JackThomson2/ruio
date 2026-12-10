@@ -1335,4 +1335,44 @@ mod tests {
             assert_eq!(ran.get(), 8);
         });
     }
+
+    #[cfg(not(ruio_single_threaded))]
+    #[test]
+    fn detached_remote_task_from_other_thread_does_not_enter_worker_task_cache() {
+        use std::sync::atomic::AtomicBool;
+
+        let runtime = Runtime::new().unwrap();
+        let handle = runtime.handle();
+        let done = Arc::new(AtomicBool::new(false));
+        let done_task = Arc::clone(&done);
+
+        // Spawn a detached task from outside `runtime`, so the worker thread
+        // drops the last reference and runs `RemoteTask::dealloc`.
+        std::thread::spawn(move || {
+            drop(handle.spawn(async move {
+                done_task.store(true, Ordering::Release);
+            }));
+        })
+        .join()
+        .unwrap();
+
+        runtime.block_on(async {
+            while !done.load(Ordering::Acquire) {
+                crate::yield_now().await;
+            }
+            // Give the worker's own `tasks_freed` cache an inspection: no
+            // foreign-allocated task block may have been retained here.
+            let cached: usize = crate::context::with_current(|scheduler| {
+                scheduler
+                    .tasks_freed
+                    .borrow()
+                    .buckets
+                    .iter()
+                    .map(|bucket| bucket.blocks.len())
+                    .sum()
+            })
+            .unwrap();
+            assert_eq!(cached, 0);
+        });
+    }
 }
