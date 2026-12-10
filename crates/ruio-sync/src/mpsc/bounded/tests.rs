@@ -329,6 +329,55 @@ fn cancellation_of_waiting_and_granted_senders_preserves_capacity() {
 }
 
 #[test]
+fn close_and_cancel_release_pinned_sender() {
+    struct CountDrop(Arc<AtomicUsize>);
+    impl Drop for CountDrop {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    for cap in [1, 2] {
+        for close_first in [false, true] {
+            let (tx, mut rx) = channel(cap);
+            for _ in 0..cap {
+                tx.try_send(None).unwrap();
+            }
+            let drops = Arc::new(AtomicUsize::new(0));
+            let wake = Arc::new(WakeCounter::default());
+            let mut first = pin!(tx.reserve());
+            let mut cancelled = Box::pin(tx.send(Some(CountDrop(drops.clone()))));
+            let mut last = pin!(tx.reserve());
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(first.as_mut().poll(&mut cx).is_pending());
+            let waker = Waker::from(wake.clone());
+            assert!(
+                cancelled
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+            drop(waker);
+            assert!(last.as_mut().poll(&mut cx).is_pending());
+
+            if close_first {
+                rx.close();
+            }
+            // Free the middle node while the surrounding futures still live.
+            drop(cancelled);
+            if !close_first {
+                rx.close();
+            }
+            assert_eq!(wake.0.load(Ordering::Relaxed), usize::from(close_first));
+            assert_eq!(Arc::strong_count(&wake), 1);
+            assert_eq!(drops.load(Ordering::Relaxed), 1);
+            assert!(matches!(first.as_mut().poll(&mut cx), Poll::Ready(Err(_))));
+            assert!(matches!(last.as_mut().poll(&mut cx), Poll::Ready(Err(_))));
+        }
+    }
+}
+
+#[test]
 fn waker_replacement_wakes_only_current_waker() {
     for cap in [1usize, 4, FLAT_MAX_CAP + 4] {
         let (tx, mut rx) = channel::<usize>(cap);

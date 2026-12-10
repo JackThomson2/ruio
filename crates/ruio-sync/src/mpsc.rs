@@ -10,7 +10,7 @@ mod tests;
 use std::collections::VecDeque;
 use std::fmt;
 use std::future::poll_fn;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::task::{Context, Poll, Waker, ready};
 
 use crate::blocking::park_thread;
@@ -25,6 +25,11 @@ pub use error::{SendError, SendTimeoutError, TryRecvError, TrySendError};
 use loom::sync::Arc as SenderArc;
 #[cfg(not(all(test, ruio_loom)))]
 use std::sync::Arc as SenderArc;
+
+#[cfg(all(test, ruio_loom))]
+use loom_tests::StripeCell;
+#[cfg(not(all(test, ruio_loom)))]
+use std::sync::OnceLock as StripeCell;
 
 /// Channel error types for [`UnboundedSender`], [`UnboundedReceiver`],
 /// [`Sender`], and [`Receiver`].
@@ -192,7 +197,7 @@ struct Shared<T> {
 struct Writers<T> {
     shared: Arc<Shared<T>>,
     waiting_writer: Mutex<()>,
-    striped: OnceLock<stripes::Sender<T>>,
+    striped: StripeCell<stripes::Sender<T>>,
 }
 
 /// The sending half. Cloning it never clones a message.
@@ -222,7 +227,7 @@ pub fn unbounded_channel<T>() -> (UnboundedSender<T>, UnboundedReceiver<T>) {
     let tx = Writers {
         shared: shared.clone(),
         waiting_writer: Mutex::new(()),
-        striped: OnceLock::new(),
+        striped: StripeCell::new(),
     };
     (
         UnboundedSender(SenderArc::new(tx)),

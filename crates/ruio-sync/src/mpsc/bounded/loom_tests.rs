@@ -146,6 +146,41 @@ impl Drop for Counted {
 }
 
 #[test]
+fn close_races_cancel_of_linked_sender() {
+    for cap in [1, 2] {
+        loom::model(move || {
+            let (tx, mut rx) = channel(cap);
+            for value in 0..cap {
+                tx.try_send((value, None)).unwrap();
+            }
+            let drops = Arc::new(AtomicUsize::new(0));
+            let cancelled = pending(tx.send((cap, Some(Counted(drops.clone())))));
+            let mut closer = None;
+            let result = block_on_with_race(tx.reserve(), || {
+                closer = Some(thread::spawn(move || {
+                    rx.close();
+                    rx
+                }));
+                // Close must detach the node before Drop can skip the lock.
+                // If Drop saw WAITING before close, it must recheck under
+                // the lock rather than unlink a second time.
+                drop(cancelled);
+            });
+            // No dequeue or join can make the surviving waiter runnable.
+            assert!(result.is_err());
+            let mut rx = closer.unwrap().join().unwrap();
+            for value in 0..cap {
+                let (id, cancelled) = rx.try_recv().unwrap();
+                assert_eq!(id, value);
+                assert!(cancelled.is_none());
+            }
+            assert!(block_on(rx.recv()).is_none());
+            assert_eq!(drops.load(Ordering::Relaxed), 1);
+        });
+    }
+}
+
+#[test]
 fn batch_drain_races_ring_reuse() {
     let mut model = loom::model::Builder::new();
     model.preemption_bound = Some(2);
