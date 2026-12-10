@@ -121,9 +121,19 @@ impl<S: StreamSocket> PollStream<S> {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         let reg = self.stream.registration();
-        poll_retry(cx, &mut self.write, reg, Interest::Writable, || {
-            SockRef::from(reg).send_vectored_with_flags(bufs, libc::MSG_NOSIGNAL)
-        })
+        poll_retry(
+            cx,
+            &mut self.write,
+            reg,
+            Interest::Writable,
+            || match bufs {
+                [single] => {
+                    let len = single.len().min(super::MAX_BYTES);
+                    SockRef::from(reg).send_with_flags(&single[..len], libc::MSG_NOSIGNAL)
+                }
+                many => SockRef::from(reg).send_vectored_with_flags(many, libc::MSG_NOSIGNAL),
+            },
+        )
     }
 
     /// Poll-based writes buffer nothing. An explicit `write_behind` on the

@@ -44,7 +44,7 @@ fn poll_recv(
         return Poll::Ready(Ok(0));
     }
     let len = buf.len();
-    stream.poll_transfer(cx, wait, Interest::Readable, || len, || stream.recv(buf))
+    stream.poll_stream_read(cx, wait, len, || stream.recv(buf))
 }
 
 fn send(stream: &Socket, buf: &[u8]) -> io::Result<usize> {
@@ -71,10 +71,11 @@ fn poll_send(
 }
 
 fn send_vectored(stream: &Socket, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
-    if bufs.is_empty() {
-        return Ok(0);
+    match bufs {
+        [] => Ok(0),
+        [single] => stream.send_with_flags(single, libc::MSG_NOSIGNAL),
+        many => stream.send_vectored_with_flags(many, libc::MSG_NOSIGNAL),
     }
-    stream.send_vectored_with_flags(bufs, libc::MSG_NOSIGNAL)
 }
 
 impl TcpStream {

@@ -311,8 +311,10 @@ impl<'a, R: Receive> Receiver<'a, R> {
         }
         let mut noop = Context::from_waker(Waker::noop());
         loop {
-            // A synchronous probe tries the socket directly. It leaves a
-            // pending readiness waker alone unless it consumes the item.
+            // A synchronous probe tries the socket directly, except on a byte
+            // stream whose installed edge-triggered read filter already knows
+            // the socket is drained. It leaves a pending readiness waker alone
+            // unless it consumes the item.
             if let Some(cx) = cx.as_deref_mut() {
                 let registration = self.input.registration();
                 if let Some(wait) = &mut self.wait {
@@ -325,6 +327,10 @@ impl<'a, R: Receive> Receiver<'a, R> {
                     self.wait = Some(registration.ready(Interest::Readable));
                     continue;
                 }
+            } else if let Input::Stream(registration) = self.input
+                && registration.is_read_drained()
+            {
+                return Poll::Pending;
             }
 
             let budget = ready!(crate::coop::poll_proceed(

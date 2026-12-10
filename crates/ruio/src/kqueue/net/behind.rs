@@ -106,6 +106,13 @@ impl Behind {
         state.phase.set(Phase::Sending);
         Completion(Some(Rc::clone(state)))
     }
+
+    fn fail(&self, err: &io::Error) {
+        let phase = err
+            .raw_os_error()
+            .map_or(Phase::Failed(err.kind()), Phase::OsError);
+        self.0.get_or_init(Rc::default).finish(phase);
+    }
 }
 
 /// Settle the gate even if the runtime drops the task before its first
@@ -207,17 +214,15 @@ impl<V: IoBufs> Future for WriteBehind<'_, V> {
         let this = self.get_mut();
         // Check before sending a prefix: a tail needs a local task on the
         // same runtime that will drive the readiness registration.
-        if !this.registration.is_current() || crate::try_handle().is_none() {
+        if !this.registration.is_current() || !ruio_executor::in_runtime() {
             return Poll::Ready(Err(io::Error::other(
                 "write_behind needs the socket's running runtime",
             )));
         }
         let budget = ready!(crate::coop::poll_proceed(cx));
         ready!(Pin::new(&mut this.gate).poll(cx))?;
-        let done = this.gate.behind.begin();
         let bufs = this.bufs.take().expect("polled after completion");
         let mut cursor = Cursor::default();
-        let mut deadline = Deadline::Started(this.timeout.map(crate::time::sleep));
         let socket = SockRef::from(this.registration);
         let first = loop {
             match cursor.send(&socket, &bufs) {
@@ -227,12 +232,16 @@ impl<V: IoBufs> Future for WriteBehind<'_, V> {
         };
         budget.made_progress();
         match first {
-            Ok(true) => return Poll::Ready(done.finish(Ok(()))),
+            Ok(true) => return Poll::Ready(Ok(())),
             Err(e) if e.kind() != io::ErrorKind::WouldBlock => {
-                return Poll::Ready(done.finish(Err(e)));
+                this.gate.behind.fail(&e);
+                return Poll::Ready(Err(e));
             }
             _ => {}
         }
+
+        let done = this.gate.behind.begin();
+        let mut deadline = Deadline::Started(this.timeout.map(crate::time::sleep));
 
         // A borrowed-buffer writer can still own the original fd's write
         // filter. Give the detached tail its own fd and one-shot filter;

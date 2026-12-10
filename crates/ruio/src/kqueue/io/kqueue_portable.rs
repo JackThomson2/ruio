@@ -31,7 +31,7 @@ impl Wait {
     // A new off-runtime wait tries the socket reactor first. One already
     // accepted by a foreign kqueue keeps that ticket across spurious polls.
     fn use_native(&self) -> bool {
-        self.native.is_foreign() || Handle::current().is_some()
+        self.native.is_foreign() || Handle::has_current()
     }
 
     pub(crate) fn resume_native(
@@ -85,22 +85,56 @@ impl<T: AsFd> Portable<T> {
         wait: &mut Wait,
         interest: Interest,
         len: impl Fn() -> usize,
+        syscall: impl FnMut() -> io::Result<R>,
+        moved: impl Fn(&R) -> usize,
+    ) -> Poll<io::Result<R>> {
+        self.poll_call_inner::<R, false>(cx, wait, interest, len, syscall, moved)
+    }
+
+    pub(crate) fn poll_stream_read(
+        &self,
+        cx: &mut Context<'_>,
+        wait: &mut Wait,
+        requested: usize,
+        syscall: impl FnMut() -> io::Result<usize>,
+    ) -> Poll<io::Result<usize>> {
+        self.poll_call_inner::<usize, true>(
+            cx,
+            wait,
+            Interest::Readable,
+            || requested,
+            syscall,
+            |n| *n,
+        )
+    }
+
+    fn poll_call_inner<R, const STREAM_READ: bool>(
+        &self,
+        cx: &mut Context<'_>,
+        wait: &mut Wait,
+        interest: Interest,
+        len: impl Fn() -> usize,
         mut syscall: impl FnMut() -> io::Result<R>,
         moved: impl Fn(&R) -> usize,
     ) -> Poll<io::Result<R>> {
         let fd = self.as_fd();
         ready!(wait.resume_native(cx, fd, interest))?;
-        if wait.foreign.is_pending() && Handle::current().is_some() {
+        let has_native = Handle::has_current();
+        if wait.foreign.is_pending() && has_native {
             wait.foreign.clear();
         }
         let budget = ready!(crate::coop::poll_proceed(cx));
         let mut retry = wait.foreign.is_pending();
         loop {
             let snapshot = self.native.snapshot(interest);
-            if !retry {
+            let skip = STREAM_READ && has_native && PortableSource::is_read_drained(snapshot);
+            if !retry && !skip {
                 match interrupted(&mut syscall) {
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
                     result => {
+                        if STREAM_READ && let Ok(value) = &result {
+                            self.native.stream_read(snapshot, moved(value), len());
+                        }
                         budget.made_progress();
                         return Poll::Ready(result);
                     }
