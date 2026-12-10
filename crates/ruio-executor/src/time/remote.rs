@@ -450,6 +450,9 @@ impl fmt::Debug for RemoteSleep {
     }
 }
 
+#[cfg(all(test, ruio_loom))]
+mod loom_tests;
+
 #[cfg(all(test, not(ruio_loom)))]
 mod tests {
     use super::*;

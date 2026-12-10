@@ -7,14 +7,14 @@ use std::hint;
 use std::io;
 use std::mem;
 use std::ptr::{self, NonNull};
-use std::sync::{Arc, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use ruio_engine::Window;
 
 use crate::engine::{self, Engine, Native};
 use crate::facade::atomic::{AtomicBool, Ordering};
-use crate::facade::{Mutex, MutexGuard, UnsafeCell};
+use crate::facade::{Mutex, MutexGuard, OnceLock, UnsafeCell};
 use crate::task::{self, Header, JoinHandle, LocalRef, Main, RemoteRef, Task};
 use crate::time::{RemoteClock, Timers};
 use crate::wheel::Key;
