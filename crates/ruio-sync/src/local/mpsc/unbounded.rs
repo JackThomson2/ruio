@@ -9,7 +9,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::fmt;
-use std::future::poll_fn;
+use std::future::{Future, poll_fn};
 use std::mem;
 use std::rc::Rc;
 use std::task::{Context, Poll, ready};
@@ -140,8 +140,9 @@ impl<T> UnboundedReceiver<T> {
     /// The next value, waiting for one, or `None` once the channel has
     /// ended: every sender is gone, or the receiver closed it, and every
     /// value sent before has been taken.
-    pub async fn recv(&mut self) -> Option<T> {
-        poll_fn(|cx| self.poll_recv(cx)).await
+    #[inline]
+    pub fn recv(&mut self) -> impl Future<Output = Option<T>> {
+        poll_fn(move |cx| self.poll_recv(cx))
     }
 
     /// The next value, or `None` once the channel has ended, as for

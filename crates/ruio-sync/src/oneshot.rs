@@ -331,8 +331,9 @@ impl<T> Sender<T> {
     }
 
     /// Wait asynchronously until the paired [`Receiver`] closes or drops.
-    pub async fn closed(&mut self) {
-        poll_fn(|cx| self.poll_closed(cx)).await;
+    #[inline]
+    pub fn closed(&mut self) -> impl Future<Output = ()> {
+        poll_fn(move |cx| self.poll_closed(cx))
     }
 
     /// Return `true` if the paired [`Receiver`] has closed or dropped.

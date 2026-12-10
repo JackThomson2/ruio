@@ -50,6 +50,12 @@ fn marker_traits_and_handle_sizes() {
 }
 
 #[test]
+fn closed_only_holds_the_sender_borrow() {
+    let (mut tx, _rx) = channel::<u8>();
+    assert_eq!(size_of_val(&tx.closed()), size_of::<&mut Sender<u8>>());
+}
+
+#[test]
 fn send_before_recv_zst_large_and_overaligned() {
     // ZST
     let (tx, mut rx) = channel::<()>();

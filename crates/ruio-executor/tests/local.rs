@@ -56,6 +56,20 @@ const _: () = {
     assert!(Sendness::<send_oneshot::Receiver<u8>>::SEND);
 };
 
+#[test]
+fn local_receives_only_hold_the_receiver_borrow() {
+    let (_tx, mut rx) = mpsc::channel::<u8>(1);
+    assert_eq!(
+        size_of_val(&rx.recv()),
+        size_of::<&mut mpsc::Receiver<u8>>()
+    );
+    let (_tx, mut rx) = mpsc::unbounded_channel::<u8>();
+    assert_eq!(
+        size_of_val(&rx.recv()),
+        size_of::<&mut mpsc::UnboundedReceiver<u8>>()
+    );
+}
+
 /// A value that counts its drops.
 struct Counted(Rc<Cell<usize>>);
 

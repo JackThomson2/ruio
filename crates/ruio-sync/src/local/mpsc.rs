@@ -291,8 +291,9 @@ pub struct Receiver<T> {
 impl<T> Receiver<T> {
     /// The next value, waiting for one, or `None` once every sender is gone
     /// and the channel is empty.
-    pub async fn recv(&mut self) -> Option<T> {
-        poll_fn(|cx| self.poll_recv(cx)).await
+    #[inline]
+    pub fn recv(&mut self) -> impl Future<Output = Option<T>> {
+        poll_fn(move |cx| self.poll_recv(cx))
     }
 
     /// The next value, or `None` once every sender is gone and the channel
