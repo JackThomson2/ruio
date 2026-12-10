@@ -32,11 +32,11 @@ use std::panic::{self, AssertUnwindSafe};
 use std::pin::Pin;
 use std::ptr::{self, NonNull};
 use std::sync::Arc;
-use std::sync::atomic::{self, AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker, ready};
 
 use ruio_engine::LocalWaker;
 
+use crate::facade::atomic::{self, AtomicBool, AtomicUsize, Ordering};
 use crate::scheduler::{Scheduler, Shared};
 use crate::{context, coop};
 
@@ -834,7 +834,7 @@ impl Main {
     }
 
     /// The main header pointer, used by scheduler unit tests.
-    #[cfg(test)]
+    #[cfg(all(test, not(ruio_loom)))]
     #[inline]
     pub(crate) fn as_ptr(&self) -> *const Header {
         self.task.as_ptr()

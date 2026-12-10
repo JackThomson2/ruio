@@ -16,7 +16,7 @@
 //! task beside it to relay the output.
 
 use std::alloc::{self, Layout};
-use std::cell::{Cell, UnsafeCell};
+use std::cell::Cell;
 use std::fmt;
 use std::future::Future;
 use std::mem::{self, ManuallyDrop};
@@ -24,10 +24,11 @@ use std::panic::{self, AssertUnwindSafe};
 use std::pin::Pin;
 use std::ptr::{self, NonNull};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::task::{Context, Poll, RawWaker, Waker, ready};
 
 use super::{Header, Hold, JoinError, LocalRef, RemoteRef, UNADOPTED, Vtable, WAKER, wake_by_ref};
+use crate::facade::UnsafeCell;
+use crate::facade::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use crate::scheduler::{Scheduler, Shared};
 use crate::{context, coop};
 
@@ -173,14 +174,15 @@ where
     /// the handle is gone. Only on the thread that holds the unfinished
     /// task, which sets `COMPLETE` here and nowhere else.
     fn complete(&self, result: Result<F::Output, JoinError>) {
-        let stage = self.stage.get();
-        // SAFETY: `COMPLETE` is not set, so the stage is this thread's. It
-        // is written anew below without dropping it again, whatever its
-        // drop did.
-        let _ = panic::catch_unwind(AssertUnwindSafe(|| unsafe { ptr::drop_in_place(stage) }));
-        // SAFETY: as above, and what was in the stage is dropped, or as good
-        // as.
-        unsafe { ptr::write(stage, RemoteStage::Finished(result)) };
+        self.stage.with_mut(|stage| {
+            // SAFETY: `COMPLETE` is not set, so the stage is this thread's. It
+            // is written anew below without dropping it again, whatever its
+            // drop did.
+            let _ = panic::catch_unwind(AssertUnwindSafe(|| unsafe { ptr::drop_in_place(stage) }));
+            // SAFETY: as above, and what was in the stage is dropped, or as
+            // good as.
+            unsafe { ptr::write(stage, RemoteStage::Finished(result)) };
+        });
         // Release: the handle that sees `COMPLETE` sees the output. Acquire:
         // the waker read is the one registered.
         let state = self.state.fetch_or(COMPLETE, Ordering::AcqRel);
@@ -188,17 +190,20 @@ where
             // The handle went first, and never takes the output: it is
             // dropped here, on the task's thread, contained as the future's
             // drop is.
-            // SAFETY: the stage stays this thread's, as `RX_CLOSED` came
-            // before `COMPLETE`.
-            let output = unsafe { ptr::replace(stage, RemoteStage::Consumed) };
+            let output = self.stage.with_mut(|stage| {
+                // SAFETY: the stage stays this thread's, as `RX_CLOSED` came
+                // before `COMPLETE`.
+                unsafe { ptr::replace(stage, RemoteStage::Consumed) }
+            });
             let _ = panic::catch_unwind(AssertUnwindSafe(|| drop(output)));
         } else if state & RX_TASK != 0 {
-            // SAFETY: with `COMPLETE` set the handle no longer writes the
-            // waker, and `RX_TASK` says it wrote one.
-            let waker = unsafe { &*self.waker.get() };
-            if let Some(waker) = waker {
-                waker.wake_by_ref();
-            }
+            self.waker.with(|waker| {
+                // SAFETY: with `COMPLETE` set the handle no longer writes the
+                // waker, and `RX_TASK` says it wrote one.
+                if let Some(waker) = unsafe { &*waker } {
+                    waker.wake_by_ref();
+                }
+            });
         }
     }
 
@@ -234,10 +239,10 @@ where
         // hold.
         let waker = ManuallyDrop::new(unsafe { Waker::from_raw(raw) });
         let mut cx = Context::from_waker(&waker);
-        let poll = {
+        let poll = this.stage.with_mut(|stage| {
             // SAFETY: until `COMPLETE` is set, which only this thread does,
             // the stage is this thread's alone.
-            let stage = unsafe { &mut *this.stage.get() };
+            let stage = unsafe { &mut *stage };
             panic::catch_unwind(AssertUnwindSafe(|| {
                 if matches!(stage, RemoteStage::New(_)) {
                     let RemoteStage::New(make) = mem::replace(stage, RemoteStage::Consumed) else {
@@ -254,7 +259,7 @@ where
                 let future = unsafe { Pin::new_unchecked(future) };
                 coop::budgeted(|| future.poll(&mut cx))
             }))
-        };
+        });
         let result = match poll {
             Ok(Poll::Pending) => return,
             Ok(Poll::Ready(output)) => Ok(output),
@@ -300,9 +305,11 @@ where
         // dropped. Release, for the task, which then drops its own.
         let state = this.state.fetch_or(RX_CLOSED, Ordering::AcqRel);
         if state & COMPLETE != 0 {
-            // SAFETY: `COMPLETE` is set, so the stage is the handle's, and
-            // the handle is going: nothing reaches the stage after this.
-            let output = unsafe { ptr::replace(this.stage.get(), RemoteStage::Consumed) };
+            let output = this.stage.with_mut(|stage| {
+                // SAFETY: `COMPLETE` is set, so the stage is the handle's, and
+                // the handle is going: nothing reaches the stage after this.
+                unsafe { ptr::replace(stage, RemoteStage::Consumed) }
+            });
             drop(output);
         }
     }
@@ -314,9 +321,10 @@ where
         // A task is cancelled or completes before its last reference can
         // go, and its output is taken or dropped before: nothing in the
         // stage that could not be dropped on any thread.
-        // SAFETY: nothing reaches the task again.
-        let stage = unsafe { &*task.stage.get() };
-        debug_assert!(matches!(stage, RemoteStage::Consumed));
+        debug_assert!(task.stage.with(|stage| {
+            // SAFETY: nothing reaches the task again.
+            matches!(unsafe { &*stage }, RemoteStage::Consumed)
+        }));
         // SAFETY: nothing reaches the task again. Drop it through the
         // allocation pointer, not through the shared borrow of the task.
         unsafe { header.cast::<Self>().drop_in_place() };
@@ -346,10 +354,13 @@ where
         // waker this registered before is the one in the slot.
         let mut state = this.state.load(Ordering::Acquire);
         if state & COMPLETE == 0 && state & RX_TASK != 0 {
-            // SAFETY: the handle alone writes the waker, so reading it races
-            // only with the task's reading.
-            let waker = unsafe { &*this.waker.get() };
-            if waker.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
+            let registered = this.waker.with(|waker| {
+                // SAFETY: the handle alone writes the waker, so reading it
+                // races only with the task's reading.
+                let waker = unsafe { &*waker };
+                waker.as_ref().is_some_and(|w| w.will_wake(cx.waker()))
+            });
+            if registered {
                 return Poll::Pending;
             }
             // Acquire, as above. Once `RX_TASK` is clear before the task
@@ -357,9 +368,13 @@ where
             state = this.state.fetch_and(!RX_TASK, Ordering::AcqRel);
         }
         if state & COMPLETE == 0 {
-            // SAFETY: `RX_TASK` is clear and the task has not finished, so
-            // it does not read the waker until this sets `RX_TASK` again.
-            let old = unsafe { (*this.waker.get()).replace(cx.waker().clone()) };
+            let waker = cx.waker().clone();
+            let old = this.waker.with_mut(|slot| {
+                // SAFETY: `RX_TASK` is clear and the task has not finished,
+                // so it does not read the waker until this sets `RX_TASK`
+                // again.
+                unsafe { (*slot).replace(waker) }
+            });
             // Release: a task that finds `RX_TASK` reads the new waker.
             // Acquire: as above.
             state = this.state.fetch_or(RX_TASK, Ordering::AcqRel);
@@ -371,9 +386,11 @@ where
             }
         }
         proceed.made_progress();
-        // SAFETY: `COMPLETE` is set, and the handle, being polled, is not
-        // gone: the stage is the handle's.
-        let stage = unsafe { ptr::replace(this.stage.get(), RemoteStage::Consumed) };
+        let stage = this.stage.with_mut(|stage| {
+            // SAFETY: `COMPLETE` is set, and the handle, being polled, is not
+            // gone: the stage is the handle's.
+            unsafe { ptr::replace(stage, RemoteStage::Consumed) }
+        });
         match stage {
             RemoteStage::Finished(result) => Poll::Ready(result),
             RemoteStage::Consumed => panic!("`RemoteJoinHandle` polled after it completed"),

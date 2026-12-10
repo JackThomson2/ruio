@@ -5,11 +5,12 @@ use std::future::Future;
 use std::io;
 use std::mem;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, PoisonError, Weak};
 use std::task::{Context, Poll, Waker, ready};
 use std::time::{Duration, Instant};
 
 use super::{Timers, deadline_after, foreign_callback};
+use crate::facade::{Mutex, MutexGuard};
 use crate::scheduler::Shared;
 use crate::wheel::{Alarm, Key};
 use crate::{Handle, coop};
@@ -449,7 +450,7 @@ impl fmt::Debug for RemoteSleep {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(ruio_loom)))]
 mod tests {
     use super::*;
     use crate::Runtime;

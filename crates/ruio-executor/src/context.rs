@@ -1,16 +1,56 @@
 //! The runtime the current thread is running, if any.
 
-use std::cell::Cell;
 use std::ptr;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::scheduler::{Scheduler, Shared};
 
-thread_local! {
-    /// Null outside a runtime. The entry guard owns the scheduler while
-    /// its address is installed, including during runtime shutdown.
-    static ACTIVE: Cell<*const Scheduler> = const { Cell::new(ptr::null()) };
+/// The thread's current scheduler, null outside a runtime. The entry guard
+/// owns the scheduler while its address is installed, including during runtime
+/// shutdown.
+#[cfg(not(all(test, ruio_loom)))]
+mod active {
+    use std::cell::Cell;
+    use std::ptr;
+
+    use crate::scheduler::Scheduler;
+
+    thread_local! {
+        static ACTIVE: Cell<*const Scheduler> = const { Cell::new(ptr::null()) };
+    }
+
+    #[inline(always)]
+    pub(super) fn get() -> *const Scheduler {
+        ACTIVE.get()
+    }
+
+    #[inline(always)]
+    pub(super) fn set(scheduler: *const Scheduler) {
+        ACTIVE.set(scheduler);
+    }
+}
+
+/// In a model, Loom's thread-local: the model's threads share one operating
+/// system thread, and so would share a standard one.
+#[cfg(all(test, ruio_loom))]
+mod active {
+    use std::cell::Cell;
+    use std::ptr;
+
+    use crate::scheduler::Scheduler;
+
+    loom::thread_local! {
+        static ACTIVE: Cell<*const Scheduler> = Cell::new(ptr::null());
+    }
+
+    pub(super) fn get() -> *const Scheduler {
+        ACTIVE.with(Cell::get)
+    }
+
+    pub(super) fn set(scheduler: *const Scheduler) {
+        ACTIVE.with(|active| active.set(scheduler));
+    }
 }
 
 /// Makes `scheduler` the thread's current one until the guard is dropped.
@@ -27,10 +67,10 @@ pub(crate) fn enter(scheduler: Rc<Scheduler>) -> Enter {
 /// Like [`enter`], but does nothing if the thread is running a runtime.
 #[inline]
 pub(crate) fn enter_if_idle(scheduler: Rc<Scheduler>) -> Option<Enter> {
-    if !ACTIVE.get().is_null() {
+    if !active::get().is_null() {
         return None;
     }
-    ACTIVE.set(Rc::as_ptr(&scheduler));
+    active::set(Rc::as_ptr(&scheduler));
     Some(Enter {
         _scheduler: scheduler,
     })
@@ -45,21 +85,21 @@ impl Drop for Enter {
     #[inline]
     fn drop(&mut self) {
         // Clear the pointer before the guard releases its reference.
-        ACTIVE.set(ptr::null());
+        active::set(ptr::null());
     }
 }
 
 /// Whether the current thread is inside a runtime.
 #[inline]
 pub(crate) fn is_active() -> bool {
-    !ACTIVE.get().is_null()
+    !active::get().is_null()
 }
 
 /// Runs `f` with the thread's current scheduler, if the thread is inside a
 /// runtime.
 #[inline]
 pub(crate) fn with_current<R>(f: impl FnOnce(&Scheduler) -> R) -> Option<R> {
-    let scheduler = ACTIVE.get();
+    let scheduler = active::get();
     if scheduler.is_null() {
         return None;
     }
@@ -87,7 +127,7 @@ pub(crate) fn with_owner_or<T, R>(
     on_owner: impl FnOnce(&Scheduler, T) -> R,
     on_other: impl FnOnce(T) -> R,
 ) -> R {
-    let scheduler = ACTIVE.get();
+    let scheduler = active::get();
     if !scheduler.is_null() {
         // SAFETY: the thread's block_on or shutdown holds the entry guard
         // around its callbacks. Its `Rc` keeps the scheduler alive throughout.

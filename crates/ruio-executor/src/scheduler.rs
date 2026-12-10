@@ -7,13 +7,14 @@ use std::hint;
 use std::io;
 use std::mem;
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use ruio_engine::Window;
 
 use crate::engine::{self, Engine, Native};
+use crate::facade::atomic::{AtomicBool, Ordering};
+use crate::facade::{Mutex, MutexGuard};
 use crate::task::{self, Header, JoinHandle, LocalRef, Main, RemoteRef, Task};
 use crate::time::{RemoteClock, Timers};
 use crate::wheel::Key;
@@ -117,7 +118,7 @@ unsafe impl Sync for Holds {}
 /// The runtimes alive in the process, by id, for what names a runtime
 /// rather than holding it to find it again: a sleep dropped away from the
 /// thread of the wheel its timer is in; see [`Shared::find`].
-static RUNTIMES: Mutex<Vec<(u64, Weak<Shared>)>> = Mutex::new(Vec::new());
+static RUNTIMES: std::sync::Mutex<Vec<(u64, Weak<Shared>)>> = std::sync::Mutex::new(Vec::new());
 
 struct Remote {
     /// The tasks woken on other threads.
@@ -265,7 +266,7 @@ impl Shared {
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Remote> {
+    fn lock(&self) -> MutexGuard<'_, Remote> {
         self.remote.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -1035,7 +1036,7 @@ impl Drop for Scheduler {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(ruio_loom)))]
 mod tests {
     use super::*;
     use crate::Runtime;

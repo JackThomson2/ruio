@@ -537,7 +537,7 @@ fn ticks(duration: Duration) -> u32 {
     u32::try_from(duration.as_nanos() / u128::from(TICK_NANOS)).unwrap_or(u32::MAX)
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(ruio_loom)))]
 mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::task::Wake;
