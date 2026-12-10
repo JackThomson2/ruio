@@ -1148,6 +1148,16 @@ baseline are used only when probed.
   ending 1.0, 2.5 and 9.6 ms late on average; spread over eight runtimes,
   at 2,194, 1,001 and 242 distinct moments. Elsewhere a class changes
   nothing.
+  `Qos::raise` raises the calling thread's class to at least the requested
+  one until its `!Send` `QosGuard` drops, without lowering a thread that is
+  already at or above it. Live guards are counted per class in thread-local
+  storage so nested and out-of-order guards (including overlapping local
+  tasks on a runtime) keep the thread at the highest of its underlying class
+  and its live guards, and restore the underlying class (including relative
+  priority on Apple systems) when the last guard drops; jobs submitted to
+  the blocking pool while a guard lives inherit the raised class, while a
+  running runtime keeps the engine timer coalescing chosen when it was
+  built.
   The cores meet before any `main` starts, each putting in its `Handle`, so
   that every core can reach every other (`spawn_on`, `handle_of`). A core
   whose `main` has returned keeps running what the others spawn onto it

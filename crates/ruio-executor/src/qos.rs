@@ -1,7 +1,10 @@
 //! Quality-of-service classes: how urgent a thread's work is, by which the
 //! system places the thread.
 
+use std::cmp::Ordering;
+use std::fmt;
 use std::io;
+use std::marker::PhantomData;
 
 #[cfg(any(target_os = "macos", target_os = "ios", target_os = "watchos"))]
 #[path = "qos/apple.rs"]
@@ -43,6 +46,11 @@ pub(crate) use remembered::Class;
 /// fire its timers to save energy. A thread that asks for none runs as
 /// [`Qos::Default`].
 ///
+/// Classes order from least to most urgent:
+/// [`Background`](Self::Background) `<` [`Utility`](Self::Utility) `<`
+/// [`Default`](Self::Default) `<` [`UserInitiated`](Self::UserInitiated)
+/// `<` [`UserInteractive`](Self::UserInteractive).
+///
 /// On macOS, iOS and watchOS each is the system's own class of that name.
 /// On Windows the two classes the user waits on raise the thread's priority
 /// and keep Windows from throttling it, [`Qos::Default`] leaves both to
@@ -72,6 +80,74 @@ pub enum Qos {
 }
 
 impl Qos {
+    /// The number of quality-of-service classes, and the length of a table
+    /// indexed by [`Self::rank`].
+    const COUNT: usize = 5;
+
+    /// The classes in order of urgency, least urgent first:
+    /// `ALL[qos.rank()] == qos`.
+    const ALL: [Self; Self::COUNT] = [
+        Self::Background,
+        Self::Utility,
+        Self::Default,
+        Self::UserInitiated,
+        Self::UserInteractive,
+    ];
+
+    /// Urgency rank in `0..Self::COUNT`, higher for more urgent classes.
+    const fn rank(self) -> usize {
+        match self {
+            Self::Background => 0,
+            Self::Utility => 1,
+            Self::Default => 2,
+            Self::UserInitiated => 3,
+            Self::UserInteractive => 4,
+        }
+    }
+
+    /// Raises the calling thread's quality-of-service class to at least
+    /// `self` until the returned guard is dropped, then puts the thread's
+    /// previous class back.
+    ///
+    /// If the thread is already at `self` or a higher class, its class is
+    /// left as it is. Guards may nest and be dropped in any order: while
+    /// any guard lives, the thread runs at the highest class among its
+    /// underlying class and its live guards, and returns to its underlying
+    /// class once the last guard is dropped.
+    ///
+    /// Jobs handed to the blocking pool
+    /// ([`spawn_blocking`](crate::spawn_blocking), or
+    /// [`blocking::Pool::spawn`](crate::blocking::Pool::spawn) on a pool
+    /// without a fixed class) while the guard lives run in the raised
+    /// class. Raising a thread that already runs a
+    /// [`Runtime`](crate::Runtime) changes the thread's class, not the
+    /// timer coalescing the runtime's engine chose when it was built.
+    ///
+    /// On Windows and Linux, where ruio remembers the class it last put a
+    /// thread in rather than reading the system's, a class the program gave
+    /// the thread by other means goes unseen. On macOS, iOS and watchOS the
+    /// thread's actual class and relative priority are read and restored.
+    ///
+    /// ```
+    /// use ruio_executor::Qos;
+    ///
+    /// let guard = Qos::UserInitiated.raise()?;
+    /// // Urgent work runs at least at `Qos::UserInitiated`.
+    /// drop(guard);
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// If the system refuses to put the calling thread in `self`.
+    pub fn raise(self) -> io::Result<QosGuard> {
+        Class::raise(self)?;
+        Ok(QosGuard {
+            qos: self,
+            _thread: PhantomData,
+        })
+    }
+
     /// Puts the calling thread in this class.
     pub(crate) fn apply(self) -> io::Result<()> {
         self.class().enter()
@@ -90,6 +166,96 @@ impl Qos {
     }
 }
 
+impl PartialOrd for Qos {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Qos {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.rank().cmp(&other.rank())
+    }
+}
+
+/// Keeps the calling thread's quality-of-service class raised to at least
+/// the class passed to [`Qos::raise`] until dropped, then restores the
+/// previous class.
+///
+/// The guard belongs to the thread that created it and cannot be sent to
+/// another thread:
+///
+/// ```compile_fail
+/// fn assert_send<T: Send>() {}
+/// assert_send::<ruio_executor::QosGuard>();
+/// ```
+///
+/// ```compile_fail
+/// fn assert_sync<T: Sync>() {}
+/// assert_sync::<ruio_executor::QosGuard>();
+/// ```
+#[must_use = "the thread's class stays raised only until the guard is dropped"]
+pub struct QosGuard {
+    qos: Qos,
+    // Raw pointer marker: `!Send` and `!Sync` with zero size so the guard
+    // always drops on the thread whose class it raised.
+    _thread: PhantomData<*const ()>,
+}
+
+impl Drop for QosGuard {
+    fn drop(&mut self) {
+        Class::release(self.qos);
+    }
+}
+
+impl fmt::Debug for QosGuard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("QosGuard").field("qos", &self.qos).finish()
+    }
+}
+
+/// How many live [`QosGuard`]s on the calling thread hold each class as a
+/// floor, indexed by [`Qos::rank`].
+#[derive(Clone, Copy)]
+struct Overrides([usize; Qos::COUNT]);
+
+impl Overrides {
+    const fn new() -> Self {
+        Self([0; Qos::COUNT])
+    }
+
+    /// The most urgent class held by a live guard, if any.
+    #[inline]
+    fn highest(self) -> Option<Qos> {
+        let mut i = Qos::COUNT;
+        while i > 0 {
+            i -= 1;
+            if self.0[i] != 0 {
+                return Some(Qos::ALL[i]);
+            }
+        }
+        None
+    }
+
+    /// Records one more live guard at `qos`, failing without mutating if
+    /// its counter would overflow.
+    fn add(&mut self, qos: Qos) -> io::Result<()> {
+        let count = &mut self.0[qos.rank()];
+        *count = count
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("too many active QoS guards on this thread"))?;
+        Ok(())
+    }
+
+    /// Removes one live guard at `qos`.
+    fn remove(&mut self, qos: Qos) {
+        let count = &mut self.0[qos.rank()];
+        *count = count.saturating_sub(1);
+    }
+}
+
 /// The class ruio put a thread in, where the system cannot say which a
 /// thread is in: Windows has no call that reads back whether it runs a
 /// thread at EcoQoS, and a class on Linux is several settings, any of
@@ -100,11 +266,41 @@ mod remembered {
     use std::cell::Cell;
     use std::io;
 
-    use super::{Qos, system};
+    use super::{Overrides, Qos, system};
+
+    /// Per-thread remembered classes and live guard floors.
+    #[derive(Clone, Copy)]
+    struct State {
+        /// The class ruio last put the thread in (without temporary
+        /// raises), or [`Qos::Default`] if it has put it in none.
+        base: Qos,
+        /// The class currently applied to the OS thread, so Windows knows
+        /// whether the thread is in background mode.
+        active: Qos,
+        overrides: Overrides,
+    }
+
+    impl State {
+        const fn new() -> Self {
+            Self {
+                base: Qos::Default,
+                active: Qos::Default,
+                overrides: Overrides::new(),
+            }
+        }
+    }
 
     thread_local! {
-        /// The class ruio last put the thread in.
-        static CURRENT: Cell<Qos> = const { Cell::new(Qos::Default) };
+        /// The thread's remembered base class, applied class and live guards.
+        static STATE: Cell<State> = const { Cell::new(State::new()) };
+    }
+
+    /// The effective class given underlying `base` and live `overrides`.
+    fn effective(base: Qos, overrides: Overrides) -> Qos {
+        match overrides.highest() {
+            Some(floor) if floor > base => floor,
+            _ => base,
+        }
     }
 
     /// A thread's class as ruio last put it in one, for work the thread
@@ -122,14 +318,90 @@ mod remembered {
         /// The class ruio last put the calling thread in, or the default
         /// class if it has put it in none.
         pub(crate) fn current() -> Self {
-            Self(CURRENT.get())
+            Self(STATE.get().active)
         }
 
-        /// Puts the calling thread in this class.
+        /// Puts the calling thread in this class, keeping any active
+        /// [`QosGuard`](super::QosGuard) floor in effect while updating the
+        /// underlying class restored when those guards drop.
         pub(crate) fn enter(self) -> io::Result<()> {
-            system::enter(self.0, CURRENT.get())?;
-            CURRENT.set(self.0);
+            let mut state = STATE.get();
+            let next = effective(self.0, state.overrides);
+            // Always apply to the system even when `next == state.active`:
+            // on Linux a new thread starts with its creator's kernel
+            // settings while its local state starts at `Default`.
+            system::enter(next, state.active)?;
+            state.base = self.0;
+            state.active = next;
+            STATE.set(state);
             Ok(())
         }
+
+        /// Records a live guard at `qos`, raising the calling thread if
+        /// needed.
+        pub(crate) fn raise(qos: Qos) -> io::Result<()> {
+            let mut state = STATE.get();
+            let mut next_overrides = state.overrides;
+            next_overrides.add(qos)?;
+            let next = effective(state.base, next_overrides);
+            if next > state.active {
+                system::enter(next, state.active)?;
+                state.active = next;
+            }
+            state.overrides = next_overrides;
+            STATE.set(state);
+            Ok(())
+        }
+
+        /// Releases one live guard at `qos`, lowering the calling thread
+        /// back toward its underlying class if no remaining guard keeps it
+        /// higher.
+        pub(crate) fn release(qos: Qos) {
+            let _ = STATE.try_with(|cell| {
+                let mut state = cell.get();
+                state.overrides.remove(qos);
+                let next = effective(state.base, state.overrides);
+                if next != state.active && system::enter(next, state.active).is_ok() {
+                    state.active = next;
+                }
+                cell.set(state);
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Overrides, Qos};
+
+    #[test]
+    fn overrides_track_highest_across_out_of_order_removals() {
+        let mut overrides = Overrides::new();
+        assert_eq!(overrides.highest(), None);
+
+        overrides.add(Qos::Utility).unwrap();
+        overrides.add(Qos::UserInteractive).unwrap();
+        overrides.add(Qos::UserInitiated).unwrap();
+        overrides.add(Qos::UserInitiated).unwrap();
+        assert_eq!(overrides.highest(), Some(Qos::UserInteractive));
+
+        overrides.remove(Qos::Utility);
+        assert_eq!(overrides.highest(), Some(Qos::UserInteractive));
+
+        overrides.remove(Qos::UserInteractive);
+        assert_eq!(overrides.highest(), Some(Qos::UserInitiated));
+
+        overrides.remove(Qos::UserInitiated);
+        assert_eq!(overrides.highest(), Some(Qos::UserInitiated));
+
+        overrides.remove(Qos::UserInitiated);
+        assert_eq!(overrides.highest(), None);
+    }
+
+    #[test]
+    fn overrides_reject_counter_overflow() {
+        let mut overrides = Overrides([usize::MAX; Qos::COUNT]);
+        assert!(overrides.add(Qos::Default).is_err());
+        assert_eq!(overrides.0[Qos::Default.rank()], usize::MAX);
     }
 }

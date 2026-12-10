@@ -427,6 +427,9 @@ for battery to the app:
   runtime's class too, and a `blocking::Pool` built with `qos` runs all
   its jobs in a class of its own: `Qos::Background` for what an
   interactive runtime hands off that nothing waits on.
+  When a lower-class thread temporarily needs to run urgent work,
+  `Qos::raise` returns a `QosGuard` that keeps the thread at least at that
+  class until dropped, then restores its previous class.
 - Use few runtimes. `Cores::all()` starts one on every CPU, which suits a
   server; in an app, work spread over many runtimes keeps more cores awake
   than the same work on one or two. A plain `#[ruio::main]` runs one, and

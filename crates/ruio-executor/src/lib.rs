@@ -95,7 +95,7 @@ pub use cores::{Core, Cores, core, core_count, handle_of, spawn_on};
 pub use engine::public::*;
 pub use handle::Handle;
 pub use join_set::JoinSet;
-pub use qos::Qos;
+pub use qos::{Qos, QosGuard};
 pub use runtime::{Builder, Runtime};
 pub use task::{AbortHandle, JoinError, JoinHandle, RemoteAbortHandle, RemoteJoinHandle};
 
