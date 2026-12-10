@@ -809,6 +809,9 @@ fn forget_trivial<P>(state: State<P>) {
     mem::forget(state);
 }
 
+#[cfg(kani)]
+mod proofs;
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
