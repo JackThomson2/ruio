@@ -1,6 +1,6 @@
-//! Synchronization points in the protocols exercised by Loom. The models
-//! assume mutual exclusion at a waiter-list lock; they do not model the
-//! adaptive spin/park implementation of that lock.
+//! Synchronization points in the protocols exercised by Loom. The primitive
+//! models assume the waiter-list lock's acquire/release contract. The lock
+//! implementation itself is exercised separately by the park models.
 
 #[cfg(not(all(test, ruio_loom)))]
 pub(crate) use {crate::park as lock, std::sync::atomic};

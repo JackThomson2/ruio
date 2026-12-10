@@ -16,9 +16,22 @@ use std::fmt;
 use std::hint::spin_loop;
 use std::ops::{Deref, DerefMut};
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
-use std::sync::{Mutex as StdMutex, MutexGuard as StdMutexGuard, PoisonError};
+use std::sync::PoisonError;
+
+#[cfg(all(test, ruio_loom))]
+use loom::sync::{Mutex, MutexGuard};
+#[cfg(all(test, ruio_loom))]
+use loom::thread::{self, Thread};
+#[cfg(not(all(test, ruio_loom)))]
+use std::sync::{Mutex, MutexGuard};
+#[cfg(not(all(test, ruio_loom)))]
 use std::thread::{self, Thread};
+
+use crate::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use crate::sync::const_fn;
+
+#[cfg(all(test, ruio_loom))]
+mod loom_tests;
 
 const LOCKED: u8 = 1;
 const PARKED: u8 = 2;
@@ -28,8 +41,17 @@ const RW_PARKED: u32 = 2;
 const RW_READER_STEP: u32 = 4;
 const RW_MAX_READER_STATE: u32 = u32::MAX - RW_READER_STEP;
 
+#[cfg(not(all(test, ruio_loom)))]
+const RAW_SPIN_LIMIT: u32 = 10;
+#[cfg(not(all(test, ruio_loom)))]
 const SPIN_LIMIT: u32 = 40;
+#[cfg(not(all(test, ruio_loom)))]
 const BUCKET_COUNT: usize = 64;
+
+#[cfg(all(test, ruio_loom))]
+const RAW_SPIN_LIMIT: u32 = 1;
+#[cfg(all(test, ruio_loom))]
+const SPIN_LIMIT: u32 = 1;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WaitKind {
@@ -70,18 +92,24 @@ impl ThreadWaiter {
     }
 
     #[inline]
-    fn park(mut self, mut queue: StdMutexGuard<'_, BucketQueue>) {
+    fn park(mut self, mut queue: MutexGuard<'_, BucketQueue>) {
         // SAFETY: The pointer to this stack local is non-null. The local stays
         // in place until we observe the wake, which follows unlinking.
         let node = unsafe { NonNull::new_unchecked(&raw mut self) };
         // SAFETY: `node` is live and not yet linked.
         unsafe { queue.push_back(node) };
         drop(queue);
+        #[cfg(all(test, ruio_loom))]
+        loom_tests::on_enqueue();
 
         // SAFETY: The node is still live. Use the published pointer so both
         // sides access the wake flag through the same raw provenance.
         let woken = unsafe { &(*node.as_ptr()).woken };
         while !woken.load(Ordering::Acquire) {
+            // Loom branches before the load; also allow an unpark between
+            // observing a false predicate and consuming the thread token.
+            #[cfg(all(test, ruio_loom))]
+            thread::yield_now();
             thread::park();
         }
     }
@@ -92,7 +120,7 @@ struct BucketQueue {
     tail: Option<NonNull<ThreadWaiter>>,
 }
 
-// SAFETY: The enclosing `StdMutex<BucketQueue>` serializes access to the list
+// SAFETY: The enclosing `Mutex<BucketQueue>` serializes access to the list
 // and its nodes' queue fields. Each node lives on its waiting thread's stack
 // until it is unlinked and the waiting thread observes `woken = true`.
 unsafe impl Send for BucketQueue {}
@@ -204,29 +232,45 @@ impl BucketQueue {
 #[cfg_attr(target_arch = "aarch64", repr(align(128)))]
 #[cfg_attr(not(target_arch = "aarch64"), repr(align(64)))]
 struct ParkBucket {
-    queue: StdMutex<BucketQueue>,
+    queue: Mutex<BucketQueue>,
 }
 
 impl ParkBucket {
-    const fn new() -> Self {
-        Self {
-            queue: StdMutex::new(BucketQueue::new()),
+    const_fn! {
+        const fn new() -> Self {
+            Self {
+                queue: Mutex::new(BucketQueue::new()),
+            }
         }
     }
 
     #[inline]
-    fn lock(&self) -> StdMutexGuard<'_, BucketQueue> {
+    fn lock(&self) -> MutexGuard<'_, BucketQueue> {
         self.queue.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
+#[cfg(not(all(test, ruio_loom)))]
 static PARK_TABLE: [ParkBucket; BUCKET_COUNT] = [const { ParkBucket::new() }; BUCKET_COUNT];
 
+#[cfg(not(all(test, ruio_loom)))]
 #[inline]
 fn bucket_for(key: usize) -> &'static ParkBucket {
     // Fibonacci hash of the lock address, shifted to avoid low alignment bits.
     let hash = (key >> 2).wrapping_mul(0x9e37_79b9_7f4a_7c15_u64 as usize);
     &PARK_TABLE[(hash >> (usize::BITS - 6)) & (BUCKET_COUNT - 1)]
+}
+
+#[cfg(all(test, ruio_loom))]
+loom::lazy_static! {
+    // A bucket is shared by all threads of one model execution. The test
+    // initializes it before spawning so its initializer cannot publish data.
+    static ref MODEL_BUCKET: ParkBucket = ParkBucket::new();
+}
+
+#[cfg(all(test, ruio_loom))]
+fn bucket_for(_: usize) -> &'static ParkBucket {
+    &MODEL_BUCKET
 }
 
 /// Takes the parked thread handle out of `node` and signals `node.woken = true`.
@@ -245,6 +289,9 @@ unsafe fn finish_wake_node(node: NonNull<ThreadWaiter>) -> Thread {
     // SAFETY: This is the final access to the node: the waiter may drop it as
     // soon as it observes the store, even before we call `unpark`.
     unsafe { (*node).woken.store(true, Ordering::Release) };
+    // Let the waiter observe the flag without acquiring an unpark token.
+    #[cfg(all(test, ruio_loom))]
+    thread::yield_now();
     thread
 }
 
@@ -256,10 +303,12 @@ pub(crate) struct RawWaitLock {
 }
 
 impl RawWaitLock {
-    #[inline]
-    pub(crate) const fn new() -> Self {
-        Self {
-            state: AtomicU8::new(0),
+    const_fn! {
+        #[inline]
+        pub(crate) const fn new() -> Self {
+            Self {
+                state: AtomicU8::new(0),
+            }
         }
     }
 
@@ -315,7 +364,7 @@ impl RawWaitLock {
                 }
                 continue;
             }
-            if spin < 10 {
+            if spin < RAW_SPIN_LIMIT {
                 let iters = 1u32 << spin.min(4);
                 for _ in 0..iters {
                     spin_loop();
@@ -397,11 +446,13 @@ unsafe impl<T: ?Sized + Send> Send for WaitMutex<T> {}
 unsafe impl<T: ?Sized + Send> Sync for WaitMutex<T> {}
 
 impl<T> WaitMutex<T> {
-    #[inline]
-    pub(crate) const fn new(value: T) -> Self {
-        Self {
-            lock: RawWaitLock::new(),
-            data: UnsafeCell::new(value),
+    const_fn! {
+        #[inline]
+        pub(crate) const fn new(value: T) -> Self {
+            Self {
+                lock: RawWaitLock::new(),
+                data: UnsafeCell::new(value),
+            }
         }
     }
 
@@ -496,11 +547,13 @@ unsafe impl<T: ?Sized + Send> Send for WaitRwLock<T> {}
 unsafe impl<T: ?Sized + Send + Sync> Sync for WaitRwLock<T> {}
 
 impl<T> WaitRwLock<T> {
-    #[inline]
-    pub(crate) const fn new(value: T) -> Self {
-        Self {
-            state: AtomicU32::new(0),
-            data: UnsafeCell::new(value),
+    const_fn! {
+        #[inline]
+        pub(crate) const fn new(value: T) -> Self {
+            Self {
+                state: AtomicU32::new(0),
+                data: UnsafeCell::new(value),
+            }
         }
     }
 }
@@ -888,7 +941,7 @@ impl<T: ?Sized> Drop for WaitRwLockWriteGuard<'_, T> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(ruio_loom)))]
 mod tests {
     use std::mem::size_of;
     use std::panic::{AssertUnwindSafe, catch_unwind};

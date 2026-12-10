@@ -26,7 +26,8 @@ pub mod mutex;
 pub mod notify;
 pub mod once_cell;
 pub mod oneshot;
-#[cfg(not(all(test, ruio_loom)))]
+// The park models exercise the lock protocol, not every wrapper method.
+#[cfg_attr(all(test, ruio_loom), allow(dead_code))]
 pub(crate) mod park;
 pub mod rwlock;
 pub mod semaphore;
