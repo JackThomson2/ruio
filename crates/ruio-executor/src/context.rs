@@ -14,20 +14,24 @@ mod active {
     use std::cell::Cell;
     use std::ptr;
 
+    use ruio_engine::FastPtr;
+
     use crate::scheduler::Scheduler;
 
     thread_local! {
-        static ACTIVE: Cell<*const Scheduler> = const { Cell::new(ptr::null()) };
+        static FALLBACK: Cell<*const ()> = const { Cell::new(ptr::null()) };
     }
+
+    static ACTIVE: FastPtr = FastPtr::new(&FALLBACK);
 
     #[inline(always)]
     pub(super) fn get() -> *const Scheduler {
-        ACTIVE.get()
+        ACTIVE.get().cast::<Scheduler>()
     }
 
     #[inline(always)]
     pub(super) fn set(scheduler: *const Scheduler) {
-        ACTIVE.set(scheduler);
+        ACTIVE.set(scheduler.cast::<()>());
     }
 }
 

@@ -4,11 +4,15 @@ use std::fmt;
 use std::io;
 use std::mem::MaybeUninit;
 use std::os::fd::OwnedFd;
+#[cfg(target_pointer_width = "64")]
+use std::ptr;
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak as SyncWeak};
 use std::time::{Duration, Instant};
 
+#[cfg(target_pointer_width = "64")]
+use ruio_engine::FastPtr;
 use ruio_engine::{Build, Engine, LocalWaker, ParkPermit, Unpark, WakeTimers, Window};
 
 use crate::portable::{PORTABLE, PortableWaits};
@@ -20,7 +24,37 @@ static EPOCH: OnceLock<Instant> = OnceLock::new();
 
 thread_local! {
     static CURRENT: RefCell<Vec<Rc<Handle>>> = const { RefCell::new(Vec::new()) };
+    #[cfg(target_pointer_width = "64")]
+    static CURRENT_ID_FALLBACK: std::cell::Cell<*const ()> = const { std::cell::Cell::new(ptr::null()) };
+    #[cfg(not(target_pointer_width = "64"))]
     static CURRENT_ID: Cell<u64> = const { Cell::new(0) };
+}
+
+#[cfg(target_pointer_width = "64")]
+static CURRENT_ID_FAST: FastPtr = FastPtr::new(&CURRENT_ID_FALLBACK);
+
+#[inline(always)]
+fn current_id_get() -> u64 {
+    #[cfg(target_pointer_width = "64")]
+    {
+        CURRENT_ID_FAST.get().addr() as u64
+    }
+    #[cfg(not(target_pointer_width = "64"))]
+    {
+        CURRENT_ID.get()
+    }
+}
+
+#[inline]
+fn current_id_set(id: u64) {
+    #[cfg(target_pointer_width = "64")]
+    {
+        CURRENT_ID_FAST.set(ptr::without_provenance(id as usize));
+    }
+    #[cfg(not(target_pointer_width = "64"))]
+    {
+        CURRENT_ID.set(id);
+    }
 }
 
 /// Refreshes `CURRENT_ID` from the top live entry on `CURRENT`.
@@ -34,7 +68,7 @@ fn refresh_current_id() {
                 .unwrap_or(0)
         })
         .unwrap_or(0);
-    CURRENT_ID.set(id);
+    current_id_set(id);
 }
 
 #[inline]
@@ -133,7 +167,7 @@ impl fmt::Debug for Kqueue {
 impl Inner {
     #[inline]
     pub(crate) fn is_current(&self) -> bool {
-        CURRENT_ID.get() == self.id
+        current_id_get() == self.id
     }
 
     pub(crate) fn queue(&self) -> &OwnedFd {
@@ -446,7 +480,7 @@ impl Inner {
 impl Drop for Inner {
     fn drop(&mut self) {
         self.shared.portable.close();
-        if CURRENT_ID.get() == self.id {
+        if current_id_get() == self.id {
             refresh_current_id();
         }
     }
@@ -564,7 +598,7 @@ impl Engine for Kqueue {
         }
         self.inner.finish_arms();
         CURRENT.with_borrow_mut(|stack| stack.push(entry.clone()));
-        CURRENT_ID.set(self.inner.id);
+        current_id_set(self.inner.id);
         Entered(entry)
     }
 
@@ -637,14 +671,14 @@ impl Handle {
     /// Whether a live engine is currently entered on this thread.
     #[inline]
     pub fn has_current() -> bool {
-        CURRENT_ID.get() != 0
+        current_id_get() != 0
     }
 
     /// The live engine most recently entered on this thread, without cloning
     /// an intermediate weak handle.
     #[inline]
     pub(crate) fn current_engine() -> Option<Rc<Inner>> {
-        if CURRENT_ID.get() == 0 {
+        if current_id_get() == 0 {
             return None;
         }
         CURRENT
@@ -655,7 +689,7 @@ impl Handle {
 
     #[inline]
     pub(crate) fn is_current(&self) -> bool {
-        let current = CURRENT_ID.get();
+        let current = current_id_get();
         if current == 0 {
             return false;
         }

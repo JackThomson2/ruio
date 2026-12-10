@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use ruio_engine::{Build, Engine, LocalWaker, ParkPermit, Unpark, WakeTimers, Window};
+use ruio_engine::{Build, Engine, FastPtr, LocalWaker, ParkPermit, Unpark, WakeTimers, Window};
 
 use crate::portable::ready::{self, Afd};
 use crate::portable::wait::Waits;
@@ -69,10 +69,13 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static EPOCH: OnceLock<Instant> = OnceLock::new();
 
 thread_local! {
-    /// The engine the thread entered last, for what is made on the thread
-    /// without being handed one.
-    static CURRENT: RefCell<Option<Iocp>> = const { RefCell::new(None) };
+    static CURRENT_FALLBACK: Cell<*const ()> = const { Cell::new(ptr::null()) };
 }
+
+/// The engine the thread entered last, as a raw strong `Rc<Inner>` pointer
+/// (or null if none is entered), for what is made on the thread without being
+/// handed one.
+static CURRENT: FastPtr = FastPtr::new(&CURRENT_FALLBACK);
 
 /// An engine on an I/O completion port; see the [crate] documentation.
 ///
@@ -406,13 +409,21 @@ impl Iocp {
         Self::with_current(Clone::clone)
     }
 
-    /// Runs `f` with the thread's entered engine without cloning its `Rc`.
+    /// Runs `f` with the thread's entered engine.
     #[inline]
     pub(crate) fn with_current<R>(f: impl FnOnce(&Self) -> R) -> Option<R> {
-        CURRENT
-            .try_with(|current| current.borrow().as_ref().map(f))
-            .ok()
-            .flatten()
+        let ptr = CURRENT.get().cast::<Inner>();
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `CURRENT` holds a strong `Rc<Inner>` reference for the
+        // duration of its `Entered` guard; incrementing keeps `engine` live
+        // even if `f` re-entrantly changes `CURRENT`.
+        unsafe { Rc::increment_strong_count(ptr) };
+        // SAFETY: paired with `Rc::increment_strong_count` above.
+        let inner = unsafe { Rc::from_raw(ptr) };
+        let engine = Iocp { inner };
+        Some(f(&engine))
     }
 
     /// Associates `handle`, opened for overlapped I/O, with the port, so
@@ -881,10 +892,9 @@ impl Engine for Iocp {
     }
 
     fn enter(&self) -> Entered {
-        let previous = CURRENT
-            .try_with(|current| current.replace(Some(self.clone())))
-            .ok()
-            .flatten();
+        let next = Rc::into_raw(Rc::clone(&self.inner)).cast::<()>();
+        let previous = CURRENT.get().cast::<Inner>();
+        CURRENT.set(next);
         Entered { previous }
     }
 
@@ -981,19 +991,19 @@ impl fmt::Debug for Unparker {
 /// engine that was current before it is current again.
 #[must_use = "the engine is current only until the guard is dropped"]
 pub struct Entered {
-    previous: Option<Iocp>,
+    previous: *const Inner,
 }
 
 impl Drop for Entered {
     fn drop(&mut self) {
-        let previous = self.previous.take();
-        let left = CURRENT
-            .try_with(|current| current.replace(previous))
-            .ok()
-            .flatten();
-        // Dropped once the thread's cell is let go of, as dropping the last
+        let left = CURRENT.get().cast::<Inner>();
+        CURRENT.set(self.previous.cast::<()>());
+        // Dropped once the thread's slot is restored, as dropping the last
         // clone of an engine turns it.
-        drop(left);
+        if !left.is_null() {
+            // SAFETY: `CURRENT` owned one strong `Rc<Inner>` installed by `enter`.
+            drop(unsafe { Rc::from_raw(left) });
+        }
     }
 }
 

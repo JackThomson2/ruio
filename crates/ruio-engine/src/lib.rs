@@ -28,6 +28,7 @@
 //! checks an engine against the contract, for the engine's own tests.
 
 pub mod conformance;
+mod fast_tls;
 pub mod park;
 mod permit;
 mod sync;
@@ -38,6 +39,7 @@ use std::io;
 use std::task::RawWakerVTable;
 use std::time::Duration;
 
+pub use fast_tls::FastPtr;
 pub use permit::ParkPermit;
 pub use wake::WakeTimers;
 
