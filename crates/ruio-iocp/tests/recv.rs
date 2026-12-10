@@ -51,8 +51,8 @@ fn what_a_peer_writes_is_received_into_a_pool_in_order() -> io::Result<()> {
         while let Some(data) = arriving.next().await {
             let data = data?;
             assert!(!data.is_empty());
-            assert!(data.len() <= pool.buffer_size());
-            assert_eq!(data.buffers(), 1);
+            assert!(data.buffers() >= 1 && data.buffers() <= pool.count() / 2);
+            assert!(data.len() <= data.buffers() * pool.buffer_size());
             received.extend_from_slice(&data.to_vec());
         }
         assert!(arriving.is_ended());
@@ -291,6 +291,38 @@ fn a_stream_shut_down_for_reading_ends() -> io::Result<()> {
         assert!(arriving.next().await.is_none());
         assert!(arriving.is_ended());
         assert_eq!(pool.available(), 1);
+        Ok(())
+    })
+}
+
+#[test]
+fn a_burst_fills_multiple_pool_buffers_in_one_item() -> io::Result<()> {
+    Runtime::new()?.block_on(async {
+        let (_listener, client, server) = pair().await?;
+        let pool = BufPool::new(32, 1024)?;
+        let sent = pattern(128 * 1024 + 77);
+        let writer = ruio_executor::spawn({
+            let sent = sent.clone();
+            async move {
+                let (written, _) = client.write_all(sent).await;
+                written?;
+                client.shutdown(Shutdown::Write)?;
+                io::Result::Ok(client)
+            }
+        });
+        let mut arriving = server.recv_stream(&pool);
+        let mut received = Vec::with_capacity(sent.len());
+        let mut max_buffers = 0;
+        while let Some(data) = arriving.next().await {
+            let data = data?;
+            assert!(!data.is_empty());
+            max_buffers = max_buffers.max(data.buffers());
+            received.extend_from_slice(&data.to_vec());
+        }
+        assert!(max_buffers > 1, "expected multi-buffer vectored receive");
+        assert!(received == sent, "what arrived is what was written");
+        assert_eq!(pool.available(), 32);
+        let _client = writer.await.unwrap()?;
         Ok(())
     })
 }

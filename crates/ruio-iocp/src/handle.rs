@@ -1,5 +1,6 @@
 //! Handles associated with an engine's port.
 
+use std::cell::Cell;
 use std::io;
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::ptr;
@@ -57,14 +58,27 @@ impl<T: Raw> IoHandle<T> {
     /// Associates `io`'s handle, opened for overlapped I/O, with the port of
     /// `engine`, on whose thread this is.
     pub(crate) fn on(io: T, engine: Iocp) -> io::Result<Self> {
+        let may_skip = io.may_skip_port();
+        Self::on_with_skip(io, engine, may_skip)
+    }
+
+    /// Associates `io`'s handle with `engine`'s port using a caller-supplied
+    /// `may_skip` decision (e.g. from a cached Winsock provider probe).
+    pub(crate) fn on_with_skip(io: T, engine: Iocp, may_skip: bool) -> io::Result<Self> {
         engine.associate(io.raw())?;
-        let skips = io.may_skip_port() && skip_port(io.raw());
+        let skips = may_skip && skip_port(io.raw());
         Ok(Self {
             io,
             engine,
             skips,
             waits: false,
         })
+    }
+
+    /// Associates `io`'s handle with the thread's current engine using a
+    /// caller-supplied `may_skip` decision.
+    pub(crate) fn new_with_skip(io: T, may_skip: bool) -> io::Result<Self> {
+        Self::on_with_skip(io, current()?, may_skip)
     }
 
     /// Takes `io`'s handle for the thread's current engine, whichever way
@@ -154,6 +168,8 @@ impl<T: Raw> IoHandle<T> {
             engine: &self.engine,
             skips: self.skips,
             waits: self.waits,
+            fast_read: None,
+            fast_write: false,
         }
     }
 
@@ -273,6 +289,12 @@ pub(crate) struct Target<'a> {
     /// with no port: its operations finish, or fail, during the calls that
     /// start them, and nothing comes through the port for any of them.
     pub(crate) waits: bool,
+    /// Optional per-socket hint for zero-OVERLAPPED nonblocking `WSARecv` Fast I/O.
+    /// Only set on nonblocking TCP stream sockets whose provider skips the port.
+    pub(crate) fast_read: Option<&'a Cell<bool>>,
+    /// Whether zero-OVERLAPPED nonblocking `WSASend` Fast I/O may be attempted
+    /// before allocating an overlapped slot (only on nonblocking TCP streams).
+    pub(crate) fast_write: bool,
 }
 
 impl Target<'_> {

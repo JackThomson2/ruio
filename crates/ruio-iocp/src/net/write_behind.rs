@@ -16,7 +16,7 @@ use crate::handle::Raw;
 use crate::op::{Detached, Limit, Outcome, Started, detach};
 use crate::sys;
 
-use super::vectored::start_send_vectored;
+use super::vectored::{start_send_vectored, try_send_vectored_fast};
 use super::{Socket, TcpStream, outcome};
 
 /// The error of a send that stopped short without one of its own: that of a
@@ -164,9 +164,31 @@ impl<V: IoBufs> Future for WriteBehind<'_, V> {
                 "a write behind takes less than 4 GiB",
             )));
         }
+        let mut gather = Gather { bufs, done: 0 };
+        if target.skips && this.stream.stream.io().try_unblock_for(len) {
+            match try_send_vectored_fast(target.handle, &gather) {
+                Ok(sent) if sent == len => {
+                    target.engine.finished_at_once();
+                    return Poll::Ready(Ok(()));
+                }
+                Ok(0) => {
+                    behind.fail_now(BROKEN);
+                    return Poll::Ready(Err(io::Error::from_raw_os_error(BROKEN)));
+                }
+                Ok(sent) => {
+                    gather.done = sent;
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+                Err(err) => {
+                    behind.fail_now(err.raw_os_error().unwrap_or(BROKEN));
+                    return Poll::Ready(Err(err));
+                }
+            }
+        }
+        let remaining = len - gather.done;
         let send = SendBehind {
-            gather: Gather { bufs, done: 0 },
-            len,
+            gather,
+            len: remaining,
             behind: Rc::clone(behind),
             socket: Rc::clone(this.stream.stream.io()),
         };

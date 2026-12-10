@@ -8,23 +8,37 @@ use std::io;
 use std::iter;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
-use std::os::windows::io::{FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr;
 
 use ruio_buf::{IoBuf, IoBufMut};
 
-use crate::handle::IoHandle;
+use crate::handle::{IoHandle, Raw};
 use crate::op::{Op, Read, Started, Write, status_outcome, taken};
 use crate::sys;
 
 /// How many bytes the system buffers each way.
 const BUFFER: u32 = 64 * 1024;
 
+/// A local named-pipe handle whose synchronous completions may skip the IOCP
+/// port via `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS`.
+struct PipeHandle(OwnedHandle);
+
+impl Raw for PipeHandle {
+    fn raw(&self) -> sys::Handle {
+        self.0.as_raw_handle()
+    }
+
+    fn may_skip_port(&self) -> bool {
+        true
+    }
+}
+
 /// One end of a named pipe, opened for overlapped I/O, whose reads and
 /// writes complete to the port of the engine current where it was opened,
 /// and which belongs to that engine's thread.
 pub struct NamedPipe {
-    handle: IoHandle<OwnedHandle>,
+    handle: IoHandle<PipeHandle>,
 }
 
 impl NamedPipe {
@@ -65,7 +79,7 @@ impl NamedPipe {
         // SAFETY: the handle was just opened, and nothing else owns it.
         let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
         Ok(Self {
-            handle: IoHandle::new(handle)?,
+            handle: IoHandle::new(PipeHandle(handle))?,
         })
     }
 
@@ -82,7 +96,7 @@ impl NamedPipe {
             .custom_flags(sys::FILE_FLAG_OVERLAPPED)
             .open(name.as_ref())?;
         Ok(Self {
-            handle: IoHandle::new(OwnedHandle::from(pipe))?,
+            handle: IoHandle::new(PipeHandle(OwnedHandle::from(pipe)))?,
         })
     }
 

@@ -159,7 +159,7 @@ struct Header {
 const CACHED_LAYOUTS: usize = 8;
 
 /// Maximum raw slot allocations retained per layout bucket.
-const MAX_CACHED_SLOTS: usize = 64;
+const MAX_CACHED_SLOTS: usize = 128;
 
 #[derive(Default)]
 struct SlotBucket {
@@ -171,28 +171,36 @@ struct SlotBucket {
 /// avoiding Windows heap allocation and deallocation on steady-state I/O.
 #[derive(Default)]
 pub(crate) struct SlotCache {
-    buckets: RefCell<[SlotBucket; CACHED_LAYOUTS]>,
+    /// Never borrowed across user code or re-entrant calls; thread-local to
+    /// the owning `Iocp` engine.
+    buckets: UnsafeCell<[SlotBucket; CACHED_LAYOUTS]>,
 }
 
 impl SlotCache {
     #[inline]
     fn alloc_raw(&self, layout: Layout) -> NonNull<u8> {
         debug_assert!(layout.size() > 0);
-        let cached = {
-            let mut buckets = self.buckets.borrow_mut();
-            buckets
-                .iter_mut()
-                .find(|bucket| bucket.layout == Some(layout))
-                .and_then(|bucket| bucket.blocks.pop())
-        };
-        match cached {
-            Some(block) => block,
-            None => {
-                // SAFETY: `Slot<T>` begins with `Header`, so `layout.size() > 0`.
-                let ptr = unsafe { alloc::alloc(layout) };
-                NonNull::new(ptr).unwrap_or_else(|| alloc::handle_alloc_error(layout))
+        // SAFETY: `SlotCache` is thread-local to `Iocp` and never accessed
+        // re-entrantly during `alloc_raw`.
+        let buckets = unsafe { &mut *self.buckets.get() };
+        if buckets[0].layout == Some(layout)
+            && let Some(block) = buckets[0].blocks.pop()
+        {
+            return block;
+        }
+        for i in 1..CACHED_LAYOUTS {
+            if buckets[i].layout == Some(layout) {
+                let cached = buckets[i].blocks.pop();
+                buckets.swap(0, i);
+                if let Some(block) = cached {
+                    return block;
+                }
+                break;
             }
         }
+        // SAFETY: `Slot<T>` begins with `Header`, so `layout.size() > 0`.
+        let ptr = unsafe { alloc::alloc(layout) };
+        NonNull::new(ptr).unwrap_or_else(|| alloc::handle_alloc_error(layout))
     }
 
     /// Allocates a slot initializing only `overlapped` and `payload` before
@@ -234,17 +242,22 @@ impl SlotCache {
     /// and must no longer be read or written by anything else.
     #[inline]
     unsafe fn free_raw(&self, block: NonNull<u8>, layout: Layout) {
-        {
-            let mut buckets = self.buckets.borrow_mut();
-            if let Some(bucket) = buckets
-                .iter_mut()
-                .find(|bucket| bucket.layout.is_none_or(|kept| kept == layout))
-                && bucket.blocks.len() < MAX_CACHED_SLOTS
-            {
-                bucket.layout = Some(layout);
-                bucket.blocks.push(block);
+        // SAFETY: `SlotCache` is thread-local to `Iocp` and never accessed
+        // re-entrantly during `free_raw`.
+        let buckets = unsafe { &mut *self.buckets.get() };
+        if buckets[0].layout == Some(layout) {
+            if buckets[0].blocks.len() < MAX_CACHED_SLOTS {
+                buckets[0].blocks.push(block);
                 return;
             }
+        } else if let Some(bucket) = buckets
+            .iter_mut()
+            .find(|bucket| bucket.layout.is_none_or(|kept| kept == layout))
+            && bucket.blocks.len() < MAX_CACHED_SLOTS
+        {
+            bucket.layout = Some(layout);
+            bucket.blocks.push(block);
+            return;
         }
         // SAFETY: caller guarantees `block` was allocated with `layout`.
         unsafe { alloc::dealloc(block.as_ptr(), layout) };
@@ -643,6 +656,21 @@ impl<'a, T> Op<'a, T> {
         // finished with the slot, which is the future's alone again.
         let payload = unsafe { self.target.engine.slots().take_payload(slot) };
         Poll::Ready((result, payload))
+    }
+
+    /// Whether the operation has not yet been submitted to the kernel.
+    #[inline]
+    pub(crate) fn is_unstarted(&self) -> bool {
+        matches!(self.state, OpState::Unstarted(_))
+    }
+
+    /// Borrows the unstarted payload mutably if the operation has not started.
+    #[inline]
+    fn unstarted_mut(&mut self) -> Option<&mut T> {
+        match &mut self.state {
+            OpState::Unstarted(payload) => Some(payload),
+            _ => None,
+        }
     }
 
     /// Gives up the operation before it has started, and hands back what it
@@ -1180,13 +1208,77 @@ impl<B: IoBufMut> Future for Read<'_, B> {
     type Output = BufResult<usize, B>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let (start, outcome) = (self.start, self.outcome);
-        let (result, mut buf) = ready!(self.op.poll_with(cx, start, outcome));
+        let this = &mut *self;
+        let was_unstarted = this.op.is_unstarted();
+        // Zero-slot AFD Fast I/O for nonblocking TCP streams when the hint
+        // predicts buffered data: avoids SlotCache, OVERLAPPED, IRP and MDL
+        // page locking completely on the hot streaming path.
+        if was_unstarted
+            && let Some(hint) = this.op.target.fast_read
+            && hint.get()
+        {
+            if this.op.target.defers(cx) {
+                return Poll::Pending;
+            }
+            if let Some(buf) = this.op.unstarted_mut()
+                && buf.bytes_total() > 0
+            {
+                let cap = buf.bytes_total();
+                let mut wsabuf = sys::WsaBuf {
+                    len: u32::try_from(cap).unwrap_or(u32::MAX),
+                    buf: buf.stable_mut_ptr(),
+                };
+                let mut received = 0u32;
+                let mut flags = 0u32;
+                // SAFETY: `fast_read` is only set on open, nonblocking TCP
+                // sockets; `buf` is writable for `wsabuf.len` bytes; and
+                // without an `OVERLAPPED` the call finishes before returning.
+                let failed = unsafe {
+                    sys::WSARecv(
+                        this.op.target.handle.addr(),
+                        &mut wsabuf,
+                        1,
+                        &mut received,
+                        &mut flags,
+                        ptr::null_mut(),
+                        ptr::null(),
+                    )
+                };
+                if failed == 0 {
+                    this.op.target.engine.finished_at_once();
+                    let read = (received as usize).min(cap);
+                    if read == 0 || read < cap {
+                        hint.set(false);
+                    }
+                    let mut buf = this.op.give_up();
+                    // SAFETY: `WSARecv` wrote `read` bytes into `buf`.
+                    unsafe { buf.set_init(read) };
+                    return Poll::Ready((Ok(read), buf));
+                }
+                let code = sys::WSAGetLastError();
+                if code != sys::WSAEWOULDBLOCK {
+                    hint.set(false);
+                    let buf = this.op.give_up();
+                    return Poll::Ready((Err(io::Error::from_raw_os_error(code)), buf));
+                }
+                hint.set(false);
+            }
+        }
+        let (start, outcome) = (this.start, this.outcome);
+        let (result, mut buf) = ready!(this.op.poll_with(cx, start, outcome));
         let result = match result {
             Ok(read) => {
                 // A count beyond the buffer would be the length of a datagram
                 // that did not fit, of which the buffer holds what did.
-                let read = (read as usize).min(buf.bytes_total());
+                let cap = buf.bytes_total();
+                let read = (read as usize).min(cap);
+                if let Some(hint) = this.op.target.fast_read
+                    && cap > 0
+                    && read == cap
+                    && (was_unstarted || cap >= 32 * 1024)
+                {
+                    hint.set(true);
+                }
                 // SAFETY: the system wrote the bytes it reports reading from
                 // the start of the buffer, within its `bytes_total`.
                 unsafe { buf.set_init(read) };
@@ -1282,6 +1374,46 @@ impl<B: IoBuf> Future for Write<'_, B> {
         let this = &mut *self;
         if let Err(err) = ready!(poll_gate(&mut this.gate, cx)) {
             return Poll::Ready((Err(err), this.op.give_up()));
+        }
+        // Zero-slot AFD Fast I/O for nonblocking TCP streams: avoids SlotCache,
+        // OVERLAPPED, IRP and MDL page locking when the send buffer has room.
+        if this.op.target.fast_write && this.op.is_unstarted() {
+            if this.op.target.defers(cx) {
+                return Poll::Pending;
+            }
+            if let Some(buf) = this.op.unstarted_mut()
+                && buf.bytes_init() > 0
+            {
+                let wsabuf = sys::WsaBuf {
+                    len: u32::try_from(buf.bytes_init()).unwrap_or(u32::MAX),
+                    buf: buf.stable_ptr().cast_mut(),
+                };
+                let mut sent = 0u32;
+                // SAFETY: `fast_write` is only set on open, nonblocking TCP
+                // sockets; `buf` holds `wsabuf.len` initialized bytes; and
+                // without an `OVERLAPPED` the call finishes before returning.
+                let failed = unsafe {
+                    sys::WSASend(
+                        this.op.target.handle.addr(),
+                        &wsabuf,
+                        1,
+                        &mut sent,
+                        0,
+                        ptr::null_mut(),
+                        ptr::null(),
+                    )
+                };
+                if failed == 0 {
+                    this.op.target.engine.finished_at_once();
+                    let buf = this.op.give_up();
+                    return Poll::Ready((Ok(sent as usize), buf));
+                }
+                let code = sys::WSAGetLastError();
+                if code != sys::WSAEWOULDBLOCK {
+                    let buf = this.op.give_up();
+                    return Poll::Ready((Err(io::Error::from_raw_os_error(code)), buf));
+                }
+            }
         }
         let (result, buf) = ready!(this.op.poll_with(cx, this.start, this.outcome));
         Poll::Ready((result.map(|written| written as usize), buf))

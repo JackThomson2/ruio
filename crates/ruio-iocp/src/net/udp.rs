@@ -17,8 +17,8 @@ use ruio_buf::{BufResult, IoBuf, IoBufMut};
 
 use super::datagrams::{Datagrams, RecvFromStream};
 use super::{
-    RawAddr, RecvStream, bind_to, family, first_bound, handle_of, has_system_handle, last_error,
-    open_socket, outcome, socket_of, start_recv, start_send, taken,
+    RawAddr, RecvStream, bind_to, cached_system_handle, family, first_bound, handle_of,
+    has_system_handle, last_error, open_socket, outcome, socket_of, start_recv, start_send, taken,
 };
 use crate::buf::BufPool;
 use crate::handle::{IoHandle, Raw};
@@ -132,8 +132,9 @@ impl UdpSocket {
     }
 
     fn bind_on(addr: impl ToSocketAddrs, processor: Option<u16>) -> io::Result<Self> {
-        let socket = first_bound(addr, |addr| {
-            let socket = open_socket(family(addr), sys::SOCK_DGRAM, sys::IPPROTO_UDP)?;
+        let (socket, fam) = first_bound(addr, |addr| {
+            let fam = family(addr);
+            let socket = open_socket(fam, sys::SOCK_DGRAM, sys::IPPROTO_UDP)?;
             if let Some(processor) = processor {
                 set_udp_control(&socket, sys::SIO_CPU_AFFINITY, &processor).map_err(|err| {
                     if err.raw_os_error() == Some(sys::WSAEOPNOTSUPP) {
@@ -144,9 +145,9 @@ impl UdpSocket {
                 })?;
             }
             bind_to(&socket, addr)?;
-            Ok(net::UdpSocket::from(socket))
+            Ok((net::UdpSocket::from(socket), fam))
         })?;
-        Self::with_socket(socket, false)
+        Self::with_socket(socket, false, Some(fam))
     }
 
     /// Takes a socket from the standard library, for the port of the
@@ -166,13 +167,24 @@ impl UdpSocket {
     }
 
     fn adopt(socket: net::UdpSocket) -> io::Result<Self> {
-        Self::with_socket(socket, true)
+        Self::with_socket(socket, true, None)
     }
 
-    fn with_socket(socket: net::UdpSocket, shared_options: bool) -> io::Result<Self> {
+    fn with_socket(
+        socket: net::UdpSocket,
+        shared_options: bool,
+        cached_family: Option<u16>,
+    ) -> io::Result<Self> {
         report_no_resets(&socket)?;
+        let handle = match cached_family {
+            Some(fam) => {
+                let may_skip = cached_system_handle(fam, sys::SOCK_DGRAM, socket.raw());
+                IoHandle::new_with_skip(socket, may_skip)?
+            }
+            None => IoHandle::new(socket)?,
+        };
         Ok(Self {
-            socket: IoHandle::new(socket)?,
+            socket: handle,
             send_msg: Cell::new(None),
             recv_msg: Cell::new(None),
             checked_opts: Cell::new(0),

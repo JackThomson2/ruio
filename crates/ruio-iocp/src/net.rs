@@ -53,6 +53,7 @@ use std::pin::Pin;
 use std::ptr;
 use std::rc::Rc;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
@@ -92,14 +93,30 @@ impl Raw for net::TcpListener {
     fn raw(&self) -> sys::Handle {
         handle_of(self.as_raw_socket())
     }
+
+    /// A listener whose provider gives it a system handle skips queueing a
+    /// completion packet when `AcceptEx` accepts an already-queued connection
+    /// synchronously.
+    fn may_skip_port(&self) -> bool {
+        has_system_handle(self.raw())
+    }
 }
 
 /// A stream's socket, and whether its calls that take no `OVERLAPPED` wait.
 struct Socket {
     socket: net::TcpStream,
-    /// Whether the socket was made non-blocking, as receiving into a pool
-    /// makes it.
+    /// Whether the socket was made non-blocking, as receiving into a pool or
+    /// AFD Fast I/O makes it.
     nonblocking: Cell<bool>,
+    /// Whether `SO_LINGER` may be enabled (true for adopted sockets or after
+    /// `set_linger(Some(_))`), requiring blocking mode to be restored on close.
+    may_linger: Cell<bool>,
+    /// Adaptive hint predicting that data is already buffered in AFD for a
+    /// zero-OVERLAPPED nonblocking `WSARecv` Fast I/O attempt.
+    fast_read: Cell<bool>,
+    /// Count of small I/O operations seen before switching to nonblocking mode
+    /// lazily, avoiding an `ioctlsocket` call on tiny one-shot connections.
+    io_ops: Cell<u8>,
 }
 
 impl Socket {
@@ -107,6 +124,32 @@ impl Socket {
         Self {
             socket,
             nonblocking: Cell::new(false),
+            may_linger: Cell::new(false),
+            fast_read: Cell::new(false),
+            io_ops: Cell::new(0),
+        }
+    }
+
+    /// A socket adopted from outside ruio, which may already have `SO_LINGER`.
+    fn adopted(socket: net::TcpStream) -> Self {
+        Self {
+            socket,
+            nonblocking: Cell::new(false),
+            may_linger: Cell::new(true),
+            fast_read: Cell::new(false),
+            io_ops: Cell::new(0),
+        }
+    }
+
+    /// A ruio-created socket already in nonblocking mode (e.g. inherited from
+    /// a nonblocking `SharedListener`).
+    fn new_nonblocking(socket: net::TcpStream) -> Self {
+        Self {
+            socket,
+            nonblocking: Cell::new(true),
+            may_linger: Cell::new(false),
+            fast_read: Cell::new(false),
+            io_ops: Cell::new(0),
         }
     }
 
@@ -119,6 +162,22 @@ impl Socket {
         }
         Ok(())
     }
+
+    /// Switches to nonblocking mode once a transfer is large enough to benefit
+    /// from AFD Fast I/O (skipping IRP/MDL page locking) or the connection has
+    /// survived past a one-shot exchange.
+    #[inline]
+    fn try_unblock_for(&self, len: usize) -> bool {
+        if self.nonblocking.get() {
+            return true;
+        }
+        let ops = self.io_ops.get();
+        if len >= 4096 || ops >= 2 {
+            return self.unblock().is_ok();
+        }
+        self.io_ops.set(ops + 1);
+        false
+    }
 }
 
 impl Drop for Socket {
@@ -126,7 +185,7 @@ impl Drop for Socket {
         // A socket that lingers closes for certain only if it blocks: one
         // that does not refuses to close while it has data left to send,
         // and its handle would stay open.
-        if self.nonblocking.get() {
+        if self.nonblocking.get() && self.may_linger.get() {
             let _ = self.socket.set_nonblocking(false);
         }
     }
@@ -171,6 +230,33 @@ fn has_system_handle(socket: sys::Handle) -> bool {
     // is at offset 0 of `#[repr(C)] ProtocolInfo`.
     let flags = unsafe { info.as_ptr().cast::<u32>().read() };
     flags & sys::XP1_IFS_HANDLES != 0
+}
+
+/// Process-wide cache of [`has_system_handle`] for sockets created directly by
+/// ruio with the default Winsock provider for `(family, kind)`.
+pub(super) fn cached_system_handle(family: u16, kind: i32, socket: sys::Handle) -> bool {
+    static CACHE: [AtomicU8; 4] = [
+        AtomicU8::new(0),
+        AtomicU8::new(0),
+        AtomicU8::new(0),
+        AtomicU8::new(0),
+    ];
+    let slot = match (family, kind) {
+        (sys::AF_INET, sys::SOCK_STREAM) => 0,
+        (sys::AF_INET6, sys::SOCK_STREAM) => 1,
+        (sys::AF_INET, sys::SOCK_DGRAM) => 2,
+        (sys::AF_INET6, sys::SOCK_DGRAM) => 3,
+        _ => return has_system_handle(socket),
+    };
+    match CACHE[slot].load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let ifs = has_system_handle(socket);
+            CACHE[slot].store(if ifs { 2 } else { 1 }, Ordering::Relaxed);
+            ifs
+        }
+    }
 }
 
 /// A socket as a handle, which it is to the calls that take one.
@@ -583,6 +669,11 @@ pub struct TcpListener {
     /// The listener's address family, which the sockets it accepts
     /// connections on must have.
     family: u16,
+    /// Whether the listener was made nonblocking so `Accept::poll` can take
+    /// already-queued connections via `accept` without `WSASocketW`,
+    /// `AcceptEx`, or `SO_UPDATE_ACCEPT_CONTEXT`, falling back to `AcceptEx`
+    /// only when the backlog is empty.
+    nonblocking: bool,
 }
 
 impl TcpListener {
@@ -603,9 +694,12 @@ impl TcpListener {
     pub fn bind(addr: impl ToSocketAddrs) -> io::Result<Self> {
         let listener = net::TcpListener::from(listening(addr)?);
         let family = family(&listener.local_addr()?);
+        let may_skip = cached_system_handle(family, sys::SOCK_STREAM, listener.raw());
+        let nonblocking = listener.set_nonblocking(true).is_ok();
         Ok(Self {
-            listener: IoHandle::new(listener)?,
+            listener: IoHandle::new_with_skip(listener, may_skip)?,
             family,
+            nonblocking,
         })
     }
 
@@ -628,6 +722,7 @@ impl TcpListener {
         Self {
             listener: IoHandle::taken(listener),
             family,
+            nonblocking: false,
         }
     }
 
@@ -675,8 +770,13 @@ impl TcpListener {
             return Err(last_error());
         }
         let stream = net::TcpStream::from(socket);
+        let may_skip = cached_system_handle(
+            self.family,
+            sys::SOCK_STREAM,
+            handle_of(stream.as_raw_socket()),
+        );
         let stream = Rc::new(Socket::new(stream));
-        let stream = IoHandle::on(stream, self.listener.engine().clone())?;
+        let stream = IoHandle::on_with_skip(stream, self.listener.engine().clone(), may_skip)?;
         Ok((TcpStream::new(stream), peer))
     }
 }
@@ -810,6 +910,37 @@ impl Future for Accept<'_> {
     type Output = io::Result<(TcpStream, SocketAddr)>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if self.listener.nonblocking && self.op.is_unstarted() {
+            let target = self.listener.listener.target();
+            if target.defers(cx) {
+                return Poll::Pending;
+            }
+            loop {
+                match self.listener.listener.io().accept() {
+                    Ok((stream, peer)) => {
+                        target.engine.finished_at_once();
+                        let _ = self.op.give_up();
+                        let may_skip = cached_system_handle(
+                            self.listener.family,
+                            sys::SOCK_STREAM,
+                            handle_of(stream.as_raw_socket()),
+                        );
+                        // Windows `accept()` inherits nonblocking mode from the
+                        // nonblocking listener.
+                        let stream = Rc::new(Socket::new_nonblocking(stream));
+                        let stream =
+                            IoHandle::on_with_skip(stream, target.engine.clone(), may_skip);
+                        return Poll::Ready(stream.map(|s| (TcpStream::new(s), peer)));
+                    }
+                    Err(err) if err.raw_os_error() == Some(sys::WSAECONNRESET) => {}
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(err) => {
+                        let _ = self.op.give_up();
+                        return Poll::Ready(Err(err));
+                    }
+                }
+            }
+        }
         let (result, accepting) = ready!(self.op.poll_with(cx, start_accept, outcome));
         Poll::Ready(result.and_then(|_| self.listener.accepted(accepting)))
     }
@@ -853,8 +984,12 @@ impl TcpStream {
     /// error of kind `Other` if the thread has no current engine, as outside
     /// a runtime.
     pub async fn connect(addr: SocketAddr) -> io::Result<Self> {
-        let socket = Socket::new(net::TcpStream::from(new_socket(family(&addr))?));
-        let stream = IoHandle::new(Rc::new(socket))?;
+        let fam = family(&addr);
+        let raw_stream = net::TcpStream::from(new_socket(fam)?);
+        let may_skip =
+            cached_system_handle(fam, sys::SOCK_STREAM, handle_of(raw_stream.as_raw_socket()));
+        let socket = Socket::new(raw_stream);
+        let stream = IoHandle::new_with_skip(Rc::new(socket), may_skip)?;
         let socket = socket_of(stream.raw());
         // `ConnectEx` connects a socket that is bound already.
         let any = RawAddr::any_for(&addr);
@@ -895,11 +1030,11 @@ impl TcpStream {
     /// another port has it already.
     pub fn from_std(stream: net::TcpStream) -> Self {
         // A socket made non-blocking blocks again, as the stream's own do
-        // until a receive into a pool needs otherwise: one that lingers
-        // closes for certain only if it blocks. Its operations through the
-        // port wait for nothing either way.
+        // until a receive into a pool or Fast I/O needs otherwise: one that
+        // lingers closes for certain only if it blocks. Its operations through
+        // the port wait for nothing either way.
         let _ = stream.set_nonblocking(false);
-        Self::new(IoHandle::taken(Rc::new(Socket::new(stream))))
+        Self::new(IoHandle::taken(Rc::new(Socket::adopted(stream))))
     }
 
     /// The stream of a connected socket, with no write behind it.
@@ -910,23 +1045,40 @@ impl TcpStream {
         }
     }
 
+    /// Borrows this stream's handle target, enabling zero-OVERLAPPED AFD Fast
+    /// I/O for reads (`fast_read` hint) or writes when the socket is eligible.
+    #[inline]
+    fn fast_target(&self, len: usize, for_read: bool) -> crate::handle::Target<'_> {
+        let mut target = self.stream.target();
+        if target.skips && self.stream.io().try_unblock_for(len) {
+            if for_read {
+                target.fast_read = Some(&self.stream.io().fast_read);
+            } else {
+                target.fast_write = true;
+            }
+        }
+        target
+    }
+
     /// Reads into `buf`, up to its `bytes_total`, what the peer has sent;
     /// see [`Read`].
     pub fn read<B: IoBufMut>(&self, buf: B) -> Read<'_, B> {
-        Read::with(self.stream.target(), buf, 0, start_recv::<B>, outcome)
+        let target = self.fast_target(buf.bytes_total(), true);
+        Read::with(target, buf, 0, start_recv::<B>, outcome)
     }
 
     /// Writes `buf`'s bytes to the peer; see [`Write`]. It waits for a
     /// [`write_behind`](Self::write_behind) in flight, and fails if one
     /// failed.
     pub fn write<B: IoBuf>(&self, buf: B) -> Write<'_, B> {
-        Write::with(self.stream.target(), buf, 0, start_send::<B>, outcome).behind(&self.behind)
+        let target = self.fast_target(buf.bytes_init(), false);
+        Write::with(target, buf, 0, start_send::<B>, outcome).behind(&self.behind)
     }
 
     /// Fills `buf` from its start, up to its `bytes_total`, with what the
     /// peer sends, in as many reads as that takes; see [`ReadExact`].
     pub fn read_exact<B: IoBufMut>(&self, buf: B) -> ReadExact<'_, B> {
-        let target = self.stream.target();
+        let target = self.fast_target(buf.bytes_total(), true);
         ReadExact::with(target, buf, 0, 0, start_recv::<Slice<B>>, outcome)
     }
 
@@ -934,7 +1086,7 @@ impl TcpStream {
     /// takes; see [`WriteAll`]. As [`write`](Self::write), it waits for a
     /// write behind in flight, and fails if one failed.
     pub fn write_all<B: IoBuf>(&self, buf: B) -> WriteAll<'_, B> {
-        let target = self.stream.target();
+        let target = self.fast_target(buf.bytes_init(), false);
         WriteAll::with(target, buf, 0, start_send::<Slice<B>>, outcome).behind(&self.behind)
     }
 
@@ -943,7 +1095,8 @@ impl TcpStream {
     /// [`write`](Self::write), it waits for a write behind in flight, and
     /// fails if one failed.
     pub fn write_all_vectored<V: IoBufs>(&self, bufs: V) -> WriteAllVectored<'_, V> {
-        WriteAllVectored::new(self.stream.target(), bufs).behind(&self.behind)
+        let target = self.fast_target(bufs.bytes_init(), false);
+        WriteAllVectored::new(target, bufs).behind(&self.behind)
     }
 
     /// Writes all of the bytes of `bufs` to the peer without waiting for
@@ -1045,7 +1198,9 @@ impl TcpStream {
     ///
     /// What the system reports.
     pub fn set_linger(&self, linger: Option<Duration>) -> io::Result<()> {
-        set_linger_of(socket_of(self.stream.raw()), linger)
+        set_linger_of(socket_of(self.stream.raw()), linger)?;
+        self.stream.io().may_linger.set(linger.is_some());
+        Ok(())
     }
 
     /// For how long closing the stream waits for what it has left to send

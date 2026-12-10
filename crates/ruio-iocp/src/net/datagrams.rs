@@ -320,6 +320,25 @@ impl<'a> Datagrams<'a> {
                         }
                         self.unblocked = true;
                     }
+                    // Try a nonblocking receive before posting a 0-byte peek:
+                    // for a non-empty datagram already in the socket, a 0-byte
+                    // `WSARecv(MSG_PEEK)` fails with `WSAEMSGSIZE` and still
+                    // queues an IOCP completion packet.
+                    let engine = self.socket.engine();
+                    if !engine.at_once_spent()
+                        && let Some(mut lease) = self.claim.take()
+                    {
+                        lease.leave_out(self.header);
+                        match receive(self.socket.raw(), lease) {
+                            Ok(received) => {
+                                engine.finished_at_once();
+                                self.state = State::Arrived;
+                                return Poll::Ready(Some(Ok(received)));
+                            }
+                            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+                            Err(err) => return self.fail(err),
+                        }
+                    }
                     self.state = State::Waiting(Op::new(self.socket.target(), 0, 0));
                 }
                 State::Waiting(op) => match ready!(poll_wait(op, cx.as_deref_mut(), start_peek)) {
@@ -342,9 +361,15 @@ impl<'a> Datagrams<'a> {
                             engine.finished_at_once();
                             return Poll::Ready(Some(Ok(received)));
                         }
-                        // The socket has no datagram left.
+                        // The socket has no datagram left: wait directly on the
+                        // port instead of re-probing in `State::Idle`.
                         Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                            self.state = State::Idle;
+                            if cx.is_some() {
+                                self.state = State::Waiting(Op::new(self.socket.target(), 0, 0));
+                            } else {
+                                self.state = State::Idle;
+                                return Poll::Pending;
+                            }
                         }
                         Err(err) => return self.fail(err),
                     }

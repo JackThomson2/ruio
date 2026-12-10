@@ -187,11 +187,9 @@ impl fmt::Debug for SharedAccept<'_> {
 
 /// The stream of `accepted`, a connection's socket accepted from a
 /// nonblocking listener (Windows inherits nonblocking mode from the listener),
-/// switched back to blocking for IOCP/linger semantics and attached to
-/// `engine`'s port.
+/// kept nonblocking for AFD Fast I/O and attached to `engine`'s port.
 fn adopt(accepted: OwnedSocket, engine: &Iocp) -> io::Result<TcpStream> {
     let stream = net::TcpStream::from(accepted);
-    let _ = stream.set_nonblocking(false);
-    let stream = IoHandle::on(Rc::new(Socket::new(stream)), engine.clone())?;
+    let stream = IoHandle::on(Rc::new(Socket::new_nonblocking(stream)), engine.clone())?;
     Ok(TcpStream::new(stream))
 }

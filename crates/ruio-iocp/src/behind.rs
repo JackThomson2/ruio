@@ -21,6 +21,8 @@ pub(crate) struct Behind {
     /// The error, as the system's code: the writes it fails report it as
     /// the system would have.
     error: Cell<Option<i32>>,
+    /// Fast flag avoiding `RefCell` borrows on `waiters` when nobody waits.
+    has_waiters: Cell<bool>,
     /// Tasks waiting for the sends in flight to finish.
     waiters: RefCell<Vec<Waker>>,
 }
@@ -29,20 +31,29 @@ impl Behind {
     /// Ready once no write behind is in flight: `Ok`, unless one failed.
     pub(crate) fn poll_done(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if self.in_flight.get() > 0 {
-            let waits = self
-                .waiters
-                .borrow()
-                .iter()
-                .any(|waiter| waiter.will_wake(cx.waker()));
+            let waits = self.has_waiters.get()
+                && self
+                    .waiters
+                    .borrow()
+                    .iter()
+                    .any(|waiter| waiter.will_wake(cx.waker()));
             if !waits {
                 // Cloned outside the borrow, as cloning runs code of the
                 // task's.
                 let waker = cx.waker().clone();
                 self.waiters.borrow_mut().push(waker);
+                self.has_waiters.set(true);
             }
             return Poll::Pending;
         }
         Poll::Ready(self.outcome())
+    }
+
+    /// Records a fatal error immediately when no send is in flight.
+    pub(crate) fn fail_now(&self, error: i32) {
+        if self.error.get().is_none() {
+            self.error.set(Some(error));
+        }
     }
 
     /// How the writes behind went, if none is in flight, without arranging
@@ -74,7 +85,7 @@ impl Behind {
         }
         let left = self.in_flight.get() - 1;
         self.in_flight.set(left);
-        if left > 0 {
+        if left > 0 || !self.has_waiters.replace(false) {
             return;
         }
         // Woken, or dropped, outside the borrow, as either runs code of the
@@ -257,5 +268,13 @@ mod tests {
         assert_eq!(woken.times(), 0);
         assert_eq!(Arc::strong_count(&woken), 2);
         assert_eq!(done(&behind, &waker), Poll::Ready(Some(9)));
+    }
+
+    #[test]
+    fn fail_now_records_error_without_in_flight_sends() {
+        let behind = Behind::default();
+        behind.fail_now(5);
+        behind.fail_now(7);
+        assert_eq!(behind.status().map(code), Some(Some(5)));
     }
 }

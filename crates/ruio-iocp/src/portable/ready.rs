@@ -101,29 +101,27 @@ pub fn base_socket(socket: BorrowedSocket<'_>) -> RawSocket {
     base as RawSocket
 }
 
+/// High bit of [`Afd::in_flight`] set by [`Afd::cancel_all`] during shutdown so
+/// steady-state poll submissions check closed state without locking `registry`.
+const CLOSED_BIT: usize = 1usize << (usize::BITS - 1);
+
 /// The socket polls that complete to one port.
 #[derive(Default)]
 pub(crate) struct Afd {
+    /// Opened lazily on the first submission and read lock-free thereafter.
+    handle: OnceLock<OwnedHandle>,
     registry: Mutex<Registry>,
+    /// Low bits count in-flight AFD polls; `CLOSED_BIT` marks shutdown.
     in_flight: AtomicUsize,
 }
 
 #[derive(Default)]
 struct Registry {
-    /// Opened on the first submission, under the same gate shutdown closes.
-    handle: Option<OwnedHandle>,
     sockets: HashMap<RawSocket, Weak<PollSlot>>,
     closed: bool,
 }
 
 impl Registry {
-    fn handle(&mut self, port: &Shared) -> io::Result<&OwnedHandle> {
-        Ok(match &mut self.handle {
-            Some(handle) => handle,
-            vacant @ None => vacant.insert(Self::open(port.port())?),
-        })
-    }
-
     /// Opens a handle of the driver and associates it with `port`, under the
     /// key of the polls.
     fn open(port: sys::Handle) -> io::Result<OwnedHandle> {
@@ -183,14 +181,6 @@ impl Registry {
         };
         Ok(afd)
     }
-
-    fn cancel(&self, request: *mut sys::Overlapped) {
-        if let Some(handle) = &self.handle {
-            // SAFETY: the helper is open. The request identifies a poll
-            // whose slot is locked by the caller, or null for all polls.
-            unsafe { sys::CancelIoEx(handle.as_raw_handle(), request) };
-        }
-    }
 }
 
 impl Shared {
@@ -207,17 +197,78 @@ impl Shared {
 
 impl Afd {
     pub(crate) fn in_flight(&self) -> usize {
-        self.in_flight.load(Ordering::Acquire)
+        self.in_flight.load(Ordering::Acquire) & !CLOSED_BIT
+    }
+
+    #[inline]
+    fn is_closed(&self) -> bool {
+        self.in_flight.load(Ordering::SeqCst) & CLOSED_BIT != 0
+    }
+
+    /// Reserves one in-flight slot if the port has not begun shutting down.
+    #[inline]
+    fn try_reserve(&self) -> bool {
+        let mut cur = self.in_flight.load(Ordering::Acquire);
+        loop {
+            if cur & CLOSED_BIT != 0 {
+                return false;
+            }
+            match self.in_flight.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::SeqCst,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(next) => cur = next,
+            }
+        }
+    }
+
+    #[inline]
+    fn handle(&self, port: &Shared) -> io::Result<Option<&OwnedHandle>> {
+        if let Some(afd) = self.handle.get() {
+            return Ok(Some(afd));
+        }
+        self.open_handle(port)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn open_handle(&self, port: &Shared) -> io::Result<Option<&OwnedHandle>> {
+        let registry = lock(&self.registry);
+        if registry.closed {
+            return Ok(None);
+        }
+        if let Some(afd) = self.handle.get() {
+            return Ok(Some(afd));
+        }
+        let opened = Registry::open(port.port())?;
+        let _ = self.handle.set(opened);
+        Ok(self.handle.get())
+    }
+
+    #[inline]
+    fn cancel_one(&self, request: *mut sys::Overlapped) {
+        if let Some(afd) = self.handle.get() {
+            // SAFETY: the helper is open. The request identifies a poll
+            // whose slot is locked by the caller.
+            unsafe { sys::CancelIoEx(afd.as_raw_handle(), request) };
+        }
     }
 
     /// Cancels every poll made through the handle, as the engine is
     /// dropped: their completions still come to the port.
     pub(crate) fn cancel_all(&self) {
-        // All submissions that passed this gate have been counted. No
-        // remote waiter may submit behind the engine's final cancellation.
+        // Lock `registry` so no cold `open_handle` can create a handle after
+        // we mark closed and issue `CancelIoEx(NULL)`.
         let mut registry = lock(&self.registry);
         registry.closed = true;
-        registry.cancel(ptr::null_mut());
+        self.in_flight.fetch_or(CLOSED_BIT, Ordering::SeqCst);
+        if let Some(afd) = self.handle.get() {
+            // SAFETY: the helper is open; null cancels every pending poll.
+            unsafe { sys::CancelIoEx(afd.as_raw_handle(), ptr::null_mut()) };
+        }
     }
 
     /// A failed or timed-out shutdown drain cannot deliver another wake.
@@ -429,7 +480,7 @@ impl ReadyWait {
             let mut state = lock(&slot.state);
             let (saved, cancel) = state.withdraw(key);
             if cancel && let Some(port) = slot.port.upgrade() {
-                lock(&port.afd.registry).cancel(slot.status.get().cast());
+                port.afd.cancel_one(slot.status.get().cast());
             }
             drop(state);
             drop(saved);
@@ -476,7 +527,8 @@ impl PollSlot {
     }
 
     /// Applies the waiters' mask on their port; `None` if that port has
-    /// closed. The registry gate orders submission against `cancel_all`.
+    /// closed. Uses the lock-free cached AFD handle and `CLOSED_BIT` gate to
+    /// order submission against `cancel_all` without locking `registry`.
     fn update(
         self: &Arc<Self>,
         state: &mut Interests,
@@ -491,25 +543,41 @@ impl PollSlot {
                 &upgraded
             }
         };
-        let mut registry = lock(&port.afd.registry);
-        if registry.closed {
+        if port.afd.is_closed() {
             return None;
         }
         match state.update() {
             Update::Arm(mask) => {
-                let result = registry
-                    .handle(port)
-                    .and_then(|handle| self.start(handle, socket, mask));
+                let handle = match port.afd.handle(port) {
+                    Ok(Some(handle)) => handle,
+                    Ok(None) => {
+                        state.refused();
+                        return None;
+                    }
+                    Err(err) => {
+                        state.refused();
+                        return Some(Err(err));
+                    }
+                };
+                if !port.afd.try_reserve() {
+                    state.refused();
+                    return None;
+                }
+                let result = self.start(handle, socket, mask);
                 if result.is_ok() {
-                    // Delivery takes the slot lock before decrementing the count.
-                    port.afd.in_flight.fetch_add(1, Ordering::Release);
+                    // If shutdown ran concurrently after `try_reserve`,
+                    // ensure this newly queued poll is cancelled too.
+                    if port.afd.is_closed() {
+                        port.afd.cancel_one(self.status.get().cast());
+                    }
                 } else {
+                    port.afd.in_flight.fetch_sub(1, Ordering::Release);
                     state.refused();
                 }
                 Some(result)
             }
             Update::Cancel => {
-                registry.cancel(self.status.get().cast());
+                port.afd.cancel_one(self.status.get().cast());
                 Some(Ok(()))
             }
             Update::None => Some(Ok(())),

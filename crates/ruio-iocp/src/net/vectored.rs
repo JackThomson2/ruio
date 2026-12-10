@@ -17,7 +17,7 @@ use crate::handle::Target;
 use crate::op::{Limit, Op, Started};
 use crate::sys;
 
-use super::{outcome, socket_of, taken};
+use super::{last_error, outcome, socket_of, taken};
 
 /// How many buffers a send names without allocating room for their names.
 const FEW: usize = 16;
@@ -27,6 +27,55 @@ const EMPTY: sys::WsaBuf = sys::WsaBuf {
     len: 0,
     buf: ptr::null_mut(),
 };
+
+/// Attempts a nonblocking AFD Fast I/O vectored send (`OVERLAPPED = NULL`) of
+/// what is left of `gather`'s buffers, returning `WouldBlock` when the send
+/// buffer is full.
+pub(super) fn try_send_vectored_fast<V: IoBufs>(
+    socket: sys::Handle,
+    gather: &Gather<V>,
+) -> io::Result<usize> {
+    let mut few = [EMPTY; FEW];
+    let mut many = Vec::new();
+    let count = gather.bufs.buf_count();
+    let buffers = if count <= FEW {
+        &mut few[..]
+    } else {
+        many.resize(count, EMPTY);
+        &mut many[..]
+    };
+    let mut used = 0;
+    let mut sent = 0;
+    gather.rest(u32::MAX as usize, |ptr, len| {
+        buffers[used] = sys::WsaBuf {
+            len: len as u32,
+            buf: ptr.cast_mut(),
+        };
+        used += 1;
+    });
+    if used == 0 {
+        return Ok(0);
+    }
+    // SAFETY: `socket` is open and nonblocking, each `WSABUF` names
+    // initialized bytes of `gather.bufs`, and without an `OVERLAPPED` the call
+    // finishes before returning.
+    let failed = unsafe {
+        sys::WSASend(
+            socket_of(socket),
+            buffers.as_ptr(),
+            used as u32,
+            &mut sent,
+            0,
+            ptr::null_mut(),
+            ptr::null(),
+        )
+    };
+    if failed == 0 {
+        Ok(sent as usize)
+    } else {
+        Err(last_error())
+    }
+}
 
 /// Starts a send of what is left of `gather`'s buffers, as `op`'s `Start`
 /// says: all of it, short of 4 GiB, as a completion counts the bytes it
@@ -106,6 +155,8 @@ pub struct WriteAllVectored<'a, V: IoBufs> {
 enum Sending<'a, V> {
     /// Not started yet: the buffers.
     Start(V),
+    /// Deferred by `AT_ONCE` fairness before submitting the next send.
+    Resume { gather: Gather<V>, len: usize },
     /// A send of what is left of the buffers, which hold `len` bytes, in
     /// flight.
     Moving { op: Op<'a, Gather<V>>, len: usize },
@@ -162,11 +213,12 @@ impl<V: IoBufs> Future for WriteAllVectored<'_, V> {
             return Poll::Ready((Err(err), bufs));
         }
         loop {
-            let (gather, len) = match mem::replace(&mut this.state, Sending::Finished) {
+            let (mut gather, len) = match mem::replace(&mut this.state, Sending::Finished) {
                 Sending::Start(bufs) => {
                     let len = bufs.bytes_init();
                     (Gather { bufs, done: 0 }, len)
                 }
+                Sending::Resume { gather, len } => (gather, len),
                 Sending::Moving { mut op, len } => {
                     let start = start_send_vectored::<V>;
                     let Poll::Ready((sent, mut gather)) = op.poll_with(cx, start, outcome) else {
@@ -187,6 +239,31 @@ impl<V: IoBufs> Future for WriteAllVectored<'_, V> {
             };
             if gather.done >= len {
                 return Poll::Ready((Ok(()), gather.bufs));
+            }
+            // Zero-slot AFD Fast I/O when the send buffer has room.
+            if this.target.fast_write {
+                let _ = this.limit.fix();
+                if this.target.defers(cx) {
+                    this.state = Sending::Resume { gather, len };
+                    return Poll::Pending;
+                }
+                match try_send_vectored_fast(this.target.handle, &gather) {
+                    Ok(0) => {
+                        let err = io::ErrorKind::WriteZero.into();
+                        return Poll::Ready((Err(err), gather.bufs));
+                    }
+                    Ok(sent) => {
+                        this.target.engine.finished_at_once();
+                        gather.done += sent;
+                        if gather.done >= len {
+                            return Poll::Ready((Ok(()), gather.bufs));
+                        }
+                        this.state = Sending::Resume { gather, len };
+                        continue;
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(err) => return Poll::Ready((Err(err), gather.bufs)),
+                }
             }
             let mut op = Op::new(this.target, gather, 0);
             op.set_limit(this.limit.fix());
