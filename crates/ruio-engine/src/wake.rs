@@ -61,13 +61,23 @@ impl WakeTimers {
     /// Takes the public wake notification.
     #[inline]
     pub fn timer_fired(&self) -> bool {
-        self.public.fired.take()
+        if self.public.fired.get() {
+            self.public.fired.set(false);
+            true
+        } else {
+            false
+        }
     }
 
     /// Takes the wheel wake notification.
     #[inline]
     pub fn wheel_fired(&self) -> bool {
-        self.wheel.fired.take()
+        if self.wheel.fired.get() {
+            self.wheel.fired.set(false);
+            true
+        } else {
+            false
+        }
     }
 }
 
