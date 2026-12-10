@@ -38,7 +38,7 @@ use std::future::poll_fn;
 use std::io;
 use std::mem;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI32 as StaticAtomicI32, AtomicUsize};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::task::{Context, Poll};
 
@@ -48,6 +48,11 @@ use ruio_sys as sys;
 use ruio_uring::buf::BufResult;
 use ruio_uring::ops::Read;
 use ruio_uring::{Completion, Driver, Operation, PortableFd, ReadyWait};
+
+use crate::facade::atomic::{AtomicI32, AtomicU64, Ordering};
+
+#[cfg(all(test, ruio_loom))]
+mod loom_tests;
 
 #[path = "../../shared/signal/unix.rs"]
 mod unix;
@@ -89,11 +94,64 @@ impl SignalKind {
     }
 }
 
-/// The eventfd the handlers write to; set before any handler is installed.
-static EVENT: AtomicI32 = AtomicI32::new(-1);
+struct Events {
+    /// The eventfd the handlers write to.
+    fd: AtomicI32,
+    /// A bit for each kind of signal that has arrived and not been handed on.
+    pending: AtomicU64,
+}
 
-/// A bit for each kind of signal that has arrived and not been handed on.
-static PENDING: AtomicU64 = AtomicU64::new(0);
+#[cfg(not(all(test, ruio_loom)))]
+static EVENTS: Events = Events {
+    fd: AtomicI32::new(-1),
+    pending: AtomicU64::new(0),
+};
+
+#[cfg(all(test, ruio_loom))]
+loom::lazy_static! {
+    static ref EVENTS: Events = Events {
+        fd: AtomicI32::new(-1),
+        pending: AtomicU64::new(0),
+    };
+}
+
+impl Events {
+    /// The once cell publishes the globals separately from the handler's
+    /// descriptor. The fast path does not publish the descriptor.
+    fn globals<G>(
+        &self,
+        get: impl FnOnce() -> Option<G>,
+        initialize: impl FnOnce() -> io::Result<G>,
+        fd: impl FnOnce(&G) -> RawFd,
+    ) -> io::Result<G> {
+        if let Some(globals) = get() {
+            return Ok(globals);
+        }
+        let globals = initialize()?;
+        // Another thread's eventfd may have won; use the one kept.
+        // Release: a handler that reads the descriptor sees it made.
+        self.fd.store(fd(&globals), Ordering::Release);
+        Ok(globals)
+    }
+
+    fn notify(&self, index: usize, write: impl FnOnce(RawFd)) {
+        // Release, with the dispatcher's swap acquiring: the bit is all that
+        // is published, and a swap sees every bit set before it in any case.
+        self.pending.fetch_or(1 << index, Ordering::Release);
+        write(self.fd.load(Ordering::Acquire));
+    }
+
+    fn drain(&self, mut deliver: impl FnMut(usize)) {
+        // AcqRel: the bits set before the count was written are seen, and
+        // taken once.
+        let mut pending = self.pending.swap(0, Ordering::AcqRel);
+        while pending != 0 {
+            let index = pending.trailing_zeros() as usize;
+            pending &= !(1 << index);
+            deliver(index);
+        }
+    }
+}
 
 /// What the kernel did with each signal before a handler was installed for
 /// it: the handler, as a `usize`, which the installed one calls after
@@ -101,7 +159,7 @@ static PENDING: AtomicU64 = AtomicU64::new(0);
 static PREVIOUS: [AtomicUsize; SIGNALS] = [const { AtomicUsize::new(libc::SIG_DFL) }; SIGNALS];
 
 /// The flags of each previous handler, for how to call it.
-static PREVIOUS_FLAGS: [AtomicI32; SIGNALS] = [const { AtomicI32::new(0) }; SIGNALS];
+static PREVIOUS_FLAGS: [StaticAtomicI32; SIGNALS] = [const { StaticAtomicI32::new(0) }; SIGNALS];
 
 /// What the process has for its signals, made at the first `signal`.
 struct Globals {
@@ -119,9 +177,14 @@ struct Globals {
 static GLOBALS: OnceLock<Globals> = OnceLock::new();
 
 fn globals() -> io::Result<&'static Globals> {
-    if let Some(globals) = GLOBALS.get() {
-        return Ok(globals);
-    }
+    EVENTS.globals(
+        || GLOBALS.get(),
+        init_globals,
+        |globals| globals.event.as_raw_fd(),
+    )
+}
+
+fn init_globals() -> io::Result<&'static Globals> {
     // SAFETY: `eventfd` makes a new descriptor, which nothing else owns.
     let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
     if fd < 0 {
@@ -129,15 +192,11 @@ fn globals() -> io::Result<&'static Globals> {
     }
     // SAFETY: the descriptor is new, and owned by nobody else.
     let event = PortableFd::new(unsafe { OwnedFd::from_raw_fd(fd) });
-    let globals = GLOBALS.get_or_init(|| Globals {
+    Ok(GLOBALS.get_or_init(|| Globals {
         event,
         senders: [const { OnceLock::new() }; SIGNALS],
         install: Mutex::new(()),
-    });
-    // Another thread's eventfd may have won; the handlers use the one kept.
-    // Release: a handler that reads the descriptor sees it made.
-    EVENT.store(globals.event.as_raw_fd(), Ordering::Release);
-    Ok(globals)
+    }))
 }
 
 impl Globals {
@@ -193,16 +252,13 @@ fn install(signum: c_int, index: usize) -> io::Result<()> {
 /// a signal handler: atomic operations, `write(2)`, and a call.
 extern "C" fn handler(signum: c_int, info: *mut libc::siginfo_t, context: *mut libc::c_void) {
     let index = (signum - 1) as usize;
-    // Release, with the dispatcher's swap acquiring: the bit is all that is
-    // published, and a swap sees every bit set before it in any case.
-    PENDING.fetch_or(1 << index, Ordering::Release);
-    let event = EVENT.load(Ordering::Acquire);
-    let one: u64 = 1;
-    // SAFETY: eight bytes of a `u64`, which an eventfd write takes; the
-    // descriptor is the process's, open for as long as it runs. An error,
-    // which only a full count could cause, is ignored: the bit is set, and
-    // a full count has readers coming.
-    unsafe { libc::write(event, (&raw const one).cast(), 8) };
+    EVENTS.notify(index, |event| {
+        let one: u64 = 1;
+        // SAFETY: eight bytes of a `u64`, which an eventfd write takes; the
+        // descriptor, once published, stays open for as long as the process
+        // runs. If the count is full, the bit is set and readers are coming.
+        unsafe { libc::write(event, (&raw const one).cast(), 8) };
+    });
 
     let previous = PREVIOUS[index].load(Ordering::Relaxed);
     if previous == libc::SIG_DFL || previous == libc::SIG_IGN {
@@ -306,16 +362,11 @@ unsafe impl Operation for Take {
 /// Hands each kind of signal that has arrived, since whoever took the
 /// eventfd's count last did this, to its channel.
 fn hand_on(globals: &Globals) {
-    // AcqRel: the bits set before the count was written are seen, and
-    // taken once.
-    let mut pending = PENDING.swap(0, Ordering::AcqRel);
-    while pending != 0 {
-        let index = pending.trailing_zeros() as usize;
-        pending &= !(1 << index);
+    EVENTS.drain(|index| {
         if let Some(sender) = globals.senders[index].get() {
             sender.send_modify(|arrivals| *arrivals += 1);
         }
-    }
+    });
 }
 
 /// Takes the eventfd's count with one nonblocking `read(2)`: whether there
