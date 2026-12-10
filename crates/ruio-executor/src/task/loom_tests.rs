@@ -4,13 +4,12 @@
 //! wrote before it let go of its own: how the task holds its runtime.
 
 use std::future::poll_fn;
-use std::task::{Poll, Waker};
+use std::task::Poll;
 
-use loom::sync::{Arc, Mutex};
-use loom::thread;
+use loom::sync::Arc;
 
 use crate::Runtime;
-use crate::loom_support::{check, run_beside};
+use crate::loom_support::{WakerSlot, check, run_beside};
 
 /// A task hands out a clone of its waker and finishes, and its runtime lets
 /// go of it, as another thread wakes the clone or drops it. Whichever lets
@@ -19,23 +18,18 @@ fn waker_goes_on_another_thread(wake: bool) {
     check(move || {
         let rt = Runtime::new().unwrap();
         let witness = Arc::new(());
-        let slot = Arc::new(Mutex::new(None::<Waker>));
+        let slot = Arc::new(WakerSlot::default());
         let (held, sent) = (witness.clone(), slot.clone());
         drop(rt.spawn(async move {
             let _held = held;
             poll_fn(|cx| {
-                *sent.lock().unwrap() = Some(cx.waker().clone());
+                sent.put(cx.waker());
                 Poll::Ready(())
             })
             .await;
         }));
         run_beside(&rt, move || {
-            let waker = loop {
-                if let Some(waker) = slot.lock().unwrap().take() {
-                    break waker;
-                }
-                thread::yield_now();
-            };
+            let waker = slot.take();
             if wake {
                 waker.wake();
             } else {
