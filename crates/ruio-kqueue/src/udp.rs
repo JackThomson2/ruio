@@ -374,6 +374,53 @@ impl Group {
         if event.flags & libc::EV_ERROR != 0 {
             return Err(io::Error::from_raw_os_error(event.data as libc::c_int));
         }
+        // Hold at most one target inbox lock across consecutive packets routed
+        // to the same member and defer its wakeup byte until switching targets
+        // or finishing the batch, avoiding per-packet lock and signal churn.
+        struct LockedInbox<'a> {
+            inbox: &'a Arc<Mutex<Inbox>>,
+            guard: MutexGuard<'a, Inbox>,
+            notify: bool,
+        }
+
+        struct ActiveInbox<'a> {
+            slot: Option<LockedInbox<'a>>,
+        }
+
+        impl<'a> ActiveInbox<'a> {
+            fn push(&mut self, inbox: &'a Arc<Mutex<Inbox>>, packet: native::Datagram<'_>) {
+                if let Some(active) = &mut self.slot {
+                    if Arc::ptr_eq(active.inbox, inbox) {
+                        active.notify |= active.guard.push_deferred(packet);
+                        return;
+                    }
+                    self.flush();
+                }
+                let mut guard = lock(inbox);
+                let notify = guard.push_deferred(packet);
+                self.slot = Some(LockedInbox {
+                    inbox,
+                    guard,
+                    notify,
+                });
+            }
+
+            fn flush(&mut self) {
+                if let Some(mut active) = self.slot.take()
+                    && active.notify
+                {
+                    active.guard.signal();
+                }
+            }
+        }
+
+        impl Drop for ActiveInbox<'_> {
+            fn drop(&mut self) {
+                self.flush();
+            }
+        }
+
+        let mut active = ActiveInbox { slot: None };
         for _ in 0..16 {
             match scratch.recv(&member.socket, self.bound.ip()) {
                 Ok(Some(packet)) => {
@@ -384,7 +431,7 @@ impl Group {
                         Some(member).filter(|m| m.peer.is_none_or(|p| p == peer))
                     };
                     if let Some(target) = target {
-                        lock(&target.inbox).push(packet);
+                        active.push(&target.inbox, packet);
                     }
                 }
                 Ok(None) => return Err(eof_error(event)),
@@ -404,6 +451,8 @@ impl Group {
                     {
                         return Err(error);
                     }
+                    // Release any held target inbox before locking member.inbox.
+                    active.flush();
                     // Pending asynchronous UDP errors (e.g. ICMP) belong
                     // to the real receiving socket, never to a flow target.
                     lock(&member.inbox).note_error(error);

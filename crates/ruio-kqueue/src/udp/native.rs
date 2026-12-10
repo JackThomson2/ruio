@@ -66,7 +66,9 @@ impl Scratch {
     ) -> io::Result<Option<Datagram<'_>>> {
         let mut from = SockAddrStorage::zeroed();
         // Darwin ancillary records, including their headers, align to 4 bytes.
-        let mut control = [0_u32; 128];
+        // Leave the scratch buffer uninitialized: `destination` only inspects
+        // the prefix written by `recvmsg` up to `msg_controllen`.
+        let mut control = [MaybeUninit::<u32>::uninit(); 64];
         let mut iov = libc::iovec {
             iov_base: self.data.as_mut_ptr().cast(),
             iov_len: self.data.len(),

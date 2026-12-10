@@ -167,6 +167,9 @@ pub(super) fn check_adoption(socket: &SockRef<'_>) -> io::Result<()> {
 #[repr(align(4))]
 struct Control<const N: usize>([u8; N]);
 
+#[repr(align(4))]
+struct UninitControl<const N: usize>([MaybeUninit<u8>; N]);
+
 const fn cmsg_len(len: usize) -> usize {
     // SAFETY: CMSG_LEN only computes a size.
     unsafe { libc::CMSG_LEN(len as _) as usize }
@@ -355,8 +358,9 @@ fn send(socket: &SockRef<'_>, data: &[u8], meta: UdpSendMeta) -> io::Result<usiz
 }
 
 pub(super) fn recv<B: IoBufMut>(socket: &Registration, buf: &mut B) -> io::Result<UdpRecvMeta> {
-    // Leave room for inherited controls as well as the ones we request.
-    let mut control = Control([0; 512]);
+    // Leave room for inherited controls as well as the ones we request; the
+    // kernel fills up to `msg_controllen` so zeroing beforehand is unnecessary.
+    let mut control = UninitControl([MaybeUninit::uninit(); 512]);
     let mut peer = SockAddrStorage::zeroed();
     let dst = writable(buf);
     let mut iov = libc::iovec {
@@ -396,7 +400,11 @@ pub(super) fn recv<B: IoBufMut>(socket: &Registration, buf: &mut B) -> io::Resul
         msg.msg_flags & (libc::MSG_TRUNC | libc::MSG_RCVMORE) != 0 || n > copied;
     let len = msg.msg_controllen as usize;
     meta.control_truncated = msg.msg_flags & libc::MSG_CTRUNC != 0 || len > control_len;
-    decode_controls(&control.0[..len.min(control_len)], &mut meta);
+    let written = len.min(control_len);
+    // SAFETY: recvmsg initialized the first `written` bytes of `control.0`
+    // (and `written == 0` when no control buffer was passed).
+    let control_bytes = unsafe { control.0[..written].assume_init_ref() };
+    decode_controls(control_bytes, &mut meta);
     Ok(meta)
 }
 

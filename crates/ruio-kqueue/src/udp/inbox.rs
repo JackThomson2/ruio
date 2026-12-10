@@ -69,12 +69,22 @@ impl Inbox {
         !self.packets.is_empty() || self.pending_error.is_some()
     }
 
+    #[cfg(test)]
     pub(super) fn push(&mut self, packet: Datagram<'_>) {
+        if self.push_deferred(packet) {
+            self.signal();
+        }
+    }
+
+    /// Enqueues `packet` without signaling the reader yet. Returns `true` if
+    /// the inbox transitioned from empty to pending and the caller must call
+    /// [`Self::signal`] before releasing the inbox lock.
+    pub(super) fn push_deferred(&mut self, packet: Datagram<'_>) -> bool {
         if self.terminal_error.is_some()
             || self.packets.len() == MAX_PACKETS
             || packet.data.len() > MAX_BYTES - self.bytes
         {
-            return;
+            return false;
         }
         let notify = !self.pending();
         let data = self.copy_in(packet.data);
@@ -84,9 +94,7 @@ impl Inbox {
             from: packet.from,
             truncated: packet.truncated,
         });
-        if notify {
-            self.signal();
-        }
+        notify
     }
 
     fn copy_in(&mut self, payload: &[u8]) -> Vec<u8> {
@@ -208,7 +216,7 @@ impl Inbox {
 
     // While live, a single byte covers all pending work. Both transitions
     // are under the inbox lock, so a reader cannot clear a newer signal.
-    fn signal(&mut self) {
+    pub(super) fn signal(&mut self) {
         if let Some(writer) = &self.writer {
             loop {
                 // SAFETY: the writer is live, and the byte is readable.
