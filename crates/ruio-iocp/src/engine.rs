@@ -600,7 +600,7 @@ impl Inner {
                     // SAFETY: a completion under the key of the engine's
                     // handle of the AFD driver is that of a poll `ready`
                     // made through it, which the port hands back once.
-                    unsafe { ready::complete(entry, self.closing.get()) };
+                    unsafe { ready::complete(entry, &self.shared.afd, self.closing.get()) };
                 }
                 // Nothing posts under another key.
                 _ => {}

@@ -30,8 +30,8 @@ use std::os::windows::io::{
     AsRawHandle, AsRawSocket, BorrowedSocket, FromRawHandle, OwnedHandle, RawSocket,
 };
 use std::ptr;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::task::{Context, Poll, Waker};
 
 use super::{lock, notify, port};
@@ -226,7 +226,10 @@ impl Afd {
     pub(crate) fn retire_remaining(&self) {
         let sockets = std::mem::take(&mut lock(&self.registry).sockets);
         for slot in sockets.into_values().filter_map(|weak| weak.upgrade()) {
-            let wakers = lock(&slot.state).complete(None, true);
+            let mut state = lock(&slot.state);
+            slot.restarted.store(true, Ordering::Release);
+            let wakers = state.complete(None, true);
+            drop(state);
             wakers.for_each(notify);
         }
     }
@@ -249,11 +252,19 @@ pub struct ReadyWait {
     key: Option<usize>,
 }
 
+/// Cached AFD poll slot retained by a [`Socket`](super::Socket) so successive
+/// [`ReadyWait`] operations reuse the same slot without hitting the registry
+/// map or reallocating.
+pub(super) type PollSlotCache = OnceLock<Arc<PollSlot>>;
+
 /// A poll and where it stands, which the wait shares with the system while
 /// the poll is in flight.
-struct PollSlot {
+pub(super) struct PollSlot {
     port: Weak<Shared>,
     socket: RawSocket,
+    /// Set before engine shutdown transitions waiters to `Restart`, allowing
+    /// `ReadyWait::is_waiting` to skip locking `state` on live engines.
+    restarted: AtomicBool,
     /// Where the system writes the poll's outcome; its address names the
     /// poll to cancel it.
     status: UnsafeCell<sys::IoStatusBlock>,
@@ -284,10 +295,13 @@ impl ReadyWait {
     /// [`poll_ready`](ReadyWait::poll_ready) returns, which so goes on with
     /// it rather than ask the socket.
     pub fn is_waiting(&self) -> bool {
-        self.slot
-            .as_ref()
-            .zip(self.key)
-            .is_some_and(|(slot, key)| lock(&slot.state).is_waiting(key))
+        let Some((slot, key)) = self.slot.as_ref().zip(self.key) else {
+            return false;
+        };
+        if !slot.restarted.load(Ordering::Acquire) {
+            return true;
+        }
+        lock(&slot.state).is_waiting(key)
     }
 
     /// Waits for `socket`, a base socket as [`base_socket`] gives it, to have
@@ -314,18 +328,47 @@ impl ReadyWait {
         socket: BorrowedSocket<'_>,
         events: u32,
     ) -> Poll<io::Result<u32>> {
+        self.poll_ready_with(cx, socket, events, None)
+    }
+
+    /// As [`poll_ready`](ReadyWait::poll_ready), reusing `cached` to avoid
+    /// allocating a [`PollSlot`] or locking the AFD registry map per wait.
+    pub(super) fn poll_ready_cached(
+        &mut self,
+        cx: &mut Context<'_>,
+        socket: BorrowedSocket<'_>,
+        events: u32,
+        cached: &PollSlotCache,
+    ) -> Poll<io::Result<u32>> {
+        self.poll_ready_with(cx, socket, events, Some(cached))
+    }
+
+    fn poll_ready_with(
+        &mut self,
+        cx: &mut Context<'_>,
+        socket: BorrowedSocket<'_>,
+        events: u32,
+        cached: Option<&PollSlotCache>,
+    ) -> Poll<io::Result<u32>> {
         if let (Some(slot), Some(key)) = (&self.slot, self.key) {
-            // On Pending, this takes the old waker out past the lock.
-            let mut waker = Some(cx.waker().clone());
             let mut state = lock(&slot.state);
-            let result = match state.progress(key, &mut waker) {
-                Progress::Pending => return Poll::Pending,
+            let (progress, replaced) = state.progress(key, cx.waker());
+            let result = match progress {
+                Progress::Pending => {
+                    drop(state);
+                    drop(replaced);
+                    return Poll::Pending;
+                }
                 Progress::Ready(found) => Some(found.map_err(status_error)),
                 Progress::Rearm if slot.socket == socket.as_raw_socket() => {
                     // A wider poll still belongs on the original port.
                     // No runtime need be current where this task moved.
-                    match slot.update(&mut state, socket) {
-                        Some(Ok(())) => return Poll::Pending,
+                    match slot.update(&mut state, socket, None) {
+                        Some(Ok(())) => {
+                            drop(state);
+                            drop(replaced);
+                            return Poll::Pending;
+                        }
                         Some(Err(err)) => Some(Err(err)),
                         None => None,
                     }
@@ -334,32 +377,49 @@ impl ReadyWait {
             };
             let saved = state.remove(key);
             drop(state);
+            drop(replaced);
             drop(saved);
             self.key = None;
             if let Some(result) = result {
                 return Poll::Ready(result);
             }
         }
-        let port = port::current_or_foreign()?;
         let raw = socket.as_raw_socket();
-        let slot = match &self.slot {
-            Some(slot) if slot.socket == raw && slot.port.as_ptr() == Arc::as_ptr(&port) => slot,
-            _ => self.slot.insert(port.socket_slot(raw)),
-        };
         let waker = cx.waker().clone();
-        let mut state = lock(&slot.state);
-        let key = state.add(events, waker);
-        if let Err(err) = slot
-            .update(&mut state, socket)
-            .unwrap_or_else(|| Err(port::closed()))
-        {
-            let saved = state.remove(key);
-            drop(state);
-            drop(saved);
-            return Poll::Ready(Err(err));
-        }
-        self.key = Some(key);
-        Poll::Pending
+        // Drop any recovered waker after `with_current_or_foreign` releases
+        // the TLS borrow of `CURRENT`.
+        let mut drop_outside = None;
+        let started = port::with_current_or_foreign(|port| {
+            let slot = match &self.slot {
+                Some(slot) if slot.socket == raw && slot.port.as_ptr() == Arc::as_ptr(port) => slot,
+                _ => self.slot.insert(match cached.and_then(OnceLock::get) {
+                    Some(slot) if slot.socket == raw && slot.port.as_ptr() == Arc::as_ptr(port) => {
+                        Arc::clone(slot)
+                    }
+                    _ => {
+                        let slot = port.socket_slot(raw);
+                        if let Some(cached) = cached {
+                            let _ = cached.set(Arc::clone(&slot));
+                        }
+                        slot
+                    }
+                }),
+            };
+            let mut state = lock(&slot.state);
+            let key = state.add(events, waker);
+            if let Err(err) = slot
+                .update(&mut state, socket, Some(port))
+                .unwrap_or_else(|| Err(port::closed()))
+            {
+                drop_outside = state.remove(key);
+                drop(state);
+                return Err(err);
+            }
+            self.key = Some(key);
+            Ok(())
+        });
+        drop(drop_outside);
+        started.map_or_else(|err| Poll::Ready(Err(err)), |()| Poll::Pending)
     }
 
     /// Ends the wait, if its poll is in flight, and forgets what a poll that
@@ -396,6 +456,7 @@ impl PollSlot {
         Self {
             port,
             socket,
+            restarted: AtomicBool::new(false),
             status: UnsafeCell::new(sys::IoStatusBlock {
                 status: 0,
                 information: 0,
@@ -420,8 +481,16 @@ impl PollSlot {
         self: &Arc<Self>,
         state: &mut Interests,
         socket: BorrowedSocket<'_>,
+        known_port: Option<&Arc<Shared>>,
     ) -> Option<io::Result<()>> {
-        let port = self.port.upgrade()?;
+        let upgraded;
+        let port = match known_port {
+            Some(port) => port,
+            None => {
+                upgraded = self.port.upgrade()?;
+                &upgraded
+            }
+        };
         let mut registry = lock(&port.afd.registry);
         if registry.closed {
             return None;
@@ -429,7 +498,7 @@ impl PollSlot {
         match state.update() {
             Update::Arm(mask) => {
                 let result = registry
-                    .handle(&port)
+                    .handle(port)
                     .and_then(|handle| self.start(handle, socket, mask));
                 if result.is_ok() {
                     // Delivery takes the slot lock before decrementing the count.
@@ -512,11 +581,12 @@ impl PollSlot {
         Err(status_error(status))
     }
 
-    fn complete(&self, closing: bool) -> impl Iterator<Item = Waker> + use<> {
+    fn complete(&self, afd: &Afd, closing: bool) -> impl Iterator<Item = Waker> + use<> {
         let mut state = lock(&self.state);
-        if let Some(port) = self.port.upgrade() {
-            port.afd.in_flight.fetch_sub(1, Ordering::Release);
+        if closing {
+            self.restarted.store(true, Ordering::Release);
         }
+        afd.in_flight.fetch_sub(1, Ordering::Release);
         // SAFETY: the poll has completed, and its completion is being
         // delivered, so the system has finished with the status block,
         // which is read here alone.
@@ -568,11 +638,11 @@ impl Drop for PollSlot {
 ///
 /// `entry` must be the completion of a poll that [`ReadyWait`] started
 /// through a handle of the engine's, which the port hands back once.
-pub(crate) unsafe fn complete(entry: &sys::OverlappedEntry, closing: bool) {
+pub(crate) unsafe fn complete(entry: &sys::OverlappedEntry, afd: &Afd, closing: bool) {
     // SAFETY: by the caller's promise, the completion carries the reference
     // that the poll's start made for the system, which it hands back once.
     let slot = unsafe { Arc::from_raw(entry.overlapped.cast_const().cast::<PollSlot>()) };
-    slot.complete(closing).for_each(notify);
+    slot.complete(afd, closing).for_each(notify);
 }
 
 #[cfg(test)]

@@ -44,13 +44,23 @@ pub(super) fn closed() -> io::Error {
     )
 }
 
-pub(super) fn current_or_foreign() -> io::Result<Arc<Shared>> {
-    if let Some(engine) = Iocp::current() {
-        return Ok(Arc::clone(engine.shared()));
+/// Runs `f` with the current engine's port (without cloning its `Rc` or
+/// `Arc`), or with the process's foreign handle port if no engine is current.
+#[inline]
+pub(super) fn with_current_or_foreign<R>(
+    f: impl FnOnce(&Arc<Shared>) -> io::Result<R>,
+) -> io::Result<R> {
+    let mut f = Some(f);
+    if let Some(result) = Iocp::with_current(|engine| {
+        let f = f.take().expect("closure invoked once");
+        f(engine.shared())
+    }) {
+        return result;
     }
     // This selects the port, not permission to submit: each registry
     // checks admission under the same lock its dispatcher closes.
-    lock(&FOREIGN)
-        .upgrade()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "no ruio completion port is set"))
+    let foreign = lock(&FOREIGN).upgrade().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::Unsupported, "no ruio completion port is set")
+    })?;
+    f.expect("closure not invoked when no engine is current")(&foreign)
 }

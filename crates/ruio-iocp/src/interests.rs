@@ -6,9 +6,13 @@ use std::task::Waker;
 /// AFD reports a closed socket to every waiter, regardless of its mask.
 pub(crate) const LOCAL_CLOSE: u32 = 0x0020;
 
+/// Number of concurrent waiters stored inline per socket without allocating.
+const INLINE_WAITS: usize = 2;
+
 #[derive(Default)]
 pub(crate) struct Interests {
-    waits: Vec<Option<Wait>>,
+    inline: [Option<Wait>; INLINE_WAITS],
+    overflow: Vec<Option<Wait>>,
     poll: Phase,
 }
 
@@ -50,23 +54,44 @@ pub(crate) enum Progress {
 }
 
 impl Interests {
+    #[inline]
+    fn slot(&self, key: usize) -> &Option<Wait> {
+        if key < INLINE_WAITS {
+            &self.inline[key]
+        } else {
+            &self.overflow[key - INLINE_WAITS]
+        }
+    }
+
+    #[inline]
+    fn slot_mut(&mut self, key: usize) -> &mut Option<Wait> {
+        if key < INLINE_WAITS {
+            &mut self.inline[key]
+        } else {
+            &mut self.overflow[key - INLINE_WAITS]
+        }
+    }
+
     pub(crate) fn add(&mut self, events: u32, waker: Waker) -> usize {
         let wait = Some(Wait {
             events,
             state: State::Waiting(Some(waker)),
         });
-        if let Some(key) = self.waits.iter().position(Option::is_none) {
-            self.waits[key] = wait;
-            key
-        } else {
-            self.waits.push(wait);
-            self.waits.len() - 1
+        if let Some(key) = self.inline.iter().position(Option::is_none) {
+            self.inline[key] = wait;
+            return key;
         }
+        if let Some(key) = self.overflow.iter().position(Option::is_none) {
+            self.overflow[key] = wait;
+            return INLINE_WAITS + key;
+        }
+        self.overflow.push(wait);
+        INLINE_WAITS + self.overflow.len() - 1
     }
 
     /// Return the waker so its destructor runs outside the slot lock.
     pub(crate) fn remove(&mut self, key: usize) -> Option<Waker> {
-        self.waits[key].take().and_then(|wait| match wait.state {
+        self.slot_mut(key).take().and_then(|wait| match wait.state {
             State::Waiting(saved) => saved,
             _ => None,
         })
@@ -81,23 +106,32 @@ impl Interests {
     }
 
     pub(crate) fn is_waiting(&self, key: usize) -> bool {
-        self.waits[key]
+        self.slot(key)
             .as_ref()
             .is_some_and(|w| !matches!(w.state, State::Restart))
     }
 
-    pub(crate) fn progress(&mut self, key: usize, waker: &mut Option<Waker>) -> Progress {
-        let wait = self.waits[key].as_mut().expect("registered wait");
+    /// Inspects `key` and refreshes its stored waker only when still waiting
+    /// and the waker changed, returning any replaced waker to drop outside
+    /// the slot lock.
+    pub(crate) fn progress(&mut self, key: usize, waker: &Waker) -> (Progress, Option<Waker>) {
+        let idle = self.poll == Phase::Idle;
+        let wait = self.slot_mut(key).as_mut().expect("registered wait");
         match &mut wait.state {
-            State::Ready(result) => Progress::Ready(*result),
-            State::Restart => Progress::Restart,
+            State::Ready(result) => (Progress::Ready(*result), None),
+            State::Restart => (Progress::Restart, None),
             State::Waiting(saved) => {
-                std::mem::swap(saved, waker);
-                if self.poll == Phase::Idle {
+                let replaced = if saved.as_ref().is_some_and(|old| old.will_wake(waker)) {
+                    None
+                } else {
+                    saved.replace(waker.clone())
+                };
+                let status = if idle {
                     Progress::Rearm
                 } else {
                     Progress::Pending
-                }
+                };
+                (status, replaced)
             }
         }
     }
@@ -106,12 +140,25 @@ impl Interests {
     /// mask, retire the old poll, then wait for its completion before
     /// submitting another. Cancellation alone does not release its slot.
     pub(crate) fn update(&mut self) -> Update {
-        let mask = self
-            .waits
-            .iter()
-            .flatten()
-            .filter_map(|wait| matches!(wait.state, State::Waiting(_)).then_some(wait.events))
-            .reduce(|a, b| a | b);
+        let mut bits = 0u32;
+        let mut any = false;
+        for slot in &self.inline {
+            if let Some(wait) = slot
+                && matches!(wait.state, State::Waiting(_))
+            {
+                bits |= wait.events;
+                any = true;
+            }
+        }
+        if !self.overflow.is_empty() {
+            for wait in self.overflow.iter().flatten() {
+                if matches!(wait.state, State::Waiting(_)) {
+                    bits |= wait.events;
+                    any = true;
+                }
+            }
+        }
+        let mask = any.then_some(bits);
         match (&self.poll, mask) {
             (Phase::Idle, Some(mask)) => {
                 self.poll = Phase::Armed(mask);
@@ -141,9 +188,9 @@ impl Interests {
         self.poll = Phase::Idle;
         let mut first = None;
         let mut rest = Vec::new();
-        for wait in self.waits.iter_mut().flatten() {
+        let mut finish = |wait: &mut Wait| {
             let State::Waiting(waker) = &mut wait.state else {
-                continue;
+                return;
             };
             if let Some(waker) = waker.take()
                 && let Some(another) = first.replace(waker)
@@ -158,12 +205,20 @@ impl Interests {
                     other => {
                         wait.state =
                             State::Ready(other.map(|bits| bits & (wait.events | LOCAL_CLOSE)));
-                        continue;
+                        return;
                     }
                 }
             }
             if closing {
                 wait.state = State::Restart;
+            }
+        };
+        for wait in self.inline.iter_mut().flatten() {
+            finish(wait);
+        }
+        if !self.overflow.is_empty() {
+            for wait in self.overflow.iter_mut().flatten() {
+                finish(wait);
             }
         }
         first.into_iter().chain(rest)
@@ -175,7 +230,7 @@ mod tests {
     use super::*;
 
     fn progress(waits: &mut Interests, key: usize) -> Progress {
-        waits.progress(key, &mut Some(Waker::noop().clone()))
+        waits.progress(key, Waker::noop()).0
     }
 
     #[test]

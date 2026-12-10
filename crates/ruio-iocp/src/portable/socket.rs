@@ -29,6 +29,7 @@ use std::slice;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use super::ready::PollSlotCache;
 use super::{ReadyWait, base_socket, events};
 use crate::net::{RawAddr, family, last_error, linger_of, listening, new_socket, set_linger_of};
 use crate::sys;
@@ -39,6 +40,10 @@ use crate::sys;
 /// is room for, or fail with `WouldBlock`. A caller that has to wait waits
 /// with a [`ReadyWait`] for the socket to be ready.
 pub struct Socket {
+    /// Cached AFD poll slot for the first engine that waits on this socket.
+    /// Declared before `socket` so dropping `Socket` removes the slot from
+    /// its engine's registry before closing the OS socket handle.
+    slot: PollSlotCache,
     socket: OwnedSocket,
     /// The base socket beneath any layered provider's, which the AFD
     /// driver's polls name.
@@ -55,7 +60,11 @@ impl Socket {
     pub fn new(socket: OwnedSocket) -> io::Result<Self> {
         set_nonblocking(&socket, true)?;
         let base = base_socket(socket.as_socket());
-        Ok(Self { socket, base })
+        Ok(Self {
+            slot: PollSlotCache::new(),
+            socket,
+            base,
+        })
     }
 
     /// A TCP socket of `addr`'s family, which starts connecting to `addr`
@@ -209,9 +218,17 @@ impl Socket {
     ///
     /// `WouldBlock`, and what Winsock reports.
     pub fn try_accept(&self) -> io::Result<(Self, SocketAddr)> {
+        let (stream, peer) = self.try_accept_raw()?;
+        Ok((Self::new(stream)?, peer))
+    }
+
+    /// Takes a connection without switching it to nonblocking or querying
+    /// `SIO_BASE_HANDLE`, for callers that immediately adopt it onto an IOCP
+    /// port.
+    pub(crate) fn try_accept_raw(&self) -> io::Result<(OwnedSocket, SocketAddr)> {
         loop {
             match self.with_listener(net::TcpListener::accept) {
-                Ok((stream, peer)) => return Ok((Self::new(stream.into())?, peer)),
+                Ok((stream, peer)) => return Ok((stream.into(), peer)),
                 Err(err) if err.raw_os_error() == Some(sys::WSAECONNRESET) => {}
                 Err(err) => return Err(err),
             }
@@ -251,7 +268,7 @@ impl Socket {
         // it, which is open for as long as the socket is, and so for the
         // borrow.
         let base = unsafe { BorrowedSocket::borrow_raw(self.base) };
-        wait.poll_ready(cx, base, events)
+        wait.poll_ready_cached(cx, base, events, &self.slot)
     }
 
     /// The events of `events`, the bits of [`events`](super::events), that
@@ -293,9 +310,12 @@ impl Socket {
 
     /// The socket, blocking again, as the standard library's are.
     pub fn into_socket(self) -> OwnedSocket {
+        let Self { slot, socket, .. } = self;
+        // Release the cached poll slot before handing out the socket handle.
+        drop(slot);
         // Only a handle that is no socket fails, which this is not.
-        let _ = set_nonblocking(&self.socket, false);
-        self.socket
+        let _ = set_nonblocking(&socket, false);
+        socket
     }
 }
 

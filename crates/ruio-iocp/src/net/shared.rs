@@ -5,6 +5,7 @@ use std::fmt;
 use std::future::Future;
 use std::io;
 use std::net::{self, SocketAddr, ToSocketAddrs};
+use std::os::windows::io::OwnedSocket;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{Context, Poll, ready};
@@ -116,12 +117,18 @@ impl Future for SharedAccept<'_> {
     type Output = io::Result<(TcpStream, SocketAddr)>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        enum Step {
+            Defer,
+            WouldBlock,
+            Ready(io::Result<(TcpStream, SocketAddr)>),
+        }
+
         let this = self.get_mut();
-        let Some(engine) = Iocp::current() else {
+        if Iocp::with_current(|_| ()).is_none() {
             return Poll::Ready(Err(io::Error::other(
                 "the thread has no ruio runtime for the accept to run on",
             )));
-        };
+        }
         let socket = this.listener;
         loop {
             // A wait in flight goes on; one that has completed is done with,
@@ -131,21 +138,34 @@ impl Future for SharedAccept<'_> {
             {
                 return Poll::Ready(Err(err));
             }
-            // The accept costs no turn of the port, so it waits for one once
-            // as many operations have finished as they started as may
-            // between two.
-            if engine.at_once_spent() {
-                cx.waker().wake_by_ref();
-                return Poll::Pending;
-            }
-            match socket.try_accept() {
-                Ok((accepted, peer)) => {
-                    engine.finished_at_once();
-                    return Poll::Ready(adopt(accepted, &engine).map(|stream| (stream, peer)));
+            let Some(step) = Iocp::with_current(|engine| {
+                // The accept costs no turn of the port, so it waits for one once
+                // as many operations have finished as they started as may
+                // between two.
+                if engine.at_once_spent() {
+                    return Step::Defer;
                 }
-                // Another engine took the connection first, or none came.
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
-                Err(err) => return Poll::Ready(Err(err)),
+                match socket.try_accept_raw() {
+                    Ok((accepted, peer)) => {
+                        engine.finished_at_once();
+                        Step::Ready(adopt(accepted, engine).map(|stream| (stream, peer)))
+                    }
+                    // Another engine took the connection first, or none came.
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => Step::WouldBlock,
+                    Err(err) => Step::Ready(Err(err)),
+                }
+            }) else {
+                return Poll::Ready(Err(io::Error::other(
+                    "the thread has no ruio runtime for the accept to run on",
+                )));
+            };
+            match step {
+                Step::Defer => {
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                Step::Ready(result) => return Poll::Ready(result),
+                Step::WouldBlock => {}
             }
             match socket.poll_ready(cx, events::READABLE, &mut this.wait) {
                 Poll::Pending => return Poll::Pending,
@@ -165,12 +185,13 @@ impl fmt::Debug for SharedAccept<'_> {
     }
 }
 
-/// The stream of `accepted`, a connection's socket that the listener made
-/// nonblocking, as it made itself, blocking again and on the port of
-/// `engine`. It was made by an accept on a socket opened for overlapped I/O,
-/// as it is, and so is one.
-fn adopt(accepted: portable::Socket, engine: &Iocp) -> io::Result<TcpStream> {
-    let stream = net::TcpStream::from(accepted.into_socket());
+/// The stream of `accepted`, a connection's socket accepted from a
+/// nonblocking listener (Windows inherits nonblocking mode from the listener),
+/// switched back to blocking for IOCP/linger semantics and attached to
+/// `engine`'s port.
+fn adopt(accepted: OwnedSocket, engine: &Iocp) -> io::Result<TcpStream> {
+    let stream = net::TcpStream::from(accepted);
+    let _ = stream.set_nonblocking(false);
     let stream = IoHandle::on(Rc::new(Socket::new(stream)), engine.clone())?;
     Ok(TcpStream::new(stream))
 }

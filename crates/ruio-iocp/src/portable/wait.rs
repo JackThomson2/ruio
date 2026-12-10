@@ -142,13 +142,17 @@ impl HandleWait {
         cx: &mut Context<'_>,
         handle: BorrowedHandle<'_>,
     ) -> Poll<io::Result<()>> {
-        let mut next = cx.waker().clone();
         if let Some(slot) = &self.slot {
             let mut state = slot.lock();
             match &mut *state {
                 State::Waiting { waker, .. } => {
-                    // Drop the replaced waker after releasing the lock.
-                    std::mem::swap(waker, &mut next);
+                    let replaced = if waker.will_wake(cx.waker()) {
+                        None
+                    } else {
+                        Some(std::mem::replace(waker, cx.waker().clone()))
+                    };
+                    drop(state);
+                    drop(replaced);
                     return Poll::Pending;
                 }
                 State::Ready(_) => {
@@ -164,15 +168,20 @@ impl HandleWait {
                 }
             }
         }
-        let port = port::current_or_foreign()?;
-        let slot = match &self.slot {
-            Some(slot) => slot,
-            None => self.slot.insert(Arc::new(Slot::new()?)),
-        };
-        if slot.start(&port, handle, next)? {
-            return Poll::Ready(Ok(()));
+        let mut next = Some(cx.waker().clone());
+        let started = port::with_current_or_foreign(|port| {
+            let slot = match &self.slot {
+                Some(slot) => slot,
+                None => self.slot.insert(Arc::new(Slot::new()?)),
+            };
+            slot.start(port, handle, &mut next)
+        });
+        drop(next);
+        match started {
+            Ok(true) => Poll::Ready(Ok(())),
+            Ok(false) => Poll::Pending,
+            Err(err) => Poll::Ready(Err(err)),
         }
-        Poll::Pending
     }
 
     /// Ends the wait, if it has started, and forgets a signal it was to
@@ -231,7 +240,7 @@ impl Slot {
         self: &Arc<Self>,
         engine: &Arc<Shared>,
         handle: BorrowedHandle<'_>,
-        waker: Waker,
+        waker: &mut Option<Waker>,
     ) -> io::Result<bool> {
         let key = self.key();
         let mut registry = engine.waits.lock();
@@ -244,12 +253,12 @@ impl Slot {
         engine
             .waits
             .count
-            .store(registry.armed.len(), Ordering::SeqCst);
+            .store(registry.armed.len(), Ordering::Release);
         let result = self.packet.associate(engine, handle, key);
         if matches!(result, Ok(false)) {
             *self.lock() = State::Waiting {
                 engine: Arc::clone(engine),
-                waker,
+                waker: waker.take().expect("waker supplied once"),
             };
         } else {
             engine.waits.remove(&mut registry, key);
@@ -339,13 +348,14 @@ impl Waits {
     }
 
     /// How many waits the engine has.
+    #[inline]
     pub(crate) fn count(&self) -> usize {
-        self.count.load(Ordering::SeqCst)
+        self.count.load(Ordering::Acquire)
     }
 
     fn remove(&self, registry: &mut Registry, key: usize) -> Option<Arc<Slot>> {
         let slot = registry.armed.remove(&key)?;
-        self.count.store(registry.armed.len(), Ordering::SeqCst);
+        self.count.store(registry.armed.len(), Ordering::Release);
         Some(slot)
     }
 
@@ -405,7 +415,7 @@ impl Waits {
                 }
                 Packet::Native(_) => true,
             });
-            self.count.store(registry.armed.len(), Ordering::SeqCst);
+            self.count.store(registry.armed.len(), Ordering::Release);
         }
         // Admission is now closed. Join pool callbacks without holding the
         // registry gate; unrelated foreign waiters must not be blocked by
@@ -434,7 +444,7 @@ impl Waits {
             let mut registry = self.lock();
             debug_assert!(registry.closed);
             let remaining = std::mem::take(&mut registry.armed);
-            self.count.store(0, Ordering::SeqCst);
+            self.count.store(0, Ordering::Release);
             remaining
         };
         for slot in remaining.into_values() {
@@ -660,8 +670,9 @@ mod tests {
         drop(engine);
         let (thread, end) = thread_to_end();
         let slot = Arc::new(Slot::new().unwrap());
+        let mut waker = Some(Waker::noop().clone());
         let error = slot
-            .start(&port, thread.as_handle(), Waker::noop().clone())
+            .start(&port, thread.as_handle(), &mut waker)
             .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
         assert_eq!(port.waits.count(), 0);
