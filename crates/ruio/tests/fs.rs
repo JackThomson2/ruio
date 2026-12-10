@@ -90,6 +90,82 @@ fn pattern(len: usize) -> Vec<u8> {
 }
 
 #[cfg(ruio_uring)]
+#[test]
+fn vectored_write_frames_hold_one_buffer_collection() {
+    use std::mem::size_of;
+
+    // Measure the return types without opening a file or creating a ring.
+    fn frame_size<F>(_: impl FnOnce(&'static File) -> F) -> usize {
+        size_of::<F>()
+    }
+
+    let current = [
+        frame_size(|file| file.write_vectored([""; 1])),
+        frame_size(|file| file.write_vectored([""; 65])),
+    ];
+    let positioned = [
+        frame_size(|file| file.write_vectored_at([""; 1], 0)),
+        frame_size(|file| file.write_vectored_at([""; 65], 0)),
+    ];
+    let growth = size_of::<[&str; 64]>();
+    for [small, large] in [current, positioned] {
+        assert_eq!(large, small + growth);
+    }
+}
+
+#[cfg(ruio_uring)]
+#[ruio::test]
+async fn vectored_writes_validate_on_poll_and_return_the_buffers() -> io::Result<()> {
+    use std::cell::Cell;
+    use std::marker::PhantomPinned;
+    use std::rc::Rc;
+
+    use ruio::buf::{BufResult, IoBufs};
+
+    struct Bufs {
+        inspected: Rc<Cell<bool>>,
+        _pin: PhantomPinned,
+    }
+
+    // SAFETY: all 1025 entries refer to the same immutable, static byte.
+    unsafe impl IoBufs for Bufs {
+        fn buf_count(&self) -> usize {
+            self.inspected.set(true);
+            1025
+        }
+
+        fn buf(&self, index: usize) -> (*const u8, usize) {
+            assert!(index < 1025);
+            (b"x".as_ptr(), 1)
+        }
+    }
+
+    async fn check<F: Future<Output = BufResult<usize, Bufs>>>(write: impl Fn(Bufs) -> F) {
+        let inspected = Rc::new(Cell::new(false));
+        let make_bufs = || Bufs {
+            inspected: Rc::clone(&inspected),
+            _pin: PhantomPinned,
+        };
+
+        drop(write(make_bufs()));
+        assert!(!inspected.get());
+
+        let write = write(make_bufs());
+        assert!(!inspected.get());
+        let (written, bufs) = within(write).await;
+        assert_eq!(written.unwrap_err().kind(), ErrorKind::InvalidInput);
+        assert!(inspected.get());
+        assert!(Rc::ptr_eq(&bufs.inspected, &inspected));
+    }
+
+    let scratch = Scratch::new("vectored-validation");
+    let file = File::create(scratch.path("file")).await?;
+    check(|bufs| file.write_vectored(bufs)).await;
+    check(|bufs| file.write_vectored_at(bufs, 0)).await;
+    Ok(())
+}
+
+#[cfg(ruio_uring)]
 #[ruio::test]
 async fn vectored_io_scatters_a_short_read_without_moving_the_file_position() -> io::Result<()> {
     let scratch = Scratch::new("vectored");

@@ -1,9 +1,10 @@
+use std::future::Future;
 use std::io;
 use std::ops::Range;
 
 use ruio_uring::buf::{BufResult, FixedBuf, IoBufMut, IoBufs};
 use ruio_uring::ops::{ReadV, ReadVFixed, WriteV, WriteVFixed};
-use ruio_uring::{Fd, Operation};
+use ruio_uring::{Fd, Op, Operation};
 
 use super::File;
 
@@ -41,9 +42,8 @@ impl File {
 
     /// Gathers a write at the file's position from owned buffers, advancing
     /// that position; see [`Self::write`] and [`Self::write_vectored_at`].
-    pub async fn write_vectored<B: IoBufs>(&self, bufs: B) -> BufResult<usize, B> {
-        self.vectored(|fd, polled| WriteV::new(fd, bufs).map(|op| op.polled(polled)))
-            .await
+    pub fn write_vectored<B: IoBufs>(&self, bufs: B) -> impl Future<Output = BufResult<usize, B>> {
+        self.vectored(move |fd, polled| WriteV::new(fd, bufs).map(|op| op.polled(polled)))
     }
 
     /// Gathers the initialized bytes of owned buffers in order into one
@@ -55,9 +55,12 @@ impl File {
     ///
     /// `InvalidInput` for more than 1024 buffers or more than `i32::MAX`
     /// initialized bytes. Other errors are as for [`Self::write_at`].
-    pub async fn write_vectored_at<B: IoBufs>(&self, bufs: B, offset: u64) -> BufResult<usize, B> {
-        self.vectored(|fd, polled| WriteV::at(fd, bufs, offset).map(|op| op.polled(polled)))
-            .await
+    pub fn write_vectored_at<B: IoBufs>(
+        &self,
+        bufs: B,
+        offset: u64,
+    ) -> impl Future<Output = BufResult<usize, B>> {
+        self.vectored(move |fd, polled| WriteV::at(fd, bufs, offset).map(|op| op.polled(polled)))
     }
 
     /// Scatters a read from `offset` into `ranges` of **one** registered
@@ -109,17 +112,35 @@ impl File {
         .await
     }
 
-    async fn vectored<B, O>(
+    fn vectored<B, O>(
         &self,
         make: impl FnOnce(Fd, bool) -> Result<O, (io::Error, B)>,
-    ) -> BufResult<usize, B>
+    ) -> impl Future<Output = BufResult<usize, B>>
     where
         O: Operation<Output = BufResult<usize, B>>,
     {
-        let (driver, fd, polled) = self.io_target();
-        match make(fd, polled) {
-            Ok(op) => driver.op(op).await,
-            Err((err, buf)) => (Err(err), buf),
+        // The constructor and the Op take turns owning the same inline
+        // collection. Await the Op by reference so it stays in that slot.
+        enum State<'a, M, O: Operation> {
+            Prepare(&'a File, Option<M>),
+            Prepared(Op<O>),
+        }
+
+        let mut state = State::Prepare(self, Some(make));
+        async move {
+            loop {
+                match &mut state {
+                    State::Prepare(file, make) => {
+                        let (driver, fd, polled) = file.io_target();
+                        let make = make.take().expect("operation is prepared once");
+                        match make(fd, polled) {
+                            Ok(op) => state = State::Prepared(driver.op(op)),
+                            Err((err, buf)) => return (Err(err), buf),
+                        }
+                    }
+                    State::Prepared(op) => return op.await,
+                }
+            }
         }
     }
 }
