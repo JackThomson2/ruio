@@ -209,6 +209,17 @@ impl Registration {
         reader.installed.get() && !reader.ready.get()
     }
 
+    /// Estimate of unread bytes reported by the latest `EVFILT_READ` event
+    /// (`kevent64_s.data`), less bytes already consumed via
+    /// [`stream_read`](Self::stream_read). Returns `0` before any read event
+    /// has arrived or after [`clear_ready`](Self::clear_ready) marks the
+    /// descriptor drained.
+    #[inline]
+    pub fn read_available(&self) -> usize {
+        let left = self.0.reader.left.get();
+        if left > 0 { left as usize } else { 0 }
+    }
+
     /// Whether a syscall in `interest` may make progress. A read may not
     /// once [`clear_ready`](Self::clear_ready) has recorded that one would
     /// block, until the read filter reports readiness again. A write is
@@ -224,6 +235,7 @@ impl Registration {
     pub fn clear_ready(&self, interest: Interest) {
         if interest == Interest::Readable {
             self.0.reader.ready.set(false);
+            self.0.reader.left.set(0);
         }
     }
 

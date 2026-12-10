@@ -442,8 +442,12 @@ impl Group {
 
         // Use `recvmsg_x` when no EOF flag is set: `recvmsg_x` does not report
         // `shutdown(SHUT_RD)` as a 0-length nameless packet, so `EV_EOF` events
-        // fall back to single `recvmsg`.
+        // fall back to single `recvmsg`. When `event.data` (`sb_cc`) exceeds
+        // an Ethernet MTU, switch straight to batching on a cold burst.
         let can_batch = event.flags & libc::EV_EOF == 0 && msgx::recv_available();
+        if can_batch && !scratch.prefer_batch() && event.data > 2048 {
+            scratch.note_burst();
+        }
         let mut remaining = native::BATCH;
         if can_batch && scratch.prefer_batch() {
             loop {
