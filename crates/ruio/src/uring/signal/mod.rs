@@ -116,22 +116,12 @@ loom::lazy_static! {
 }
 
 impl Events {
-    /// The once cell publishes the globals separately from the handler's
-    /// descriptor. The fast path does not publish the descriptor.
-    fn globals<G>(
-        &self,
-        get: impl FnOnce() -> Option<G>,
-        initialize: impl FnOnce() -> io::Result<G>,
-        fd: impl FnOnce(&G) -> RawFd,
-    ) -> io::Result<G> {
-        if let Some(globals) = get() {
-            return Ok(globals);
-        }
-        let globals = initialize()?;
-        // Another thread's eventfd may have won; use the one kept.
+    /// Publishes the descriptor the handlers write to. Whoever finds the
+    /// globals goes on to install a handler, so it is published with them,
+    /// before they can be found.
+    fn publish(&self, fd: RawFd) {
         // Release: a handler that reads the descriptor sees it made.
-        self.fd.store(fd(&globals), Ordering::Release);
-        Ok(globals)
+        self.fd.store(fd, Ordering::Release);
     }
 
     fn notify(&self, index: usize, write: impl FnOnce(RawFd)) {
@@ -177,11 +167,10 @@ struct Globals {
 static GLOBALS: OnceLock<Globals> = OnceLock::new();
 
 fn globals() -> io::Result<&'static Globals> {
-    EVENTS.globals(
-        || GLOBALS.get(),
-        init_globals,
-        |globals| globals.event.as_raw_fd(),
-    )
+    match GLOBALS.get() {
+        Some(globals) => Ok(globals),
+        None => init_globals(),
+    }
 }
 
 fn init_globals() -> io::Result<&'static Globals> {
@@ -192,10 +181,15 @@ fn init_globals() -> io::Result<&'static Globals> {
     }
     // SAFETY: the descriptor is new, and owned by nobody else.
     let event = PortableFd::new(unsafe { OwnedFd::from_raw_fd(fd) });
-    Ok(GLOBALS.get_or_init(|| Globals {
-        event,
-        senders: [const { OnceLock::new() }; SIGNALS],
-        install: Mutex::new(()),
+    // Another thread's eventfd may win, and then this one is closed: the
+    // handlers use the one the globals keep.
+    Ok(GLOBALS.get_or_init(|| {
+        EVENTS.publish(event.as_raw_fd());
+        Globals {
+            event,
+            senders: [const { OnceLock::new() }; SIGNALS],
+            install: Mutex::new(()),
+        }
     }))
 }
 

@@ -1,33 +1,57 @@
-use loom::sync::{Arc, Mutex};
+use loom::sync::Arc;
+use loom::sync::atomic::AtomicBool;
 use loom::thread;
 
-use super::{AtomicU64, EVENTS, Ordering};
+use super::{AtomicI32, AtomicU64, EVENTS, Ordering};
 
+/// A once cell as `OnceLock` publishes: the initializer sets `ready` with a
+/// release store after the value, which a reader acquires. The value is a
+/// token for the globals.
+#[derive(Default)]
+struct OnceCell {
+    ready: AtomicBool,
+    value: AtomicI32,
+}
+
+impl OnceCell {
+    fn get(&self) -> Option<i32> {
+        self.ready
+            .load(Ordering::Acquire)
+            .then(|| self.value.load(Ordering::Relaxed))
+    }
+
+    /// Initializes the cell, which only one thread does in the model.
+    fn init(&self, init: impl FnOnce() -> i32) {
+        self.value.store(init(), Ordering::Relaxed);
+        self.ready.store(true, Ordering::Release);
+    }
+}
+
+/// One thread makes the globals as another finds them without making them,
+/// as a thread that goes on to install a handler does. The handler must find
+/// the descriptor the maker published. The cell stands in for the process's
+/// `OnceLock`, and its initializer for the closure of `init_globals`, which
+/// the model holds to publishing the descriptor before the globals can be
+/// found; publishing it after, as another thread's fast path then
+/// finds them, fails the model.
 #[test]
-#[ignore = "the globals fast path can precede eventfd publication"]
-fn handler_after_concurrent_initialization_sees_eventfd() {
+fn a_thread_that_finds_the_globals_finds_the_eventfd() {
     loom::model(|| {
         let events = &*EVENTS;
-        let globals = Arc::new(Mutex::new(None));
-        // Model the once cell's publication, not eventfd creation. Each
-        // initializer offers a different token; only the winner is kept.
-        let initialize = move |globals: &Mutex<Option<i32>>, token| {
-            events
-                .globals(
-                    || *globals.lock().unwrap(),
-                    || Ok(*globals.lock().unwrap().get_or_insert(token)),
-                    |fd| *fd,
-                )
-                .unwrap()
+        let globals = Arc::new(OnceCell::default());
+        let initializer = {
+            let globals = globals.clone();
+            thread::spawn(move || {
+                globals.init(|| {
+                    events.publish(1);
+                    1
+                })
+            })
         };
-
-        let first = globals.clone();
-        let worker = thread::spawn(move || initialize(&first, 1));
-        let fd = initialize(&globals, 2);
-        // The handler can run as soon as this initializer installs it,
-        // without waiting for the other initializer to return.
-        events.notify(0, |event| assert_eq!(event, fd, "unpublished eventfd"));
-        worker.join().unwrap();
+        if let Some(fd) = globals.get() {
+            events.notify(0, |event| assert_eq!(event, fd, "unpublished eventfd"));
+        }
+        initializer.join().unwrap();
     });
 }
 
