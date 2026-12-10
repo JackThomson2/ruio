@@ -1,17 +1,27 @@
+use std::collections::VecDeque;
 use std::fmt;
 use std::future::poll_fn;
 use std::io;
+use std::mem::MaybeUninit;
 use std::net::SocketAddr;
 use std::ops::{Deref, DerefMut};
+use std::os::fd::{AsFd, AsRawFd};
 use std::pin::Pin;
+use std::ptr;
 use std::task::{Context, Poll, Waker, ready};
 
 use ruio_buf::pool::Claim;
+use ruio_kqueue::msgx::{self, MsgHdrX};
 use ruio_kqueue::{Interest, Readiness, Registration};
 
-use super::UdpMessage;
 use super::datagram::Input;
-use crate::buf::{BufBundle, BufLease, BufPool};
+use super::udp_batch::decode_inet_storage;
+use super::{MAX_BYTES, UdpMessage, udp_message, writable};
+use crate::buf::{BufBundle, BufLease, BufPool, IoBufMut};
+
+/// Maximum number of datagrams drained in a single `recvmsg_x` call by
+/// [`RecvStream`] and [`RecvFromStream`].
+const RECV_BATCH: usize = 32;
 
 /// Data arriving on a TCP or Unix stream, or datagrams arriving on a UDP
 /// or Unix datagram socket, received into a [`BufPool`].
@@ -213,8 +223,21 @@ impl fmt::Debug for Datagram {
 trait Receive {
     type Item;
 
+    /// Upper bound on datagrams received in one `recvmsg_x` call for this mode.
+    const MAX_BATCH: usize = RECV_BATCH;
+
     /// Receives into a lease without waiting. Only byte-stream EOF is `None`.
     fn recv(&self, input: Input<'_>, lease: BufLease) -> io::Result<Option<Self::Item>>;
+
+    /// Receives up to `leases.len()` datagrams in one `recvmsg_x` call on a
+    /// native packet socket, returning the first item and pushing the rest into
+    /// `buffered`. Unused leases are dropped before returning.
+    fn recv_batch(
+        &self,
+        socket: &Registration,
+        leases: &mut [Option<BufLease>],
+        buffered: &mut VecDeque<io::Result<Self::Item>>,
+    ) -> io::Result<Option<Self::Item>>;
 }
 
 #[derive(Debug)]
@@ -229,6 +252,70 @@ impl Receive for Payload {
             return Ok(None);
         }
         Ok(Some(BufBundle::of(lease)))
+    }
+
+    fn recv_batch(
+        &self,
+        socket: &Registration,
+        leases: &mut [Option<BufLease>],
+        buffered: &mut VecDeque<io::Result<BufBundle>>,
+    ) -> io::Result<Option<BufBundle>> {
+        let count = leases.len().min(RECV_BATCH);
+        let mut caps = [0usize; RECV_BATCH];
+        let mut overflow = [MaybeUninit::<u8>::uninit(); RECV_BATCH];
+        let mut iovs = [MaybeUninit::<libc::iovec>::uninit(); RECV_BATCH];
+        let mut msgs = [MaybeUninit::<MsgHdrX>::uninit(); RECV_BATCH];
+
+        for i in 0..count {
+            let lease = leases[i].as_mut().expect("caller supplied count leases");
+            let dst = writable(lease);
+            let cap = dst.len().min(MAX_BYTES);
+            caps[i] = cap;
+            let iov_ptr = iovs[i].write(if cap == 0 {
+                libc::iovec {
+                    iov_base: overflow[i].as_mut_ptr().cast(),
+                    iov_len: 1,
+                }
+            } else {
+                libc::iovec {
+                    iov_base: dst.as_mut_ptr().cast(),
+                    iov_len: cap,
+                }
+            });
+            msgs[i].write(MsgHdrX {
+                msg_iov: ptr::from_mut(iov_ptr),
+                msg_iovlen: 1,
+                ..MsgHdrX::EMPTY
+            });
+        }
+
+        // SAFETY: `msgs[..count]` was initialized in the loop above.
+        let msgs = unsafe { msgs[..count].assume_init_mut() };
+        // SAFETY: `socket` is live and each entry points to distinct writable
+        // lease or stack storage valid for this nonblocking call.
+        let received =
+            unsafe { msgx::recvmsg_x(socket.as_fd().as_raw_fd(), msgs, libc::MSG_DONTWAIT) }?;
+        for slot in &mut leases[received..count] {
+            drop(slot.take());
+        }
+        if received == 0 {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+
+        let mut first = None;
+        for i in 0..received {
+            let mut lease = leases[i].take().expect("lease present for received packet");
+            let copied = msgs[i].msg_datalen.min(caps[i]);
+            // SAFETY: `recvmsg_x` initialized the first `copied` bytes of `lease`.
+            unsafe { lease.set_init(copied) };
+            let item = BufBundle::of(lease);
+            if i == 0 {
+                first = Some(item);
+            } else {
+                buffered.push_back(Ok(item));
+            }
+        }
+        Ok(first)
     }
 }
 
@@ -249,6 +336,92 @@ impl Receive for Addressed {
             truncated,
         }))
     }
+
+    fn recv_batch(
+        &self,
+        socket: &Registration,
+        leases: &mut [Option<BufLease>],
+        buffered: &mut VecDeque<io::Result<Datagram>>,
+    ) -> io::Result<Option<Datagram>> {
+        let count = leases.len().min(RECV_BATCH);
+        let mut froms = [MaybeUninit::<libc::sockaddr_storage>::uninit(); RECV_BATCH];
+        let mut caps = [0usize; RECV_BATCH];
+        let mut overflow = [MaybeUninit::<u8>::uninit(); RECV_BATCH];
+        let mut iovs = [[MaybeUninit::<libc::iovec>::uninit(); 2]; RECV_BATCH];
+        let mut msgs = [MaybeUninit::<MsgHdrX>::uninit(); RECV_BATCH];
+        let addr_cap = size_of::<libc::sockaddr_storage>();
+
+        for i in 0..count {
+            let lease = leases[i].as_mut().expect("caller supplied count leases");
+            lease.leave_out(self.headroom);
+            let dst = writable(lease);
+            let cap = dst.len().min(MAX_BYTES);
+            caps[i] = cap;
+            let iovlen = if cap == 0 {
+                iovs[i][0].write(libc::iovec {
+                    iov_base: overflow[i].as_mut_ptr().cast(),
+                    iov_len: 1,
+                });
+                1
+            } else {
+                iovs[i][0].write(libc::iovec {
+                    iov_base: dst.as_mut_ptr().cast(),
+                    iov_len: cap,
+                });
+                iovs[i][1].write(libc::iovec {
+                    iov_base: overflow[i].as_mut_ptr().cast(),
+                    iov_len: 1,
+                });
+                2
+            };
+            msgs[i].write(MsgHdrX {
+                msg_name: froms[i].as_mut_ptr().cast(),
+                msg_namelen: addr_cap as _,
+                msg_iov: iovs[i].as_mut_ptr().cast(),
+                msg_iovlen: iovlen,
+                ..MsgHdrX::EMPTY
+            });
+        }
+
+        // SAFETY: `msgs[..count]` was initialized in the loop above.
+        let msgs = unsafe { msgs[..count].assume_init_mut() };
+        // SAFETY: `socket` is live and each entry points to distinct writable
+        // lease or stack storage valid for this nonblocking call.
+        let received =
+            unsafe { msgx::recvmsg_x(socket.as_fd().as_raw_fd(), msgs, libc::MSG_DONTWAIT) }?;
+        for slot in &mut leases[received..count] {
+            drop(slot.take());
+        }
+        if received == 0 {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+
+        let mut first = None;
+        for i in 0..received {
+            let mut lease = leases[i].take().expect("lease present for received packet");
+            let msg = &msgs[i];
+            // SAFETY: `recvmsg_x` wrote `msg.msg_namelen` bytes of peer address into `froms[i]`.
+            let item = unsafe { decode_inet_storage(&froms[i], msg.msg_namelen) }.map(|from| {
+                let datalen = msg.msg_datalen;
+                let copied = datalen.min(caps[i]);
+                // SAFETY: `recvmsg_x` initialized `copied` bytes of `lease`.
+                unsafe { lease.set_init(copied) };
+                let truncated =
+                    datalen > caps[i] || msg.msg_flags & (libc::MSG_TRUNC | libc::MSG_RCVMORE) != 0;
+                Datagram {
+                    data: lease,
+                    from,
+                    truncated,
+                }
+            });
+            if i == 0 {
+                first = Some(item);
+            } else {
+                buffered.push_back(item);
+            }
+        }
+        first.expect("received > 0").map(Some)
+    }
 }
 
 #[derive(Debug)]
@@ -257,20 +430,38 @@ struct Message;
 impl Receive for Message {
     type Item = UdpMessage;
 
+    const MAX_BATCH: usize = udp_message::MSG_RECV_BATCH;
+
     fn recv(&self, input: Input<'_>, mut data: BufLease) -> io::Result<Option<UdpMessage>> {
         let meta = input.message(&mut data)?;
         Ok(Some(UdpMessage { data, meta }))
     }
+
+    fn recv_batch(
+        &self,
+        socket: &Registration,
+        leases: &mut [Option<BufLease>],
+        buffered: &mut VecDeque<io::Result<UdpMessage>>,
+    ) -> io::Result<Option<UdpMessage>> {
+        udp_message::recv_batch(socket, leases, buffered).map(Some)
+    }
 }
 
 /// A reader either waits for socket readiness or queues a pool claim,
-/// never both. It only holds a checked-out lease during a synchronous read.
+/// never both. It only holds a checked-out lease during a synchronous read
+/// (plus any datagrams already drained by a batched `recvmsg_x` call).
 #[derive(Debug)]
-struct Receiver<'a, R> {
+struct Receiver<'a, R: Receive> {
     input: Input<'a>,
     claim: Claim,
     wait: Option<Readiness>,
     receive: R,
+    buffered: VecDeque<io::Result<R::Item>>,
+    /// Adaptive `recvmsg_x` batch size for native packet sockets. Starts at 1
+    /// so cold pools and single-packet exchanges never over-lease buffers, and
+    /// ramps up to `R::MAX_BATCH` when bursts arrive.
+    batch_limit: u8,
+    consecutive_ready: bool,
     ended: bool,
 }
 
@@ -281,6 +472,9 @@ impl<'a, R: Receive> Receiver<'a, R> {
             claim: Claim::new(pool),
             wait: None,
             receive,
+            buffered: VecDeque::new(),
+            batch_limit: 1,
+            consecutive_ready: false,
             ended: false,
         }
     }
@@ -305,11 +499,89 @@ impl<'a, R: Receive> Receiver<'a, R> {
         self.claim.poll_take(cx).map(Ok)
     }
 
+    fn recv_into(&mut self, first: BufLease) -> io::Result<Option<R::Item>> {
+        let Input::Packet(registration) = self.input else {
+            return self.receive.recv(self.input, first);
+        };
+        if !msgx::recv_available() {
+            return self.receive.recv(self.input, first);
+        }
+        if self.batch_limit == 1 && self.consecutive_ready {
+            self.batch_limit = 8.min(R::MAX_BATCH as u8);
+        }
+        let want = usize::from(self.batch_limit).min(R::MAX_BATCH);
+        if want <= 1 {
+            return self.receive.recv(self.input, first);
+        }
+        let mut leases: [Option<BufLease>; RECV_BATCH] = [const { None }; RECV_BATCH];
+        leases[0] = Some(first);
+        let mut count = 1;
+        while count < want {
+            let Some(extra) = self.claim.take() else {
+                break;
+            };
+            leases[count] = Some(extra);
+            count += 1;
+        }
+        if count < 2 {
+            let lease = leases[0].take().expect("first lease present");
+            return self.receive.recv(self.input, lease);
+        }
+        let before = self.buffered.len();
+        match self
+            .receive
+            .recv_batch(registration, &mut leases[..count], &mut self.buffered)
+        {
+            Ok(Some(item)) => {
+                let got = 1 + (self.buffered.len() - before);
+                if got == count {
+                    self.batch_limit = self.batch_limit.saturating_mul(2).min(R::MAX_BATCH as u8);
+                } else if got <= 1 {
+                    self.batch_limit = (self.batch_limit / 2).max(1);
+                } else if got * 2 < count {
+                    // Track actual burst depth closely so we don't repeatedly
+                    // lease and return unused pool buffers on partial bursts.
+                    let target = got.next_power_of_two().clamp(2, R::MAX_BATCH);
+                    self.batch_limit = target as u8;
+                }
+                Ok(Some(item))
+            }
+            Err(err)
+                if matches!(
+                    err.raw_os_error(),
+                    Some(libc::ENOSYS | libc::EOPNOTSUPP | libc::ENOTSUP)
+                ) =>
+            {
+                let lease = leases[0].take().expect("first lease present");
+                for slot in &mut leases[1..count] {
+                    drop(slot.take());
+                }
+                self.batch_limit = 1;
+                self.receive.recv(self.input, lease)
+            }
+            other => other,
+        }
+    }
+
     fn step(&mut self, mut cx: Option<&mut Context<'_>>) -> Poll<Option<io::Result<R::Item>>> {
         if self.ended {
             return Poll::Ready(None);
         }
         let mut noop = Context::from_waker(Waker::noop());
+        if !self.buffered.is_empty() {
+            let budget = ready!(crate::coop::poll_proceed(
+                cx.as_deref_mut().unwrap_or(&mut noop)
+            ));
+            let item = self
+                .buffered
+                .pop_front()
+                .expect("buffered checked non-empty");
+            budget.made_progress();
+            return match item {
+                Ok(item) => Poll::Ready(Some(Ok(item))),
+                Err(err) => self.finish(Err(err)),
+            };
+        }
         loop {
             // A synchronous probe tries the socket directly, except on a byte
             // stream whose installed edge-triggered read filter already knows
@@ -337,12 +609,13 @@ impl<'a, R: Receive> Receiver<'a, R> {
                 cx.as_deref_mut().unwrap_or(&mut noop)
             ));
             let result = match ready!(self.poll_lease(cx.as_deref_mut())) {
-                Ok(lease) => self.receive.recv(self.input, lease),
+                Ok(lease) => self.recv_into(lease),
                 Err(err) => Err(err),
             };
             match result {
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    self.consecutive_ready = false;
                     let registration = self.input.registration();
                     registration.clear_ready(Interest::Readable);
                     if cx.is_none() {
@@ -351,6 +624,7 @@ impl<'a, R: Receive> Receiver<'a, R> {
                     self.wait = Some(registration.ready(Interest::Readable));
                 }
                 Ok(Some(item)) => {
+                    self.consecutive_ready = true;
                     self.wait = None;
                     budget.made_progress();
                     return Poll::Ready(Some(Ok(item)));
@@ -366,6 +640,7 @@ impl<'a, R: Receive> Receiver<'a, R> {
     fn finish(&mut self, result: io::Result<Option<R::Item>>) -> Poll<Option<io::Result<R::Item>>> {
         self.ended = true;
         self.wait = None;
+        self.buffered.clear();
         self.claim.cancel();
         Poll::Ready(result.transpose())
     }
@@ -378,12 +653,12 @@ impl<'a, R: Receive> Receiver<'a, R> {
     }
 
     async fn next(&mut self) -> Option<io::Result<R::Item>> {
-        struct Cancel<'a, 's, R> {
+        struct Cancel<'a, 's, R: Receive> {
             receiver: &'a mut Receiver<'s, R>,
             pending: bool,
         }
 
-        impl<R> Drop for Cancel<'_, '_, R> {
+        impl<R: Receive> Drop for Cancel<'_, '_, R> {
             fn drop(&mut self) {
                 if self.pending {
                     self.receiver.wait = None;

@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::ffi::CStr;
 use std::io::{self, IoSlice};
 use std::mem::MaybeUninit;
@@ -9,15 +10,17 @@ use std::sync::OnceLock;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use ruio_kqueue::msgx::{self, MsgHdrX};
 use ruio_kqueue::{Interest, Registration};
 use socket2::{MsgHdr, SockAddr, SockAddrStorage, SockRef};
 
 use super::op::Operation;
+use super::udp_batch::decode_inet_storage;
 use super::{
-    EcnCodepoint, MAX_BYTES, UdpCapabilities, UdpRecvMeta, UdpRecvOptions, UdpSendMeta, inet,
-    initialized, interrupted, writable,
+    EcnCodepoint, MAX_BYTES, UdpCapabilities, UdpMessage, UdpRecvMeta, UdpRecvOptions, UdpSendMeta,
+    inet, initialized, interrupted, writable,
 };
-use crate::buf::{BufResult, IoBuf, IoBufMut};
+use crate::buf::{BufLease, BufResult, IoBuf, IoBufMut};
 
 // The legacy RFC 2292 option can be inherited from an adopted socket.
 const IPV6_2292PKTINFO: libc::c_int = 19;
@@ -77,7 +80,7 @@ pub(super) fn configure(
     Ok(capabilities)
 }
 
-fn unavailable(err: &io::Error) -> bool {
+pub(super) fn unavailable(err: &io::Error) -> bool {
     matches!(
         err.raw_os_error(),
         Some(libc::ENOPROTOOPT | libc::EOPNOTSUPP | libc::ENOTSUP)
@@ -165,7 +168,8 @@ pub(super) fn check_adoption(socket: &SockRef<'_>) -> io::Result<()> {
 
 // Darwin aligns both control headers and their padding to four bytes.
 #[repr(align(4))]
-struct Control<const N: usize>([u8; N]);
+#[derive(Clone, Copy)]
+pub(super) struct Control<const N: usize>(pub(super) [u8; N]);
 
 #[repr(align(4))]
 struct UninitControl<const N: usize>([MaybeUninit<u8>; N]);
@@ -181,7 +185,7 @@ const fn cmsg_space(len: usize) -> usize {
 }
 
 const HEADER: usize = cmsg_len(0);
-const SEND_CONTROL: usize =
+pub(super) const SEND_CONTROL: usize =
     cmsg_space(size_of::<libc::in6_pktinfo>()) + cmsg_space(size_of::<libc::c_int>());
 
 /// Appends one ancillary record to a zeroed buffer.
@@ -272,7 +276,11 @@ fn ipv4_send_ecn() -> bool {
     })
 }
 
-fn send(socket: &SockRef<'_>, data: &[u8], meta: UdpSendMeta) -> io::Result<usize> {
+pub(super) fn encode_send_control(
+    socket: &SockRef<'_>,
+    meta: UdpSendMeta,
+    control: &mut Control<SEND_CONTROL>,
+) -> io::Result<usize> {
     if meta.segment_size.is_some() {
         return Err(io::ErrorKind::Unsupported.into());
     }
@@ -282,7 +290,6 @@ fn send(socket: &SockRef<'_>, data: &[u8], meta: UdpSendMeta) -> io::Result<usiz
         return Err(io::ErrorKind::Unsupported.into());
     }
     let ipv4 = meta.destination.ip().to_canonical().is_ipv4();
-    let mut control = Control([0; SEND_CONTROL]);
     let mut len = 0;
     if let Some(src) = meta.src_ip {
         let src = src.to_canonical();
@@ -342,6 +349,12 @@ fn send(socket: &SockRef<'_>, data: &[u8], meta: UdpSendMeta) -> io::Result<usiz
         // SAFETY: c_int has no padding.
         len += unsafe { push_control(&mut control.0[len..], level, kind, ecn as libc::c_int) };
     }
+    Ok(len)
+}
+
+pub(super) fn send(socket: &SockRef<'_>, data: &[u8], meta: UdpSendMeta) -> io::Result<usize> {
+    let mut control = Control([0; SEND_CONTROL]);
+    let len = encode_send_control(socket, meta, &mut control)?;
 
     let addr = SockAddr::from(meta.destination);
     let iov = [IoSlice::new(data)];
@@ -406,6 +419,108 @@ pub(super) fn recv<B: IoBufMut>(socket: &Registration, buf: &mut B) -> io::Resul
     let control_bytes = unsafe { control.0[..written].assume_init_ref() };
     decode_controls(control_bytes, &mut meta);
     Ok(meta)
+}
+
+/// Maximum number of UDP messages received in one `recvmsg_x` call by
+/// [`RecvMsgStream`](super::RecvMsgStream).
+pub(super) const MSG_RECV_BATCH: usize = 16;
+
+/// Receives up to `leases.len()` (capped at [`MSG_RECV_BATCH`]) datagrams and
+/// their ancillary data in one `recvmsg_x` call, returning the first item and
+/// appending any additional items to `buffered`.
+pub(super) fn recv_batch(
+    socket: &Registration,
+    leases: &mut [Option<BufLease>],
+    buffered: &mut VecDeque<io::Result<UdpMessage>>,
+) -> io::Result<UdpMessage> {
+    let count = leases.len().min(MSG_RECV_BATCH);
+    let mut controls =
+        [const { UninitControl([MaybeUninit::<u8>::uninit(); 512]) }; MSG_RECV_BATCH];
+    let mut peers = [MaybeUninit::<libc::sockaddr_storage>::uninit(); MSG_RECV_BATCH];
+    let mut overflow = [MaybeUninit::<u8>::uninit(); MSG_RECV_BATCH];
+    let mut caps = [0usize; MSG_RECV_BATCH];
+    let mut iovs = [[MaybeUninit::<libc::iovec>::uninit(); 2]; MSG_RECV_BATCH];
+    let mut msgs = [MaybeUninit::<MsgHdrX>::uninit(); MSG_RECV_BATCH];
+
+    let addr_cap = size_of::<libc::sockaddr_storage>();
+    let control_cap = 512usize;
+    for i in 0..count {
+        let lease = leases[i].as_mut().expect("caller supplied count leases");
+        let dst = writable(lease);
+        let cap = dst.len().min(MAX_BYTES);
+        caps[i] = cap;
+        let iovlen = if cap == 0 {
+            iovs[i][0].write(libc::iovec {
+                iov_base: overflow[i].as_mut_ptr().cast(),
+                iov_len: 1,
+            });
+            1
+        } else {
+            iovs[i][0].write(libc::iovec {
+                iov_base: dst.as_mut_ptr().cast(),
+                iov_len: cap,
+            });
+            iovs[i][1].write(libc::iovec {
+                iov_base: overflow[i].as_mut_ptr().cast(),
+                iov_len: 1,
+            });
+            2
+        };
+        msgs[i].write(MsgHdrX {
+            msg_name: peers[i].as_mut_ptr().cast(),
+            msg_namelen: addr_cap as _,
+            msg_iov: iovs[i].as_mut_ptr().cast(),
+            msg_iovlen: iovlen,
+            msg_control: controls[i].0.as_mut_ptr().cast(),
+            msg_controllen: control_cap as _,
+            msg_flags: 0,
+            msg_datalen: 0,
+        });
+    }
+
+    // SAFETY: `msgs[..count]` was initialized in the loop above.
+    let msgs = unsafe { msgs[..count].assume_init_mut() };
+    // SAFETY: `socket` is live and every pointer in `msgs` covers
+    // distinct writable storage valid for this nonblocking call.
+    let received =
+        unsafe { msgx::recvmsg_x(socket.as_fd().as_raw_fd(), msgs, libc::MSG_DONTWAIT) }?;
+    // Release unused leases back to the pool before returning.
+    for slot in &mut leases[received..count] {
+        drop(slot.take());
+    }
+    if received == 0 {
+        return Err(io::ErrorKind::WouldBlock.into());
+    }
+
+    let mut first = None;
+    for i in 0..received {
+        let mut data = leases[i].take().expect("lease present for received packet");
+        let msg = &msgs[i];
+        // SAFETY: `recvmsg_x` wrote `msg.msg_namelen` bytes of peer address into `peers[i]`.
+        let item = unsafe { decode_inet_storage(&peers[i], msg.msg_namelen) }.map(|peer| {
+            let mut meta = UdpRecvMeta::new(peer);
+            let datalen = msg.msg_datalen;
+            let copied = datalen.min(caps[i]);
+            // SAFETY: `recvmsg_x` initialized `copied` bytes of `data`.
+            unsafe { data.set_init(copied) };
+            meta.payload_truncated =
+                datalen > caps[i] || msg.msg_flags & (libc::MSG_TRUNC | libc::MSG_RCVMORE) != 0;
+            let clen = msg.msg_controllen as usize;
+            meta.control_truncated = msg.msg_flags & libc::MSG_CTRUNC != 0 || clen > control_cap;
+            let written = clen.min(control_cap);
+            // SAFETY: `recvmsg_x` initialized the first `written` bytes of
+            // `controls[i].0`.
+            let control_bytes = unsafe { controls[i].0[..written].assume_init_ref() };
+            decode_controls(control_bytes, &mut meta);
+            UdpMessage { data, meta }
+        });
+        if i == 0 {
+            first = Some(item);
+        } else {
+            buffered.push_back(item);
+        }
+    }
+    first.expect("received > 0")
 }
 
 // Instantiate only for the integer-only ABI structures below. In

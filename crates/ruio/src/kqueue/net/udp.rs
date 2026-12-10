@@ -6,8 +6,9 @@ use socket2::SockRef;
 
 use super::datagram::Input;
 use super::{
-    Read, RecvFrom, RecvFromStream, RecvMsgStream, RecvStream, SendMsg, SendTo, UdpCapabilities,
-    UdpRecvOptions, UdpSendMeta, Write, current, first_bound, inet, udp_message,
+    Read, RecvFrom, RecvFromStream, RecvMsgStream, RecvStream, SendBatch, SendMsg, SendMsgBatch,
+    SendTo, SendToBatch, UdpCapabilities, UdpRecvOptions, UdpSendMeta, Write, current, first_bound,
+    inet, udp_message,
 };
 use crate::buf::{BufPool, IoBuf, IoBufMut};
 
@@ -134,6 +135,14 @@ impl UdpSocket {
         Write::packet(self.socket(), buf)
     }
 
+    /// Sends a batch of datagrams to the connected peer in a single batched
+    /// syscall (`sendmsg_x` on Darwin, up to 64 datagrams per call). Returns
+    /// the number of datagrams sent from the front of `bufs` along with the
+    /// original `Vec`.
+    pub fn send_batch<B: IoBuf>(&self, bufs: Vec<B>) -> SendBatch<'_, B> {
+        SendBatch::new(self.socket(), bufs)
+    }
+
     /// Receives one datagram, from the selected peer on a connected socket.
     /// Returns the number of bytes copied, discarding any tail that did not fit.
     pub fn recv<B: IoBufMut>(&self, buf: B) -> Read<'_, B> {
@@ -172,9 +181,25 @@ impl UdpSocket {
         SendMsg::new(self.socket(), buf, meta)
     }
 
+    /// Sends a batch of UDP messages with per-packet controls in a single
+    /// batched syscall (`sendmsg_x` on Darwin, up to 32 messages per call).
+    /// Returns the number of messages sent from the front of `packets` along
+    /// with the original `Vec`.
+    pub fn send_msg_batch<B: IoBuf>(&self, packets: Vec<(B, UdpSendMeta)>) -> SendMsgBatch<'_, B> {
+        SendMsgBatch::new(self.socket(), packets)
+    }
+
     /// Sends the initialized bytes as one datagram, even when `buf` is empty.
     pub fn send_to<B: IoBuf>(&self, buf: B, addr: SocketAddr) -> SendTo<'_, B> {
         SendTo::new(self.socket(), buf, Ok(addr.into()))
+    }
+
+    /// Sends a batch of addressed datagrams in a single batched syscall
+    /// (`sendmsg_x` on Darwin, up to 64 datagrams per call). Returns the
+    /// number of datagrams sent from the front of `packets` along with the
+    /// original `Vec`.
+    pub fn send_to_batch<B: IoBuf>(&self, packets: Vec<(B, SocketAddr)>) -> SendToBatch<'_, B> {
+        SendToBatch::new(self.socket(), packets)
     }
 
     /// Receives one datagram and its sender. The result counts the bytes

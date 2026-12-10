@@ -56,6 +56,8 @@ mod stream;
 pub use stream::*;
 mod udp;
 pub use udp::UdpSocket;
+mod udp_batch;
+pub use udp_batch::{SendBatch, SendMsgBatch, SendToBatch};
 mod udp_message;
 pub use udp_message::SendMsg;
 mod unix_datagram;
