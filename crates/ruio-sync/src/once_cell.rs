@@ -22,8 +22,9 @@ use std::ops::{Deref, DerefMut};
 use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::pin::Pin;
 use std::ptr::NonNull;
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll, Waker, ready};
 
+use crate::future::Complete;
 use crate::notify::{WakeBatch, waker_eq};
 use crate::sync::atomic::{AtomicU8, Ordering};
 use crate::sync::const_fn;
@@ -410,9 +411,10 @@ unsafe fn poll_init_slow<'a, T>(
         }
         if out == OUTCOME_PERMIT {
             drop(guard);
-            drop(cloned);
             *stage = STAGE_DONE;
-            return Poll::Ready(Some(InitGuard(cell)));
+            let init = InitGuard(cell);
+            drop(cloned);
+            return Poll::Ready(Some(init));
         }
         // SAFETY: `node` is still parked under `wait_lock` and alive while polled.
         let waker_cell = unsafe { (*p).waker.get() };
@@ -444,9 +446,10 @@ unsafe fn poll_init_slow<'a, T>(
             ) {
                 Ok(_) => {
                     drop(q);
-                    drop(cloned);
                     *stage = STAGE_DONE;
-                    return Poll::Ready(Some(InitGuard(cell)));
+                    let init = InitGuard(cell);
+                    drop(cloned);
+                    return Poll::Ready(Some(init));
                 }
                 Err(actual) => cur = actual,
             }
@@ -537,6 +540,109 @@ impl<T> Drop for AcquireInit<'_, T> {
         }
         drop(q);
         drop(waker);
+    }
+}
+
+/// A lookup needs no waiter or ownership guard unless its first poll misses.
+enum Lookup<'a, T, F, Fut, M> {
+    First(&'a OnceCell<T>, Option<(F, M)>),
+    Init(Complete<InitState<'a, T, F, Fut>, M>),
+}
+
+impl<'a, T, F, Fut, M, O> Future for Lookup<'a, T, F, Fut, M>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future,
+    M: Fn(InitResult<'a, T, Fut::Output>) -> O,
+{
+    type Output = O;
+
+    #[inline]
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<O> {
+        // SAFETY: First has no structurally pinned fields. Once installed,
+        // the Init future is never moved, even after its last poll.
+        let this = unsafe { self.get_unchecked_mut() };
+        loop {
+            match this {
+                Self::First(cell, args) => {
+                    let (factory, finish) = args.take().expect("polled after completion");
+                    if let Some(value) = cell.get() {
+                        drop(factory);
+                        return Poll::Ready(finish(InitResult::Existing(value)));
+                    }
+                    *this = Self::start(cell, factory, finish);
+                }
+                // SAFETY: Init is structurally pinned.
+                Self::Init(init) => return unsafe { Pin::new_unchecked(init) }.poll(cx),
+            }
+        }
+    }
+}
+
+impl<'a, T, F, Fut, M> Lookup<'a, T, F, Fut, M> {
+    #[cold]
+    #[inline(never)]
+    fn start(cell: &'a OnceCell<T>, factory: F, finish: M) -> Self {
+        let acquire = AcquireInit {
+            cell,
+            stage: STAGE_INIT,
+            waiter: MaybeUninit::uninit(),
+            _pin: PhantomPinned,
+        };
+        Self::Init(Complete::new(
+            InitState::Waiting(acquire, Some(factory)),
+            finish,
+        ))
+    }
+}
+
+enum InitState<'a, T, F, Fut> {
+    Waiting(AcquireInit<'a, T>, Option<F>),
+    // Drop the initializer before handing off ownership on cancellation or unwind.
+    Running(Fut, Option<InitGuard<'a, T>>),
+}
+
+/// A produced value keeps the permit until its initializer has been dropped.
+enum InitResult<'a, T, V> {
+    Existing(&'a T),
+    Produced(V, InitGuard<'a, T>),
+}
+
+impl<'a, T, F, Fut> Future for InitState<'a, T, F, Fut>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future,
+{
+    type Output = InitResult<'a, T, Fut::Output>;
+
+    #[cold]
+    #[inline(never)]
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        loop {
+            // SAFETY: only the factory and guard move out. The two futures
+            // are structurally pinned; Pin::set drops the old one in place.
+            match unsafe { self.as_mut().get_unchecked_mut() } {
+                Self::Waiting(acquire, factory) => {
+                    let cell = acquire.cell;
+                    // SAFETY: `acquire` stays pinned until the transition to Running.
+                    let acquire = unsafe { Pin::new_unchecked(acquire) };
+                    let Some(guard) = ready!(acquire.poll(cx)) else {
+                        // SAFETY: `AcquireInit` observed publication of `INITIALIZED`.
+                        let value = unsafe { &*cell.value.get().cast::<T>() };
+                        return Poll::Ready(InitResult::Existing(value));
+                    };
+                    let future = factory.take().expect("factory runs once")();
+                    self.set(Self::Running(future, Some(guard)));
+                }
+                Self::Running(future, guard) => {
+                    // SAFETY: the running future is polled and dropped in place.
+                    let future = unsafe { Pin::new_unchecked(future) };
+                    let value = ready!(future.poll(cx));
+                    let guard = guard.take().expect("initializer owns the permit");
+                    return Poll::Ready(InitResult::Produced(value, guard));
+                }
+            }
+        }
     }
 }
 
@@ -651,77 +757,42 @@ impl<T> OnceCell<T> {
     /// Gets the initialized value, initializing it asynchronously with `f` if
     /// empty.
     #[inline]
-    pub async fn get_or_init<F, Fut>(&self, f: F) -> &T
+    pub fn get_or_init<F, Fut>(&self, f: F) -> impl Future<Output = &T>
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = T>,
     {
-        if let Some(v) = self.get() {
-            return v;
-        }
-        self.get_or_init_slow(f).await
-    }
-
-    #[cold]
-    #[inline(never)]
-    async fn get_or_init_slow<F, Fut>(&self, f: F) -> &T
-    where
-        F: FnOnce() -> Fut,
-        Fut: Future<Output = T>,
-    {
-        let guard = AcquireInit {
-            cell: self,
-            stage: STAGE_INIT,
-            waiter: MaybeUninit::uninit(),
-            _pin: PhantomPinned,
-        }
-        .await;
-        match guard {
-            Some(init) => {
-                let value = f().await;
-                init.commit(value)
-            }
-            // SAFETY: `AcquireInit` only returns `None` after observing `INITIALIZED`.
-            None => unsafe { &*self.value.get().cast::<T>() },
-        }
+        self.initialize(f, |result| match result {
+            InitResult::Existing(value) => value,
+            InitResult::Produced(value, guard) => guard.commit(value),
+        })
     }
 
     /// Gets the initialized value, or attempts to initialize it asynchronously
     /// with `f`.
     #[inline]
-    pub async fn get_or_try_init<E, F, Fut>(&self, f: F) -> Result<&T, E>
+    pub fn get_or_try_init<E, F, Fut>(&self, f: F) -> impl Future<Output = Result<&T, E>>
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<T, E>>,
     {
-        if let Some(v) = self.get() {
-            return Ok(v);
-        }
-        self.get_or_try_init_slow(f).await
+        self.initialize(f, |result| match result {
+            InitResult::Existing(value) => Ok(value),
+            InitResult::Produced(value, guard) => Ok(guard.commit(value?)),
+        })
     }
 
-    #[cold]
-    #[inline(never)]
-    async fn get_or_try_init_slow<E, F, Fut>(&self, f: F) -> Result<&T, E>
+    #[inline]
+    fn initialize<'a, F, Fut, O>(
+        &'a self,
+        f: F,
+        finish: impl Fn(InitResult<'a, T, Fut::Output>) -> O,
+    ) -> impl Future<Output = O>
     where
         F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<T, E>>,
+        Fut: Future,
     {
-        let guard = AcquireInit {
-            cell: self,
-            stage: STAGE_INIT,
-            waiter: MaybeUninit::uninit(),
-            _pin: PhantomPinned,
-        }
-        .await;
-        match guard {
-            Some(init) => {
-                let value = f().await?;
-                Ok(init.commit(value))
-            }
-            // SAFETY: `AcquireInit` only returns `None` after observing `INITIALIZED`.
-            None => Ok(unsafe { &*self.value.get().cast::<T>() }),
-        }
+        Lookup::First(self, Some((f, finish)))
     }
 
     /// Consumes the `OnceCell`, returning the wrapped value if initialized.

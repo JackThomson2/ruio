@@ -1,5 +1,7 @@
-use std::future::Future;
-use std::panic::{RefUnwindSafe, UnwindSafe};
+use std::cell::Cell;
+use std::future::{Future, Ready, pending, poll_fn, ready};
+use std::panic::{AssertUnwindSafe, RefUnwindSafe, UnwindSafe, catch_unwind};
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll, Wake, Waker};
@@ -18,6 +20,189 @@ impl Wake for WakeCounter {
     fn wake_by_ref(self: &Arc<Self>) {
         self.0.fetch_add(1, Ordering::Relaxed);
     }
+}
+
+#[test]
+fn initializer_footprint_grows_by_one_capture() {
+    fn init_size<const N: usize>(cell: &OnceCell<u8>, bytes: [u8; N]) -> usize {
+        std::mem::size_of_val(
+            &cell.get_or_init(move || async move { std::hint::black_box(bytes)[0] }),
+        )
+    }
+
+    fn try_init_size<const N: usize>(cell: &OnceCell<u8>, bytes: [u8; N]) -> usize {
+        let init = cell
+            .get_or_try_init(move || async move { Ok::<_, ()>(std::hint::black_box(bytes)[0]) });
+        std::mem::size_of_val(&init)
+    }
+
+    let cell = OnceCell::new();
+    assert_eq!(init_size(&cell, [0; 1025]), init_size(&cell, [0; 1]) + 1024);
+    assert_eq!(
+        try_init_size(&cell, [0; 1025]),
+        try_init_size(&cell, [0; 1]) + 1024
+    );
+}
+
+#[test]
+fn unused_factory_drops_before_ready() {
+    struct CountDrop<'a>(&'a Cell<u32>);
+    impl Drop for CountDrop<'_> {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+
+    let cell = OnceCell::new();
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut owner = pin!(cell.get_or_init(|| {
+        let mut yielded = false;
+        poll_fn(move |_| {
+            if std::mem::replace(&mut yielded, true) {
+                Poll::Ready(42)
+            } else {
+                Poll::Pending
+            }
+        })
+    }));
+    assert!(owner.as_mut().poll(&mut cx).is_pending());
+
+    let drops = Cell::new(0);
+    let capture = CountDrop(&drops);
+    let mut waiter = pin!(cell.get_or_init(move || -> Ready<u8> {
+        drop(capture);
+        panic!("unused factory called");
+    }));
+    assert!(waiter.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(drops.get(), 0);
+
+    assert_eq!(owner.as_mut().poll(&mut cx), Poll::Ready(&42));
+    assert_eq!(waiter.as_mut().poll(&mut cx), Poll::Ready(&42));
+    assert_eq!(drops.get(), 1);
+
+    let capture = CountDrop(&drops);
+    let mut hot = pin!(cell.get_or_try_init(move || -> Ready<Result<u8, ()>> {
+        drop(capture);
+        panic!("unused factory called");
+    }));
+    assert_eq!(drops.get(), 1);
+    assert_eq!(hot.as_mut().poll(&mut cx), Poll::Ready(Ok(&42)));
+    assert_eq!(drops.get(), 2);
+}
+
+#[test]
+fn pinned_initializer_drops_before_releasing_ownership() {
+    #[derive(Clone, Copy)]
+    enum Exit {
+        Success,
+        Error,
+        PollPanic,
+        DropPanic,
+        Cancel,
+    }
+
+    struct PinnedInit<'a> {
+        cell: &'a OnceCell<u8>,
+        exit: Exit,
+        address: Cell<Option<*const Self>>,
+        drops: &'a Cell<u32>,
+        _pin: PhantomPinned,
+    }
+
+    impl Future for PinnedInit<'_> {
+        type Output = Result<u8, ()>;
+
+        fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Self::Output> {
+            let this = self.as_ref().get_ref();
+            let address = std::ptr::from_ref(this);
+            let Some(first) = this.address.replace(Some(address)) else {
+                return Poll::Pending;
+            };
+            assert_eq!(first, address);
+            match this.exit {
+                Exit::Success | Exit::DropPanic => Poll::Ready(Ok(42)),
+                Exit::Error => Poll::Ready(Err(())),
+                Exit::PollPanic => panic!("initializer panicked"),
+                Exit::Cancel => unreachable!(),
+            }
+        }
+    }
+
+    impl Drop for PinnedInit<'_> {
+        fn drop(&mut self) {
+            assert_eq!(self.address.get(), Some(std::ptr::from_ref(self)));
+            assert!(self.cell.set(0).unwrap_err().is_initializing_err());
+            self.drops.set(self.drops.get() + 1);
+            if matches!(self.exit, Exit::DropPanic) {
+                panic!("initializer destructor panicked");
+            }
+        }
+    }
+
+    let mut cx = Context::from_waker(Waker::noop());
+    for exit in [
+        Exit::Success,
+        Exit::Error,
+        Exit::PollPanic,
+        Exit::DropPanic,
+        Exit::Cancel,
+    ] {
+        let cell = OnceCell::new();
+        let drops = Cell::new(0);
+        let mut init = Box::pin(cell.get_or_try_init(|| PinnedInit {
+            cell: &cell,
+            exit,
+            address: Cell::new(None),
+            drops: &drops,
+            _pin: PhantomPinned,
+        }));
+
+        assert!(init.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(drops.get(), 0);
+        if matches!(exit, Exit::Cancel) {
+            drop(init);
+            assert_eq!(drops.get(), 1);
+            assert_eq!(cell.set(7), Ok(()));
+            continue;
+        }
+
+        let result = catch_unwind(AssertUnwindSafe(|| init.as_mut().poll(&mut cx)));
+        match exit {
+            Exit::Success => {
+                assert_eq!(result.unwrap(), Poll::Ready(Ok(&42)));
+                assert_eq!(cell.get(), Some(&42));
+            }
+            Exit::Error => assert_eq!(result.unwrap(), Poll::Ready(Err(()))),
+            Exit::PollPanic | Exit::DropPanic => assert!(result.is_err()),
+            Exit::Cancel => unreachable!(),
+        }
+        if !matches!(exit, Exit::Success) {
+            assert_eq!(cell.set(7), Ok(()));
+        }
+        assert_eq!(drops.get(), 1);
+        drop(init);
+        assert_eq!(drops.get(), 1);
+    }
+}
+
+#[test]
+fn panicking_factory_passes_permit_before_wrapper_is_dropped() {
+    let cell = OnceCell::new();
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut owner = Box::pin(cell.get_or_init(pending::<u8>));
+    assert!(owner.as_mut().poll(&mut cx).is_pending());
+
+    let mut panicking = pin!(cell.get_or_init(|| -> Ready<u8> {
+        panic!("factory panicked");
+    }));
+    assert!(panicking.as_mut().poll(&mut cx).is_pending());
+    let mut next = pin!(cell.get_or_try_init(|| ready(Ok::<_, ()>(42))));
+    assert!(next.as_mut().poll(&mut cx).is_pending());
+
+    drop(owner);
+    assert!(next.as_mut().poll(&mut cx).is_pending());
+    assert!(catch_unwind(AssertUnwindSafe(|| panicking.as_mut().poll(&mut cx))).is_err());
+    assert_eq!(next.as_mut().poll(&mut cx), Poll::Ready(Ok(&42)));
 }
 
 #[test]

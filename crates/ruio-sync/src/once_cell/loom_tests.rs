@@ -39,7 +39,7 @@ fn concurrent_initializers_publish_one_value() {
 }
 
 #[test]
-fn cancelling_initializer_hands_off_to_queued_waiter() {
+fn cancelling_initializer_and_first_waiter_hands_off_to_next_waiter() {
     loom::model(|| {
         let cell = Arc::new(OnceCell::new());
         let peer = cell.clone();
@@ -53,8 +53,17 @@ fn cancelling_initializer_hands_off_to_queued_waiter() {
                 .is_pending()
         );
 
+        let mut first = Box::pin(cell.get_or_init(pending::<u8>));
+        assert!(
+            first
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+
         let mut waiter = pin!(cell.get_or_init(|| async { 42 }));
         let mut owner = Some(owner);
+        let mut first = Some(first);
         let mut worker = None;
         let value = block_on(poll_fn(|cx| {
             let polled = waiter.as_mut().poll(cx);
@@ -70,6 +79,9 @@ fn cancelling_initializer_hands_off_to_queued_waiter() {
                         "the queued waiter owns initialization"
                     );
                 }));
+                // Race unlinking the first waiter against its receipt of the
+                // permit. Either way ownership must reach the second waiter.
+                drop(first.take());
             }
             polled
         }));
