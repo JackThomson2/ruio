@@ -1,6 +1,7 @@
 //! Intervals: ticks at a period, what follows a missed one, and resets.
 
 use std::future::poll_fn;
+use std::mem::size_of_val;
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
@@ -20,6 +21,12 @@ const PERIOD: Duration = Duration::from_millis(20);
 /// task late by [`SLACK`] is still within half a period, so that the ticks
 /// due at once are exactly those expected.
 const LONG: Duration = Duration::from_millis(600);
+
+#[test]
+fn a_tick_only_holds_the_interval_borrow() {
+    let mut ticks = interval(PERIOD);
+    assert_eq!(size_of_val(&ticks.tick()), size_of::<&mut Interval>());
+}
 
 /// Runs `future` on a runtime of its own, failing if it takes longer than
 /// [`PATIENCE`], as it does if a wake is lost.

@@ -258,8 +258,9 @@ impl<T: 'static> JoinSet<T> {
     /// Waits for the next task to finish and takes its output, or the
     /// [`JoinError`] of one that panicked or was aborted; `None` once the
     /// set is empty. Tasks come in the order they finish.
-    pub async fn join_next(&mut self) -> Option<Result<T, JoinError>> {
-        poll_fn(|cx| self.poll_join_next(cx)).await
+    #[inline]
+    pub fn join_next(&mut self) -> impl Future<Output = Option<Result<T, JoinError>>> {
+        poll_fn(move |cx| self.poll_join_next(cx))
     }
 
     /// The next task to have finished, as for [`join_next`](JoinSet::join_next);

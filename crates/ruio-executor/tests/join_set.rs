@@ -2,6 +2,7 @@
 
 use std::cell::Cell;
 use std::future::pending;
+use std::mem::size_of_val;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
@@ -14,6 +15,12 @@ use ruio_executor::{Handle, JoinSet, Runtime, spawn, yield_now};
 
 /// Long enough for any of these to finish; a lost wake runs it out.
 const PATIENCE: Duration = Duration::from_secs(20);
+
+#[test]
+fn join_next_only_holds_the_set_borrow() {
+    let mut set = JoinSet::<()>::new();
+    assert_eq!(size_of_val(&set.join_next()), size_of::<&mut JoinSet<()>>());
+}
 
 /// Runs `future` on a runtime of its own, failing if it takes longer than
 /// [`PATIENCE`], as it does if a wake is lost.

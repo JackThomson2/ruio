@@ -84,8 +84,9 @@ impl Interval {
     /// # Panics
     ///
     /// If the tick is not due and the thread is not inside a runtime.
-    pub async fn tick(&mut self) -> Instant {
-        poll_fn(|cx| self.poll_tick(cx)).await
+    #[inline]
+    pub fn tick(&mut self) -> impl Future<Output = Instant> {
+        poll_fn(move |cx| self.poll_tick(cx))
     }
 
     /// The next tick's deadline if the tick is due; otherwise arranges for
