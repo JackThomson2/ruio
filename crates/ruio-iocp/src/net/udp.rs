@@ -91,6 +91,10 @@ impl Raw for net::UdpSocket {
 pub struct UdpSocket {
     socket: IoHandle<net::UdpSocket>,
     send_msg: Cell<Option<sys::WsaSendMsg>>,
+    recv_msg: Cell<Option<Option<sys::WsaRecvMsg>>>,
+    /// Cached per-socket option probes for sockets created directly by ruio
+    /// (never used when `shared_options` is set on adopted sockets).
+    checked_opts: Cell<u8>,
     /// Options on an adopted socket can also be set through a duplicate.
     shared_options: bool,
     receives: Cell<Receives>,
@@ -170,6 +174,8 @@ impl UdpSocket {
         Ok(Self {
             socket: IoHandle::new(socket)?,
             send_msg: Cell::new(None),
+            recv_msg: Cell::new(None),
+            checked_opts: Cell::new(0),
             shared_options,
             receives: Cell::new(Receives::Fresh),
         })

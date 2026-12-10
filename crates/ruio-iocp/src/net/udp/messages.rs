@@ -19,13 +19,20 @@ use super::{PlainRecv, RawAddr, Receives, Sending, UdpSocket, start_send_to};
 use crate::buf::{BufLease, BufPool};
 use crate::op::{Op, Started};
 use crate::sys;
-use crate::udp_cmsg::Control;
+use crate::udp_cmsg::{Control, RecvControl};
 
 /// One datagram received with [`UdpSocket::recv_msg_stream`].
 pub type UdpMessage = ruio_udp::UdpMessage<BufLease>;
 
 /// RUIO's send batch budget, not a guarantee about a particular route.
 const MAX_SEND_SEGMENTS: usize = 64;
+
+/// Cached capability bits for non-adopted sockets (`UdpSocket::checked_opts`).
+const OPT_SEND_SEG: u8 = 1 << 0;
+const OPT_PKTINFO_V4: u8 = 1 << 1;
+const OPT_PKTINFO_V6: u8 = 1 << 2;
+const OPT_ECN_V4: u8 = 1 << 3;
+const OPT_ECN_V6: u8 = 1 << 4;
 
 /// The receive option is a byte limit, not a segment count. Leave room
 /// for the UDP header within a 16-bit packet length.
@@ -63,7 +70,7 @@ impl UdpSocket {
             return Ok(UdpCapabilities::default());
         }
         let levels = ip_levels(socket, local)?;
-        let recv = recv_extension(socket)?;
+        let recv = self.recv_extension()?;
         if (options.dst_ip || options.ecn) && recv.is_some() {
             for level in levels.into_iter().flatten() {
                 if options.dst_ip {
@@ -139,6 +146,7 @@ impl UdpSocket {
     /// A rejected batch returns the buffer and is never retried unsplit.
     pub fn send_msg<B: IoBuf>(&self, buf: B, meta: UdpSendMeta) -> SendMsg<'_, B> {
         let controls = self.send_controls(meta, buf.bytes_init());
+        let check_send_size = self.shared_options;
         let sending = SendingMsg {
             datagram: Sending {
                 buf,
@@ -146,11 +154,23 @@ impl UdpSocket {
             },
             controls,
             segmented: meta.segment_size.is_some(),
+            check_send_size,
             message: None,
         };
         SendMsg {
             op: Op::new(self.socket.target(), sending, 0),
         }
+    }
+
+    fn check_cached_option(&self, bit: u8, level: i32, name: i32) -> io::Result<()> {
+        if !self.shared_options && self.checked_opts.get() & bit != 0 {
+            return Ok(());
+        }
+        get_option(socket_of(self.socket.raw()), level, name)?;
+        if !self.shared_options {
+            self.checked_opts.set(self.checked_opts.get() | bit);
+        }
+        Ok(())
     }
 
     fn send_controls(&self, meta: UdpSendMeta, bytes: usize) -> io::Result<Option<SendControls>> {
@@ -169,7 +189,8 @@ impl UdpSocket {
         }
         let socket = socket_of(self.socket.raw());
         let destination = meta.destination.ip().to_canonical();
-        let level = if destination.is_ipv4() {
+        let is_v4 = destination.is_ipv4();
+        let level = if is_v4 {
             sys::IPPROTO_IP
         } else {
             sys::IPPROTO_IPV6
@@ -183,18 +204,28 @@ impl UdpSocket {
                     "too many UDP segments",
                 ));
             }
+            if !self.shared_options && self.checked_opts.get() & OPT_SEND_SEG == 0 {
+                check_send_size(socket, true)?;
+                self.checked_opts
+                    .set(self.checked_opts.get() | OPT_SEND_SEG);
+            }
             control.push_segment(&mut len, size);
         }
         if let Some(source) = meta.src_ip {
             let source = source.to_canonical();
-            if source.is_unspecified() || source.is_ipv4() != destination.is_ipv4() {
+            if source.is_unspecified() || source.is_ipv4() != is_v4 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "UDP source must specify an address of the destination's IP version",
                 ));
             }
             // Do not submit a control an older provider may not recognize.
-            get_option(socket, level, sys::IP_PKTINFO)?;
+            let bit = if is_v4 {
+                OPT_PKTINFO_V4
+            } else {
+                OPT_PKTINFO_V6
+            };
+            self.check_cached_option(bit, level, sys::IP_PKTINFO)?;
             // IN_PKTINFO and IN6_PKTINFO end with the interface index.
             // Leave it zero to use the interface of the given address.
             let mut info = [0; 20];
@@ -211,7 +242,8 @@ impl UdpSocket {
             control.push(&mut len, level, sys::IP_PKTINFO, info);
         }
         if let Some(ecn) = meta.ecn {
-            get_option(socket, level, sys::IP_RECVECN)?;
+            let bit = if is_v4 { OPT_ECN_V4 } else { OPT_ECN_V6 };
+            self.check_cached_option(bit, level, sys::IP_RECVECN)?;
             control.push(
                 &mut len,
                 level,
@@ -224,6 +256,15 @@ impl UdpSocket {
             .send_extension()?
             .ok_or_else(|| unsupported("the UDP provider has no WSASendMsg"))?;
         Ok(Some(SendControls { send, control, len }))
+    }
+
+    fn recv_extension(&self) -> io::Result<Option<sys::WsaRecvMsg>> {
+        if let Some(cached) = self.recv_msg.get() {
+            return Ok(cached);
+        }
+        let recv = recv_extension(socket_of(self.socket.raw()))?;
+        self.recv_msg.set(Some(recv));
+        Ok(recv)
     }
 
     fn send_extension(&self) -> io::Result<Option<sys::WsaSendMsg>> {
@@ -250,7 +291,7 @@ impl UdpSocket {
     /// is not coalescing.
     pub fn recv_msg_stream(&self, pool: &BufPool) -> io::Result<RecvMsgStream<'_>> {
         let socket = socket_of(self.socket.raw());
-        let recv = recv_extension(socket)?;
+        let recv = self.recv_extension()?;
         let guard = if recv.is_some() {
             PlainRecv::Allow
         } else {
@@ -416,6 +457,7 @@ struct SendingMsg<B> {
     datagram: Sending<B>,
     controls: io::Result<Option<SendControls>>,
     segmented: bool,
+    check_send_size: bool,
     message: Option<sys::WsaMsg>,
 }
 
@@ -440,7 +482,9 @@ unsafe fn start_send_msg<B: IoBuf>(
         Err(err) => return Err(std::mem::replace(err, io::ErrorKind::Unsupported.into())),
     };
     let socket = socket_of(handle);
-    check_send_size(socket, sending.segmented)?;
+    if sending.check_send_size {
+        check_send_size(socket, sending.segmented)?;
+    }
     let len = u32::try_from(sending.datagram.buf.bytes_init())
         .map_err(|_| io::ErrorKind::InvalidInput)?;
     let Some(controls) = controls else {
@@ -531,8 +575,8 @@ fn receive_msg(
     mut data: BufLease,
 ) -> io::Result<UdpMessage> {
     let mut from = RawAddr::room();
-    let mut control = Control::new();
-    let mut control_len = control.bytes.len();
+    let mut control = RecvControl::uninit();
+    let mut control_len = control.capacity();
     let mut flags = 0;
     data.fill(|room| {
         let mut buffer = sys::WsaBuf {
@@ -544,7 +588,10 @@ fn receive_msg(
             name_len: from.len,
             buffers: &mut buffer,
             buffer_count: 1,
-            control: control.buffer(control_len),
+            control: sys::WsaBuf {
+                len: control_len as u32,
+                buf: control.as_mut_ptr(),
+            },
             flags: 0,
         };
         let mut received = u32::MAX;
@@ -583,7 +630,9 @@ fn receive_msg(
     let mut meta = UdpRecvMeta::new(from.to_socket_addr()?);
     meta.payload_truncated = flags & sys::MSG_TRUNC != 0;
     meta.control_truncated = flags & sys::MSG_CTRUNC != 0;
-    control.decode(control_len, data.len(), &mut meta)?;
+    // SAFETY: `WSARecvMsg` initialized `control_len` bytes of `control`
+    // (and `decode` validates `control_len <= control.capacity()`).
+    unsafe { control.decode(control_len, data.len(), &mut meta) }?;
     Ok(UdpMessage { data, meta })
 }
 

@@ -1,6 +1,7 @@
 //! Winsock UDP ancillary data. The wire layout needs no Winsock calls.
 
 use std::io;
+use std::mem::MaybeUninit;
 use std::net::IpAddr;
 use std::num::NonZeroU16;
 
@@ -20,6 +21,55 @@ const UDP_COALESCED_INFO: i32 = 3;
 // each following header aligned to the alignment of the first.
 const HEADER: usize = size_of::<usize>() + 2 * size_of::<i32>();
 const ALIGN: usize = align_of::<usize>();
+
+#[repr(C)]
+pub(crate) struct RecvControl {
+    _align: [usize; 0],
+    bytes: [MaybeUninit<u8>; 128],
+}
+
+impl RecvControl {
+    #[inline]
+    pub(crate) const fn uninit() -> Self {
+        Self {
+            _align: [],
+            bytes: [MaybeUninit::uninit(); 128],
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn capacity(&self) -> usize {
+        self.bytes.len()
+    }
+
+    #[inline]
+    pub(crate) fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.bytes.as_mut_ptr().cast()
+    }
+
+    /// Decodes the first `len` bytes written by `WSARecvMsg`.
+    ///
+    /// # Safety
+    ///
+    /// The caller must guarantee that the first `len` bytes (when
+    /// `len <= self.capacity()`) have been initialized by Winsock.
+    pub(crate) unsafe fn decode(
+        &self,
+        len: usize,
+        payload: usize,
+        meta: &mut UdpRecvMeta,
+    ) -> io::Result<()> {
+        if meta.control_truncated {
+            return Ok(());
+        }
+        if len > self.bytes.len() {
+            return Err(malformed());
+        }
+        // SAFETY: caller guarantees the first `len` bytes are initialized.
+        let bytes = unsafe { std::slice::from_raw_parts(self.bytes.as_ptr().cast::<u8>(), len) };
+        decode_bytes(bytes, payload, meta)
+    }
+}
 
 #[repr(C)]
 pub(crate) struct Control {
@@ -58,6 +108,7 @@ impl Control {
     /// No boundary is inferred from a partial control buffer, even if its
     /// last record appears complete. With intact controls, an invalid
     /// header must not hide a stride and turn an aggregate into one packet.
+    #[cfg(test)]
     pub(crate) fn decode(
         &self,
         len: usize,
@@ -67,50 +118,54 @@ impl Control {
         if meta.control_truncated {
             return Ok(());
         }
-        let mut bytes = self.bytes.get(..len).ok_or_else(malformed)?;
-        while !bytes.is_empty() {
-            let (len, rest) = bytes
-                .split_first_chunk::<{ size_of::<usize>() }>()
-                .ok_or_else(malformed)?;
-            let (level, rest) = rest.split_first_chunk::<4>().ok_or_else(malformed)?;
-            let kind = rest.first_chunk::<4>().ok_or_else(malformed)?;
-            let len = usize::from_ne_bytes(*len);
-            let data = bytes.get(HEADER..len).ok_or_else(malformed)?;
-            match (i32::from_ne_bytes(*level), i32::from_ne_bytes(*kind)) {
-                (IPPROTO_IP, IP_PKTINFO) => {
-                    let (ip, index) = data.split_first_chunk::<4>().ok_or_else(malformed)?;
-                    meta.dst_ip = Some(IpAddr::from(*ip));
-                    meta.interface_index = Some(dword(index)?);
-                }
-                (IPPROTO_IPV6, IP_PKTINFO) => {
-                    let (ip, index) = data.split_first_chunk::<16>().ok_or_else(malformed)?;
-                    meta.dst_ip = Some(IpAddr::from(*ip));
-                    meta.interface_index = Some(dword(index)?);
-                }
-                (IPPROTO_IP | IPPROTO_IPV6, IP_RECVECN) => {
-                    let ecn = dword(data)?;
-                    if ecn <= 3 {
-                        meta.ecn = Some(EcnCodepoint::from_traffic_class(ecn as u8));
-                    }
-                }
-                (IPPROTO_UDP, UDP_COALESCED_INFO) => {
-                    let stride = u16::try_from(dword(data)?)
-                        .ok()
-                        .and_then(NonZeroU16::new)
-                        .ok_or_else(malformed)?;
-                    if (!meta.payload_truncated && usize::from(stride.get()) > payload)
-                        || meta.gro_segment_size.replace(stride).is_some()
-                    {
-                        return Err(malformed());
-                    }
-                }
-                _ => {}
-            }
-            // The last record need not have trailing alignment padding.
-            bytes = bytes.get(len.next_multiple_of(ALIGN)..).unwrap_or_default();
-        }
-        Ok(())
+        let bytes = self.bytes.get(..len).ok_or_else(malformed)?;
+        decode_bytes(bytes, payload, meta)
     }
+}
+
+fn decode_bytes(mut bytes: &[u8], payload: usize, meta: &mut UdpRecvMeta) -> io::Result<()> {
+    while !bytes.is_empty() {
+        let (len, rest) = bytes
+            .split_first_chunk::<{ size_of::<usize>() }>()
+            .ok_or_else(malformed)?;
+        let (level, rest) = rest.split_first_chunk::<4>().ok_or_else(malformed)?;
+        let kind = rest.first_chunk::<4>().ok_or_else(malformed)?;
+        let len = usize::from_ne_bytes(*len);
+        let data = bytes.get(HEADER..len).ok_or_else(malformed)?;
+        match (i32::from_ne_bytes(*level), i32::from_ne_bytes(*kind)) {
+            (IPPROTO_IP, IP_PKTINFO) => {
+                let (ip, index) = data.split_first_chunk::<4>().ok_or_else(malformed)?;
+                meta.dst_ip = Some(IpAddr::from(*ip));
+                meta.interface_index = Some(dword(index)?);
+            }
+            (IPPROTO_IPV6, IP_PKTINFO) => {
+                let (ip, index) = data.split_first_chunk::<16>().ok_or_else(malformed)?;
+                meta.dst_ip = Some(IpAddr::from(*ip));
+                meta.interface_index = Some(dword(index)?);
+            }
+            (IPPROTO_IP | IPPROTO_IPV6, IP_RECVECN) => {
+                let ecn = dword(data)?;
+                if ecn <= 3 {
+                    meta.ecn = Some(EcnCodepoint::from_traffic_class(ecn as u8));
+                }
+            }
+            (IPPROTO_UDP, UDP_COALESCED_INFO) => {
+                let stride = u16::try_from(dword(data)?)
+                    .ok()
+                    .and_then(NonZeroU16::new)
+                    .ok_or_else(malformed)?;
+                if (!meta.payload_truncated && usize::from(stride.get()) > payload)
+                    || meta.gro_segment_size.replace(stride).is_some()
+                {
+                    return Err(malformed());
+                }
+            }
+            _ => {}
+        }
+        // The last record need not have trailing alignment padding.
+        bytes = bytes.get(len.next_multiple_of(ALIGN)..).unwrap_or_default();
+    }
+    Ok(())
 }
 
 fn malformed() -> io::Error {
@@ -163,7 +218,14 @@ mod tests {
             data: vec![1; 2437],
             meta: meta(),
         };
-        control.decode(end, msg.data.len(), &mut msg.meta).unwrap();
+        let mut recv = RecvControl::uninit();
+        assert_eq!(recv.capacity(), control.bytes.len());
+        // SAFETY: both slices have length `end <= 128` and do not overlap.
+        unsafe {
+            std::ptr::copy_nonoverlapping(control.bytes.as_ptr(), recv.as_mut_ptr(), end);
+        }
+        // SAFETY: the first `end` bytes of `recv` were initialized above.
+        unsafe { recv.decode(end, msg.data.len(), &mut msg.meta) }.unwrap();
         assert_eq!(msg.meta.ecn, Some(EcnCodepoint::Ect0));
         let lens: Vec<_> = msg
             .data
