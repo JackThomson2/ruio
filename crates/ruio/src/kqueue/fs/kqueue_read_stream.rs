@@ -5,7 +5,7 @@ use std::fmt;
 use std::fs;
 use std::future::poll_fn;
 use std::io::{self, IoSliceMut, Read};
-use std::mem;
+use std::mem::{self, MaybeUninit};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker, ready};
@@ -23,6 +23,28 @@ const AHEAD_BUFFERS: usize = 4;
 /// what a stream of large buffers holds beside its pool.
 const AHEAD_BYTES: usize = 1 << 20;
 
+/// Fixed-capacity inline list of up to [`AHEAD_BUFFERS`] staging buffers,
+/// avoiding heap allocations when handing buffers to and from blocking workers.
+#[derive(Default)]
+struct StagingBufs {
+    bufs: [Option<Box<[u8]>>; AHEAD_BUFFERS],
+    len: usize,
+}
+
+impl StagingBufs {
+    fn push(&mut self, buf: Box<[u8]>) {
+        debug_assert!(self.len < AHEAD_BUFFERS);
+        self.bufs[self.len] = Some(buf);
+        self.len += 1;
+    }
+
+    fn fill_to(&mut self, count: usize, size: usize) {
+        while self.len < count {
+            self.push(vec![0; size].into_boxed_slice());
+        }
+    }
+}
+
 impl File {
     /// Reads from the file's shared position into buffers of `pool`; see
     /// [`ReadStream`].
@@ -37,8 +59,8 @@ impl File {
             file: self,
             claim: Claim::new(pool),
             size: pool.buffer_size(),
-            ahead: VecDeque::new(),
-            spare: Vec::new(),
+            ahead: VecDeque::with_capacity(AHEAD_BUFFERS),
+            spare: StagingBufs::default(),
             state: State::Idle,
         }
     }
@@ -68,7 +90,7 @@ pub struct ReadStream<'a> {
     /// What the last read took and the stream has not yielded, oldest first.
     ahead: VecDeque<Chunk>,
     /// Staging allocations for the next read.
-    spare: Vec<Box<[u8]>>,
+    spare: StagingBufs,
     state: State,
 }
 
@@ -90,7 +112,7 @@ struct Chunk {
 /// The staging allocations of one read, in order, and the bytes read into
 /// them.
 struct Batch {
-    bufs: Vec<Box<[u8]>>,
+    bufs: StagingBufs,
     read: usize,
 }
 
@@ -159,9 +181,7 @@ impl ReadStream<'_> {
     fn start_read(&mut self) {
         let size = self.size;
         let mut bufs = mem::take(&mut self.spare);
-        bufs.resize_with((AHEAD_BYTES / size).clamp(1, AHEAD_BUFFERS), || {
-            vec![0; size].into_boxed_slice()
-        });
+        bufs.fill_to((AHEAD_BYTES / size).clamp(1, AHEAD_BUFFERS), size);
         let file = Arc::clone(&self.file.inner);
         self.state = State::Reading(crate::spawn_blocking(move || read_chunks(&file, bufs)));
     }
@@ -174,12 +194,15 @@ impl ReadStream<'_> {
         };
         let result = ready!(Pin::new(job).poll(cx));
         self.state = State::Ended;
-        let Batch { bufs, read } = result.map_err(io::Error::other)??;
+        let Batch { mut bufs, read } = result.map_err(io::Error::other)??;
         if read > 0 {
             self.state = State::Idle;
         }
         let mut left = read;
-        for data in bufs {
+        for slot in &mut bufs.bufs[..bufs.len] {
+            let Some(data) = slot.take() else {
+                continue;
+            };
             let len = left.min(data.len());
             left -= len;
             if len == 0 {
@@ -205,14 +228,32 @@ impl ReadStream<'_> {
 }
 
 /// Fills `bufs`, in order, with one call.
-fn read_chunks(mut file: &fs::File, mut bufs: Vec<Box<[u8]>>) -> io::Result<Batch> {
-    let mut slices: Vec<_> = bufs.iter_mut().map(|buf| IoSliceMut::new(buf)).collect();
-    let read = loop {
-        match file.read_vectored(&mut slices) {
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            result => break result?,
+fn read_chunks(mut file: &fs::File, mut bufs: StagingBufs) -> io::Result<Batch> {
+    let count = bufs.len;
+    let read = if count == 1 {
+        let dst = bufs.bufs[0].as_deref_mut().expect("populated staging slot");
+        loop {
+            match file.read(dst) {
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                result => break result?,
+            }
+        }
+    } else {
+        let mut slices = [const { MaybeUninit::<IoSliceMut<'_>>::uninit() }; AHEAD_BUFFERS];
+        for (dst, slot) in slices[..count].iter_mut().zip(&mut bufs.bufs[..count]) {
+            let buf = slot.as_deref_mut().expect("populated staging slot");
+            dst.write(IoSliceMut::new(buf));
+        }
+        // SAFETY: the loop initialized the first `count` elements of `slices`.
+        let slices = unsafe {
+            std::slice::from_raw_parts_mut(slices.as_mut_ptr().cast::<IoSliceMut<'_>>(), count)
+        };
+        loop {
+            match file.read_vectored(slices) {
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                result => break result?,
+            }
         }
     };
-    drop(slices);
     Ok(Batch { bufs, read })
 }
