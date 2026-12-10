@@ -63,6 +63,17 @@ fn pattern(len: usize, seed: usize) -> Vec<u8> {
 }
 
 #[cfg(ruio_uring)]
+#[test]
+fn recv_stream_next_only_holds_the_stream_borrow() {
+    use ruio::net::RecvStream;
+    type Borrow = &'static mut RecvStream<'static>;
+    fn frame<F>(_: impl FnOnce(Borrow) -> F) -> usize {
+        size_of::<F>()
+    }
+    assert_eq!(frame(RecvStream::next), size_of::<Borrow>());
+}
+
+#[cfg(ruio_uring)]
 #[ruio::test]
 async fn switching_to_nic_receive_drains_the_previous_write() -> io::Result<()> {
     let (sender, peer) = pair().await?;

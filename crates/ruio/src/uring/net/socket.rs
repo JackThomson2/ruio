@@ -1072,8 +1072,13 @@ impl RecvStream<'_> {
     }
 
     /// The next data; see [`poll_next`](RecvStream::poll_next).
-    pub async fn next(&mut self) -> Option<io::Result<BufBundle>> {
-        poll_fn(|cx| self.poll_next(cx)).await
+    #[expect(
+        clippy::should_implement_trait,
+        reason = "this stream's next waits asynchronously for a receive"
+    )]
+    #[inline]
+    pub fn next(&mut self) -> impl Future<Output = Option<io::Result<BufBundle>>> {
+        poll_fn(move |cx| self.poll_next(cx))
     }
 
     /// The next data if it has arrived already, or `None`, without waiting;
