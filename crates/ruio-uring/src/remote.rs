@@ -7,20 +7,24 @@ use std::fmt;
 use std::io;
 use std::mem;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex as StdMutex, PoisonError, Weak};
 use std::time::Duration;
 
 use ruio_sys as sys;
 
 use crate::foreign::Ticket;
 use crate::op::Orphan;
+use crate::sync::atomic::{AtomicBool, Ordering};
+use crate::sync::{Mutex, MutexGuard};
 use crate::{Completion, DirectFd, Driver, Operation, Unparker};
+
+#[cfg(all(test, ruio_loom))]
+mod loom_tests;
 
 /// The rings alive in the process, by the ID of their drivers, for what
 /// names a ring on another thread rather than holding it: a portable
 /// operation that left its ring's thread; see [`Remote::find`].
-static REMOTES: Mutex<Vec<(u64, Weak<Remote>)>> = Mutex::new(Vec::new());
+static REMOTES: StdMutex<Vec<(u64, Weak<Remote>)>> = StdMutex::new(Vec::new());
 
 /// A ring as other threads see it: one to send direct descriptors to, with
 /// [`DirectFd::send_to`]. It is `Send`, `Sync` and cheap to clone, and does
@@ -84,7 +88,17 @@ pub(crate) enum Request {
 
 impl Remote {
     pub(crate) fn new(id: u64, fd: RawFd, unparker: Unparker) -> Arc<Self> {
-        let remote = Arc::new(Self {
+        let remote = Arc::new(Self::unregistered(id, fd, unparker));
+        let mut remotes = REMOTES.lock().unwrap_or_else(PoisonError::into_inner);
+        remotes.retain(|(_, remote)| remote.strong_count() > 0);
+        remotes.push((id, Arc::downgrade(&remote)));
+        drop(remotes);
+        remote
+    }
+
+    #[inline]
+    fn unregistered(id: u64, fd: RawFd, unparker: Unparker) -> Self {
+        Self {
             id,
             state: Mutex::new(RemoteState {
                 fd: Some(fd),
@@ -93,12 +107,7 @@ impl Remote {
             }),
             pending: AtomicBool::new(false),
             unparker,
-        });
-        let mut remotes = REMOTES.lock().unwrap_or_else(PoisonError::into_inner);
-        remotes.retain(|(_, remote)| remote.strong_count() > 0);
-        remotes.push((id, Arc::downgrade(&remote)));
-        drop(remotes);
-        remote
+        }
     }
 
     /// The ring of the driver with ID `id`, on whichever thread, until it
@@ -128,17 +137,20 @@ impl Remote {
     /// ask before any other thread can find it closed: such a thread then
     /// closes at once a descriptor whose entry a request sent.
     pub(crate) fn close(&self, take: impl FnOnce(Vec<Request>)) {
-        {
-            let mut state = self.lock();
-            take(mem::take(&mut state.requests));
-            state.fd = None;
-            // The ring's file table goes with it.
-            state.closes.clear();
-        }
+        self.close_state(take);
         REMOTES
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .retain(|(known, _)| *known != self.id);
+    }
+
+    #[inline]
+    fn close_state(&self, take: impl FnOnce(Vec<Request>)) {
+        let mut state = self.lock();
+        take(mem::take(&mut state.requests));
+        state.fd = None;
+        // The ring's file table goes with it.
+        state.closes.clear();
     }
 
     /// Whether other threads have asked the ring for anything since it last

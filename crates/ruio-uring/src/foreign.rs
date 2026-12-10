@@ -18,7 +18,7 @@ use std::fmt;
 use std::io;
 use std::mem;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard, PoisonError};
 use std::task::{Poll, Waker};
 use std::time::Duration;
 
@@ -26,9 +26,13 @@ use ruio_sys as sys;
 
 use crate::op::{Completion, Operation, Orphan, seen};
 use crate::remote::{Remote, RemoteRing, Request};
+use crate::sync::{Mutex, MutexGuard};
+
+#[cfg(all(test, ruio_loom))]
+mod loom_tests;
 
 /// The foreign ring, if one is set.
-static FOREIGN: Mutex<Option<Arc<Remote>>> = Mutex::new(None);
+static FOREIGN: StdMutex<Option<Arc<Remote>>> = StdMutex::new(None);
 
 /// Moves on with each setting of [`FOREIGN`], so that a thread's copy of it
 /// knows when it is stale.
@@ -79,7 +83,7 @@ pub fn foreign_ring() -> Option<RemoteRing> {
     lock().clone().map(RemoteRing::new)
 }
 
-fn lock() -> MutexGuard<'static, Option<Arc<Remote>>> {
+fn lock() -> StdMutexGuard<'static, Option<Arc<Remote>>> {
     FOREIGN.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -410,7 +414,7 @@ pub(crate) fn settle() {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(ruio_loom)))]
 mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::task::Wake;
