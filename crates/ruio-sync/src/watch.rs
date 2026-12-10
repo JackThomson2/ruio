@@ -766,41 +766,47 @@ impl<T> Receiver<T> {
     /// before `f` returns `true`, guarantees `f` was evaluated on the final
     /// value before returning `Err(RecvError)`. Cancel safe and does not
     /// poison the channel if `f` panics.
-    pub async fn wait_for(
+    #[expect(
+        clippy::manual_async_fn,
+        reason = "capturing f directly avoids a second predicate slot across suspension"
+    )]
+    pub fn wait_for(
         &mut self,
         mut f: impl FnMut(&T) -> bool,
-    ) -> Result<Ref<'_, T>, error::RecvError> {
-        self.unlink_poll_waiter();
-        consume_coop().await;
-        let initial_version = self.version;
-        let mut closed = false;
-        loop {
-            {
-                let inner = self.shared.value.read();
-                let new_version = self.shared.state.load(Ordering::Relaxed) & VER_MASK;
-                let step_changed = self.version != new_version;
-                self.version = new_version;
+    ) -> impl Future<Output = Result<Ref<'_, T>, error::RecvError>> {
+        async move {
+            self.unlink_poll_waiter();
+            consume_coop().await;
+            let initial_version = self.version;
+            let mut closed = false;
+            loop {
+                {
+                    let inner = self.shared.value.read();
+                    let new_version = self.shared.state.load(Ordering::Relaxed) & VER_MASK;
+                    let step_changed = self.version != new_version;
+                    self.version = new_version;
 
-                if (!closed || step_changed) && f(&inner) {
-                    return Ok(Ref {
-                        inner,
-                        has_changed: initial_version != new_version,
-                    });
+                    if (!closed || step_changed) && f(&inner) {
+                        return Ok(Ref {
+                            inner,
+                            has_changed: initial_version != new_version,
+                        });
+                    }
                 }
-            }
 
-            if closed {
-                return Err(error::RecvError(()));
-            }
+                if closed {
+                    return Err(error::RecvError(()));
+                }
 
-            let changed = Changed {
-                shared: &self.shared,
-                version: &mut self.version,
-                waiter: WatchWaiter::new(),
-                shard: 0,
-                stage: STAGE_IDLE,
-            };
-            closed = changed.await.is_err();
+                let changed = Changed {
+                    shared: &self.shared,
+                    version: &mut self.version,
+                    waiter: WatchWaiter::new(),
+                    shard: 0,
+                    stage: STAGE_IDLE,
+                };
+                closed = changed.await.is_err();
+            }
         }
     }
 

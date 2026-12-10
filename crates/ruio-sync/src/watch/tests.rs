@@ -345,6 +345,56 @@ fn version_wraparound_claims_waiter_without_closing() {
 }
 
 #[test]
+fn wait_for_stores_the_predicate_inline_once() {
+    fn frame<const N: usize>() -> usize {
+        let (_tx, mut rx) = channel(0u8);
+        let mut bytes = [0; N];
+        let f = move |value: &u8| {
+            bytes.rotate_left(1);
+            bytes[0] == *value
+        };
+        assert_eq!(size_of_val(&f), N);
+        size_of_val(&rx.wait_for(f))
+    }
+
+    let small = frame::<1>();
+    let large = frame::<1025>();
+    assert_eq!(large, small + 1024);
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    assert!(small <= 96, "one-byte predicate frame is {small} bytes");
+}
+
+#[test]
+fn wait_for_replaces_poll_changed_registration_only_when_polled() {
+    let (tx, mut rx) = channel(0);
+    let old = Arc::new(WakeCounter::default());
+    let old_waker = Waker::from(old.clone());
+    let mut old_cx = Context::from_waker(&old_waker);
+    assert_eq!(rx.poll_changed(&mut old_cx), Poll::Pending);
+
+    drop(rx.wait_for(|_| panic!("unpolled predicate")));
+    tx.send(1).unwrap();
+    assert_eq!(old.0.load(Ordering::Relaxed), 1);
+    assert_eq!(rx.poll_changed(&mut old_cx), Poll::Ready(Ok(())));
+    assert_eq!(rx.poll_changed(&mut old_cx), Poll::Pending);
+
+    let new = Arc::new(WakeCounter::default());
+    let new_waker = Waker::from(new.clone());
+    let mut new_cx = Context::from_waker(&new_waker);
+    {
+        let mut fut = pin!(rx.wait_for(|_| false));
+        assert!(fut.as_mut().poll(&mut new_cx).is_pending());
+    }
+
+    // The first poll retired the old registration, and cancellation
+    // unlinked the new one.
+    tx.send(2).unwrap();
+    assert_eq!(old.0.load(Ordering::Relaxed), 1);
+    assert_eq!(new.0.load(Ordering::Relaxed), 0);
+    assert_eq!(rx.has_changed(), Ok(true));
+}
+
+#[test]
 fn wait_for_immediate_waiting_and_last_value_on_close() {
     crate::test_rt::block_on(async {
         // Immediate match sees `has_changed` accurately.
@@ -369,8 +419,11 @@ fn wait_for_immediate_waiting_and_last_value_on_close() {
                 tx.send(i).unwrap();
             }
         });
-        let matched = *rx.wait_for(|v| *v >= 4).await.unwrap();
-        assert!(matched >= 4);
+        {
+            let matched = rx.wait_for(|v| *v >= 4).await.unwrap();
+            assert!(*matched >= 4);
+            assert!(matched.has_changed());
+        }
         producer.await.unwrap();
 
         // Final value sent just before close is still tested by `wait_for`.
