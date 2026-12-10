@@ -31,43 +31,29 @@ const TIMER: Event = Event {
     ..EMPTY
 };
 
-/// Sets the queue's timer to fire once, `after` from now. The kernel may
-/// put it off by `leeway`, and, unless the timer is `strict`, by as long
-/// as it puts off the calling thread's own timers, if that is longer.
-/// `EV_ADD` replaces the deadline of an existing timer with this identity.
-pub(crate) fn set_timer(
-    queue: &OwnedFd,
-    after: Duration,
-    leeway: Duration,
-    strict: bool,
-) -> io::Result<()> {
+/// Builds the event that sets the queue's timer to fire once, `after` from
+/// now. The kernel may put it off by `leeway`, and, unless the timer is
+/// `strict`, by as long as it puts off the calling thread's own timers, if
+/// that is longer. `EV_ADD` replaces the deadline of an existing timer with
+/// this identity.
+pub(crate) fn timer_set_event(after: Duration, leeway: Duration, strict: bool) -> Event {
     let nanos = |duration: Duration| i64::try_from(duration.as_nanos()).unwrap_or(i64::MAX);
     // A critical timer is put off by next to nothing of the kernel's own.
     let urgency = if strict { libc::NOTE_CRITICAL } else { 0 };
-    change(
-        queue,
-        Event {
-            flags: libc::EV_ADD | libc::EV_ONESHOT,
-            fflags: libc::NOTE_NSECONDS | libc::NOTE_LEEWAY | urgency,
-            data: nanos(after),
-            ext: [0, nanos(leeway) as u64],
-            ..TIMER
-        },
-    )
+    Event {
+        flags: libc::EV_ADD | libc::EV_ONESHOT,
+        fflags: libc::NOTE_NSECONDS | libc::NOTE_LEEWAY | urgency,
+        data: nanos(after),
+        ext: [0, nanos(leeway) as u64],
+        ..TIMER
+    }
 }
 
-/// Stops the queue's timer, if it is set.
-pub(crate) fn stop_timer(queue: &OwnedFd) -> io::Result<()> {
-    // The timer may have fired since: then there is nothing to stop.
-    match change(
-        queue,
-        Event {
-            flags: libc::EV_DELETE,
-            ..TIMER
-        },
-    ) {
-        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(()),
-        result => result,
+/// Builds the event that stops the queue's timer, if it is set.
+pub(crate) const fn timer_stop_event() -> Event {
+    Event {
+        flags: libc::EV_DELETE,
+        ..TIMER
     }
 }
 
@@ -162,10 +148,12 @@ pub(crate) fn receipts(queue: &OwnedFd, changes: &[Event], out: &mut [Event]) ->
     Ok(())
 }
 
-/// Takes up to `events.len()` events, waiting at most `timeout` for one,
-/// and returns those the kernel wrote.
-pub(crate) fn wait<'a>(
+/// Takes up to `events.len()` events, optionally applying `changes` in the
+/// same system call, waiting at most `timeout` for one, and returns those
+/// the kernel wrote.
+pub(crate) fn wait_with_changes<'a>(
     queue: &OwnedFd,
+    changes: &[Event],
     events: &'a mut [MaybeUninit<Event>],
     timeout: Option<Duration>,
 ) -> io::Result<&'a [Event]> {
@@ -181,13 +169,19 @@ pub(crate) fn wait<'a>(
         // Under a billion, which a long holds where it has 32 bits too.
         tv_nsec: d.subsec_nanos() as libc::c_long,
     });
-    // SAFETY: the queue is open, the output slice has the indicated length,
-    // and a non-null timeout points at an initialized timespec for the call.
+    let change_ptr = if changes.is_empty() {
+        ptr::null()
+    } else {
+        changes.as_ptr()
+    };
+    // SAFETY: the queue is open, the change and output slices have the
+    // indicated lengths, and a non-null timeout points at an initialized
+    // timespec for the call.
     let n = unsafe {
         libc::kevent64(
             queue.as_raw_fd(),
-            ptr::null(),
-            0,
+            change_ptr,
+            changes.len() as i32,
             events.as_mut_ptr().cast(),
             events.len() as i32,
             flags,
@@ -195,6 +189,20 @@ pub(crate) fn wait<'a>(
         )
     };
     let n = usize::try_from(n).map_err(|_| io::Error::last_os_error())?;
+    #[cfg(test)]
+    if !changes.is_empty() {
+        CHANGE_CALLS.set(CHANGE_CALLS.get() + 1);
+    }
     // SAFETY: the kernel wrote the first `n` events.
     Ok(unsafe { events[..n].assume_init_ref() })
+}
+
+/// Takes up to `events.len()` events, waiting at most `timeout` for one,
+/// and returns those the kernel wrote.
+pub(crate) fn wait<'a>(
+    queue: &OwnedFd,
+    events: &'a mut [MaybeUninit<Event>],
+    timeout: Option<Duration>,
+) -> io::Result<&'a [Event]> {
+    wait_with_changes(queue, &[], events, timeout)
 }

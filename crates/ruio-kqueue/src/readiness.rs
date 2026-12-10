@@ -1,11 +1,14 @@
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::fmt;
 use std::io;
 use std::mem;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::pin::Pin;
+use std::ptr;
 use std::rc::{Rc, Weak};
 use std::task::{Context, Poll, Waker};
+
+use ruio_engine::LocalWaker;
 
 use crate::engine::Inner;
 use crate::portable::PORTABLE;
@@ -14,6 +17,28 @@ use crate::{Handle, Interest};
 
 // Bound the time an arm or engine turn spends installing earlier changes.
 const ADD_BATCH: usize = 32;
+
+/// Sentinel for the end of the free-slot list in [`SourceTable`].
+const NO_FREE: u32 = u32::MAX;
+
+/// Low 32 bits of a local `udata` ticket hold the slot index.
+const SLOT_MASK: u64 = u32::MAX as u64;
+
+/// Maximum 31-bit generation stored in bits 32..62, keeping bit 63 clear for
+/// [`PORTABLE`].
+const MAX_GEN: u32 = (1 << 31) - 1;
+
+#[inline]
+fn encode_ticket(slot: u32, generation: u32) -> u64 {
+    let ticket = (u64::from(generation) << 32) | u64::from(slot);
+    debug_assert_eq!(ticket & PORTABLE, 0);
+    ticket
+}
+
+#[inline]
+fn ticket_slot(ticket: u64) -> usize {
+    (ticket & SLOT_MASK) as usize
+}
 
 impl Handle {
     /// Registers a borrowed descriptor by duplicating it once. The caller
@@ -31,11 +56,13 @@ impl Handle {
 
     fn registration(&self, fd: OwnedFd) -> io::Result<Registration> {
         let engine = self.engine()?;
-        let key = engine.waits.next_ticket()?;
+        let (slot, key) = engine.waits.alloc_slot()?;
         let source = Rc::new(Source {
             reader: Reader {
                 handle: self.clone(),
+                slot,
                 key: Cell::new(key),
+                wait_seq: Cell::new(0),
                 installed: Cell::new(false),
                 ready: Cell::new(true),
                 left: Cell::new(0),
@@ -43,13 +70,13 @@ impl Handle {
                 waiter: RefCell::new(None),
                 error: Cell::new(None),
             },
+            writer: Writer {
+                waiter: RefCell::new(None),
+                error: Cell::new(None),
+            },
             fd,
         });
-        engine
-            .waits
-            .sources
-            .borrow_mut()
-            .insert(key, Rc::downgrade(&source));
+        engine.waits.attach(slot, Rc::downgrade(&source));
         Ok(Registration(source))
     }
 }
@@ -64,11 +91,13 @@ impl Handle {
 #[derive(Clone, Debug)]
 pub struct Registration(Rc<Source>);
 
-/// The registered descriptor and its read filter.
+/// The registered descriptor and its read and write wait state.
 #[derive(Debug)]
 struct Source {
-    // Forgets the read filter's key before the descriptor closes.
+    // Drops before the descriptor closes, freeing the slab slot and
+    // unstaging any queued read filter install.
     reader: Reader,
+    writer: Writer,
     fd: OwnedFd,
 }
 
@@ -76,9 +105,14 @@ struct Source {
 #[derive(Debug)]
 struct Reader {
     handle: Handle,
+    /// Slab slot index in `Waits.sources`.
+    slot: u32,
     /// The `udata` the read filter reports with. A level wait installs a
     /// new one, so that no event the engine took before can complete it.
     key: Cell<u64>,
+    /// Distinguishes successive read waits on this registration without
+    /// touching the slab on edge-triggered polls.
+    wait_seq: Cell<u64>,
     installed: Cell<bool>,
     /// Whether a read may make progress: cleared when one would block, and
     /// set again by the read filter's next event.
@@ -90,14 +124,25 @@ struct Reader {
     /// never blocks.
     eof: Cell<bool>,
     waiter: RefCell<Option<Pending>>,
-    /// The kernel's error installing the filter, for the waiter it woke.
-    error: Cell<Option<i32>>,
+    /// The kernel's error installing the filter, tagged with the wait ticket.
+    error: Cell<Option<(u64, i32)>>,
+}
+
+/// What the engine knows of a registration's one-shot write wait.
+#[derive(Debug)]
+struct Writer {
+    waiter: RefCell<Option<Pending>>,
+    /// The kernel's error installing a batched write filter, tagged with its
+    /// ticket so a subsequent wait does not hide an uncollected error.
+    error: Cell<Option<(u64, i32)>>,
 }
 
 impl Drop for Reader {
     fn drop(&mut self) {
         if let Ok(engine) = self.handle.engine() {
-            engine.waits.forget(self.key.get());
+            engine
+                .waits
+                .forget(self.slot, self.key.get(), self.installed.get());
         }
     }
 }
@@ -115,7 +160,11 @@ impl Registration {
     /// owns a clone until drop, so a successful extraction cannot strand a
     /// live wait.
     pub fn try_into_owned_fd(self) -> Result<OwnedFd, Self> {
-        let Source { reader, fd } = Rc::try_unwrap(self.0).map_err(Self)?;
+        let Source {
+            reader,
+            writer: _,
+            fd,
+        } = Rc::try_unwrap(self.0).map_err(Self)?;
         let installed = reader.installed.get();
         let engine = reader.handle.engine();
         drop(reader);
@@ -238,10 +287,6 @@ enum Mode {
 }
 
 impl Readiness {
-    fn key(&self) -> (RawFd, i16) {
-        (self.registration.as_fd().as_raw_fd(), self.filter)
-    }
-
     fn event(&self, flags: u16, udata: u64) -> Event {
         Event {
             ident: self.registration.as_fd().as_raw_fd() as u64,
@@ -256,57 +301,102 @@ impl Readiness {
         let source = &self.registration.0;
         let reader = &source.reader;
         let waits = &engine.waits;
-        // Both cloning and dropping arbitrary wakers can re-enter us. Clone
-        // before borrowing the waiter, and don't drop a waker with it borrowed.
-        let waker = cx.waker().clone();
-        let mut waiter = reader.waiter.borrow_mut();
         if let Some(ticket) = self.ticket {
-            if let Some(wait) = waiter.as_mut()
-                && wait.ticket == ticket
             {
-                let old = mem::replace(&mut wait.waker, waker);
-                drop(waiter);
-                drop(old);
-                return Poll::Pending;
+                let waiter = reader.waiter.borrow();
+                if let Some(wait) = waiter.as_ref()
+                    && wait.ticket == ticket
+                {
+                    if waits.will_wake(&wait.wake, cx.waker()) {
+                        return Poll::Pending;
+                    }
+                } else {
+                    // Only delivery can remove our ticket while this future lives.
+                    return Poll::Ready(take_error(&reader.error, ticket));
+                }
             }
-            // Only delivery can remove our ticket while this future lives.
-            return Poll::Ready(match reader.error.take() {
-                Some(errno) => Err(io::Error::from_raw_os_error(errno)),
-                None => Ok(()),
-            });
+            // Clone outside the borrow: an arbitrary foreign waker can re-enter.
+            let wake = waits.wake_of(cx.waker());
+            let old = {
+                let mut waiter = reader.waiter.borrow_mut();
+                if let Some(wait) = waiter.as_mut()
+                    && wait.ticket == ticket
+                {
+                    Some(mem::replace(&mut wait.wake, wake))
+                } else {
+                    drop(waiter);
+                    drop(waits.release(wake));
+                    return Poll::Ready(take_error(&reader.error, ticket));
+                }
+            };
+            if let Some(old) = old {
+                drop(waits.release(old));
+            }
+            return Poll::Pending;
         }
         if self.mode == Mode::Edge && reader.ready.get() {
             return Poll::Ready(Ok(()));
         }
-        if waiter.is_some() {
+        if reader.waiter.borrow().is_some() {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "another readiness wait is pending in this direction",
             )));
         }
-        drop(waiter);
-        let ticket = waits.next_ticket()?;
+        // Obtain the wake outside any RefCell borrow; a foreign waker clone
+        // can re-enter and arm another wait or make this registration ready.
+        let wake = waits.wake_of(cx.waker());
+        if self.mode == Mode::Edge && reader.ready.get() {
+            drop(waits.release(wake));
+            return Poll::Ready(Ok(()));
+        }
+        if reader.waiter.borrow().is_some() {
+            drop(waits.release(wake));
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "another readiness wait is pending in this direction",
+            )));
+        }
+        let ticket = reader.wait_seq.get().wrapping_add(1);
+        reader.wait_seq.set(ticket);
         let install = match self.mode {
             Mode::Level => {
                 // Forget what was known and have the kernel evaluate the
                 // descriptor anew, reporting under a key no event the engine
                 // took before can carry.
+                let new_key = match waits.rekey(reader) {
+                    Ok(key) => key,
+                    Err(err) => {
+                        drop(waits.release(wake));
+                        return Poll::Ready(Err(err));
+                    }
+                };
                 reader.ready.set(false);
-                waits.rekey(source, ticket);
+                reader.key.set(new_key);
                 true
             }
             Mode::Edge => !reader.installed.get(),
         };
         let full = if install {
             let event = self.event(libc::EV_ADD | libc::EV_CLEAR, reader.key.get());
-            let full = waits.arm(engine.queue(), event, self.registration.is_current())?;
-            reader.installed.set(true);
-            full
+            match waits.arm(engine.queue(), event, self.registration.is_current()) {
+                Ok(full) => {
+                    if !reader.installed.replace(true) {
+                        waits
+                            .installed_readers
+                            .set(waits.installed_readers.get() + 1);
+                    }
+                    full
+                }
+                Err(err) => {
+                    drop(waits.release(wake));
+                    return Poll::Ready(Err(err));
+                }
+            }
         } else {
             false
         };
-        reader.error.set(None);
-        *reader.waiter.borrow_mut() = Some(Pending { ticket, waker });
+        *reader.waiter.borrow_mut() = Some(Pending { ticket, wake });
         waits.read_waiters.set(waits.read_waiters.get() + 1);
         self.ticket = Some(ticket);
         if full {
@@ -316,41 +406,74 @@ impl Readiness {
     }
 
     fn poll_write(&mut self, engine: &Inner, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let source = &self.registration.0;
+        let writer = &source.writer;
         let waits = &engine.waits;
-        let key = self.key();
-        // Both cloning and dropping arbitrary wakers can re-enter us. Clone
-        // before borrowing the map, and don't drop a waker with it borrowed.
-        let waker = cx.waker().clone();
-        let mut pending = waits.pending.borrow_mut();
         if let Some(ticket) = self.ticket {
-            if let Some(wait) = pending.get_mut(&key)
-                && wait.ticket == ticket
             {
-                let old = mem::replace(&mut wait.waker, waker);
-                drop(pending);
-                drop(old);
-                return Poll::Pending;
+                let waiter = writer.waiter.borrow();
+                if let Some(wait) = waiter.as_ref()
+                    && wait.ticket == ticket
+                {
+                    if waits.will_wake(&wait.wake, cx.waker()) {
+                        return Poll::Pending;
+                    }
+                } else {
+                    // Only delivery can remove our ticket while this future lives.
+                    return Poll::Ready(take_error(&writer.error, ticket));
+                }
             }
-            // Only delivery can remove our ticket while this future lives.
-            return Poll::Ready(match waits.errors.borrow_mut().remove(&ticket) {
-                Some(errno) => Err(io::Error::from_raw_os_error(errno)),
-                None => Ok(()),
-            });
+            // Clone outside the borrow: an arbitrary foreign waker can re-enter.
+            let wake = waits.wake_of(cx.waker());
+            let old = {
+                let mut waiter = writer.waiter.borrow_mut();
+                if let Some(wait) = waiter.as_mut()
+                    && wait.ticket == ticket
+                {
+                    Some(mem::replace(&mut wait.wake, wake))
+                } else {
+                    drop(waiter);
+                    drop(waits.release(wake));
+                    return Poll::Ready(take_error(&writer.error, ticket));
+                }
+            };
+            if let Some(old) = old {
+                drop(waits.release(old));
+            }
+            return Poll::Pending;
         }
-        if pending.contains_key(&key) {
+        if writer.waiter.borrow().is_some() {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "another readiness wait is pending in this direction",
             )));
         }
-        drop(pending);
-        let ticket = waits.next_ticket()?;
+        // Clone outside the borrow: an arbitrary foreign waker can re-enter.
+        let wake = waits.wake_of(cx.waker());
+        if writer.waiter.borrow().is_some() {
+            drop(waits.release(wake));
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "another readiness wait is pending in this direction",
+            )));
+        }
+        let ticket = match waits.next_write_ticket(source.reader.slot) {
+            Ok(ticket) => ticket,
+            Err(err) => {
+                drop(waits.release(wake));
+                return Poll::Ready(Err(err));
+            }
+        };
         let event = self.event(libc::EV_ADD | libc::EV_ONESHOT, ticket);
-        let full = waits.arm(engine.queue(), event, self.registration.is_current())?;
-        waits
-            .pending
-            .borrow_mut()
-            .insert(key, Pending { ticket, waker });
+        let full = match waits.arm(engine.queue(), event, self.registration.is_current()) {
+            Ok(full) => full,
+            Err(err) => {
+                drop(waits.release(wake));
+                return Poll::Ready(Err(err));
+            }
+        };
+        *writer.waiter.borrow_mut() = Some(Pending { ticket, wake });
+        waits.write_waiters.set(waits.write_waiters.get() + 1);
         self.ticket = Some(ticket);
         if full {
             engine.flush_local();
@@ -359,71 +482,247 @@ impl Readiness {
     }
 }
 
+#[inline]
+fn take_error(cell: &Cell<Option<(u64, i32)>>, ticket: u64) -> io::Result<()> {
+    match cell.get() {
+        Some((failed, errno)) if failed == ticket => {
+            cell.set(None);
+            Err(io::Error::from_raw_os_error(errno))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// How a wait wakes the task waiting on it. A `Local` wake is only ever
+/// consumed through [`Waits::release`] or [`Waits::wake`].
+enum Wake {
+    Local(*const ()),
+    Foreign(Waker),
+}
+
+impl fmt::Debug for Wake {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Local(_) => f.write_str("Local"),
+            Self::Foreign(waker) => f.debug_tuple("Foreign").field(waker).finish(),
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Pending {
     ticket: u64,
-    waker: Waker,
+    wake: Wake,
+}
+
+enum SlotEntry {
+    Free { next: u32 },
+    Occupied(Weak<Source>),
+}
+
+struct SourceSlot {
+    read_gen: u32,
+    write_gen: u32,
+    entry: SlotEntry,
+}
+
+struct SourceTable {
+    slots: Vec<SourceSlot>,
+    free: u32,
+}
+
+impl Default for SourceTable {
+    fn default() -> Self {
+        Self {
+            slots: Vec::new(),
+            free: NO_FREE,
+        }
+    }
+}
+
+impl SourceTable {
+    fn alloc(&mut self) -> io::Result<(u32, u64)> {
+        while self.free != NO_FREE {
+            let index = self.free;
+            let slot = &mut self.slots[index as usize];
+            let SlotEntry::Free { next } = slot.entry else {
+                unreachable!("free list entry must be free");
+            };
+            self.free = next;
+            if slot.read_gen < MAX_GEN && slot.write_gen < MAX_GEN {
+                slot.read_gen += 1;
+                slot.entry = SlotEntry::Occupied(Weak::new());
+                return Ok((index, encode_ticket(index, slot.read_gen)));
+            }
+        }
+        let index = u32::try_from(self.slots.len())
+            .ok()
+            .filter(|&n| n != NO_FREE)
+            .ok_or_else(|| io::Error::other("kqueue readiness slots exhausted"))?;
+        self.slots.push(SourceSlot {
+            read_gen: 1,
+            write_gen: 0,
+            entry: SlotEntry::Occupied(Weak::new()),
+        });
+        Ok((index, encode_ticket(index, 1)))
+    }
+
+    fn attach(&mut self, index: u32, source: Weak<Source>) {
+        self.slots[index as usize].entry = SlotEntry::Occupied(source);
+    }
+
+    fn next_read_key(&mut self, index: u32) -> io::Result<u64> {
+        let slot = &mut self.slots[index as usize];
+        if slot.read_gen >= MAX_GEN {
+            return Err(io::Error::other("kqueue readiness tickets exhausted"));
+        }
+        slot.read_gen += 1;
+        Ok(encode_ticket(index, slot.read_gen))
+    }
+
+    fn next_write_ticket(&mut self, index: u32) -> io::Result<u64> {
+        let slot = &mut self.slots[index as usize];
+        if slot.write_gen >= MAX_GEN {
+            return Err(io::Error::other("kqueue readiness tickets exhausted"));
+        }
+        slot.write_gen += 1;
+        Ok(encode_ticket(index, slot.write_gen))
+    }
+
+    fn free(&mut self, index: u32) {
+        let slot = &mut self.slots[index as usize];
+        if slot.read_gen < MAX_GEN && slot.write_gen < MAX_GEN {
+            slot.entry = SlotEntry::Free { next: self.free };
+            self.free = index;
+        } else {
+            slot.entry = SlotEntry::Free { next: NO_FREE };
+        }
+    }
+
+    #[inline]
+    fn get(&self, index: usize) -> Option<Rc<Source>> {
+        match self.slots.get(index)?.entry {
+            SlotEntry::Occupied(ref source) => source.upgrade(),
+            SlotEntry::Free { .. } => None,
+        }
+    }
 }
 
 #[derive(Default)]
 pub(crate) struct Waits {
-    /// Write waits. kqueue allows only one filter for each (fd, direction).
-    /// A ticket distinguishes a new wait from one cancelled after an event
-    /// was taken into a batch/probe but before the engine delivered it.
-    pending: RefCell<HashMap<(RawFd, i16), Pending>>,
-    /// Registrations by the key their read filter reports with.
-    sources: RefCell<HashMap<u64, Weak<Source>>>,
+    /// Registrations indexed by the low 32 bits of their kernel `udata`.
+    sources: RefCell<SourceTable>,
+    /// How many registrations currently have an installed read filter.
+    installed_readers: Cell<usize>,
     /// How many registrations have a read wait pending.
     read_waiters: Cell<usize>,
-    last_ticket: Cell<u64>,
+    /// How many registrations have a write wait pending.
+    write_waiters: Cell<usize>,
+    /// The executor's thread-local waker hooks, when registered.
+    local: Cell<Option<LocalWaker>>,
     saw_arm: Cell<bool>,
     /// Each queued change is reserved by its wait or registration, which
     /// owns the fd and removes the change before that fd can be dropped or
     /// reused.
     adds: RefCell<Vec<Event>>,
-    /// Only failed batch installs of write waits need storage after waking
-    /// their waiter.
-    errors: RefCell<HashMap<u64, i32>>,
 }
 
 impl Waits {
+    #[inline]
+    pub(crate) fn set_local(&self, local: LocalWaker) {
+        self.local.set(Some(local));
+    }
+
+    #[inline]
     pub(crate) fn has_pending(&self) -> bool {
-        !self.pending.borrow().is_empty() || self.read_waiters.get() != 0
+        self.read_waiters.get() != 0 || self.write_waiters.get() != 0
     }
 
-    fn next_ticket(&self) -> io::Result<u64> {
-        let ticket = self
-            .last_ticket
-            .get()
-            .checked_add(1)
-            .filter(|ticket| ticket & PORTABLE == 0)
-            .ok_or_else(|| io::Error::other("kqueue readiness tickets exhausted"))?;
-        self.last_ticket.set(ticket);
-        Ok(ticket)
+    #[inline]
+    pub(crate) fn has_installed_filters(&self) -> bool {
+        self.installed_readers.get() != 0 || self.write_waiters.get() != 0
     }
 
-    /// Reports `source`'s read filter under `key` from now on. An install
-    /// still staged under the old key must not overwrite the new one.
-    fn rekey(&self, source: &Rc<Source>, key: u64) {
-        let old = source.reader.key.replace(key);
-        self.unstage(old);
-        let mut sources = self.sources.borrow_mut();
-        sources.remove(&old);
-        sources.insert(key, Rc::downgrade(source));
-    }
-
-    fn forget(&self, key: u64) {
-        self.sources.borrow_mut().remove(&key);
-        self.unstage(key);
-    }
-
-    fn take(&self, key: (RawFd, i16), ticket: u64) -> Option<Pending> {
-        let mut pending = self.pending.borrow_mut();
-        if pending.get(&key)?.ticket == ticket {
-            pending.remove(&key)
-        } else {
-            None
+    #[inline]
+    fn wake_of(&self, waker: &Waker) -> Wake {
+        if let Some(local) = self.local.get()
+            && ptr::eq(waker.vtable(), local.vtable)
+            // SAFETY: the vtable matches the local executor's, so `data` names
+            // a live task that `retain` counts on this thread.
+            && unsafe { (local.retain)(waker.data()) }
+        {
+            return Wake::Local(waker.data());
         }
+        Wake::Foreign(waker.clone())
+    }
+
+    #[inline]
+    fn will_wake(&self, wake: &Wake, waker: &Waker) -> bool {
+        match wake {
+            Wake::Local(data) => {
+                ptr::eq(*data, waker.data())
+                    && self
+                        .local
+                        .get()
+                        .is_some_and(|local| ptr::eq(waker.vtable(), local.vtable))
+            }
+            Wake::Foreign(current) => current.will_wake(waker),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    fn release(&self, wake: Wake) -> Option<Waker> {
+        match wake {
+            Wake::Local(data) => {
+                let local = self.local.get().expect("local wake without local waker");
+                // SAFETY: `data` was retained through this engine's local waker.
+                unsafe { (local.release)(data) };
+                None
+            }
+            Wake::Foreign(waker) => Some(waker),
+        }
+    }
+
+    #[inline]
+    fn wake(&self, wake: Wake) {
+        match wake {
+            Wake::Local(data) => {
+                let local = self.local.get().expect("local wake without local waker");
+                // SAFETY: `data` was retained through this engine's local waker
+                // and is woken and released once on the engine's thread.
+                unsafe { (local.wake_release)(data) };
+            }
+            Wake::Foreign(waker) => waker.wake(),
+        }
+    }
+
+    fn alloc_slot(&self) -> io::Result<(u32, u64)> {
+        self.sources.borrow_mut().alloc()
+    }
+
+    fn attach(&self, slot: u32, source: Weak<Source>) {
+        self.sources.borrow_mut().attach(slot, source);
+    }
+
+    /// Reports `reader`'s read filter under a new key from now on. An install
+    /// still staged under the old key must not overwrite the new one.
+    fn rekey(&self, reader: &Reader) -> io::Result<u64> {
+        let new_key = self.sources.borrow_mut().next_read_key(reader.slot)?;
+        self.unstage(libc::EVFILT_READ, reader.key.get());
+        Ok(new_key)
+    }
+
+    fn next_write_ticket(&self, slot: u32) -> io::Result<u64> {
+        self.sources.borrow_mut().next_write_ticket(slot)
+    }
+
+    fn forget(&self, slot: u32, read_key: u64, read_installed: bool) {
+        if read_installed {
+            self.installed_readers.set(self.installed_readers.get() - 1);
+        }
+        self.sources.borrow_mut().free(slot);
+        self.unstage(libc::EVFILT_READ, read_key);
     }
 
     /// Installs a change at once if it is the first of the burst, and
@@ -448,9 +747,12 @@ impl Waits {
         adds.len() == ADD_BATCH
     }
 
-    fn unstage(&self, udata: u64) -> bool {
+    fn unstage(&self, filter: i16, udata: u64) -> bool {
         let mut adds = self.adds.borrow_mut();
-        if let Some(index) = adds.iter().position(|add| add.udata == udata) {
+        if let Some(index) = adds
+            .iter()
+            .position(|add| add.filter == filter && add.udata == udata)
+        {
             adds.remove(index);
             return true;
         }
@@ -512,34 +814,30 @@ impl Waits {
 
     pub(crate) fn deliver(&self, event: Event) {
         if event.filter == libc::EVFILT_READ {
-            return self.deliver_read(event);
-        }
-        if let Some(wait) = self.take((event.ident as RawFd, event.filter), event.udata) {
-            if event.flags & libc::EV_ERROR != 0 {
-                self.errors
-                    .borrow_mut()
-                    .insert(event.udata, event.data as i32);
-            }
-            // The key is free before the waker can poll or install a replacement.
-            wait.waker.wake();
+            self.deliver_read(event);
+        } else {
+            self.deliver_write(event);
         }
     }
 
     fn deliver_read(&self, event: Event) {
         // A miss is an event from before a level wait's new key, or for a
         // descriptor since closed.
-        let source = self
-            .sources
-            .borrow()
-            .get(&event.udata)
-            .and_then(Weak::upgrade);
-        let Some(source) = source else {
+        let Some(source) = self.sources.borrow().get(ticket_slot(event.udata)) else {
             return;
         };
         let reader = &source.reader;
+        if reader.key.get() != event.udata {
+            return;
+        }
+        let wait = reader.waiter.borrow_mut().take();
         if event.flags & libc::EV_ERROR != 0 {
-            reader.installed.set(false);
-            reader.error.set(Some(event.data as i32));
+            if reader.installed.replace(false) {
+                self.installed_readers.set(self.installed_readers.get() - 1);
+            }
+            if let Some(wait) = &wait {
+                reader.error.set(Some((wait.ticket, event.data as i32)));
+            }
         } else {
             reader.ready.set(true);
             reader.left.set(event.data);
@@ -547,11 +845,33 @@ impl Waits {
                 reader.eof.set(true);
             }
         }
-        let wait = reader.waiter.borrow_mut().take();
         if let Some(wait) = wait {
             self.read_waiters.set(self.read_waiters.get() - 1);
             // The slot is free before the waker can poll or install a replacement.
-            wait.waker.wake();
+            self.wake(wait.wake);
+        }
+    }
+
+    fn deliver_write(&self, event: Event) {
+        let Some(source) = self.sources.borrow().get(ticket_slot(event.udata)) else {
+            return;
+        };
+        let writer = &source.writer;
+        let wait = {
+            let mut waiter = writer.waiter.borrow_mut();
+            if waiter.as_ref().is_some_and(|w| w.ticket == event.udata) {
+                waiter.take()
+            } else {
+                None
+            }
+        };
+        if let Some(wait) = wait {
+            if event.flags & libc::EV_ERROR != 0 {
+                writer.error.set(Some((event.udata, event.data as i32)));
+            }
+            self.write_waiters.set(self.write_waiters.get() - 1);
+            // The slot is free before the waker can poll or install a replacement.
+            self.wake(wait.wake);
         }
     }
 }
@@ -559,19 +879,22 @@ impl Waits {
 impl Drop for Waits {
     fn drop(&mut self) {
         // Handles are weak: a task woken here will see BrokenPipe on repoll.
-        for (_, wait) in self.pending.get_mut().drain() {
-            wait.waker.wake();
-        }
         let sources: Vec<_> = self
             .sources
             .get_mut()
-            .drain()
-            .filter_map(|(_, source)| source.upgrade())
+            .slots
+            .drain(..)
+            .filter_map(|slot| match slot.entry {
+                SlotEntry::Occupied(source) => source.upgrade(),
+                SlotEntry::Free { .. } => None,
+            })
             .collect();
         for source in sources {
-            let wait = source.reader.waiter.borrow_mut().take();
-            if let Some(wait) = wait {
-                wait.waker.wake();
+            if let Some(wait) = source.reader.waiter.borrow_mut().take() {
+                self.wake(wait.wake);
+            }
+            if let Some(wait) = source.writer.waiter.borrow_mut().take() {
+                self.wake(wait.wake);
             }
         }
     }
@@ -601,24 +924,41 @@ impl Drop for Readiness {
         };
         let waits = &engine.waits;
         if self.filter == libc::EVFILT_READ {
-            let mut waiter = self.registration.0.reader.waiter.borrow_mut();
-            if waiter.as_ref().is_some_and(|wait| wait.ticket == ticket) {
-                let wait = waiter.take();
-                drop(waiter);
+            let wait = {
+                let mut waiter = self.registration.0.reader.waiter.borrow_mut();
+                if waiter.as_ref().is_some_and(|wait| wait.ticket == ticket) {
+                    waiter.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(wait) = wait {
                 waits.read_waiters.set(waits.read_waiters.get() - 1);
-                drop(wait);
+                drop(waits.release(wait.wake));
+            } else {
+                let _ = take_error(&self.registration.0.reader.error, ticket);
             }
             return;
         }
-        if let Some(wait) = waits.take(self.key(), ticket) {
-            if !waits.unstage(ticket) {
+        let writer = &self.registration.0.writer;
+        let wait = {
+            let mut waiter = writer.waiter.borrow_mut();
+            if waiter.as_ref().is_some_and(|wait| wait.ticket == ticket) {
+                waiter.take()
+            } else {
+                None
+            }
+        };
+        if let Some(wait) = wait {
+            waits.write_waiters.set(waits.write_waiters.get() - 1);
+            if !waits.unstage(libc::EVFILT_WRITE, ticket) {
                 // Delete before releasing the fd or dropping the waker.
                 // ENOENT is normal for an already dequeued one-shot.
                 let _ = sys::change(engine.queue(), self.event(libc::EV_DELETE, ticket));
             }
-            drop(wait);
+            drop(waits.release(wait.wake));
         } else {
-            waits.errors.borrow_mut().remove(&ticket);
+            let _ = take_error(&writer.error, ticket);
         }
     }
 }

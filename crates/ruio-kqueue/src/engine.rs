@@ -5,11 +5,11 @@ use std::io;
 use std::mem::MaybeUninit;
 use std::os::fd::OwnedFd;
 use std::rc::{Rc, Weak};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak as SyncWeak};
 use std::time::{Duration, Instant};
 
-use ruio_engine::{Build, Engine, Unpark, WakeTimers, Window};
+use ruio_engine::{Build, Engine, LocalWaker, Unpark, WakeTimers, Window};
 
 use crate::portable::{PORTABLE, PortableWaits};
 use crate::readiness::Waits;
@@ -38,13 +38,64 @@ pub(crate) struct Inner {
     deadline_wake: DeadlineWake,
 }
 
+/// The engine is awake and no unpark permit is pending.
+const EMPTY: u8 = 0;
+/// The engine is entering or blocked inside `kevent64`.
+const PARKED: u8 = 1;
+/// An unpark arrived; the permit stays sticky until consumed by a park.
+const NOTIFIED: u8 = 2;
+
+/// Number of events dequeued per `kevent64` call.
+const EVENT_BATCH: usize = 64;
+
 #[derive(Debug)]
 pub(crate) struct Shared {
     pub(crate) queue: OwnedFd,
     pub(crate) portable: PortableWaits,
-    // The permit is consumed by park even when it serves buffered I/O.
-    // EVFILT_USER only interrupts kevent; it may arrive after consumption.
-    permit: AtomicBool,
+    // Tracks EMPTY / PARKED / NOTIFIED so unpark only triggers EVFILT_USER
+    // when the engine thread is parked. EVFILT_USER only interrupts kevent;
+    // a stale event may arrive after consumption and is ignored.
+    state: AtomicU8,
+}
+
+impl Shared {
+    #[inline]
+    fn is_notified(&self) -> bool {
+        self.state.load(Ordering::Acquire) == NOTIFIED
+    }
+
+    /// Marks the engine as about to block in `kevent64`. Returns `false` if
+    /// an unpark is already waiting, consuming its sticky permit.
+    #[inline]
+    fn begin_park(&self) -> bool {
+        if self
+            .state
+            .compare_exchange(EMPTY, PARKED, Ordering::SeqCst, Ordering::Acquire)
+            .is_ok()
+        {
+            return true;
+        }
+        // An unpark beat us; consume it with SeqCst so subsequent remote work
+        // reads observe everything published before the unpark.
+        self.state.swap(EMPTY, Ordering::SeqCst);
+        false
+    }
+
+    /// Leaves the parked state after a blocking `kevent64`, returning whether
+    /// an unpark arrived while parked (and was consumed).
+    #[inline]
+    fn end_park(&self) -> bool {
+        self.state.swap(EMPTY, Ordering::SeqCst) == NOTIFIED
+    }
+
+    /// Consumes a pending unpark permit on a non-blocking park exit without
+    /// issuing an atomic RMW when no unpark arrived.
+    #[inline]
+    fn consume_notified(&self) {
+        if self.is_notified() {
+            self.state.swap(EMPTY, Ordering::SeqCst);
+        }
+    }
 }
 
 /// How late the kernel lets a wait's timeout fire: by an eighth of the
@@ -132,38 +183,90 @@ impl Inner {
             .is_some_and(|window| window.earliest() <= now())
     }
 
+    #[inline]
+    fn has_kernel_filters(&self) -> bool {
+        self.waits.has_installed_filters()
+            || self.shared.portable.has_pending()
+            || self.deadline_wake.set.get().is_some()
+    }
+
     fn has_ready_work(&self) -> bool {
         // Fired notifications are for the caller to take, not work for the
         // next park. In particular, the executor need never read timer_fired.
-        !self.ready.borrow().is_empty()
-            || self.shared.permit.load(Ordering::Acquire)
-            || self.timer_due()
+        !self.ready.borrow().is_empty() || self.shared.is_notified() || self.timer_due()
     }
 
-    fn receive(&self, timeout: Option<Duration>) {
-        let mut events = [MaybeUninit::uninit(); 32];
-        let mut ready = self.ready.borrow_mut();
-        match sys::wait(self.queue(), &mut events, timeout) {
+    /// Polls or waits on the kqueue, optionally applying a native timer
+    /// change in the same `kevent64` call. When `allow_single` is true and
+    /// exactly one deliverable event arrives, returns it directly instead of
+    /// round-tripping through `self.ready`.
+    fn receive(
+        &self,
+        timeout: Option<Duration>,
+        timer_change: Option<(Event, Option<Window>)>,
+        allow_single: bool,
+    ) -> Option<io::Result<Event>> {
+        let mut events = [MaybeUninit::uninit(); EVENT_BATCH];
+        let change_buf;
+        let changes: &[Event] = match timer_change {
+            Some((event, _)) => {
+                change_buf = [event];
+                &change_buf
+            }
+            None => &[],
+        };
+        let mut single: Option<io::Result<Event>> = None;
+        let mut ready = None;
+        let mut push = |item: io::Result<Event>| {
+            if allow_single && ready.is_none() {
+                if single.is_none() {
+                    single = Some(item);
+                    return;
+                }
+                let mut queue = self.ready.borrow_mut();
+                queue.push_back(single.take().expect("single event was set"));
+                queue.push_back(item);
+                ready = Some(queue);
+            } else {
+                ready
+                    .get_or_insert_with(|| self.ready.borrow_mut())
+                    .push_back(item);
+            }
+        };
+        match sys::wait_with_changes(self.queue(), changes, &mut events, timeout) {
             Ok(events) => {
+                if let Some((_, target_window)) = timer_change {
+                    self.deadline_wake.set.set(target_window);
+                }
                 for &event in events {
                     if event.filter == libc::EVFILT_TIMER {
-                        // The queue's timer fired, which a one-shot leaves unset.
-                        // Only the clock can say which current alarms are due.
-                        self.deadline_wake.set.set(None);
+                        if event.flags & libc::EV_ERROR != 0 {
+                            // Stopping a timer that already fired reports ENOENT.
+                            if event.data != i64::from(libc::ENOENT) {
+                                self.deadline_wake.set.set(None);
+                                push(Err(io::Error::from_raw_os_error(event.data as i32)));
+                            }
+                        } else {
+                            // The queue's timer fired, which a one-shot leaves unset.
+                            // Only the clock can say which current alarms are due.
+                            self.deadline_wake.set.set(None);
+                        }
                     } else if event.udata & PORTABLE == 0 && event.flags & libc::EV_ERROR != 0 {
-                        ready.push_back(Err(io::Error::from_raw_os_error(event.data as i32)));
+                        push(Err(io::Error::from_raw_os_error(event.data as i32)));
                     } else if event.filter != libc::EVFILT_USER {
-                        ready.push_back(Ok(event));
+                        push(Ok(event));
                     }
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => (),
-            Err(e) => ready.push_back(Err(e)),
+            Err(e) => push(Err(e)),
         }
+        single
     }
 
     fn turn(&self, parking: bool, until: Option<Duration>) -> io::Result<()> {
         self.finish_arms();
+        let mut consumed = false;
         if self.ready.borrow().is_empty() {
             loop {
                 // A turn that does not wait, as the executor's between its
@@ -174,12 +277,36 @@ impl Inner {
                 } else {
                     until.map(|d| d.saturating_sub(now()))
                 };
-                if left != Some(Duration::ZERO) {
-                    self.reconcile_timer()?;
+                let mut blocking = left != Some(Duration::ZERO);
+                if blocking && parking && !self.shared.begin_park() {
+                    consumed = true;
+                    blocking = false;
                 }
-                self.receive(left);
+                let wait_timeout = if blocking { left } else { Some(Duration::ZERO) };
+                let timer_change = if blocking { self.timer_change() } else { None };
+                let single = if blocking || self.has_kernel_filters() {
+                    self.receive(wait_timeout, timer_change, true)
+                } else {
+                    None
+                };
+                let woken_by_unpark = if blocking && parking {
+                    let notified = self.shared.end_park();
+                    if notified {
+                        consumed = true;
+                    }
+                    notified
+                } else {
+                    false
+                };
+                if let Some(event) = single {
+                    if parking && !consumed {
+                        self.shared.consume_notified();
+                    }
+                    return self.dispatch_one(event);
+                }
                 // A probe that did not wait leaves nothing to wait for.
-                if left == Some(Duration::ZERO)
+                if !blocking
+                    || woken_by_unpark
                     || self.has_ready_work()
                     || until.is_some_and(|d| d <= now())
                 {
@@ -188,30 +315,43 @@ impl Inner {
                 // Interrupted, timed out early, or saw only a stale event.
             }
         }
-        if parking {
-            self.shared.permit.swap(false, Ordering::AcqRel);
+        if parking && !consumed {
+            self.shared.consume_notified();
         }
         self.dispatch()
     }
 
-    /// Before a blocking wait, replace or remove the native timer if it no
-    /// longer matches the window the park needs it for.
-    fn reconcile_timer(&self) -> io::Result<()> {
+    /// Before a blocking wait, builds a native timer change if the installed
+    /// timer no longer matches the window the park needs it for.
+    fn timer_change(&self) -> Option<(Event, Option<Window>)> {
         let wake = &self.deadline_wake;
         let window = self.timers.window().filter(|&window| wake.by_timer(window));
         if window == wake.set.get() {
-            return Ok(());
+            return None;
         }
-        match window {
-            Some(window) => sys::set_timer(
-                self.queue(),
+        let event = match window {
+            Some(window) => sys::timer_set_event(
                 window.earliest().saturating_sub(now()),
                 window.room(),
                 !wake.coalesced,
-            )?,
-            None => sys::stop_timer(self.queue())?,
+            ),
+            None => sys::timer_stop_event(),
+        };
+        Some((event, window))
+    }
+
+    #[inline]
+    fn deliver(&self, event: Event) {
+        if event.udata & PORTABLE != 0 {
+            self.shared.portable.deliver(event);
+        } else {
+            self.waits.deliver(event);
         }
-        wake.set.set(window);
+    }
+
+    fn dispatch_one(&self, event: io::Result<Event>) -> io::Result<()> {
+        self.timers.fire_due(now);
+        self.deliver(event?);
         Ok(())
     }
 
@@ -224,12 +364,7 @@ impl Inner {
         for _ in 0..batch {
             let event = self.ready.borrow_mut().pop_front();
             let Some(event) = event else { break };
-            let event = event?;
-            if event.udata & PORTABLE != 0 {
-                self.shared.portable.deliver(event);
-            } else {
-                self.waits.deliver(event);
-            }
+            self.deliver(event?);
         }
         Ok(())
     }
@@ -285,7 +420,9 @@ impl Engine for Kqueue {
         if inner.has_ready_work() {
             return true;
         }
-        inner.receive(Some(Duration::ZERO));
+        if inner.has_kernel_filters() {
+            let _ = inner.receive(Some(Duration::ZERO), None, false);
+        }
         inner.has_ready_work()
     }
 
@@ -350,6 +487,11 @@ impl Engine for Kqueue {
         CURRENT.with_borrow_mut(|stack| stack.push(entry.clone()));
         Entered(entry)
     }
+
+    #[inline]
+    unsafe fn set_local_waker(&self, local: LocalWaker) {
+        self.inner.waits.set_local(local);
+    }
 }
 
 /// Builds a [`Kqueue`].
@@ -381,7 +523,7 @@ impl Build for Builder {
                 shared: Arc::new(Shared {
                     queue: sys::open()?,
                     portable: PortableWaits::default(),
-                    permit: AtomicBool::new(false),
+                    state: AtomicU8::new(EMPTY),
                 }),
                 waits: Waits::default(),
                 ready: RefCell::default(),
@@ -449,10 +591,10 @@ pub struct Unparker(SyncWeak<Shared>);
 impl Unpark for Unparker {
     fn unpark(&self) {
         if let Some(shared) = self.0.upgrade()
-            && !shared.permit.swap(true, Ordering::AcqRel)
+            && shared.state.swap(NOTIFIED, Ordering::SeqCst) == PARKED
         {
             // Hold the owned queue across the syscall, even if the engine
-            // concurrently exits. A sleeping park will recheck the permit.
+            // concurrently exits. Only a parked engine needs EVFILT_USER.
             sys::trigger(&shared.queue).expect("failed to trigger an installed kqueue user event");
         }
     }
@@ -489,15 +631,19 @@ mod tests {
                 .is_pending()
         );
 
+        let before = sys::CHANGE_CALLS.get();
         engine.unparker().unpark();
+        // Unparking an awake engine records the sticky permit without a syscall.
+        assert_eq!(sys::CHANGE_CALLS.get(), before);
+        // Trigger EVFILT_USER directly as a probe spy: a receive, even a
+        // zero-timeout probe, would take this EV_CLEAR event.
+        sys::trigger(engine.inner.queue())?;
         engine.wake_at(Duration::ZERO)?;
         engine.set_wheel_wake(Some(Window::new(Duration::ZERO, Duration::ZERO)))?;
         engine.turn_while_busy()?;
         assert!(engine.timer_fired());
         assert!(engine.wheel_fired());
 
-        // A receive, even a zero-timeout probe, would take this EV_CLEAR
-        // event. The sticky permit belongs to park independently of it.
         let mut events = [MaybeUninit::uninit()];
         let taken = sys::wait(engine.inner.queue(), &mut events, Some(Duration::ZERO))?;
         assert_eq!(taken.len(), 1);
