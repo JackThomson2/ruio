@@ -10,6 +10,7 @@ use loom::thread;
 
 use super::channel;
 use super::error::TrySendError;
+use super::ring::{Ring, s_ready};
 
 fn pending<F: Future>(future: F) -> Pin<Box<F>> {
     let mut future = Box::pin(future);
@@ -142,6 +143,56 @@ impl Drop for Counted {
     fn drop(&mut self) {
         assert_eq!(self.0.fetch_add(1, Ordering::Relaxed), 0);
     }
+}
+
+#[test]
+fn batch_drain_races_ring_reuse() {
+    let mut model = loom::model::Builder::new();
+    model.preemption_bound = Some(2);
+    model.check(|| {
+        let ring = Ring::new(2);
+        let drops = std::array::from_fn::<_, 4, _>(|_| Arc::new(AtomicUsize::new(0)));
+        let writer = thread::spawn({
+            let ring = ring.clone();
+            let drops = drops.clone();
+            move || {
+                for (id, drops) in drops.into_iter().enumerate() {
+                    let mut value = (id, Counted(drops));
+                    loop {
+                        match ring.try_send(value) {
+                            Ok(()) => break,
+                            Err(TrySendError::Full(returned)) => value = returned,
+                            Err(TrySendError::Closed(_)) => panic!("ring was not closed"),
+                        }
+                        thread::yield_now();
+                    }
+                }
+            }
+        });
+
+        let mut head = 0;
+        let mut buffer = Vec::new();
+        for start in [0, 2] {
+            // Wait for both slots without acquiring publication. The batch
+            // fence must order both tracked payload reads, and only the EMPTY
+            // stamps can tell the producer that it may overwrite those slots.
+            for seq in start..start + 2 {
+                while ring.slot(seq).stamp.load(Ordering::Relaxed) != s_ready(seq) {
+                    thread::yield_now();
+                }
+            }
+            assert_eq!(ring.drain_ready_many(&mut head, &mut buffer, 2), 2);
+        }
+
+        for (expected, (id, value)) in buffer.into_iter().enumerate() {
+            assert_eq!(id, expected);
+            drop(value);
+        }
+        writer.join().unwrap();
+        for count in drops {
+            assert_eq!(count.load(Ordering::Relaxed), 1);
+        }
+    });
 }
 
 #[test]
