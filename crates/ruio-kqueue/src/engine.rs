@@ -5,11 +5,11 @@ use std::io;
 use std::mem::MaybeUninit;
 use std::os::fd::OwnedFd;
 use std::rc::{Rc, Weak};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak as SyncWeak};
 use std::time::{Duration, Instant};
 
-use ruio_engine::{Build, Engine, LocalWaker, Unpark, WakeTimers, Window};
+use ruio_engine::{Build, Engine, LocalWaker, ParkPermit, Unpark, WakeTimers, Window};
 
 use crate::portable::{PORTABLE, PortableWaits};
 use crate::readiness::Waits;
@@ -38,13 +38,6 @@ pub(crate) struct Inner {
     deadline_wake: DeadlineWake,
 }
 
-/// The engine is awake and no unpark permit is pending.
-const EMPTY: u8 = 0;
-/// The engine is entering or blocked inside `kevent64`.
-const PARKED: u8 = 1;
-/// An unpark arrived; the permit stays sticky until consumed by a park.
-const NOTIFIED: u8 = 2;
-
 /// Number of events dequeued per `kevent64` call.
 const EVENT_BATCH: usize = 256;
 
@@ -52,50 +45,7 @@ const EVENT_BATCH: usize = 256;
 pub(crate) struct Shared {
     pub(crate) queue: OwnedFd,
     pub(crate) portable: PortableWaits,
-    // Tracks EMPTY / PARKED / NOTIFIED so unpark only triggers EVFILT_USER
-    // when the engine thread is parked. EVFILT_USER only interrupts kevent;
-    // a stale event may arrive after consumption and is ignored.
-    state: AtomicU8,
-}
-
-impl Shared {
-    #[inline]
-    fn is_notified(&self) -> bool {
-        self.state.load(Ordering::Acquire) == NOTIFIED
-    }
-
-    /// Marks the engine as about to block in `kevent64`. Returns `false` if
-    /// an unpark is already waiting, consuming its sticky permit.
-    #[inline]
-    fn begin_park(&self) -> bool {
-        if self
-            .state
-            .compare_exchange(EMPTY, PARKED, Ordering::SeqCst, Ordering::Acquire)
-            .is_ok()
-        {
-            return true;
-        }
-        // An unpark beat us; consume it with SeqCst so subsequent remote work
-        // reads observe everything published before the unpark.
-        self.state.swap(EMPTY, Ordering::SeqCst);
-        false
-    }
-
-    /// Leaves the parked state after a blocking `kevent64`, returning whether
-    /// an unpark arrived while parked (and was consumed).
-    #[inline]
-    fn end_park(&self) -> bool {
-        self.state.swap(EMPTY, Ordering::SeqCst) == NOTIFIED
-    }
-
-    /// Consumes a pending unpark permit on a non-blocking park exit without
-    /// issuing an atomic RMW when no unpark arrived.
-    #[inline]
-    fn consume_notified(&self) {
-        if self.is_notified() {
-            self.state.swap(EMPTY, Ordering::SeqCst);
-        }
-    }
+    permit: ParkPermit,
 }
 
 /// How late the kernel lets a wait's timeout fire: by an eighth of the
@@ -193,7 +143,7 @@ impl Inner {
     fn has_ready_work(&self) -> bool {
         // Fired notifications are for the caller to take, not work for the
         // next park. In particular, the executor need never read timer_fired.
-        !self.ready.borrow().is_empty() || self.shared.is_notified() || self.timer_due()
+        !self.ready.borrow().is_empty() || self.shared.permit.is_notified() || self.timer_due()
     }
 
     /// Polls or waits on the kqueue, optionally applying a native timer
@@ -277,7 +227,7 @@ impl Inner {
                 *began = true;
                 if *consume {
                     *consume = false;
-                    this.shared.consume_notified();
+                    this.shared.permit.consume_notified();
                 }
                 this.timers.fire_due(now);
             }
@@ -340,7 +290,7 @@ impl Inner {
                     until.map(|d| d.saturating_sub(now()))
                 };
                 let mut blocking = left != Some(Duration::ZERO);
-                if blocking && parking && !self.shared.begin_park() {
+                if blocking && parking && !self.shared.permit.begin_park() {
                     consumed = true;
                     blocking = false;
                 }
@@ -352,7 +302,7 @@ impl Inner {
                     Ok(&[][..])
                 };
                 let woken_by_unpark = if blocking && parking {
-                    let notified = self.shared.end_park();
+                    let notified = self.shared.permit.end_park();
                     if notified {
                         consumed = true;
                     }
@@ -370,7 +320,7 @@ impl Inner {
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => (),
                     Err(e) => {
                         if parking && !consumed {
-                            self.shared.consume_notified();
+                            self.shared.permit.consume_notified();
                         }
                         self.timers.fire_due(now);
                         return Err(e);
@@ -388,7 +338,7 @@ impl Inner {
             }
         }
         if parking && !consumed {
-            self.shared.consume_notified();
+            self.shared.permit.consume_notified();
         }
         self.dispatch()
     }
@@ -593,7 +543,7 @@ impl Build for Builder {
                 shared: Arc::new(Shared {
                     queue: sys::open()?,
                     portable: PortableWaits::default(),
-                    state: AtomicU8::new(EMPTY),
+                    permit: ParkPermit::new(),
                 }),
                 waits: Waits::default(),
                 ready: RefCell::default(),
@@ -687,12 +637,13 @@ pub struct Unparker(SyncWeak<Shared>);
 
 impl Unpark for Unparker {
     fn unpark(&self) {
-        if let Some(shared) = self.0.upgrade()
-            && shared.state.swap(NOTIFIED, Ordering::SeqCst) == PARKED
-        {
-            // Hold the owned queue across the syscall, even if the engine
-            // concurrently exits. Only a parked engine needs EVFILT_USER.
-            sys::trigger(&shared.queue).expect("failed to trigger an installed kqueue user event");
+        if let Some(shared) = self.0.upgrade() {
+            shared.permit.unpark(|| {
+                // Keep the queue open across the syscall, even if the engine
+                // concurrently exits.
+                sys::trigger(&shared.queue)
+                    .expect("failed to trigger an installed kqueue user event");
+            });
         }
     }
 }

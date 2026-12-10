@@ -7,11 +7,11 @@ use std::io;
 use std::mem::{self, MaybeUninit};
 use std::ptr;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use ruio_engine::{Build, Engine, LocalWaker, Unpark, WakeTimers, Window};
+use ruio_engine::{Build, Engine, LocalWaker, ParkPermit, Unpark, WakeTimers, Window};
 
 use crate::portable::ready::{self, Afd};
 use crate::portable::wait::Waits;
@@ -47,13 +47,6 @@ pub(crate) const AT_ONCE: u32 = 64;
 
 /// The most completions a turn takes from the port at once.
 const BATCH: usize = 64;
-
-/// The engine is awake and no unpark permit is pending.
-const EMPTY: u8 = 0;
-/// The engine is entering or blocked inside `GetQueuedCompletionStatusEx`.
-const PARKED: u8 = 1;
-/// An unpark arrived; the permit stays sticky until consumed.
-const NOTIFIED: u8 = 2;
 
 /// After an empty probe, check at least every sixteenth busy turn. A slow
 /// batch must not buy another fifteen slow batches before I/O is serviced:
@@ -148,10 +141,7 @@ struct Inner {
 /// name another object by then.
 pub(crate) struct Shared {
     port: sys::Handle,
-    /// Tracks EMPTY / PARKED / NOTIFIED so unpark only posts a WAKE packet
-    /// when the engine thread is parked. A stale WAKE packet arriving after
-    /// consumption is ignored.
-    state: AtomicU8,
+    permit: ParkPermit,
     /// The waits whose packets are to post to the port, or lie in it.
     pub(crate) waits: Waits,
     /// Socket polls submitted to this port, from any thread.
@@ -167,48 +157,11 @@ unsafe impl Send for Shared {}
 unsafe impl Sync for Shared {}
 
 impl Shared {
-    #[inline]
-    fn is_notified(&self) -> bool {
-        self.state.load(Ordering::Acquire) == NOTIFIED
-    }
-
-    /// Marks the engine as about to block in `GetQueuedCompletionStatusEx`.
-    /// Returns `false` if an unpark is already waiting, consuming its permit.
-    #[inline]
-    fn begin_park(&self) -> bool {
-        if self
-            .state
-            .compare_exchange(EMPTY, PARKED, Ordering::SeqCst, Ordering::Acquire)
-            .is_ok()
-        {
-            return true;
-        }
-        // An unpark beat us; consume it with SeqCst so subsequent remote work
-        // reads observe everything published before the unpark.
-        self.state.swap(EMPTY, Ordering::SeqCst);
-        false
-    }
-
-    /// Leaves the parked state after a blocking dequeue, returning whether an
-    /// unpark arrived while parked (and was consumed).
-    #[inline]
-    fn end_park(&self) -> bool {
-        self.state.swap(EMPTY, Ordering::SeqCst) == NOTIFIED
-    }
-
-    /// Consumes a pending unpark permit without issuing an atomic RMW when no
-    /// unpark arrived.
-    #[inline]
-    fn consume_notified(&self) -> bool {
-        self.is_notified() && self.state.swap(EMPTY, Ordering::SeqCst) == NOTIFIED
-    }
-
     fn unpark(&self) {
-        if self.state.swap(NOTIFIED, Ordering::SeqCst) != PARKED {
-            return;
-        }
-        // SAFETY: the port is open while `self` is.
-        let _ = unsafe { sys::PostQueuedCompletionStatus(self.port, 0, WAKE, ptr::null_mut()) };
+        self.permit.unpark(|| {
+            // SAFETY: the port is open while `self` is.
+            let _ = unsafe { sys::PostQueuedCompletionStatus(self.port, 0, WAKE, ptr::null_mut()) };
+        });
     }
 
     /// The port.
@@ -422,7 +375,7 @@ impl Iocp {
                 id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
                 shared: Arc::new(Shared {
                     port,
-                    state: AtomicU8::new(EMPTY),
+                    permit: ParkPermit::new(),
                     waits: Waits::default(),
                     afd: Afd::default(),
                 }),
@@ -631,7 +584,7 @@ impl Inner {
             self.deliver(&stashed);
             deadline = Some(Duration::ZERO);
         }
-        let mut consumed_unpark = self.shared.consume_notified();
+        let mut consumed_unpark = self.shared.permit.consume_notified();
         if consumed_unpark {
             deadline = Some(Duration::ZERO);
         }
@@ -647,7 +600,7 @@ impl Inner {
             let mut milliseconds = ends.map_or(sys::INFINITE, milliseconds_until);
             let mut parked = false;
             if milliseconds > 0 {
-                if self.shared.begin_park() {
+                if self.shared.permit.begin_park() {
                     parked = true;
                 } else {
                     consumed_unpark = true;
@@ -670,13 +623,13 @@ impl Inner {
                 Ok(taken) => taken,
                 Err(err) => {
                     if parked {
-                        self.shared.end_park();
+                        self.shared.permit.end_park();
                     }
                     return Err(err);
                 }
             };
             let woken_by_unpark = if parked {
-                let notified = self.shared.end_park();
+                let notified = self.shared.permit.end_park();
                 if notified {
                     consumed_unpark = true;
                 }
@@ -710,7 +663,7 @@ impl Inner {
             if self.has_stash.get() {
                 return self.turn(Some(Duration::ZERO), None).map(drop);
             }
-            self.shared.consume_notified();
+            self.shared.permit.consume_notified();
             self.timers.fire_due(now);
             return Ok(());
         }
@@ -723,7 +676,7 @@ impl Inner {
             && pending == quiet.pending
             && at < quiet.until.min(deadline)
             && !self.has_stash.get()
-            && !self.shared.is_notified()
+            && !self.shared.permit.is_notified()
         {
             self.at_once.set(0);
             quiet.remaining -= 1;
@@ -844,7 +797,7 @@ impl Engine for Iocp {
 
     fn has_work(&self) -> bool {
         let inner = &self.inner;
-        if inner.shared.is_notified() || inner.has_stash.get() || inner.due() {
+        if inner.shared.permit.is_notified() || inner.has_stash.get() || inner.due() {
             return true;
         }
         // No unpark has posted, so with no operation in flight and no wait's
@@ -1073,25 +1026,22 @@ mod tests {
     use std::net;
     use std::pin::pin;
     use std::sync::Arc;
-    use std::sync::atomic::Ordering;
     use std::task::{Context, Poll, Waker};
     use std::time::{Duration, Instant};
 
     use ruio_engine::{Build, Engine, Unpark, Window};
 
-    use super::{
-        AT_ONCE, BATCH, Builder, FineState, Iocp, MAX_PROBE_DELAY, MAX_SKIPS, PARKED, TIMER,
-    };
+    use super::{AT_ONCE, BATCH, Builder, FineState, Iocp, MAX_PROBE_DELAY, MAX_SKIPS, TIMER};
     use crate::net::TcpStream;
     use crate::sys;
 
-    /// Parks `engine` until a helper thread observes `PARKED` and unparks it,
+    /// Parks `engine` until a helper thread observes it parked and unparks it,
     /// exercising the blocking fine-timer preparation and port wake path.
     fn park_then_unpark(engine: &Iocp, timeout: Option<Duration>) -> io::Result<()> {
         let shared = Arc::clone(&engine.inner.shared);
         let unparker = engine.unparker();
         let waker = std::thread::spawn(move || {
-            while shared.state.load(Ordering::Acquire) != PARKED {
+            while !shared.permit.is_parked() {
                 std::thread::yield_now();
             }
             unparker.unpark();
@@ -1214,7 +1164,7 @@ mod tests {
         busy()?;
         engine.unparker().unpark();
         busy()?;
-        assert!(!engine.inner.shared.is_notified());
+        assert!(!engine.inner.shared.permit.is_notified());
         busy()?;
         engine.wake_at(at)?;
         busy()?;

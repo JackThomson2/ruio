@@ -33,6 +33,13 @@ impl ParkPermit {
         self.state.load(Ordering::Acquire) == NOTIFIED
     }
 
+    /// Checks whether the engine has committed to a wait, for backend tests.
+    #[doc(hidden)]
+    #[inline]
+    pub fn is_parked(&self) -> bool {
+        self.state.load(Ordering::Acquire) == PARKED
+    }
+
     /// Consumes a pending permit and returns `false`, or marks the engine as
     /// about to wait and returns `true`. Call only when not already parked.
     #[inline]
