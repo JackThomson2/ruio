@@ -43,8 +43,14 @@ use std::panic::{self, AssertUnwindSafe};
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock, PoisonError};
 use std::task::{Context, Poll, Waker, ready};
+#[cfg(not(all(test, ruio_loom)))]
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(not(all(test, ruio_loom)))]
+use std::time::Instant;
+
+#[cfg(all(test, ruio_loom))]
+use loom::thread;
 
 use crate::coop;
 use crate::facade::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -401,7 +407,10 @@ impl Inner {
     /// If the system cannot make the thread.
     #[cold]
     fn make_threads(self: &Arc<Self>, mut remaining: usize) {
+        #[cfg(not(all(test, ruio_loom)))]
         let maker = Class::current();
+        #[cfg(all(test, ruio_loom))]
+        let maker = crate::Qos::Default.class();
         while remaining != 0 {
             let inner = Arc::clone(self);
             let mut builder = thread::Builder::new().name("ruio-blocking".to_owned());
@@ -433,15 +442,17 @@ impl Inner {
         // takes one it has put in none for one of the default class: a
         // worker made by a thread of another class puts itself in that one,
         // so that it is in the class its jobs take it to be in.
-        let own = Class::current();
-        if own != maker {
-            let _ = own.enter();
+        if !cfg!(all(test, ruio_loom)) {
+            let own = Class::current();
+            if own != maker {
+                let _ = own.enter();
+            }
         }
         while let Some(Runnable { job, class }) = self.next_job() {
             // The worker's class as it is, which the job before may have
             // changed. One the system refuses leaves the worker in its own,
             // and the job runs there.
-            if class != Class::current() {
+            if !cfg!(all(test, ruio_loom)) && class != Class::current() {
                 let _ = class.enter();
             }
             job.run();
@@ -470,11 +481,8 @@ impl Inner {
                 }
             }
             shared.idle += 1;
-            let (guard, timeout) = self
-                .condvar
-                .wait_timeout(shared, self.keep_alive)
-                .unwrap_or_else(PoisonError::into_inner);
-            shared = guard;
+            let timed_out;
+            (shared, timed_out) = self.wait_for_job(shared);
             if shared.notified > 0 {
                 // Woken for a job, which the next turn of the loop takes;
                 // the job counted this thread out of the idle ones.
@@ -482,14 +490,36 @@ impl Inner {
                 continue;
             }
             shared.idle -= 1;
-            if timeout.timed_out() && shared.queue.is_empty() {
+            if timed_out && shared.queue.is_empty() {
                 shared.threads -= 1;
                 return None;
             }
         }
     }
 
+    #[inline]
+    fn wait_for_job<'a>(
+        &'a self,
+        shared: MutexGuard<'a, Shared>,
+    ) -> (MutexGuard<'a, Shared>, bool) {
+        #[cfg(all(test, ruio_loom))]
+        if loom_tests::first_wait_expires() {
+            // A timed-out waiter is off the condvar but still counted until
+            // it can reacquire the queue mutex.
+            drop(shared);
+            thread::yield_now();
+            return (lock(&self.shared), true);
+        }
+
+        let (shared, timeout) = self
+            .condvar
+            .wait_timeout(shared, self.keep_alive)
+            .unwrap_or_else(PoisonError::into_inner);
+        (shared, timeout.timed_out())
+    }
+
     /// Spins until a push or close is seen, or the budget is spent.
+    #[cfg(not(all(test, ruio_loom)))]
     #[cold]
     fn spin_for_job(&self) {
         let start = Instant::now();
@@ -503,6 +533,14 @@ impl Inner {
             if start.elapsed() >= self.spin {
                 return;
             }
+        }
+    }
+
+    #[cfg(all(test, ruio_loom))]
+    fn spin_for_job(&self) {
+        // One final probe before the worker has to take the mutex again.
+        if !self.spin_ready.load(Ordering::Relaxed) {
+            thread::yield_now();
         }
     }
 }
