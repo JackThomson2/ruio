@@ -27,6 +27,41 @@ const SLOT_MASK: u64 = u32::MAX as u64;
 /// Maximum 30-bit generation in bits 32..61, keeping bits 62 and 63 for tags.
 const MAX_GEN: u32 = (1 << 30) - 1;
 
+/// Low bit of `Counters::seq[0]` (`Readable`) indicates that an installed
+/// edge-triggered read filter was drained by a short stream read.
+const READ_DRAINED: u64 = 1;
+
+/// Generation increment for `Counters::seq` so bit 0 remains free for
+/// [`READ_DRAINED`].
+const GEN_STEP: u64 = 2;
+
+#[derive(Debug, Default)]
+struct Counters {
+    seq: [AtomicU64; 2],
+    read_installed: AtomicBool,
+    read_eof: AtomicBool,
+}
+
+impl Counters {
+    #[inline]
+    fn bump_read(&self) {
+        let mut cur = self.seq[0].load(Ordering::Relaxed);
+        loop {
+            let next = (cur & !READ_DRAINED).wrapping_add(GEN_STEP);
+            match self.seq[0].compare_exchange_weak(cur, next, Ordering::Release, Ordering::Relaxed)
+            {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    #[inline]
+    fn bump_write(&self) {
+        self.seq[1].fetch_add(GEN_STEP, Ordering::Release);
+    }
+}
+
 static FOREIGN: Mutex<Weak<Shared>> = Mutex::new(Weak::new());
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -371,7 +406,12 @@ impl PortableWaits {
             libc::EVFILT_WRITE => Interest::Writable,
             _ => return,
         };
-        source.deliver(interest, event.flags & libc::EV_ERROR != 0, &self.waiting);
+        source.deliver(
+            interest,
+            event.flags & libc::EV_ERROR != 0,
+            event.flags & libc::EV_EOF != 0,
+            &self.waiting,
+        );
     }
 
     // A poll on another thread can still hold the queue fd during engine
@@ -771,8 +811,9 @@ struct Attached {
     ticket: u64,
     /// Shared monotonic counters `[Readable, Writable]`, bumped on every
     /// delivery or close so waiters can observe completion without locking.
-    seq: Arc<[AtomicU64; 2]>,
+    counters: Arc<Counters>,
     closed: AtomicBool,
+    detached: AtomicBool,
     state: Mutex<AttachedState>,
 }
 
@@ -780,7 +821,7 @@ impl Attached {
     fn new(
         shared: &Arc<Shared>,
         fd: BorrowedFd<'_>,
-        seq: Arc<[AtomicU64; 2]>,
+        counters: Arc<Counters>,
     ) -> io::Result<Arc<Self>> {
         let dup = fd.try_clone_to_owned()?;
         let mut table = lock(&shared.portable.sources);
@@ -791,8 +832,9 @@ impl Attached {
         let attached = Arc::new(Self {
             owner: Arc::downgrade(shared),
             ticket,
-            seq,
+            counters,
             closed: AtomicBool::new(false),
+            detached: AtomicBool::new(false),
             state: Mutex::new(AttachedState {
                 dup: Some(dup),
                 read_installed: false,
@@ -818,8 +860,13 @@ impl Attached {
     }
 
     #[inline]
+    fn is_detached(&self) -> bool {
+        self.detached.load(Ordering::Acquire)
+    }
+
+    #[inline]
     fn seq(&self, interest: Interest) -> u64 {
-        self.seq[interest.index()].load(Ordering::Acquire)
+        self.counters.seq[interest.index()].load(Ordering::Acquire)
     }
 
     fn event(fd: RawFd, interest: Interest, flags: u16, ticket: u64) -> Event {
@@ -832,7 +879,7 @@ impl Attached {
         }
     }
 
-    fn deliver(&self, interest: Interest, is_error: bool, waiting: &AtomicUsize) {
+    fn deliver(&self, interest: Interest, is_error: bool, is_eof: bool, waiting: &AtomicUsize) {
         let drained = {
             let mut state = lock(&self.state);
             if state.detached {
@@ -842,13 +889,17 @@ impl Attached {
                 Interest::Readable => {
                     if is_error {
                         state.read_installed = false;
+                        self.counters.read_installed.store(false, Ordering::Release);
                     }
-                    self.seq[0].fetch_add(1, Ordering::Release);
+                    if is_eof {
+                        self.counters.read_eof.store(true, Ordering::Release);
+                    }
+                    self.counters.bump_read();
                     state.read_waiters.take_all()
                 }
                 Interest::Writable => {
                     state.write_armed = false;
-                    self.seq[1].fetch_add(1, Ordering::Release);
+                    self.counters.bump_write();
                     state.write_waiters.take_all()
                 }
             }
@@ -862,13 +913,15 @@ impl Attached {
 
     fn close(&self, waiting: &AtomicUsize) {
         self.closed.store(true, Ordering::Release);
+        self.detached.store(true, Ordering::Release);
         let (read_drained, write_drained) = {
             let mut state = lock(&self.state);
             state.detached = true;
             state.read_installed = false;
             state.write_armed = false;
-            self.seq[0].fetch_add(1, Ordering::Release);
-            self.seq[1].fetch_add(1, Ordering::Release);
+            self.counters.read_installed.store(false, Ordering::Release);
+            self.counters.bump_read();
+            self.counters.bump_write();
             (
                 state.read_waiters.take_all(),
                 state.write_waiters.take_all(),
@@ -891,8 +944,14 @@ impl Attached {
                 return;
             }
             state.detached = true;
+            self.detached.store(true, Ordering::Release);
             let read_installed = mem::replace(&mut state.read_installed, false);
             let write_armed = mem::replace(&mut state.write_armed, false);
+            if read_installed {
+                self.counters.read_installed.store(false, Ordering::Release);
+            }
+            self.counters.bump_read();
+            self.counters.bump_write();
             (
                 state.dup.take(),
                 read_installed,
@@ -969,6 +1028,7 @@ impl Attached {
                                 ),
                             )?;
                             state.read_installed = true;
+                            self.counters.read_installed.store(true, Ordering::Release);
                         }
                         let id = state.alloc_id();
                         let (added, old) = state.read_waiters.upsert(id, waker);
@@ -1092,7 +1152,7 @@ impl Drop for Attached {
 
 #[derive(Debug)]
 struct SourceInner {
-    seq: Arc<[AtomicU64; 2]>,
+    counters: Arc<Counters>,
     attached: Mutex<Option<Arc<Attached>>>,
 }
 
@@ -1123,14 +1183,49 @@ impl PortableSource {
     #[inline]
     pub fn snapshot(&self, interest: Interest) -> u64 {
         match self.inner.get() {
-            Some(inner) => inner.seq[interest.index()].load(Ordering::Acquire),
+            Some(inner) => inner.counters.seq[interest.index()].load(Ordering::Acquire),
             None => 0,
         }
     }
 
+    /// Whether a `Readable` [`snapshot`](Self::snapshot) recorded that an
+    /// installed edge-triggered read filter was drained by a prior short
+    /// stream read and no subsequent readiness event has arrived.
+    #[inline]
+    pub const fn is_read_drained(snapshot: u64) -> bool {
+        snapshot & READ_DRAINED != 0
+    }
+
+    /// Records a stream read of `read` of `requested` bytes taken after
+    /// `snapshot`. When `0 < read < requested`, an edge-triggered read filter
+    /// is installed, EOF has not been reported, and no readiness event raced
+    /// the read, sets the drained hint so the next stream read can park
+    /// without issuing a redundant `WouldBlock` syscall.
+    #[inline]
+    pub fn stream_read(&self, snapshot: u64, read: usize, requested: usize) {
+        if read == 0 || read >= requested {
+            return;
+        }
+        let Some(inner) = self.inner.get() else {
+            return;
+        };
+        let counters = &inner.counters;
+        if !counters.read_installed.load(Ordering::Acquire)
+            || counters.read_eof.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let _ = counters.seq[0].compare_exchange(
+            snapshot,
+            snapshot | READ_DRAINED,
+            Ordering::Release,
+            Ordering::Relaxed,
+        );
+    }
+
     fn inner(&self) -> &SourceInner {
         self.inner.get_or_init(|| SourceInner {
-            seq: Arc::new([AtomicU64::new(0), AtomicU64::new(0)]),
+            counters: Arc::new(Counters::default()),
             attached: Mutex::new(None),
         })
     }
@@ -1156,7 +1251,7 @@ impl PortableSource {
                     return Ok(None);
                 }
             }
-            let fresh = Attached::new(shared, fd, Arc::clone(&inner.seq))?;
+            let fresh = Attached::new(shared, fd, Arc::clone(&inner.counters))?;
             let old = slot.replace(Arc::clone(&fresh));
             (old, fresh)
         };
@@ -1183,17 +1278,28 @@ impl Drop for PortableSource {
 
 #[derive(Debug)]
 struct ActiveWait {
-    attached: Arc<Attached>,
+    attached: Option<Arc<Attached>>,
     interest: Interest,
     id: u64,
     seq: u64,
     foreign: bool,
 }
 
+impl ActiveWait {
+    #[inline]
+    fn attached(&self) -> &Arc<Attached> {
+        self.attached
+            .as_ref()
+            .expect("active wait always owns its attachment until drop")
+    }
+}
+
 impl Drop for ActiveWait {
     fn drop(&mut self) {
-        if self.id != 0 {
-            self.attached.cancel(self.interest, self.id);
+        if self.id != 0
+            && let Some(attached) = self.attached.as_ref()
+        {
+            attached.cancel(self.interest, self.id);
         }
     }
 }
@@ -1202,6 +1308,9 @@ impl Drop for ActiveWait {
 enum WaitState {
     #[default]
     Idle,
+    /// Retains the last `Attached` handle across waits on the same engine to
+    /// skip locking `SourceInner.attached` and cloning/dropping `Arc<Attached>`.
+    Cached(Arc<Attached>),
     Attached(ActiveWait),
     Fallback(PortableReadiness),
 }
@@ -1222,7 +1331,7 @@ impl PortableWait {
     #[inline]
     pub fn is_waiting(&self) -> bool {
         match &self.0 {
-            WaitState::Idle => false,
+            WaitState::Idle | WaitState::Cached(_) => false,
             WaitState::Attached(_) => true,
             WaitState::Fallback(wait) => wait.is_waiting(),
         }
@@ -1232,7 +1341,7 @@ impl PortableWait {
     #[inline]
     pub fn is_foreign(&self) -> bool {
         match &self.0 {
-            WaitState::Idle => false,
+            WaitState::Idle | WaitState::Cached(_) => false,
             WaitState::Attached(wait) => wait.foreign,
             WaitState::Fallback(wait) => wait.is_foreign(),
         }
@@ -1248,7 +1357,7 @@ impl PortableWait {
         interest: Interest,
     ) -> Poll<io::Result<()>> {
         match &mut self.0 {
-            WaitState::Idle => Poll::Ready(Ok(())),
+            WaitState::Idle | WaitState::Cached(_) => Poll::Ready(Ok(())),
             WaitState::Fallback(wait) => {
                 let polled = wait.poll_ready(cx, fd, interest);
                 if polled.is_ready() {
@@ -1260,14 +1369,24 @@ impl PortableWait {
         }
     }
 
+    fn finish_attached_into_cache(&mut self) {
+        let prev = mem::replace(&mut self.0, WaitState::Idle);
+        if let WaitState::Attached(mut wait) = prev {
+            wait.id = 0;
+            if let Some(attached) = wait.attached.take() {
+                self.0 = WaitState::Cached(attached);
+            }
+        }
+    }
+
     fn resolve_target(&self) -> Option<(Arc<Shared>, bool)> {
-        if let Some(engine) = Handle::current().and_then(|h| h.engine().ok()) {
+        if let Some(engine) = Handle::current_engine() {
             return Some((Arc::clone(&engine.shared), false));
         }
         if let WaitState::Attached(wait) = &self.0
             && wait.foreign
         {
-            return wait.attached.owner.upgrade().map(|s| (s, true));
+            return wait.attached().owner.upgrade().map(|s| (s, true));
         }
         foreign().upgrade().map(|s| (s, true))
     }
@@ -1280,26 +1399,25 @@ impl PortableWait {
     ) -> Poll<io::Result<()>> {
         // Fast path on an entered engine: check pointer identity without cloning
         // `Arc<Shared>`, avoiding two atomic refcount operations per wake.
-        if let Some(engine) = Handle::current().and_then(|h| h.engine().ok()) {
+        if let Some(engine) = Handle::current_engine() {
             let WaitState::Attached(wait) = &mut self.0 else {
                 unreachable!();
             };
-            if wait.interest == interest && wait.attached.is_on(&engine.shared) {
+            if wait.interest == interest && wait.attached().is_on(&engine.shared) {
                 wait.foreign = false;
-                if wait.attached.is_closed() {
+                let attached = wait.attached();
+                if attached.is_closed() {
                     wait.id = 0;
                     self.0 = WaitState::Idle;
                     return Poll::Ready(Err(io::ErrorKind::Unsupported.into()));
                 }
-                if wait.attached.seq(interest) != wait.seq {
+                if attached.seq(interest) != wait.seq {
                     // Already delivered and removed from the waiter list; skip cancel.
-                    wait.id = 0;
-                    self.0 = WaitState::Idle;
+                    self.finish_attached_into_cache();
                     return Poll::Ready(Ok(()));
                 }
-                if wait.attached.update_waker(interest, wait.id, wait.seq, cx) {
-                    wait.id = 0;
-                    self.0 = WaitState::Idle;
+                if attached.update_waker(interest, wait.id, wait.seq, cx) {
+                    self.finish_attached_into_cache();
                     return Poll::Ready(Ok(()));
                 }
                 return Poll::Pending;
@@ -1315,21 +1433,20 @@ impl PortableWait {
         let WaitState::Attached(wait) = &mut self.0 else {
             unreachable!();
         };
-        if wait.interest == interest && wait.attached.is_on(&target) {
+        if wait.interest == interest && wait.attached().is_on(&target) {
             wait.foreign = is_foreign;
-            if wait.attached.is_closed() {
+            let attached = wait.attached();
+            if attached.is_closed() {
                 wait.id = 0;
                 self.0 = WaitState::Idle;
                 return Poll::Ready(Err(io::ErrorKind::Unsupported.into()));
             }
-            if wait.attached.seq(interest) != wait.seq {
-                wait.id = 0;
-                self.0 = WaitState::Idle;
+            if attached.seq(interest) != wait.seq {
+                self.finish_attached_into_cache();
                 return Poll::Ready(Ok(()));
             }
-            if wait.attached.update_waker(interest, wait.id, wait.seq, cx) {
-                wait.id = 0;
-                self.0 = WaitState::Idle;
+            if attached.update_waker(interest, wait.id, wait.seq, cx) {
+                self.finish_attached_into_cache();
                 return Poll::Ready(Ok(()));
             }
             return Poll::Pending;
@@ -1350,13 +1467,22 @@ impl PortableWait {
         snapshot: u64,
         (shared, is_foreign): (&Arc<Shared>, bool),
     ) -> Poll<io::Result<()>> {
-        match source.attach_for(fd, shared)? {
+        let attached = match mem::replace(&mut self.0, WaitState::Idle) {
+            WaitState::Cached(attached)
+                if attached.is_on(shared) && !attached.is_closed() && !attached.is_detached() =>
+            {
+                Some(attached)
+            }
+            _ => source.attach_for(fd, shared)?,
+        };
+        match attached {
             Some(attached) => {
                 let Some(id) = attached.arm(shared, interest, snapshot, cx)? else {
+                    self.0 = WaitState::Cached(attached);
                     return Poll::Ready(Ok(()));
                 };
                 self.0 = WaitState::Attached(ActiveWait {
-                    attached,
+                    attached: Some(attached),
                     interest,
                     id,
                     seq: snapshot,
@@ -1391,7 +1517,7 @@ impl PortableWait {
         }
         // Fast path on an entered engine: borrow `&engine.shared` directly to
         // avoid two atomic refcount updates per `WouldBlock`.
-        if let Some(engine) = Handle::current().and_then(|h| h.engine().ok()) {
+        if let Some(engine) = Handle::current_engine() {
             return self.arm_on(cx, source, fd, interest, snapshot, (&engine.shared, false));
         }
         let Some((shared, is_foreign)) = self.resolve_target() else {
@@ -1513,6 +1639,87 @@ mod tests {
             let mut byte = [0];
             reader.read_exact(&mut byte)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn portable_stream_read_marks_drained_until_next_event_or_eof() -> io::Result<()> {
+        use std::io::{Read as _, Write as _};
+
+        let engine = crate::Builder::new().build()?;
+        let _entered = engine.enter();
+        let (mut reader, mut writer) = io::pipe()?;
+        let source = PortableSource::new();
+        let mut wait = PortableWait::new();
+        let woken = Arc::<Woken>::default();
+        let waker = Waker::from(woken.clone());
+        let mut cx = Context::from_waker(&waker);
+
+        // Before the read filter is installed, stream_read does not mark drained.
+        let before_install = source.snapshot(Interest::Readable);
+        source.stream_read(before_install, 1, 8);
+        assert!(!PortableSource::is_read_drained(
+            source.snapshot(Interest::Readable)
+        ));
+
+        // Arm once to install the persistent EV_CLEAR read filter.
+        assert!(
+            wait.poll_after_would_block(
+                &mut cx,
+                &source,
+                reader.as_fd(),
+                Interest::Readable,
+                before_install,
+            )
+            .is_pending()
+        );
+        writer.write_all(b"hi")?;
+        engine.park(Some(std::time::Duration::from_secs(5)))?;
+        assert!(matches!(
+            wait.resume(&mut cx, reader.as_fd(), Interest::Readable),
+            Poll::Ready(Ok(()))
+        ));
+
+        let snap = source.snapshot(Interest::Readable);
+        assert!(!PortableSource::is_read_drained(snap));
+        let mut buf = [0u8; 8];
+        let n = reader.read(&mut buf)?;
+        assert_eq!(n, 2);
+        source.stream_read(snap, n, buf.len());
+        let drained = source.snapshot(Interest::Readable);
+        assert!(PortableSource::is_read_drained(drained));
+
+        // Parking with the drained snapshot reuses the cached attachment and
+        // wakes when the next event arrives, clearing the drained hint.
+        woken.0.store(false, Ordering::Relaxed);
+        assert!(
+            wait.poll_after_would_block(
+                &mut cx,
+                &source,
+                reader.as_fd(),
+                Interest::Readable,
+                drained,
+            )
+            .is_pending()
+        );
+        writer.write_all(b"!")?;
+        drop(writer);
+        engine.park(Some(std::time::Duration::from_secs(5)))?;
+        assert!(woken.0.load(Ordering::Relaxed));
+        assert!(matches!(
+            wait.resume(&mut cx, reader.as_fd(), Interest::Readable),
+            Poll::Ready(Ok(()))
+        ));
+
+        // Once EOF has been delivered, a short read must not mark drained.
+        let eof_snap = source.snapshot(Interest::Readable);
+        assert!(!PortableSource::is_read_drained(eof_snap));
+        let n = reader.read(&mut buf)?;
+        assert_eq!(n, 1);
+        source.stream_read(eof_snap, n, buf.len());
+        assert!(!PortableSource::is_read_drained(
+            source.snapshot(Interest::Readable)
+        ));
         Ok(())
     }
 }

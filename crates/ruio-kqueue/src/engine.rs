@@ -46,7 +46,7 @@ const PARKED: u8 = 1;
 const NOTIFIED: u8 = 2;
 
 /// Number of events dequeued per `kevent64` call.
-const EVENT_BATCH: usize = 64;
+const EVENT_BATCH: usize = 256;
 
 #[derive(Debug)]
 pub(crate) struct Shared {
@@ -197,16 +197,13 @@ impl Inner {
     }
 
     /// Polls or waits on the kqueue, optionally applying a native timer
-    /// change in the same `kevent64` call. When `allow_single` is true and
-    /// exactly one deliverable event arrives, returns it directly instead of
-    /// round-tripping through `self.ready`.
-    fn receive(
+    /// change in the same `kevent64` call.
+    fn wait_events<'a>(
         &self,
         timeout: Option<Duration>,
         timer_change: Option<(Event, Option<Window>)>,
-        allow_single: bool,
-    ) -> Option<io::Result<Event>> {
-        let mut events = [MaybeUninit::uninit(); EVENT_BATCH];
+        buf: &'a mut [MaybeUninit<Event>; EVENT_BATCH],
+    ) -> io::Result<&'a [Event]> {
         let change_buf;
         let changes: &[Event] = match timer_change {
             Some((event, _)) => {
@@ -215,59 +212,124 @@ impl Inner {
             }
             None => &[],
         };
-        let mut single: Option<io::Result<Event>> = None;
+        let events = sys::wait_with_changes(self.queue(), changes, buf, timeout)?;
+        if let Some((_, target_window)) = timer_change {
+            self.deadline_wake.set.set(target_window);
+        }
+        Ok(events)
+    }
+
+    /// Buffers raw events from `kevent64` into `self.ready`, applying the
+    /// engine's timer and error filtering. Returns how many items were queued.
+    fn push_events(&self, events: &[Event]) -> usize {
         let mut ready = None;
+        let mut pushed = 0;
         let mut push = |item: io::Result<Event>| {
-            if allow_single && ready.is_none() {
-                if single.is_none() {
-                    single = Some(item);
-                    return;
-                }
-                let mut queue = self.ready.borrow_mut();
-                queue.push_back(single.take().expect("single event was set"));
-                queue.push_back(item);
-                ready = Some(queue);
-            } else {
-                ready
-                    .get_or_insert_with(|| self.ready.borrow_mut())
-                    .push_back(item);
-            }
+            ready
+                .get_or_insert_with(|| self.ready.borrow_mut())
+                .push_back(item);
+            pushed += 1;
         };
-        match sys::wait_with_changes(self.queue(), changes, &mut events, timeout) {
-            Ok(events) => {
-                if let Some((_, target_window)) = timer_change {
-                    self.deadline_wake.set.set(target_window);
-                }
-                for &event in events {
-                    if event.filter == libc::EVFILT_TIMER {
-                        if event.flags & libc::EV_ERROR != 0 {
-                            // Stopping a timer that already fired reports ENOENT.
-                            if event.data != i64::from(libc::ENOENT) {
-                                self.deadline_wake.set.set(None);
-                                push(Err(io::Error::from_raw_os_error(event.data as i32)));
-                            }
-                        } else {
-                            // The queue's timer fired, which a one-shot leaves unset.
-                            // Only the clock can say which current alarms are due.
-                            self.deadline_wake.set.set(None);
-                        }
-                    } else if event.udata & PORTABLE == 0 && event.flags & libc::EV_ERROR != 0 {
+        for &event in events {
+            if event.filter == libc::EVFILT_TIMER {
+                if event.flags & libc::EV_ERROR != 0 {
+                    // Stopping a timer that already fired reports ENOENT.
+                    if event.data != i64::from(libc::ENOENT) {
+                        self.deadline_wake.set.set(None);
                         push(Err(io::Error::from_raw_os_error(event.data as i32)));
-                    } else if event.filter != libc::EVFILT_USER {
-                        push(Ok(event));
                     }
+                } else {
+                    // The queue's timer fired, which a one-shot leaves unset.
+                    // Only the clock can say which current alarms are due.
+                    self.deadline_wake.set.set(None);
                 }
+            } else if event.udata & PORTABLE == 0 && event.flags & libc::EV_ERROR != 0 {
+                push(Err(io::Error::from_raw_os_error(event.data as i32)));
+            } else if event.filter != libc::EVFILT_USER {
+                push(Ok(event));
+            }
+        }
+        pushed
+    }
+
+    /// Probes the kqueue without delivering events, buffering any results in
+    /// `self.ready` for a later turn.
+    fn receive(&self, timeout: Option<Duration>) {
+        let mut events = [MaybeUninit::uninit(); EVENT_BATCH];
+        match self.wait_events(timeout, None, &mut events) {
+            Ok(events) => {
+                let _ = self.push_events(events);
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => (),
-            Err(e) => push(Err(e)),
+            Err(e) => self.ready.borrow_mut().push_back(Err(e)),
         }
-        single
+    }
+
+    /// Delivers a batch of raw `kevent64` events directly from the stack
+    /// buffer, avoiding `self.ready` for local task wakes. Before invoking any
+    /// foreign or portable waker (or returning an error), remaining events are
+    /// buffered into `self.ready` so re-entrant turns cannot miss them.
+    /// Returns `Ok(true)` if any deliverable event was handled.
+    fn dispatch_slice(&self, events: &[Event], mut consume_notified: bool) -> io::Result<bool> {
+        let mut began = false;
+        let begin = |this: &Self, began: &mut bool, consume: &mut bool| {
+            if !*began {
+                *began = true;
+                if *consume {
+                    *consume = false;
+                    this.shared.consume_notified();
+                }
+                this.timers.fire_due(now);
+            }
+        };
+
+        for (index, &event) in events.iter().enumerate() {
+            if event.filter == libc::EVFILT_TIMER {
+                if event.flags & libc::EV_ERROR != 0 {
+                    // Stopping a timer that already fired reports ENOENT.
+                    if event.data != i64::from(libc::ENOENT) {
+                        self.deadline_wake.set.set(None);
+                        begin(self, &mut began, &mut consume_notified);
+                        let _ = self.push_events(&events[index + 1..]);
+                        return Err(io::Error::from_raw_os_error(event.data as i32));
+                    }
+                } else {
+                    self.deadline_wake.set.set(None);
+                    if began {
+                        self.timers.fire_due(now);
+                    }
+                }
+                continue;
+            }
+            if event.filter == libc::EVFILT_USER && event.udata & PORTABLE == 0 {
+                continue;
+            }
+            begin(self, &mut began, &mut consume_notified);
+            if event.udata & PORTABLE == 0 && event.flags & libc::EV_ERROR != 0 {
+                let _ = self.push_events(&events[index + 1..]);
+                return Err(io::Error::from_raw_os_error(event.data as i32));
+            }
+            if event.udata & PORTABLE != 0 {
+                let tail = self.push_events(&events[index + 1..]);
+                self.shared.portable.deliver(event);
+                self.dispatch_n(tail)?;
+                return Ok(true);
+            }
+            if let Some(foreign) = self.waits.deliver_local(event) {
+                let tail = self.push_events(&events[index + 1..]);
+                foreign.wake();
+                self.dispatch_n(tail)?;
+                return Ok(true);
+            }
+        }
+        Ok(began)
     }
 
     fn turn(&self, parking: bool, until: Option<Duration>) -> io::Result<()> {
         self.finish_arms();
         let mut consumed = false;
         if self.ready.borrow().is_empty() {
+            let mut events = [MaybeUninit::uninit(); EVENT_BATCH];
             loop {
                 // A turn that does not wait, as the executor's between its
                 // tasks, asks for the clock's zero, which has passed without
@@ -284,10 +346,10 @@ impl Inner {
                 }
                 let wait_timeout = if blocking { left } else { Some(Duration::ZERO) };
                 let timer_change = if blocking { self.timer_change() } else { None };
-                let single = if blocking || self.has_kernel_filters() {
-                    self.receive(wait_timeout, timer_change, true)
+                let waited = if blocking || self.has_kernel_filters() {
+                    self.wait_events(wait_timeout, timer_change, &mut events)
                 } else {
-                    None
+                    Ok(&[][..])
                 };
                 let woken_by_unpark = if blocking && parking {
                     let notified = self.shared.end_park();
@@ -298,11 +360,21 @@ impl Inner {
                 } else {
                     false
                 };
-                if let Some(event) = single {
-                    if parking && !consumed {
-                        self.shared.consume_notified();
+                match waited {
+                    Ok(slice) if !slice.is_empty() => {
+                        if self.dispatch_slice(slice, parking && !consumed)? {
+                            return Ok(());
+                        }
                     }
-                    return self.dispatch_one(event);
+                    Ok(_) => (),
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => (),
+                    Err(e) => {
+                        if parking && !consumed {
+                            self.shared.consume_notified();
+                        }
+                        self.timers.fire_due(now);
+                        return Err(e);
+                    }
                 }
                 // A probe that did not wait leaves nothing to wait for.
                 if !blocking
@@ -349,18 +421,16 @@ impl Inner {
         }
     }
 
-    fn dispatch_one(&self, event: io::Result<Event>) -> io::Result<()> {
-        self.timers.fire_due(now);
-        self.deliver(event?);
-        Ok(())
-    }
-
     fn dispatch(&self) -> io::Result<()> {
         self.timers.fire_due(now);
+        let batch = self.ready.borrow().len();
+        self.dispatch_n(batch)
+    }
+
+    fn dispatch_n(&self, batch: usize) -> io::Result<()> {
         // Take just one event out before calling user code. A waker can run
         // another turn, which must be able to deliver the rest of the batch.
         // Don't extend this turn indefinitely if wakers also probe new I/O.
-        let batch = self.ready.borrow().len();
         for _ in 0..batch {
             let event = self.ready.borrow_mut().pop_front();
             let Some(event) = event else { break };
@@ -421,7 +491,7 @@ impl Engine for Kqueue {
             return true;
         }
         if inner.has_kernel_filters() {
-            let _ = inner.receive(Some(Duration::ZERO), None, false);
+            inner.receive(Some(Duration::ZERO));
         }
         inner.has_ready_work()
     }
@@ -554,8 +624,35 @@ impl Handle {
             .flatten()
     }
 
+    /// Whether a live engine is currently entered on this thread.
+    #[inline]
+    pub fn has_current() -> bool {
+        CURRENT
+            .try_with(|c| c.borrow().iter().rev().any(|h| h.0.strong_count() != 0))
+            .unwrap_or(false)
+    }
+
+    /// The live engine most recently entered on this thread, without cloning
+    /// an intermediate weak handle.
+    #[inline]
+    pub(crate) fn current_engine() -> Option<Rc<Inner>> {
+        CURRENT
+            .try_with(|c| c.borrow().iter().rev().find_map(|h| h.0.upgrade()))
+            .ok()
+            .flatten()
+    }
+
+    #[inline]
     pub(crate) fn is_current(&self) -> bool {
-        Self::current().is_some_and(|current| Weak::ptr_eq(&self.0, &current.0))
+        CURRENT
+            .try_with(|c| {
+                c.borrow()
+                    .iter()
+                    .rev()
+                    .find(|h| h.0.strong_count() != 0)
+                    .is_some_and(|current| Weak::ptr_eq(&self.0, &current.0))
+            })
+            .unwrap_or(false)
     }
 
     fn finish_arms(&self) {

@@ -201,10 +201,19 @@ impl Registration {
         self.wait(libc::EVFILT_WRITE, Mode::Level)
     }
 
+    /// Whether an edge-triggered read filter is installed and the registration
+    /// currently knows that a stream read would block.
+    #[inline]
+    pub fn is_read_drained(&self) -> bool {
+        let reader = &self.0.reader;
+        reader.installed.get() && !reader.ready.get()
+    }
+
     /// Whether a syscall in `interest` may make progress. A read may not
     /// once [`clear_ready`](Self::clear_ready) has recorded that one would
     /// block, until the read filter reports readiness again. A write is
     /// always worth trying.
+    #[inline]
     pub fn is_ready(&self, interest: Interest) -> bool {
         interest == Interest::Writable || self.0.reader.ready.get()
     }
@@ -312,6 +321,7 @@ impl Readiness {
                     }
                 } else {
                     // Only delivery can remove our ticket while this future lives.
+                    self.ticket = None;
                     return Poll::Ready(take_error(&reader.error, ticket));
                 }
             }
@@ -326,6 +336,7 @@ impl Readiness {
                 } else {
                     drop(waiter);
                     drop(waits.release(wake));
+                    self.ticket = None;
                     return Poll::Ready(take_error(&reader.error, ticket));
                 }
             };
@@ -336,6 +347,29 @@ impl Readiness {
         }
         if self.mode == Mode::Edge && reader.ready.get() {
             return Poll::Ready(Ok(()));
+        }
+        // Fast path: local executor waker on an already-installed edge-triggered
+        // read filter. Retaining a local task cannot re-enter user code, so one
+        // borrow suffices to check occupancy and install the waiter.
+        if self.mode == Mode::Edge
+            && reader.installed.get()
+            && let Some(wake) = waits.try_local_wake(cx.waker())
+        {
+            let mut waiter = reader.waiter.borrow_mut();
+            if waiter.is_some() {
+                drop(waiter);
+                drop(waits.release(wake));
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "another readiness wait is pending in this direction",
+                )));
+            }
+            let ticket = reader.wait_seq.get().wrapping_add(1);
+            reader.wait_seq.set(ticket);
+            *waiter = Some(Pending { ticket, wake });
+            waits.read_waiters.set(waits.read_waiters.get() + 1);
+            self.ticket = Some(ticket);
+            return Poll::Pending;
         }
         if reader.waiter.borrow().is_some() {
             return Poll::Ready(Err(io::Error::new(
@@ -420,6 +454,7 @@ impl Readiness {
                     }
                 } else {
                     // Only delivery can remove our ticket while this future lives.
+                    self.ticket = None;
                     return Poll::Ready(take_error(&writer.error, ticket));
                 }
             }
@@ -434,6 +469,7 @@ impl Readiness {
                 } else {
                     drop(waiter);
                     drop(waits.release(wake));
+                    self.ticket = None;
                     return Poll::Ready(take_error(&writer.error, ticket));
                 }
             };
@@ -644,16 +680,23 @@ impl Waits {
     }
 
     #[inline]
-    fn wake_of(&self, waker: &Waker) -> Wake {
-        if let Some(local) = self.local.get()
-            && ptr::eq(waker.vtable(), local.vtable)
+    fn try_local_wake(&self, waker: &Waker) -> Option<Wake> {
+        let local = self.local.get()?;
+        if ptr::eq(waker.vtable(), local.vtable)
             // SAFETY: the vtable matches the local executor's, so `data` names
             // a live task that `retain` counts on this thread.
             && unsafe { (local.retain)(waker.data()) }
         {
-            return Wake::Local(waker.data());
+            Some(Wake::Local(waker.data()))
+        } else {
+            None
         }
-        Wake::Foreign(waker.clone())
+    }
+
+    #[inline]
+    fn wake_of(&self, waker: &Waker) -> Wake {
+        self.try_local_wake(waker)
+            .unwrap_or_else(|| Wake::Foreign(waker.clone()))
     }
 
     #[inline]
@@ -685,15 +728,23 @@ impl Waits {
     }
 
     #[inline]
-    fn wake(&self, wake: Wake) {
+    fn wake_local(&self, wake: Wake) -> Option<Waker> {
         match wake {
             Wake::Local(data) => {
                 let local = self.local.get().expect("local wake without local waker");
                 // SAFETY: `data` was retained through this engine's local waker
                 // and is woken and released once on the engine's thread.
                 unsafe { (local.wake_release)(data) };
+                None
             }
-            Wake::Foreign(waker) => waker.wake(),
+            Wake::Foreign(waker) => Some(waker),
+        }
+    }
+
+    #[inline]
+    fn wake(&self, wake: Wake) {
+        if let Some(waker) = self.wake_local(wake) {
+            waker.wake();
         }
     }
 
@@ -813,22 +864,30 @@ impl Waits {
     }
 
     pub(crate) fn deliver(&self, event: Event) {
-        if event.filter == libc::EVFILT_READ {
-            self.deliver_read(event);
-        } else {
-            self.deliver_write(event);
+        if let Some(waker) = self.deliver_local(event) {
+            waker.wake();
         }
     }
 
-    fn deliver_read(&self, event: Event) {
+    /// Updates readiness and wakes a local task immediately, returning any
+    /// foreign waker so the caller can preserve remaining events before
+    /// running user code that might re-enter the engine.
+    #[inline]
+    pub(crate) fn deliver_local(&self, event: Event) -> Option<Waker> {
+        if event.filter == libc::EVFILT_READ {
+            self.deliver_read(event)
+        } else {
+            self.deliver_write(event)
+        }
+    }
+
+    fn deliver_read(&self, event: Event) -> Option<Waker> {
         // A miss is an event from before a level wait's new key, or for a
         // descriptor since closed.
-        let Some(source) = self.sources.borrow().get(ticket_slot(event.udata)) else {
-            return;
-        };
+        let source = self.sources.borrow().get(ticket_slot(event.udata))?;
         let reader = &source.reader;
         if reader.key.get() != event.udata {
-            return;
+            return None;
         }
         let wait = reader.waiter.borrow_mut().take();
         if event.flags & libc::EV_ERROR != 0 {
@@ -848,14 +907,13 @@ impl Waits {
         if let Some(wait) = wait {
             self.read_waiters.set(self.read_waiters.get() - 1);
             // The slot is free before the waker can poll or install a replacement.
-            self.wake(wait.wake);
+            return self.wake_local(wait.wake);
         }
+        None
     }
 
-    fn deliver_write(&self, event: Event) {
-        let Some(source) = self.sources.borrow().get(ticket_slot(event.udata)) else {
-            return;
-        };
+    fn deliver_write(&self, event: Event) -> Option<Waker> {
+        let source = self.sources.borrow().get(ticket_slot(event.udata))?;
         let writer = &source.writer;
         let wait = {
             let mut waiter = writer.waiter.borrow_mut();
@@ -871,8 +929,9 @@ impl Waits {
             }
             self.write_waiters.set(self.write_waiters.get() - 1);
             // The slot is free before the waker can poll or install a replacement.
-            self.wake(wait.wake);
+            return self.wake_local(wait.wake);
         }
+        None
     }
 }
 
@@ -1017,9 +1076,11 @@ mod tests {
         for round in 0..3 {
             reg.clear_ready(Interest::Readable);
             assert!(!reg.is_ready(Interest::Readable));
+            assert_eq!(reg.is_read_drained(), round > 0);
             let before = sys::CHANGE_CALLS.get();
             let mut wait = reg.ready(Interest::Readable);
             assert!(poll(&mut wait).is_pending());
+            assert!(reg.is_read_drained());
             assert_eq!(
                 sys::CHANGE_CALLS.get() - before,
                 usize::from(round == 0),
@@ -1028,6 +1089,7 @@ mod tests {
             output.write_all(b"x")?;
             complete(&engine, &mut wait)?;
             assert!(reg.is_ready(Interest::Readable));
+            assert!(!reg.is_read_drained());
             io::Read::read_exact(&mut &input, &mut [0])?;
         }
         Ok(())
