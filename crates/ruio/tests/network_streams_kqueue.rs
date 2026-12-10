@@ -168,3 +168,28 @@ async fn unix_datagram_stream_keeps_empty_messages_and_packet_boundaries() -> io
     assert_eq!(short.to_vec(), b"lon");
     Ok(())
 }
+
+#[ruio::test]
+async fn stream_recv_bundles_burst_bytes_into_one_readv_bundle() -> io::Result<()> {
+    let (writer, reader) = UnixStream::pair()?;
+    let pool = BufPool::new(16, 64)?;
+    let mut stream = reader.recv_stream(&pool);
+    let mut cx = Context::from_waker(Waker::noop());
+    // Install the edge-triggered read filter so kqueue reports queued bytes.
+    assert!(stream.poll_next(&mut cx).is_pending());
+
+    let sent: Vec<u8> = (0..300usize).map(|i| (i % 251) as u8).collect();
+    within(writer.write_all(sent.clone())).await.0?;
+    writer.shutdown(Shutdown::Write).await?;
+
+    let first = within(stream.next()).await.expect("burst bundle")?;
+    // 300 bytes across 64-byte buffers = 5 buffers in one readv bundle.
+    assert_eq!(first.to_vec(), sent);
+    assert_eq!(first.buffers(), 5);
+    assert_eq!(pool.available(), 16 - 5);
+    drop(first);
+    assert_eq!(pool.available(), 16);
+    assert!(within(stream.next()).await.is_none());
+    assert!(stream.is_ended());
+    Ok(())
+}

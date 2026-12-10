@@ -23,12 +23,22 @@ use crate::buf::{BufBundle, BufLease, BufPool, IoBufMut};
 /// [`RecvStream`] and [`RecvFromStream`].
 const RECV_BATCH: usize = 32;
 
+/// Maximum number of pool buffers filled in a single `readv` call by a
+/// byte-stream [`RecvStream`] when `kevent64_s.data` reports a burst.
+const STREAM_READV_MAX: usize = 16;
+
+/// `kevent64_s.data` (`sb_cc`) threshold above which a cold UDP receive stream
+/// starts directly in batched `recvmsg_x` mode instead of probing singly.
+const UDP_COLD_BURST_BYTES: usize = 2048;
+
 /// Data arriving on a TCP or Unix stream, or datagrams arriving on a UDP
 /// or Unix datagram socket, received into a [`BufPool`].
 ///
-/// Each receive fills at most one buffer. For datagrams, each item is one
-/// message (possibly empty), and a tail that does not fit is discarded.
-/// A byte stream ends at EOF; either kind ends after yielding an error.
+/// For byte streams, a receive may fill multiple pool buffers in one
+/// [`BufBundle`] when the kernel reports more bytes queued than fit in a
+/// single buffer. For datagrams, each item is one message (possibly empty),
+/// and a tail that does not fit is discarded. A byte stream ends at EOF;
+/// either kind ends after yielding an error.
 ///
 /// An idle socket holds no lease. When all buffers are leased, a socket
 /// with data waits for a buffer to return without consuming the data.
@@ -238,6 +248,17 @@ trait Receive {
         leases: &mut [Option<BufLease>],
         buffered: &mut VecDeque<io::Result<Self::Item>>,
     ) -> io::Result<Option<Self::Item>>;
+
+    /// Receives a burst of bytes from a byte stream into multiple leases in
+    /// one `readv` call, returning `None` at EOF. Only implemented for
+    /// [`Payload`].
+    fn recv_stream_batch(
+        &self,
+        _socket: &Registration,
+        _leases: &mut [Option<BufLease>],
+    ) -> io::Result<Option<Self::Item>> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
 }
 
 #[derive(Debug)]
@@ -252,6 +273,77 @@ impl Receive for Payload {
             return Ok(None);
         }
         Ok(Some(BufBundle::of(lease)))
+    }
+
+    fn recv_stream_batch(
+        &self,
+        socket: &Registration,
+        leases: &mut [Option<BufLease>],
+    ) -> io::Result<Option<BufBundle>> {
+        let count = leases.len().min(STREAM_READV_MAX);
+        let mut iovs = [MaybeUninit::<libc::iovec>::uninit(); STREAM_READV_MAX];
+        let mut caps = [0usize; STREAM_READV_MAX];
+        let mut total_requested = 0usize;
+        let mut iov_count = 0usize;
+
+        for slot in &mut leases[..count] {
+            let room = MAX_BYTES.saturating_sub(total_requested);
+            if room == 0 {
+                break;
+            }
+            let lease = slot.as_mut().expect("caller supplied count leases");
+            let dst = writable(lease);
+            let cap = dst.len().min(room);
+            if cap == 0 {
+                continue;
+            }
+            caps[iov_count] = cap;
+            iovs[iov_count].write(libc::iovec {
+                iov_base: dst.as_mut_ptr().cast(),
+                iov_len: cap,
+            });
+            total_requested += cap;
+            iov_count += 1;
+        }
+        if iov_count == 0 {
+            return Ok(None);
+        }
+
+        // SAFETY: `iovs[..iov_count]` was initialized in the loop above.
+        let iovs = unsafe { iovs[..iov_count].assume_init_ref() };
+        // SAFETY: `socket` is live and each `iovec` points to distinct
+        // writable lease memory valid for this nonblocking `readv` call.
+        let n = unsafe { libc::readv(socket.as_fd().as_raw_fd(), iovs.as_ptr(), iov_count as _) };
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let n = n as usize;
+        socket.stream_read(n, total_requested);
+        if n == 0 {
+            return Ok(None);
+        }
+
+        let mut remaining = n;
+        let mut bundle: Option<BufBundle> = None;
+        for (i, slot) in leases[..iov_count].iter_mut().enumerate() {
+            let mut lease = slot.take().expect("lease present for iovec slot");
+            if remaining == 0 {
+                drop(lease);
+                continue;
+            }
+            let take = remaining.min(caps[i]);
+            // SAFETY: `readv` initialized the first `take` bytes of `lease`.
+            unsafe { lease.set_init(take) };
+            remaining -= take;
+            match &mut bundle {
+                None => bundle = Some(BufBundle::of(lease)),
+                Some(existing) => existing.append(BufBundle::of(lease)),
+            }
+        }
+        for slot in &mut leases[iov_count..count] {
+            drop(slot.take());
+        }
+        Ok(bundle)
     }
 
     fn recv_batch(
@@ -461,12 +553,16 @@ struct Receiver<'a, R: Receive> {
     /// so cold pools and single-packet exchanges never over-lease buffers, and
     /// ramps up to `R::MAX_BATCH` when bursts arrive.
     batch_limit: u8,
+    /// Upper bound on pool buffers combined into a single byte-stream `readv`
+    /// bundle (at most half the pool, capped at [`STREAM_READV_MAX`]).
+    max_stream_bufs: u8,
     consecutive_ready: bool,
     ended: bool,
 }
 
 impl<'a, R: Receive> Receiver<'a, R> {
     fn new(input: Input<'a>, pool: &BufPool, receive: R) -> Self {
+        let max_stream_bufs = (pool.count() / 2).clamp(1, STREAM_READV_MAX) as u8;
         Self {
             input,
             claim: Claim::new(pool),
@@ -474,6 +570,7 @@ impl<'a, R: Receive> Receiver<'a, R> {
             receive,
             buffered: VecDeque::new(),
             batch_limit: 1,
+            max_stream_bufs,
             consecutive_ready: false,
             ended: false,
         }
@@ -500,66 +597,101 @@ impl<'a, R: Receive> Receiver<'a, R> {
     }
 
     fn recv_into(&mut self, first: BufLease) -> io::Result<Option<R::Item>> {
-        let Input::Packet(registration) = self.input else {
-            return self.receive.recv(self.input, first);
-        };
-        if !msgx::recv_available() {
-            return self.receive.recv(self.input, first);
-        }
-        if self.batch_limit == 1 && self.consecutive_ready {
-            self.batch_limit = 8.min(R::MAX_BATCH as u8);
-        }
-        let want = usize::from(self.batch_limit).min(R::MAX_BATCH);
-        if want <= 1 {
-            return self.receive.recv(self.input, first);
-        }
-        let mut leases: [Option<BufLease>; RECV_BATCH] = [const { None }; RECV_BATCH];
-        leases[0] = Some(first);
-        let mut count = 1;
-        while count < want {
-            let Some(extra) = self.claim.take() else {
-                break;
-            };
-            leases[count] = Some(extra);
-            count += 1;
-        }
-        if count < 2 {
-            let lease = leases[0].take().expect("first lease present");
-            return self.receive.recv(self.input, lease);
-        }
-        let before = self.buffered.len();
-        match self
-            .receive
-            .recv_batch(registration, &mut leases[..count], &mut self.buffered)
-        {
-            Ok(Some(item)) => {
-                let got = 1 + (self.buffered.len() - before);
-                if got == count {
-                    self.batch_limit = self.batch_limit.saturating_mul(2).min(R::MAX_BATCH as u8);
-                } else if got <= 1 {
-                    self.batch_limit = (self.batch_limit / 2).max(1);
-                } else if got * 2 < count {
-                    // Track actual burst depth closely so we don't repeatedly
-                    // lease and return unused pool buffers on partial bursts.
-                    let target = got.next_power_of_two().clamp(2, R::MAX_BATCH);
-                    self.batch_limit = target as u8;
+        match self.input {
+            Input::Stream(registration) => {
+                let max_bufs = usize::from(self.max_stream_bufs);
+                let cap = first.capacity();
+                let avail = registration.read_available();
+                if max_bufs > 1 && cap > 0 && avail > cap {
+                    let want = avail.div_ceil(cap).min(max_bufs);
+                    let mut leases: [Option<BufLease>; STREAM_READV_MAX] =
+                        [const { None }; STREAM_READV_MAX];
+                    leases[0] = Some(first);
+                    let mut count = 1;
+                    while count < want {
+                        let Some(extra) = self.claim.take() else {
+                            break;
+                        };
+                        leases[count] = Some(extra);
+                        count += 1;
+                    }
+                    if count >= 2 {
+                        return self
+                            .receive
+                            .recv_stream_batch(registration, &mut leases[..count]);
+                    }
+                    let lease = leases[0].take().expect("first lease present");
+                    return self.receive.recv(self.input, lease);
                 }
-                Ok(Some(item))
+                self.receive.recv(self.input, first)
             }
-            Err(err)
-                if matches!(
-                    err.raw_os_error(),
-                    Some(libc::ENOSYS | libc::EOPNOTSUPP | libc::ENOTSUP)
-                ) =>
-            {
-                let lease = leases[0].take().expect("first lease present");
-                for slot in &mut leases[1..count] {
-                    drop(slot.take());
+            Input::Packet(registration) => {
+                if !msgx::recv_available() {
+                    return self.receive.recv(self.input, first);
                 }
-                self.batch_limit = 1;
-                self.receive.recv(self.input, lease)
+                if self.batch_limit == 1 {
+                    let avail = registration.read_available();
+                    if self.consecutive_ready || avail > UDP_COLD_BURST_BYTES {
+                        let target = if avail > 8192 { 16 } else { 8 };
+                        self.batch_limit = target.min(R::MAX_BATCH as u8);
+                    }
+                }
+                let want = usize::from(self.batch_limit).min(R::MAX_BATCH);
+                if want <= 1 {
+                    return self.receive.recv(self.input, first);
+                }
+                let mut leases: [Option<BufLease>; RECV_BATCH] = [const { None }; RECV_BATCH];
+                leases[0] = Some(first);
+                let mut count = 1;
+                while count < want {
+                    let Some(extra) = self.claim.take() else {
+                        break;
+                    };
+                    leases[count] = Some(extra);
+                    count += 1;
+                }
+                if count < 2 {
+                    let lease = leases[0].take().expect("first lease present");
+                    return self.receive.recv(self.input, lease);
+                }
+                let before = self.buffered.len();
+                match self.receive.recv_batch(
+                    registration,
+                    &mut leases[..count],
+                    &mut self.buffered,
+                ) {
+                    Ok(Some(item)) => {
+                        let got = 1 + (self.buffered.len() - before);
+                        if got == count {
+                            self.batch_limit =
+                                self.batch_limit.saturating_mul(2).min(R::MAX_BATCH as u8);
+                        } else if got <= 1 {
+                            self.batch_limit = (self.batch_limit / 2).max(1);
+                        } else if got * 2 < count {
+                            // Track actual burst depth closely so we don't repeatedly
+                            // lease and return unused pool buffers on partial bursts.
+                            let target = got.next_power_of_two().clamp(2, R::MAX_BATCH);
+                            self.batch_limit = target as u8;
+                        }
+                        Ok(Some(item))
+                    }
+                    Err(err)
+                        if matches!(
+                            err.raw_os_error(),
+                            Some(libc::ENOSYS | libc::EOPNOTSUPP | libc::ENOTSUP)
+                        ) =>
+                    {
+                        let lease = leases[0].take().expect("first lease present");
+                        for slot in &mut leases[1..count] {
+                            drop(slot.take());
+                        }
+                        self.batch_limit = 1;
+                        self.receive.recv(self.input, lease)
+                    }
+                    other => other,
+                }
             }
-            other => other,
+            Input::Shared(_) => self.receive.recv(self.input, first),
         }
     }
 
