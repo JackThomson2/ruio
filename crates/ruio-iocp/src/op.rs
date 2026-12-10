@@ -33,23 +33,100 @@
 //! or with what the operation did, if it completed before the cancellation
 //! could stop it.
 
+use std::alloc::{self, Layout};
 use std::cell::{Cell, RefCell, UnsafeCell};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
 use std::io;
-use std::mem::{self, ManuallyDrop};
+use std::mem::{self, MaybeUninit};
 use std::pin::Pin;
 use std::ptr::{self, NonNull};
 use std::task::{Context, Poll, Waker, ready};
 use std::time::Duration;
 
 use ruio_buf::{BufResult, IoBuf, IoBufMut, Slice};
+use ruio_engine::LocalWaker;
 
 use crate::behind::{Behind, poll_gate};
 use crate::engine::now;
 use crate::handle::Target;
 use crate::sys;
+
+/// A saved task waker for an in-flight thread-local operation: either a
+/// non-atomic local reference held through [`LocalWaker`] or a cloned
+/// [`Waker`] for foreign executors.
+#[derive(Default)]
+enum Wake {
+    #[default]
+    Empty,
+    Local(*const ()),
+    Foreign(Waker),
+}
+
+impl Wake {
+    #[inline]
+    fn retain(local: Option<LocalWaker>, waker: &Waker) -> Self {
+        if let Some(local) = local
+            && ptr::eq(waker.vtable(), local.vtable)
+        {
+            let data = waker.data();
+            // SAFETY: `local` was registered via `Engine::set_local_waker`
+            // and `waker` matches its vtable.
+            if unsafe { (local.retain)(data) } {
+                return Self::Local(data);
+            }
+        }
+        Self::Foreign(waker.clone())
+    }
+
+    #[inline]
+    fn will_wake(&self, local: Option<LocalWaker>, waker: &Waker) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::Local(data) => {
+                local.is_some_and(|local| ptr::eq(waker.vtable(), local.vtable))
+                    && ptr::eq(waker.data(), *data)
+            }
+            Self::Foreign(saved) => saved.will_wake(waker),
+        }
+    }
+
+    #[inline]
+    fn release(self, local: Option<LocalWaker>) {
+        match self {
+            Self::Empty => {}
+            Self::Local(data) => {
+                let local = local.expect("local waker registered before retain");
+                // SAFETY: `data` holds one reference counted by `local.retain`.
+                unsafe { (local.release)(data) };
+            }
+            Self::Foreign(waker) => drop(waker),
+        }
+    }
+
+    #[inline]
+    fn complete(self, local: Option<LocalWaker>, wake: bool) {
+        match self {
+            Self::Empty => {}
+            Self::Local(data) => {
+                let local = local.expect("local waker registered before retain");
+                if wake {
+                    // SAFETY: `data` holds one reference counted by `local.retain`.
+                    unsafe { (local.wake_release)(data) };
+                } else {
+                    // SAFETY: `data` holds one reference counted by `local.retain`.
+                    unsafe { (local.release)(data) };
+                }
+            }
+            Self::Foreign(waker) => {
+                if wake {
+                    waker.wake();
+                }
+            }
+        }
+    }
+}
 
 /// What the system, the engine and an operation's future share: the start
 /// of the operation's slot.
@@ -61,7 +138,7 @@ struct Header {
     /// Whose the slot is.
     state: Cell<State>,
     /// The waker of the task waiting for the operation.
-    waker: Cell<Option<Waker>>,
+    waker: Cell<Wake>,
     /// How many bytes the operation transferred, once it completed.
     bytes: Cell<u32>,
     /// What the engine does with the slot that the header begins once the
@@ -78,6 +155,149 @@ struct Header {
     timed_out: Cell<bool>,
 }
 
+/// Number of distinct [`Slot`] layouts cached per engine thread.
+const CACHED_LAYOUTS: usize = 8;
+
+/// Maximum raw slot allocations retained per layout bucket.
+const MAX_CACHED_SLOTS: usize = 64;
+
+#[derive(Default)]
+struct SlotBucket {
+    layout: Option<Layout>,
+    blocks: Vec<NonNull<u8>>,
+}
+
+/// Thread-local free lists of raw [`Slot`] allocations keyed by [`Layout`],
+/// avoiding Windows heap allocation and deallocation on steady-state I/O.
+#[derive(Default)]
+pub(crate) struct SlotCache {
+    buckets: RefCell<[SlotBucket; CACHED_LAYOUTS]>,
+}
+
+impl SlotCache {
+    #[inline]
+    fn alloc_raw(&self, layout: Layout) -> NonNull<u8> {
+        debug_assert!(layout.size() > 0);
+        let cached = {
+            let mut buckets = self.buckets.borrow_mut();
+            buckets
+                .iter_mut()
+                .find(|bucket| bucket.layout == Some(layout))
+                .and_then(|bucket| bucket.blocks.pop())
+        };
+        match cached {
+            Some(block) => block,
+            None => {
+                // SAFETY: `Slot<T>` begins with `Header`, so `layout.size() > 0`.
+                let ptr = unsafe { alloc::alloc(layout) };
+                NonNull::new(ptr).unwrap_or_else(|| alloc::handle_alloc_error(layout))
+            }
+        }
+    }
+
+    /// Allocates a slot initializing only `overlapped` and `payload` before
+    /// `launch`, avoiding writing the rest of [`Header`] when an operation
+    /// completes synchronously (`FILE_SKIP_COMPLETION_PORT_ON_SUCCESS`) or
+    /// fails at once.
+    #[inline]
+    fn alloc_for_launch<T>(&self, offset: u64, payload: T) -> NonNull<Slot<T>> {
+        let slot = self
+            .alloc_raw(Layout::new::<Slot<T>>())
+            .cast::<MaybeUninit<Slot<T>>>();
+        let slot_ptr = slot.as_ptr().cast::<Slot<T>>();
+        // SAFETY: `slot_ptr` points to allocated, aligned storage for `Slot<T>`.
+        let overlapped_ptr = unsafe { &raw mut (*slot_ptr).header.overlapped };
+        // SAFETY: `overlapped_ptr` is valid for writing `UnsafeCell<Overlapped>`.
+        unsafe {
+            overlapped_ptr.write(UnsafeCell::new(sys::Overlapped {
+                internal: sys::STATUS_PENDING as usize,
+                internal_high: 0,
+                offset: offset as u32,
+                offset_high: (offset >> 32) as u32,
+                event: ptr::null_mut(),
+            }));
+        }
+        // SAFETY: `slot_ptr` points to allocated, aligned storage for `Slot<T>`.
+        let payload_ptr = unsafe { &raw mut (*slot_ptr).payload };
+        // SAFETY: `payload_ptr` is valid for writing `T` and disjoint from `header`.
+        unsafe { payload_ptr.write(payload) };
+        // SAFETY: `slot_ptr` came from `NonNull`.
+        unsafe { NonNull::new_unchecked(slot_ptr) }
+    }
+
+    /// Returns a raw block previously allocated with `layout` to the cache, or
+    /// frees it if the cache is full.
+    ///
+    /// # Safety
+    ///
+    /// `block` must have been allocated from the global allocator with `layout`
+    /// and must no longer be read or written by anything else.
+    #[inline]
+    unsafe fn free_raw(&self, block: NonNull<u8>, layout: Layout) {
+        {
+            let mut buckets = self.buckets.borrow_mut();
+            if let Some(bucket) = buckets
+                .iter_mut()
+                .find(|bucket| bucket.layout.is_none_or(|kept| kept == layout))
+                && bucket.blocks.len() < MAX_CACHED_SLOTS
+            {
+                bucket.layout = Some(layout);
+                bucket.blocks.push(block);
+                return;
+            }
+        }
+        // SAFETY: caller guarantees `block` was allocated with `layout`.
+        unsafe { alloc::dealloc(block.as_ptr(), layout) };
+    }
+
+    /// Moves the payload out of `slot` and recycles its raw allocation without
+    /// copying [`Header`] (whose `waker` must be `Wake::Empty` or uninitialized).
+    ///
+    /// # Safety
+    ///
+    /// `slot` must point to a `Slot<T>` created by [`SlotCache::alloc_for_launch`]
+    /// whose payload is initialized, whose operation has finished so nothing
+    /// else uses it, and whose header holds no live `Wake` (either
+    /// `Wake::Empty` or never initialized).
+    #[inline]
+    unsafe fn take_payload<T>(&self, slot: NonNull<Slot<T>>) -> T {
+        let slot_ptr = slot.as_ptr();
+        // SAFETY: caller guarantees `slot` is valid and exclusively owned.
+        let payload_ptr = unsafe { &raw const (*slot_ptr).payload };
+        // SAFETY: caller guarantees `payload` is initialized and exclusively owned.
+        let payload = unsafe { payload_ptr.read() };
+        // SAFETY: `slot` was allocated with `Layout::new::<Slot<T>>()`.
+        unsafe { self.free_raw(slot.cast(), Layout::new::<Slot<T>>()) };
+        payload
+    }
+
+    /// Drops `slot`'s payload and recycles its raw allocation.
+    ///
+    /// # Safety
+    ///
+    /// As for [`SlotCache::take_payload`].
+    #[inline]
+    unsafe fn drop_slot<T>(&self, slot: NonNull<Slot<T>>) {
+        // SAFETY: caller guarantees `slot` is valid, exclusively owned, and
+        // has no live `Wake` in its header.
+        let payload = unsafe { self.take_payload(slot) };
+        drop(payload);
+    }
+}
+
+impl Drop for SlotCache {
+    fn drop(&mut self) {
+        for bucket in self.buckets.get_mut() {
+            if let Some(layout) = bucket.layout {
+                for block in bucket.blocks.drain(..) {
+                    // SAFETY: each cached block was allocated with `layout`.
+                    unsafe { alloc::dealloc(block.as_ptr(), layout) };
+                }
+            }
+        }
+    }
+}
+
 /// Disposes of the slot that a header begins, whose operation has completed
 /// with no future to take it, having transferred as many bytes as the port
 /// said: frees it, after handing what it holds the outcome if the operation
@@ -85,10 +305,10 @@ struct Header {
 ///
 /// # Safety
 ///
-/// The header must begin a slot that `Box::leak` gave, of the payload the
-/// function is for, whose operation's completion has been delivered and
-/// which nothing uses again.
-type Release = unsafe fn(*mut Header, u32, bool);
+/// The header must begin a slot allocated with [`SlotCache::alloc_for_launch`]
+/// for the payload the function is for, whose operation's completion has been
+/// delivered and which nothing uses again.
+type Release = unsafe fn(*mut Header, &SlotCache, u32, bool);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
@@ -114,25 +334,44 @@ struct Slot<T> {
 }
 
 impl Header {
-    /// The header of the slot of an operation at `offset`, which starts in
-    /// `state`, with the waker of the task that waits for it, if one does.
-    fn new(offset: u64, state: State, waker: Option<Waker>, release: Release) -> Self {
-        Self {
-            overlapped: UnsafeCell::new(sys::Overlapped {
-                internal: sys::STATUS_PENDING as usize,
-                internal_high: 0,
-                offset: offset as u32,
-                offset_high: (offset >> 32) as u32,
-                event: ptr::null_mut(),
-            }),
-            state: Cell::new(state),
-            waker: Cell::new(waker),
-            bytes: Cell::new(0),
-            release,
-            place: Cell::new(0),
-            deadline: Cell::new(None),
-            timed_out: Cell::new(false),
-        }
+    /// Finishes initializing the non-`OVERLAPPED` fields of a [`Header`]
+    /// allocated with [`SlotCache::alloc_for_launch`] once the kernel queued
+    /// the operation.
+    ///
+    /// # Safety
+    ///
+    /// `header` must point to allocated, aligned storage for `Header` whose
+    /// non-`overlapped` fields are uninitialized and not accessed concurrently.
+    #[inline]
+    unsafe fn init_queued(header: *mut Self, state: State, waker: Wake, release: Release) {
+        // SAFETY: `header` is valid for writing each disjoint field.
+        let p = unsafe { &raw mut (*header).state };
+        // SAFETY: as above.
+        unsafe { p.write(Cell::new(state)) };
+        // SAFETY: as above.
+        let p = unsafe { &raw mut (*header).waker };
+        // SAFETY: as above.
+        unsafe { p.write(Cell::new(waker)) };
+        // SAFETY: as above.
+        let p = unsafe { &raw mut (*header).bytes };
+        // SAFETY: as above.
+        unsafe { p.write(Cell::new(0)) };
+        // SAFETY: as above.
+        let p = unsafe { &raw mut (*header).release };
+        // SAFETY: as above.
+        unsafe { p.write(release) };
+        // SAFETY: as above.
+        let p = unsafe { &raw mut (*header).place };
+        // SAFETY: as above.
+        unsafe { p.write(Cell::new(0)) };
+        // SAFETY: as above.
+        let p = unsafe { &raw mut (*header).deadline };
+        // SAFETY: as above.
+        unsafe { p.write(Cell::new(None)) };
+        // SAFETY: as above.
+        let p = unsafe { &raw mut (*header).timed_out };
+        // SAFETY: as above.
+        unsafe { p.write(Cell::new(false)) };
     }
 }
 
@@ -142,10 +381,12 @@ impl Header {
 /// # Safety
 ///
 /// As for [`Release`].
-unsafe fn free<T>(header: *mut Header, _bytes: u32, _wake: bool) {
+unsafe fn free<T>(header: *mut Header, slots: &SlotCache, _bytes: u32, _wake: bool) {
     // SAFETY: the caller's promise; a slot begins with its header, as it is
-    // `repr(C)`.
-    drop(unsafe { Box::from_raw(header.cast::<Slot<T>>()) });
+    // `repr(C)`, and `header` is non-null.
+    let slot = unsafe { NonNull::new_unchecked(header.cast::<Slot<T>>()) };
+    // SAFETY: no future or kernel operation uses the slot anymore.
+    unsafe { slots.drop_slot(slot) };
 }
 
 /// Records the completion of the operation whose `OVERLAPPED` `entry` hands
@@ -162,6 +403,8 @@ pub(crate) unsafe fn complete(
     entry: &sys::OverlappedEntry,
     detached: &DetachedOps,
     deadlines: &Deadlines,
+    slots: &SlotCache,
+    local: Option<LocalWaker>,
     wake: bool,
 ) {
     let header = entry.overlapped.cast::<Header>();
@@ -178,17 +421,14 @@ pub(crate) unsafe fn complete(
         let release = slot.release;
         // SAFETY: no future has the slot and the system has finished with
         // it, so it is the engine's, which releases it this once.
-        unsafe { release(header, entry.bytes_transferred, wake) };
+        unsafe { release(header, slots, entry.bytes_transferred, wake) };
         return;
     }
     slot.bytes.set(entry.bytes_transferred);
     slot.state.set(State::Done);
     // The wake may drop the future, which then frees the slot, so nothing
     // here touches the slot after it.
-    let waker = slot.waker.take();
-    if wake && let Some(waker) = waker {
-        waker.wake();
-    }
+    slot.waker.take().complete(local, wake);
 }
 
 /// How the system took an operation that a call started.
@@ -327,8 +567,8 @@ impl<'a, T> Op<'a, T> {
         payload: T,
         start: Start<T>,
     ) -> Poll<(io::Result<u32>, T)> {
-        let header = Header::new(self.offset, State::Waiting, None, free::<T>);
-        let slot = NonNull::from(Box::leak(Box::new(Slot { header, payload })));
+        let engine = self.target.engine;
+        let slot = engine.slots().alloc_for_launch(self.offset, payload);
         // SAFETY: the handle is open, and associated with the port unless it
         // waits, as the future borrows it; the slot was just made, and stays
         // where it is until the completion is delivered, the future's until
@@ -336,13 +576,14 @@ impl<'a, T> Op<'a, T> {
         let result = match unsafe { launch(self.target, slot, start) } {
             // The outcome, an error included, is read once the completion
             // has been delivered, which only a turn on this thread does: the
-            // waker is in the slot before that.
+            // remaining header fields are initialized before any turn runs.
             Ok(Launched::Queued) => {
-                // SAFETY: the slot is allocated until its completion is
-                // delivered, and only this thread uses it.
-                let header = unsafe { &slot.as_ref().header };
-                header.waker.set(Some(cx.waker().clone()));
-                let engine = self.target.engine;
+                let waker = Wake::retain(engine.local_waker(), cx.waker());
+                // SAFETY: `slot` was allocated with `alloc_for_launch` and only
+                // this thread accesses the non-`OVERLAPPED` header fields.
+                unsafe {
+                    Header::init_queued(slot.as_ptr().cast(), State::Waiting, waker, free::<T>)
+                };
                 engine.started();
                 // The time counts from when the system took the operation.
                 if let Some(deadline) = self.limit.deadline() {
@@ -354,15 +595,15 @@ impl<'a, T> Op<'a, T> {
                 return Poll::Pending;
             }
             Ok(Launched::Done(bytes)) => {
-                self.target.engine.finished_at_once();
+                engine.finished_at_once();
                 Ok(bytes)
             }
             Err(err) => Err(err),
         };
         // SAFETY: the system did not take the operation, or has finished
         // with it, and nothing will come through the port for it either
-        // way, so the slot is the future's alone.
-        let Slot { payload, .. } = *unsafe { Box::from_raw(slot.as_ptr()) };
+        // way, so the slot is the future's alone and has no live `Wake`.
+        let payload = unsafe { engine.slots().take_payload(slot) };
         Poll::Ready((result, payload))
     }
 
@@ -376,11 +617,14 @@ impl<'a, T> Op<'a, T> {
         // this thread uses it.
         let header = unsafe { &slot.as_ref().header };
         if header.state.get() == State::Waiting {
-            let waker = match header.waker.take() {
-                Some(waker) if waker.will_wake(cx.waker()) => waker,
-                _ => cx.waker().clone(),
-            };
-            header.waker.set(Some(waker));
+            let local = self.target.engine.local_waker();
+            let prev = header.waker.take();
+            if prev.will_wake(local, cx.waker()) {
+                header.waker.set(prev);
+            } else {
+                header.waker.set(Wake::retain(local, cx.waker()));
+                prev.release(local);
+            }
             self.state = OpState::Started(slot);
             return Poll::Pending;
         }
@@ -397,7 +641,7 @@ impl<'a, T> Op<'a, T> {
         let result = timed(result, header.timed_out.get());
         // SAFETY: the operation is done, so the system and the engine have
         // finished with the slot, which is the future's alone again.
-        let Slot { payload, .. } = *unsafe { Box::from_raw(slot.as_ptr()) };
+        let payload = unsafe { self.target.engine.slots().take_payload(slot) };
         Poll::Ready((result, payload))
     }
 
@@ -442,12 +686,15 @@ impl<T> Drop for Op<'_, T> {
         if header.state.get() == State::Done {
             // SAFETY: the operation is done, so the slot is the future's
             // alone.
-            drop(unsafe { Box::from_raw(slot.as_ptr()) });
+            unsafe { self.target.engine.slots().drop_slot(slot) };
             return;
         }
         self.target.engine.deadlines().remove(header);
         header.state.set(State::Orphaned);
-        drop(header.waker.take());
+        header
+            .waker
+            .take()
+            .release(self.target.engine.local_waker());
         // SAFETY: the handle is open, as the future borrows it, and the
         // `OVERLAPPED` names the operation, which may have completed
         // already, when the call does nothing.
@@ -537,20 +784,22 @@ pub(crate) trait Detached: Sized {
 /// # Safety
 ///
 /// As for [`Release`].
-unsafe fn settle<T: Detached>(header: *mut Header, bytes: u32, wake: bool) {
-    // SAFETY: the caller's promise; a slot begins with its header, as it is
-    // `repr(C)`, and holds a `ManuallyDrop<T>` where it holds a `T`, the one
-    // laid out as the other.
-    let mut slot = unsafe { Box::from_raw(header.cast::<Slot<ManuallyDrop<T>>>()) };
-    // SAFETY: the payload is taken this once, and the slot is dropped
-    // without it.
-    let payload = unsafe { ManuallyDrop::take(&mut slot.payload) };
-    let (handle, outcome) = payload.outcome();
+unsafe fn settle<T: Detached>(header: *mut Header, slots: &SlotCache, bytes: u32, wake: bool) {
+    let slot_ptr = header.cast::<Slot<T>>();
+    // SAFETY: the caller's promise; the slot is allocated and the operation
+    // has completed so only this thread accesses it.
+    let slot_ref = unsafe { &*slot_ptr };
+    let (handle, outcome) = slot_ref.payload.outcome();
+    let overlapped = slot_ref.header.overlapped.get();
+    let timed_out = slot_ref.header.timed_out.get();
     // SAFETY: the payload keeps the handle open; the operation's completion
-    // has been delivered, by the caller's promise, and its `OVERLAPPED` is
-    // in the slot, where the operation was started with it.
-    let result = unsafe { outcome(handle, slot.header.overlapped.get(), bytes) };
-    payload.complete(timed(result, slot.header.timed_out.get()), wake);
+    // has been delivered and its `OVERLAPPED` remains at its original address.
+    let result = unsafe { outcome(handle, overlapped, bytes) };
+    // SAFETY: `header` is non-null and no further references to the slot exist.
+    let slot = unsafe { NonNull::new_unchecked(slot_ptr) };
+    // SAFETY: recycle the slot memory before invoking `payload.complete`.
+    let payload = unsafe { slots.take_payload(slot) };
+    payload.complete(timed(result, timed_out), wake);
 }
 
 /// Starts an operation on `target` that uses `payload`, at `offset` if the
@@ -573,13 +822,22 @@ pub(crate) fn detach<T: Detached>(
     limit: Limit,
     start: Start<T>,
 ) -> Result<(), (io::Error, T)> {
-    let header = Header::new(offset, State::Detached, None, settle::<T>);
-    let slot = NonNull::from(Box::leak(Box::new(Slot { header, payload })));
+    let slot = target.engine.slots().alloc_for_launch(offset, payload);
     // SAFETY: the handle is open, and associated with the port unless it
     // waits, as `target` borrows it; the slot was just made, and stays where
     // it is until the completion is delivered, when the engine releases it.
     let launched = unsafe { launch(target, slot, start) };
     if matches!(launched, Ok(Launched::Queued)) {
+        // SAFETY: `slot` was allocated with `alloc_for_launch` and only this
+        // thread accesses the non-`OVERLAPPED` header fields.
+        unsafe {
+            Header::init_queued(
+                slot.as_ptr().cast(),
+                State::Detached,
+                Wake::Empty,
+                settle::<T>,
+            );
+        }
         target.engine.started();
         target.engine.detached().add(target.handle, slot.cast());
         if let Some(deadline) = limit.deadline() {
@@ -591,7 +849,7 @@ pub(crate) fn detach<T: Detached>(
     // SAFETY: the system did not take the operation, or has finished with
     // it, and nothing will come through the port for it either way, so
     // nothing else has the slot.
-    let Slot { payload, .. } = *unsafe { Box::from_raw(slot.as_ptr()) };
+    let payload = unsafe { target.engine.slots().take_payload(slot) };
     match launched {
         Ok(Launched::Done(bytes)) => {
             target.engine.finished_at_once();
@@ -663,6 +921,9 @@ type Due = (Duration, usize);
 /// wait, and the turn cancels those whose deadlines have come.
 #[derive(Default)]
 pub(crate) struct Deadlines {
+    /// Cached earliest deadline so turns with no timed operations avoid
+    /// borrowing the map or reading the clock.
+    earliest: Cell<Option<Duration>>,
     /// Each operation's handle, and the header of its slot.
     ops: RefCell<BTreeMap<Due, (sys::Handle, NonNull<Header>)>>,
 }
@@ -676,6 +937,9 @@ impl Deadlines {
         unsafe { header.as_ref() }.deadline.set(Some(deadline));
         let key = (deadline, header.as_ptr().addr());
         self.ops.borrow_mut().insert(key, (handle, header));
+        if self.earliest.get().is_none_or(|first| deadline < first) {
+            self.earliest.set(Some(deadline));
+        }
     }
 
     /// Removes the operation of `header`, if it is among them: its
@@ -683,25 +947,33 @@ impl Deadlines {
     fn remove(&self, header: &Header) {
         if let Some(deadline) = header.deadline.take() {
             let key = (deadline, ptr::from_ref(header).addr());
-            self.ops.borrow_mut().remove(&key);
+            let mut ops = self.ops.borrow_mut();
+            ops.remove(&key);
+            if self.earliest.get() == Some(deadline) {
+                self.earliest
+                    .set(ops.first_key_value().map(|(&(first, _), _)| first));
+            }
         }
     }
 
     /// The first of their deadlines, if there are any.
+    #[inline]
     pub(crate) fn first(&self) -> Option<Duration> {
-        let ops = self.ops.borrow();
-        ops.first_key_value().map(|(&(deadline, _), _)| deadline)
+        self.earliest.get()
     }
 
     /// Asks the system to cancel those whose deadlines have come, which are
     /// then no longer among them, and records that they timed out. Their
     /// completions come through the port all the same.
     pub(crate) fn expire(&self) {
-        let mut ops = self.ops.borrow_mut();
-        if ops.is_empty() {
+        let Some(first) = self.earliest.get() else {
+            return;
+        };
+        let now = now();
+        if first > now {
             return;
         }
-        let now = now();
+        let mut ops = self.ops.borrow_mut();
         while let Some(op) = ops.first_entry()
             && op.key().0 <= now
         {
@@ -716,6 +988,8 @@ impl Deadlines {
             // has closed since has no such operation to cancel.
             unsafe { sys::CancelIoEx(handle, header.overlapped.get()) };
         }
+        self.earliest
+            .set(ops.first_key_value().map(|(&(first, _), _)| first));
     }
 }
 

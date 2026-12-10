@@ -4,14 +4,14 @@
 use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::io;
-use std::mem;
+use std::mem::{self, MaybeUninit};
 use std::ptr;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use ruio_engine::{Build, Engine, Unpark, WakeTimers, Window};
+use ruio_engine::{Build, Engine, LocalWaker, Unpark, WakeTimers, Window};
 
 use crate::portable::ready::{self, Afd};
 use crate::portable::wait::Waits;
@@ -47,6 +47,13 @@ pub(crate) const AT_ONCE: u32 = 64;
 
 /// The most completions a turn takes from the port at once.
 const BATCH: usize = 64;
+
+/// The engine is awake and no unpark permit is pending.
+const EMPTY: u8 = 0;
+/// The engine is entering or blocked inside `GetQueuedCompletionStatusEx`.
+const PARKED: u8 = 1;
+/// An unpark arrived; the permit stays sticky until consumed.
+const NOTIFIED: u8 = 2;
 
 /// After an empty probe, check at least every sixteenth busy turn. A slow
 /// batch must not buy another fifteen slow batches before I/O is serviced:
@@ -96,6 +103,8 @@ struct Inner {
     /// Completions that a check for work took from the port, which the next
     /// turn delivers.
     stash: RefCell<Vec<sys::OverlappedEntry>>,
+    /// Fast flag avoiding `RefCell` borrows on `stash` when empty.
+    has_stash: Cell<bool>,
     /// Only an empty nonblocking dequeue while tasks are runnable sets this.
     quiet: Cell<Option<Quiet>>,
     #[cfg(test)]
@@ -123,6 +132,10 @@ struct Inner {
     /// The operations in flight that are cancelled if they have not
     /// completed by their deadlines.
     deadlines: op::Deadlines,
+    /// Thread-local cache of recycled operation slot allocations.
+    slots: op::SlotCache,
+    /// Fast thread-local waker callbacks supplied by the owning executor.
+    local: Cell<Option<LocalWaker>>,
     /// Whether the engine is being dropped, when completions wake nothing.
     closing: Cell<bool>,
     /// How long dropping the engine waits for the operations in flight.
@@ -135,10 +148,10 @@ struct Inner {
 /// name another object by then.
 pub(crate) struct Shared {
     port: sys::Handle,
-    /// Whether an unpark has posted a packet that no turn has taken yet. An
-    /// unpark posts only if it sets this, so that several before a turn
-    /// wake it once.
-    notified: AtomicBool,
+    /// Tracks EMPTY / PARKED / NOTIFIED so unpark only posts a WAKE packet
+    /// when the engine thread is parked. A stale WAKE packet arriving after
+    /// consumption is ignored.
+    state: AtomicU8,
     /// The waits whose packets are to post to the port, or lie in it.
     pub(crate) waits: Waits,
     /// Socket polls submitted to this port, from any thread.
@@ -154,18 +167,48 @@ unsafe impl Send for Shared {}
 unsafe impl Sync for Shared {}
 
 impl Shared {
+    #[inline]
+    fn is_notified(&self) -> bool {
+        self.state.load(Ordering::Acquire) == NOTIFIED
+    }
+
+    /// Marks the engine as about to block in `GetQueuedCompletionStatusEx`.
+    /// Returns `false` if an unpark is already waiting, consuming its permit.
+    #[inline]
+    fn begin_park(&self) -> bool {
+        if self
+            .state
+            .compare_exchange(EMPTY, PARKED, Ordering::SeqCst, Ordering::Acquire)
+            .is_ok()
+        {
+            return true;
+        }
+        // An unpark beat us; consume it with SeqCst so subsequent remote work
+        // reads observe everything published before the unpark.
+        self.state.swap(EMPTY, Ordering::SeqCst);
+        false
+    }
+
+    /// Leaves the parked state after a blocking dequeue, returning whether an
+    /// unpark arrived while parked (and was consumed).
+    #[inline]
+    fn end_park(&self) -> bool {
+        self.state.swap(EMPTY, Ordering::SeqCst) == NOTIFIED
+    }
+
+    /// Consumes a pending unpark permit without issuing an atomic RMW when no
+    /// unpark arrived.
+    #[inline]
+    fn consume_notified(&self) -> bool {
+        self.is_notified() && self.state.swap(EMPTY, Ordering::SeqCst) == NOTIFIED
+    }
+
     fn unpark(&self) {
-        if self.notified.swap(true, Ordering::SeqCst) {
+        if self.state.swap(NOTIFIED, Ordering::SeqCst) != PARKED {
             return;
         }
         // SAFETY: the port is open while `self` is.
-        let posted =
-            unsafe { sys::PostQueuedCompletionStatus(self.port, 0, WAKE, ptr::null_mut()) };
-        if posted == 0 {
-            // No packet is on its way to clear the flag, so clear it here,
-            // for the next unpark to try again.
-            self.notified.store(false, Ordering::SeqCst);
-        }
+        let _ = unsafe { sys::PostQueuedCompletionStatus(self.port, 0, WAKE, ptr::null_mut()) };
     }
 
     /// The port.
@@ -379,11 +422,12 @@ impl Iocp {
                 id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
                 shared: Arc::new(Shared {
                     port,
-                    notified: AtomicBool::new(false),
+                    state: AtomicU8::new(EMPTY),
                     waits: Waits::default(),
                     afd: Afd::default(),
                 }),
                 stash: RefCell::default(),
+                has_stash: Cell::new(false),
                 quiet: Cell::new(None),
                 #[cfg(test)]
                 dequeues: Cell::new(0),
@@ -395,6 +439,8 @@ impl Iocp {
                 at_once: Cell::new(0),
                 detached: op::DetachedOps::default(),
                 deadlines: op::Deadlines::default(),
+                slots: op::SlotCache::default(),
+                local: Cell::new(None),
                 closing: Cell::new(false),
                 shutdown_timeout: builder.shutdown_timeout,
             }),
@@ -404,8 +450,14 @@ impl Iocp {
     /// The engine the thread has entered, as a runtime enters its own while
     /// it runs, or `None` if it has entered none.
     pub fn current() -> Option<Self> {
+        Self::with_current(Clone::clone)
+    }
+
+    /// Runs `f` with the thread's entered engine without cloning its `Rc`.
+    #[inline]
+    pub(crate) fn with_current<R>(f: impl FnOnce(&Self) -> R) -> Option<R> {
         CURRENT
-            .try_with(|current| current.borrow().clone())
+            .try_with(|current| current.borrow().as_ref().map(f))
             .ok()
             .flatten()
     }
@@ -457,6 +509,18 @@ impl Iocp {
         &self.inner.deadlines
     }
 
+    /// Thread-local recycled slot storage for overlapped operations.
+    #[inline]
+    pub(crate) fn slots(&self) -> &op::SlotCache {
+        &self.inner.slots
+    }
+
+    /// The executor's thread-local waker callbacks, if registered.
+    #[inline]
+    pub(crate) fn local_waker(&self) -> Option<LocalWaker> {
+        self.inner.local.get()
+    }
+
     /// What the engine shares with other threads.
     pub(crate) fn shared(&self) -> &Arc<Shared> {
         &self.inner.shared
@@ -465,12 +529,13 @@ impl Iocp {
 
 impl Inner {
     /// Takes up to [`BATCH`] completions from the port into `entries`,
-    /// waiting up to `milliseconds` for the first, and says how many.
-    fn dequeue(
+    /// waiting up to `milliseconds` for the first, and returns the initialized
+    /// prefix.
+    fn dequeue<'a>(
         &self,
-        entries: &mut [sys::OverlappedEntry; BATCH],
+        entries: &'a mut [MaybeUninit<sys::OverlappedEntry>; BATCH],
         milliseconds: u32,
-    ) -> io::Result<usize> {
+    ) -> io::Result<&'a [sys::OverlappedEntry]> {
         #[cfg(test)]
         self.dequeues.set(self.dequeues.get() + 1);
         let mut removed: u32 = 0;
@@ -479,7 +544,7 @@ impl Inner {
         let ok = unsafe {
             sys::GetQueuedCompletionStatusEx(
                 self.shared.port,
-                entries.as_mut_ptr(),
+                entries.as_mut_ptr().cast(),
                 BATCH as u32,
                 &mut removed,
                 milliseconds,
@@ -487,28 +552,41 @@ impl Inner {
             )
         };
         if ok != 0 {
-            return Ok(removed as usize);
+            let taken = (removed as usize).min(BATCH);
+            // SAFETY: `GetQueuedCompletionStatusEx` initialized `taken` entries.
+            return Ok(unsafe {
+                std::slice::from_raw_parts(entries.as_ptr().cast::<sys::OverlappedEntry>(), taken)
+            });
         }
         match sys::GetLastError() {
-            sys::WAIT_TIMEOUT => Ok(0),
+            sys::WAIT_TIMEOUT => Ok(&[]),
             code => Err(io::Error::from_raw_os_error(code as i32)),
         }
     }
 
     /// Delivers completions taken from the port, and says how many there
-    /// were besides the fine timer's own packets.
+    /// were besides the fine timer's and wake packets.
     fn deliver(&self, entries: &[sys::OverlappedEntry]) -> usize {
         let mut delivered = entries.len();
+        let local = self.local.get();
+        let wake = !self.closing.get();
         for entry in entries {
             match entry.completion_key {
-                WAKE => self.shared.notified.store(false, Ordering::SeqCst),
+                WAKE => delivered -= 1,
                 IO => {
                     self.in_flight.set(self.in_flight.get() - 1);
                     // SAFETY: a completion under the key of the handles is
                     // that of an operation `op` started on one, which the
                     // port hands back once.
                     unsafe {
-                        op::complete(entry, &self.detached, &self.deadlines, !self.closing.get());
+                        op::complete(
+                            entry,
+                            &self.detached,
+                            &self.deadlines,
+                            &self.slots,
+                            local,
+                            wake,
+                        );
                     }
                 }
                 TIMER => {
@@ -547,22 +625,38 @@ impl Inner {
         self.quiet.set(None);
         self.at_once.set(0);
         let mut deadline = earlier(deadline, self.deadlines.first());
-        let had_stash = !self.stash.borrow().is_empty();
+        let had_stash = self.has_stash.replace(false);
         if had_stash {
             let stashed = mem::take(&mut *self.stash.borrow_mut());
             self.deliver(&stashed);
             deadline = Some(Duration::ZERO);
         }
+        let mut consumed_unpark = self.shared.consume_notified();
+        if consumed_unpark {
+            deadline = Some(Duration::ZERO);
+        }
         let ends = earlier(deadline, tick_after);
         // The clock is not read for a turn that asks for no wait at all,
         // which is what the executor makes between its tasks.
-        if self.idle() && ends.is_some_and(|ends| ends.is_zero() || ends <= now()) {
+        if self.pending() == 0 && ends.is_some_and(|ends| ends.is_zero() || ends <= now()) {
             self.timers.fire_due(now);
             return Ok(false);
         }
-        let mut entries = [sys::OverlappedEntry::EMPTY; BATCH];
+        let mut entries = [MaybeUninit::<sys::OverlappedEntry>::uninit(); BATCH];
         let probed_empty = loop {
-            let milliseconds = ends.map_or(sys::INFINITE, milliseconds_until);
+            let mut milliseconds = ends.map_or(sys::INFINITE, milliseconds_until);
+            let mut parked = false;
+            if milliseconds > 0 {
+                if self.shared.begin_park() {
+                    parked = true;
+                } else {
+                    consumed_unpark = true;
+                    milliseconds = 0;
+                    if self.pending() == 0 {
+                        break false;
+                    }
+                }
+            }
             // A wait with a deadline ends by the fine timer's packet when
             // the deadline comes; its own timeout, which Windows counts in
             // milliseconds from a tick of its timer, stands behind that, and
@@ -572,14 +666,31 @@ impl Inner {
             {
                 fine.prepare(self.shared.port, deadline);
             }
-            let taken = self.dequeue(&mut entries, milliseconds)?;
-            let delivered = self.deliver(&entries[..taken]);
+            let taken = match self.dequeue(&mut entries, milliseconds) {
+                Ok(taken) => taken,
+                Err(err) => {
+                    if parked {
+                        self.shared.end_park();
+                    }
+                    return Err(err);
+                }
+            };
+            let woken_by_unpark = if parked {
+                let notified = self.shared.end_park();
+                if notified {
+                    consumed_unpark = true;
+                }
+                notified
+            } else {
+                false
+            };
+            let delivered = self.deliver(taken);
             // A wait may end a little before its deadline, at a tick of
-            // Windows' timer, or by a packet of the fine timer's from when
-            // it was set for another, so one that delivered nothing waits
-            // out the rest.
-            if delivered > 0 || milliseconds == 0 {
-                break taken == 0 && !had_stash;
+            // Windows' timer, by a stale wake packet, or by a packet of the
+            // fine timer's from when it was set for another, so one that
+            // delivered nothing waits out the rest.
+            if delivered > 0 || woken_by_unpark || milliseconds == 0 {
+                break taken.is_empty() && !had_stash && !consumed_unpark;
             }
         };
         self.timers.fire_due(now);
@@ -594,7 +705,14 @@ impl Inner {
     fn busy_turn(&self, clock: impl FnOnce() -> Duration) -> io::Result<()> {
         let pending = self.pending();
         if pending == 0 {
-            return self.turn(Some(Duration::ZERO), None).map(drop);
+            self.quiet.set(None);
+            self.at_once.set(0);
+            if self.has_stash.get() {
+                return self.turn(Some(Duration::ZERO), None).map(drop);
+            }
+            self.shared.consume_notified();
+            self.timers.fire_due(now);
+            return Ok(());
         }
         // Measure from before the probe: time in the kernel or servicing
         // deadlines afterwards must not extend the window. A deadline that
@@ -604,8 +722,8 @@ impl Inner {
         if let Some(mut quiet) = self.quiet.take()
             && pending == quiet.pending
             && at < quiet.until.min(deadline)
-            && self.stash.borrow().is_empty()
-            && !self.shared.notified.load(Ordering::SeqCst)
+            && !self.has_stash.get()
+            && !self.shared.is_notified()
         {
             self.at_once.set(0);
             quiet.remaining -= 1;
@@ -631,14 +749,6 @@ impl Inner {
 
     fn pending(&self) -> usize {
         self.in_flight() + self.shared.waits.count()
-    }
-
-    /// Whether the port holds nothing for a turn to deliver: no operation
-    /// is in flight, no wait's packet is to come, and no unpark has posted
-    /// a packet. A packet of the fine timer's may lie there, which is no
-    /// work, and which the next turn that waits takes.
-    fn idle(&self) -> bool {
-        self.pending() == 0 && !self.shared.notified.load(Ordering::SeqCst)
     }
 
     /// The time a park waits for `window` until the first tick of Windows'
@@ -734,10 +844,7 @@ impl Engine for Iocp {
 
     fn has_work(&self) -> bool {
         let inner = &self.inner;
-        if inner.shared.notified.load(Ordering::SeqCst)
-            || !inner.stash.borrow().is_empty()
-            || inner.due()
-        {
+        if inner.shared.is_notified() || inner.has_stash.get() || inner.due() {
             return true;
         }
         // No unpark has posted, so with no operation in flight and no wait's
@@ -745,20 +852,26 @@ impl Engine for Iocp {
         if inner.pending() == 0 {
             return false;
         }
-        let mut entries = [sys::OverlappedEntry::EMPTY; BATCH];
+        let mut entries = [MaybeUninit::<sys::OverlappedEntry>::uninit(); BATCH];
         match inner.dequeue(&mut entries, 0) {
-            Ok(0) => false,
+            Ok([]) => false,
             Ok(taken) => {
                 let mut stash = inner.stash.borrow_mut();
-                for entry in &entries[..taken] {
+                for entry in taken {
                     match (&inner.fine, entry.completion_key) {
                         // The timer's packet is no work of its own: the
                         // deadline it was set for is, once it has come.
                         (Some(fine), TIMER) => fine.taken(),
+                        // A stale wake packet from a raced unpark is no work.
+                        (_, WAKE) => {}
                         _ => stash.push(*entry),
                     }
                 }
-                !stash.is_empty() || inner.due()
+                let stashed = !stash.is_empty();
+                if stashed {
+                    inner.has_stash.set(true);
+                }
+                stashed || inner.due()
             }
             // The next turn meets the error again, and reports it.
             Err(_) => true,
@@ -820,6 +933,11 @@ impl Engine for Iocp {
             .ok()
             .flatten();
         Entered { previous }
+    }
+
+    #[inline]
+    unsafe fn set_local_waker(&self, local: LocalWaker) {
+        self.inner.local.set(Some(local));
     }
 }
 
@@ -951,16 +1069,37 @@ pub(crate) fn skipped(reason: &str) {
 #[cfg(test)]
 mod tests {
     use std::io::{self, Write};
+    use std::mem::MaybeUninit;
     use std::net;
     use std::pin::pin;
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
     use std::task::{Context, Poll, Waker};
     use std::time::{Duration, Instant};
 
     use ruio_engine::{Build, Engine, Unpark, Window};
 
-    use super::{AT_ONCE, BATCH, Builder, FineState, Iocp, MAX_PROBE_DELAY, MAX_SKIPS, TIMER};
+    use super::{
+        AT_ONCE, BATCH, Builder, FineState, Iocp, MAX_PROBE_DELAY, MAX_SKIPS, PARKED, TIMER,
+    };
     use crate::net::TcpStream;
     use crate::sys;
+
+    /// Parks `engine` until a helper thread observes `PARKED` and unparks it,
+    /// exercising the blocking fine-timer preparation and port wake path.
+    fn park_then_unpark(engine: &Iocp, timeout: Option<Duration>) -> io::Result<()> {
+        let shared = Arc::clone(&engine.inner.shared);
+        let unparker = engine.unparker();
+        let waker = std::thread::spawn(move || {
+            while shared.state.load(Ordering::Acquire) != PARKED {
+                std::thread::yield_now();
+            }
+            unparker.unpark();
+        });
+        let result = engine.park(timeout);
+        waker.join().unwrap();
+        result
+    }
 
     /// A port-owned stream and a peer that sends only when the test asks.
     fn pair() -> io::Result<(TcpStream, net::TcpStream)> {
@@ -993,11 +1132,14 @@ mod tests {
         // Nothing is in flight and no unpark has posted: nothing to take.
         engine.submit().unwrap();
         assert!(!engine.has_work());
+        let before = engine.inner.dequeues.get();
         engine.unparker().unpark();
         assert!(engine.has_work());
         engine.submit().unwrap();
+        // An unpark while awake needs no IOCP packet or dequeue syscall.
+        assert_eq!(engine.inner.dequeues.get(), before);
         assert!(!engine.has_work());
-        // The packet is gone, so a park waits out its timeout.
+        // The permit is gone, so a park waits out its timeout.
         let started = Instant::now();
         engine.park(Some(Duration::from_millis(20))).unwrap();
         assert!(started.elapsed() >= Duration::from_millis(20));
@@ -1072,13 +1214,7 @@ mod tests {
         busy()?;
         engine.unparker().unpark();
         busy()?;
-        assert!(
-            !engine
-                .inner
-                .shared
-                .notified
-                .load(std::sync::atomic::Ordering::SeqCst)
-        );
+        assert!(!engine.inner.shared.is_notified());
         busy()?;
         engine.wake_at(at)?;
         busy()?;
@@ -1265,10 +1401,9 @@ mod tests {
             return;
         }
         for _ in 0..3 {
-            // The park sets the timer for an hour from now, and is woken at
-            // once, with the packet still waiting for the timer.
-            engine.unparker().unpark();
-            engine.park(Some(Duration::from_secs(3600))).unwrap();
+            // The park sets the timer for an hour from now, and is woken while
+            // parked, with the packet still waiting for the timer.
+            park_then_unpark(&engine, Some(Duration::from_secs(3600))).unwrap();
             let took = parks(&engine, 1, Duration::from_millis(3));
             assert!(
                 took < Duration::from_millis(15),
@@ -1284,9 +1419,8 @@ mod tests {
             return;
         }
         // The park sets the timer for a millisecond from now and is woken
-        // at once; the timer then expires with no turn to take its packet.
-        engine.unparker().unpark();
-        engine.park(Some(Duration::from_millis(1))).unwrap();
+        // while parked; the timer then expires with no turn to take its packet.
+        park_then_unpark(&engine, Some(Duration::from_millis(1))).unwrap();
         std::thread::sleep(Duration::from_millis(30));
         let started = Instant::now();
         engine.park(Some(Duration::from_millis(40))).unwrap();
@@ -1305,28 +1439,26 @@ mod tests {
         }
         let due = Iocp::monotonic_now() + Duration::from_millis(250);
         engine.set_wheel_wake(Some(Window::new(due, due)))?;
-        engine.unparker().unpark();
-        engine.park(None)?;
+        park_then_unpark(&engine, None)?;
         let fine = engine.inner.fine.as_ref().unwrap();
         assert!(matches!(fine.state.get(), FineState::Armed(at) if at == due));
         engine.set_wheel_wake(None)?;
-        engine.unparker().unpark();
-        engine.park(None)?;
+        park_then_unpark(&engine, None)?;
 
         // A park would absorb stale timer packets. Look at the port itself
         // to make sure the obsolete deadline doesn't post in the first place.
-        let mut entries = [sys::OverlappedEntry::EMPTY; BATCH];
-        assert_eq!(engine.inner.dequeue(&mut entries, 300)?, 0);
+        let mut entries = [MaybeUninit::<sys::OverlappedEntry>::uninit(); BATCH];
+        assert_eq!(engine.inner.dequeue(&mut entries, 300)?.len(), 0);
         assert!(!engine.wheel_fired());
 
         // The stopped timer can still post when the next window sets it.
         let due = Iocp::monotonic_now() + Duration::from_millis(250);
         engine.set_wheel_wake(Some(Window::new(due, due)))?;
-        engine.unparker().unpark();
-        engine.park(None)?;
-        assert_eq!(engine.inner.dequeue(&mut entries, 500)?, 1);
-        assert_eq!(entries[0].completion_key, TIMER);
-        engine.inner.deliver(&entries[..1]);
+        park_then_unpark(&engine, None)?;
+        let taken = engine.inner.dequeue(&mut entries, 500)?;
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].completion_key, TIMER);
+        engine.inner.deliver(taken);
         Ok(())
     }
 

@@ -44,6 +44,7 @@ use std::ffi::c_void;
 use std::fmt;
 use std::future::Future;
 use std::io;
+use std::mem::MaybeUninit;
 use std::net::{
     self, IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, SocketAddrV6, ToSocketAddrs,
 };
@@ -148,7 +149,7 @@ impl Raw for Rc<Socket> {
 /// that succeeds as it starts. A provider layered over that one has to see
 /// the socket's completions, and would not see those the port is spared.
 fn has_system_handle(socket: sys::Handle) -> bool {
-    let mut info = sys::ProtocolInfo::EMPTY;
+    let mut info = MaybeUninit::<sys::ProtocolInfo>::uninit();
     let mut len = size_of::<sys::ProtocolInfo>() as i32;
     // SAFETY: the socket is open, as its owner is borrowed, and the
     // provider's description has room for as many bytes as the length
@@ -158,11 +159,18 @@ fn has_system_handle(socket: sys::Handle) -> bool {
             socket_of(socket),
             sys::SOL_SOCKET,
             sys::SO_PROTOCOL_INFOW,
-            ptr::from_mut(&mut info).cast(),
+            info.as_mut_ptr().cast(),
             &mut len,
         )
     };
-    failed == 0 && info.service_flags1 & sys::XP1_IFS_HANDLES != 0
+    if failed != 0 || (len as usize) < size_of::<u32>() {
+        return false;
+    }
+    const { assert!(std::mem::offset_of!(sys::ProtocolInfo, service_flags1) == 0) };
+    // SAFETY: `getsockopt` succeeded and wrote at least `service_flags1`, which
+    // is at offset 0 of `#[repr(C)] ProtocolInfo`.
+    let flags = unsafe { info.as_ptr().cast::<u32>().read() };
+    flags & sys::XP1_IFS_HANDLES != 0
 }
 
 /// A socket as a handle, which it is to the calls that take one.
@@ -540,8 +548,15 @@ fn taken(succeeded: bool, bytes: u32) -> io::Result<Started> {
 unsafe fn outcome(
     socket: sys::Handle,
     overlapped: *const sys::Overlapped,
-    _bytes: u32,
+    bytes: u32,
 ) -> io::Result<u32> {
+    // SAFETY: the operation has completed and its `OVERLAPPED` is no longer
+    // written by the kernel. `Header::new` initializes `internal` to
+    // `STATUS_PENDING`, so `0` (`STATUS_SUCCESS`) means clean completion with
+    // `bytes` transferred and avoids a `WSAGetOverlappedResult` call.
+    if unsafe { (*overlapped).internal } == 0 {
+        return Ok(bytes);
+    }
     let mut transferred = 0;
     let mut flags = 0;
     // SAFETY: the socket is open and its operation has completed, by the
@@ -630,7 +645,7 @@ impl TcpListener {
         let accepting = Accepting {
             family: self.family,
             socket: None,
-            addrs: [0; 2 * ADDR_ROOM],
+            addrs: [MaybeUninit::uninit(); 2 * ADDR_ROOM],
         };
         Accept {
             op: Op::new(self.listener.target(), accepting, 0),
@@ -682,7 +697,7 @@ struct Accepting {
     /// Where the system writes the connection's two addresses, of which
     /// the peer's is read once the accept has completed, rather than asked
     /// of the stream with a call more.
-    addrs: [u8; 2 * ADDR_ROOM],
+    addrs: [MaybeUninit<u8>; 2 * ADDR_ROOM],
 }
 
 impl Accepting {
@@ -721,7 +736,10 @@ impl Accepting {
         };
         let mut addr = RawAddr::room();
         let len = written.len().min(addr.bytes.len());
-        addr.bytes[..len].copy_from_slice(&written[..len]);
+        // SAFETY: `AcceptEx` initialized the `remote_len` bytes at `remote`,
+        // validated above to lie within `self.addrs`.
+        let src = unsafe { std::slice::from_raw_parts(written.as_ptr().cast::<u8>(), len) };
+        addr.bytes[..len].copy_from_slice(src);
         addr.len = len as i32;
         addr.to_socket_addr()
     }

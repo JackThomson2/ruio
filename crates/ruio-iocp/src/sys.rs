@@ -386,16 +386,6 @@ pub(crate) struct OverlappedEntry {
     pub(crate) bytes_transferred: u32,
 }
 
-impl OverlappedEntry {
-    /// An entry for the port to fill in.
-    pub(crate) const EMPTY: Self = Self {
-        completion_key: 0,
-        overlapped: ptr::null_mut(),
-        internal: 0,
-        bytes_transferred: 0,
-    };
-}
-
 /// `GUID`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -477,14 +467,6 @@ pub(crate) struct ProtocolInfo {
     pub(crate) service_flags1: u32,
     /// The rest of it.
     rest: [u8; 624],
-}
-
-impl ProtocolInfo {
-    /// One for the system to fill in.
-    pub(crate) const EMPTY: Self = Self {
-        service_flags1: 0,
-        rest: [0; 624],
-    };
 }
 
 const _: () = assert!(size_of::<ProtocolInfo>() == 628);
