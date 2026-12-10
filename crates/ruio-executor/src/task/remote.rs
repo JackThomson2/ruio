@@ -549,3 +549,6 @@ impl<T> fmt::Debug for RemoteJoinHandle<T> {
             .finish_non_exhaustive()
     }
 }
+
+#[cfg(all(test, ruio_loom))]
+mod loom_tests;

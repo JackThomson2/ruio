@@ -73,6 +73,8 @@ mod facade;
 mod futures_impls;
 mod handle;
 mod join_set;
+#[cfg(all(test, ruio_loom))]
+mod loom_support;
 mod qos;
 mod runtime;
 mod scheduler;
