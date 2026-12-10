@@ -673,6 +673,7 @@ ci/check.sh     formatting, clippy, tests and documentation, as CI runs them
 ci/asan.sh      the tests under AddressSanitizer with leak detection (nightly)
 bash ci/miri.sh    the sync primitives, portable executor and buffers under Miri (nightly with miri and rust-src)
 bash ci/loom.sh    model cross-thread channel, lock, notification, runtime and driver handoffs
+bash ci/kani.sh    bounded checks for buffer slices, operation ownership and timer wake bounds (Linux)
 ci/simulator.sh ios|watchos    the macos job's tests on the iOS or watchOS simulator (a Mac with Xcode)
 cargo run -p ruio-uring --example probe    what the kernel supports
 cargo run --release -p ruio-bench -- echo   the echo benchmark; also http, randread, scale, micro, cold-read
@@ -681,6 +682,13 @@ cargo run --release -p ruio-bench -- child-pipes   shell first output, 64-byte r
 cargo bench -p ruio-bench --bench mpsc      lossless bounded and unbounded fan-in with one or four producers
 cargo bench -p ruio-bench --bench rwlock    Tokio, ruio FIFO and adaptive handoff under task contention
 ```
+
+The Kani checks need `cargo-kani` (`cargo install --locked kani-verifier`
+and `cargo kani setup`) with a bundled compiler that supports the workspace's
+Rust version. To check just one library, run e.g. `cargo kani -p ruio-buf --lib`.
+The harnesses exercise in-memory code, not the kernel or thread scheduling.
+Agents: do not run `ci/kani.sh` or individual `cargo kani` checks unless the
+user explicitly asks for Kani verification.
 
 [DESIGN.md](DESIGN.md) describes the design, its soundness model, and what
 the benchmarks found.
