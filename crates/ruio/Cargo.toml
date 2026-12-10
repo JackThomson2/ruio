@@ -53,6 +53,12 @@ socket2 = "0.6.5"
 ruio-buf = { workspace = true, features = ["local-pool"] }
 ruio-wasip1.workspace = true
 
+# The WASI Preview 2 wasi:io/poll engine on wasm32-wasip2, selected as
+# `cfg(ruio_wasip2)` by build.rs.
+[target.'cfg(all(target_os = "wasi", target_env = "p2", not(ruio_engine = "park")))'.dependencies]
+ruio-buf = { workspace = true, features = ["local-pool"] }
+ruio-wasip2.workspace = true
+
 [dev-dependencies]
 # For the tests and examples of portable I/O polled where no runtime runs:
 # `futures::executor::block_on` on a plain thread, and tokio's own

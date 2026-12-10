@@ -11,6 +11,8 @@ pub enum Engine {
     Iocp,
     /// Apple kqueue.
     Kqueue,
+    /// WASI Preview 2 (`wasi:io/poll`).
+    WasiP2,
     /// WASI Preview 1 (`poll_oneoff`).
     WasiP1,
     /// Tasks and timers without I/O.
@@ -51,7 +53,7 @@ pub fn configure_target() {
 pub fn configure_engine() -> Engine {
     println!("cargo::rerun-if-changed=build.rs");
     println!(
-        "cargo::rustc-check-cfg=cfg(ruio_uring, ruio_iocp, ruio_kqueue, ruio_wasip1, ruio_park, ruio_io)"
+        "cargo::rustc-check-cfg=cfg(ruio_uring, ruio_iocp, ruio_kqueue, ruio_wasip2, ruio_wasip1, ruio_park, ruio_io)"
     );
     configure_target();
     if cfg_contains("CARGO_CFG_RUIO_ENGINE", "park") {
@@ -64,6 +66,7 @@ pub fn configure_engine() -> Engine {
         ("linux", _) => (Engine::Uring, "ruio_uring", true),
         ("windows", _) => (Engine::Iocp, "ruio_iocp", true),
         ("macos" | "ios" | "watchos", _) => (Engine::Kqueue, "ruio_kqueue", true),
+        ("wasi", "p2") => (Engine::WasiP2, "ruio_wasip2", false),
         ("wasi", "p1") => (Engine::WasiP1, "ruio_wasip1", false),
         _ => {
             println!("cargo::rustc-cfg=ruio_park");

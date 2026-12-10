@@ -9,7 +9,7 @@ fn main() {
         Engine::Uring if !cfg_contains("CARGO_CFG_RUIO_COMPAT", "generic") => {
             println!("cargo::rustc-cfg=ruio_compat_ring");
         }
-        Engine::Uring | Engine::Iocp | Engine::WasiP1 => {
+        Engine::Uring | Engine::Iocp | Engine::WasiP1 | Engine::WasiP2 => {
             println!("cargo::rustc-cfg=ruio_compat_generic");
         }
         Engine::Kqueue | Engine::Park => {}
