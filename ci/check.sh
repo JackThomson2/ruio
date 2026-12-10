@@ -52,6 +52,21 @@ for target in "${cross_targets[@]}"; do
         continue
     fi
     engine=$(engine_crate "$target")
+    if [[ "$target" == wasm32-unknown-unknown ]]; then
+        CARGO_TARGET_DIR=target/cross cargo clippy -p ruio-buf -p ruio-udp -p ruio-engine \
+            -p ruio-sync -p ruio-executor -p ruio -p ruio-compat --lib --locked \
+            --target "$target" -- -D warnings
+        RUSTFLAGS="$js_cfg" CARGO_TARGET_DIR=target/cross-js cargo clippy -p ruio-wasm-js \
+            -p ruio-executor -p ruio -p ruio-compat --lib --locked \
+            --target "$target" -- -D warnings
+        continue
+    fi
+    if [[ "$target" == wasm32-wasi* ]]; then
+        CARGO_TARGET_DIR=target/cross cargo clippy -p ruio-buf -p ruio-udp -p ruio-engine \
+            -p ruio-sync -p "$engine" -p ruio-executor -p ruio -p ruio-compat --lib --locked \
+            --target "$target" -- -D warnings
+        continue
+    fi
     if [[ -z $engine ]]; then
         CARGO_TARGET_DIR=target/cross cargo check -p ruio-sync --lib --no-default-features --locked --target "$target"
         continue

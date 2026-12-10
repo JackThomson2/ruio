@@ -185,6 +185,25 @@ jobs:
       - name: Test kqueue, the runtime facade and the adapters on the watchOS simulator
         run: ci/simulator.sh watchos
 
+  wasm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Install WebAssembly targets
+        run: rustup target add wasm32-unknown-unknown wasm32-wasip1 wasm32-wasip1-threads wasm32-wasip2
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Wasmtime
+        run: |
+          curl -sSf https://wasmtime.dev/install.sh | bash
+          echo "$HOME/.wasmtime/bin" >> "$GITHUB_PATH"
+      - name: Install wasm-bindgen-cli
+        run: cargo install --locked wasm-bindgen-cli --version 0.2.130
+      - name: Lint and test WebAssembly targets
+        run: bash ci/wasm.sh
+
   windows:
     runs-on: windows-latest
     # A hung engine would otherwise hold the runner for six hours.

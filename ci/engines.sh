@@ -13,6 +13,9 @@
 # ci/check.sh builds and lints without running.
 cross_targets=(
     wasm32-unknown-unknown
+    wasm32-wasip1
+    wasm32-wasip1-threads
+    wasm32-wasip2
     aarch64-apple-darwin
     aarch64-apple-ios
     aarch64-apple-watchos
@@ -22,16 +25,24 @@ cross_targets=(
 # The crate of the engine ruio runs on for a target, by the target's system
 # as ruio-build selects it; nothing for a target no engine crate builds for.
 engine_crate() {
-    case $(rustc --print cfg --target "$1" | sed -n 's/^target_os="\(.*\)"$/\1/p') in
-        linux) echo ruio-uring ;;
-        windows) echo ruio-iocp ;;
-        macos | ios | watchos) echo ruio-kqueue ;;
+    local cfg os env
+    cfg=$(rustc --print cfg --target "$1")
+    os=$(sed -n 's/^target_os="\(.*\)"$/\1/p' <<<"$cfg")
+    env=$(sed -n 's/^target_env="\(.*\)"$/\1/p' <<<"$cfg")
+    case "$os:$env" in
+        linux:*) echo ruio-uring ;;
+        windows:*) echo ruio-iocp ;;
+        macos:* | ios:* | watchos:*) echo ruio-kqueue ;;
+        wasi:p1) echo ruio-wasip1 ;;
+        wasi:p2) echo ruio-wasip2 ;;
     esac
 }
 
-# For RUSTFLAGS: the park engine in place of the target's own, and
-# ruio-compat's generic adapter in place of the ring's.
+# For RUSTFLAGS: the park engine in place of the target's own, the JS host
+# engine on wasm32-unknown-unknown, and ruio-compat's generic adapter in place
+# of the ring's.
 park_cfg='--cfg ruio_engine="park"'
+js_cfg='--cfg ruio_engine="js"'
 generic_cfg='--cfg ruio_compat="generic"'
 
 # Run, not sourced: print what was asked for.
