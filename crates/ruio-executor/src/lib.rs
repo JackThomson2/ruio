@@ -68,6 +68,7 @@ mod context;
 pub mod coop;
 mod cores;
 mod engine;
+mod facade;
 #[cfg(feature = "futures")]
 mod futures_impls;
 mod handle;

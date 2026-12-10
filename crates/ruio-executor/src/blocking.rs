@@ -41,23 +41,16 @@ use std::future::Future;
 use std::io;
 use std::panic::{self, AssertUnwindSafe};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, OnceLock, PoisonError};
 use std::task::{Context, Poll, Waker, ready};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::coop;
+use crate::facade::atomic::{AtomicBool, AtomicUsize, Ordering};
+use crate::facade::{Condvar, Mutex, MutexGuard, UnsafeCell};
 use crate::qos::Class;
 use crate::task::JoinError;
-
-// Only the worker/handle handoff participates in the model, not the pool.
-#[cfg(not(all(test, ruio_loom)))]
-mod sync;
-#[cfg(all(test, ruio_loom))]
-use loom::{cell::UnsafeCell, sync::atomic::AtomicUsize};
-#[cfg(not(all(test, ruio_loom)))]
-use sync::{AtomicUsize, CellAccess as _, UnsafeCell};
 
 #[inline]
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -849,7 +842,7 @@ mod tests {
 
     #[test]
     fn completion_keeps_the_waker_if_it_beats_retraction() {
-        let mut done = Completion::<()> {
+        let done = Completion::<()> {
             state: AtomicUsize::new(RX_TASK),
             waker: UnsafeCell::new(Some(Waker::noop().clone())),
             output: UnsafeCell::new(Some(Ok(()))),
@@ -858,7 +851,9 @@ mod tests {
         let worker = done.state.fetch_or(COMPLETE, Ordering::AcqRel);
         done.retract_waker();
         assert_ne!(worker & RX_TASK, 0);
-        assert!(done.waker.get_mut().is_some(), "the worker can still wake");
+        // SAFETY: nothing else reaches the completion.
+        let kept = done.waker.with(|waker| unsafe { (*waker).is_some() });
+        assert!(kept, "the worker can still wake");
     }
 
     #[test]
