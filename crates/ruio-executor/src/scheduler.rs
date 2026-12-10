@@ -14,7 +14,7 @@ use ruio_engine::Window;
 
 use crate::engine::{self, Engine, Native};
 use crate::facade::atomic::{AtomicBool, Ordering};
-use crate::facade::{Mutex, MutexGuard};
+use crate::facade::{Mutex, MutexGuard, UnsafeCell};
 use crate::task::{self, Header, JoinHandle, LocalRef, Main, RemoteRef, Task};
 use crate::time::{RemoteClock, Timers};
 use crate::wheel::Key;
@@ -107,7 +107,7 @@ pub(crate) struct Shared {
 /// and while anything is counted the count holds one reference of the
 /// part's own for all of them, as a task's local references hold one of the
 /// task's.
-struct Holds(Cell<usize>);
+struct Holds(UnsafeCell<usize>);
 
 // SAFETY: only the runtime's thread touches the count: the scheduler, which
 // stays on its thread, and the tasks counted, which are spawned and freed
@@ -238,13 +238,19 @@ impl Shared {
     /// Only on the runtime's thread, for its scheduler or a task of it.
     #[inline]
     pub(crate) unsafe fn hold(this: &Arc<Shared>) {
-        let held = this.holds.0.get();
+        let held = this.holds.0.with_mut(|held| {
+            // SAFETY: this is the runtime's thread, the only one to touch the
+            // count.
+            let held = unsafe { &mut *held };
+            let before = *held;
+            *held = before + 1;
+            before
+        });
         if held == 0 {
             // SAFETY: the `Arc` keeps the part alive, and the pointer is the
             // one it gives.
             unsafe { Arc::increment_strong_count(Arc::as_ptr(this)) };
         }
-        this.holds.0.set(held + 1);
     }
 
     /// Lets go of a hold that [`Shared::hold`] counted, and, with the last,
@@ -258,8 +264,13 @@ impl Shared {
     pub(crate) unsafe fn release_hold(this: *const Shared) {
         // SAFETY: the hold keeps the part alive.
         let holds = unsafe { &(*this).holds.0 };
-        let left = holds.get() - 1;
-        holds.set(left);
+        let left = holds.with_mut(|held| {
+            // SAFETY: this is the runtime's thread, the only one to touch the
+            // count.
+            let held = unsafe { &mut *held };
+            *held -= 1;
+            *held
+        });
         if left == 0 {
             // SAFETY: the count's reference, which the first hold took.
             unsafe { Arc::decrement_strong_count(this) };
@@ -544,7 +555,7 @@ impl Scheduler {
             }),
             pending: AtomicBool::new(false),
             engine: engine::Remote::new(&engine),
-            holds: Holds(Cell::new(0)),
+            holds: Holds(UnsafeCell::new(0)),
         });
         // SAFETY: this is the runtime's thread. The scheduler lets go of its
         // hold as it is dropped.

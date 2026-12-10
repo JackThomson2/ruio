@@ -36,10 +36,13 @@ use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker, ready};
 
 use ruio_engine::LocalWaker;
 
+use crate::facade;
 use crate::facade::atomic::{self, AtomicBool, AtomicUsize, Ordering};
 use crate::scheduler::{Scheduler, Shared};
 use crate::{context, coop};
 
+#[cfg(all(test, ruio_loom))]
+mod loom_tests;
 mod remote;
 
 pub use remote::{RemoteAbortHandle, RemoteJoinHandle};
@@ -93,7 +96,7 @@ pub(crate) struct Header {
     /// while a local reference or the share keeps the task, and only from
     /// local to atomic; the thread that frees the task reads it after the
     /// release of the task's last reference.
-    hold: Cell<Hold>,
+    hold: facade::UnsafeCell<Hold>,
     /// References that may be anywhere: wakers, whichever thread holds them,
     /// the entries of the remote queue, and the share, one reference standing
     /// for every local one while there is any.
@@ -174,7 +177,12 @@ impl Header {
     /// on another thread. Only on the task's thread, while a local reference
     /// or the share keeps the task.
     fn hold_atomically(&self) {
-        if self.hold.replace(Hold::Atomic) == Hold::Local {
+        // SAFETY: only this thread writes `hold`, and nothing reads it until
+        // the task is freed.
+        let held = self
+            .hold
+            .with_mut(|hold| unsafe { mem::replace(&mut *hold, Hold::Atomic) });
+        if held == Hold::Local {
             // SAFETY: the count's hold keeps the part alive, and the pointer
             // is the one its `Arc` gives.
             unsafe { Arc::increment_strong_count(self.owner()) };
@@ -560,7 +568,9 @@ unsafe fn free(header: *const Header) {
     let (dealloc, owner, hold) = {
         // SAFETY: the task is alive.
         let task = unsafe { header.as_ref() };
-        (task.vtable.dealloc, task.owner(), task.hold.get())
+        // SAFETY: the last reference is gone, so nothing writes `hold`.
+        let hold = task.hold.with(|hold| unsafe { *hold });
+        (task.vtable.dealloc, task.owner(), hold)
     };
     // SAFETY: nothing reaches the task again; the vtable is the task's own.
     unsafe { dealloc(header) };
@@ -788,7 +798,7 @@ impl Main {
         let header = Box::new(Header {
             vtable: &MAIN_VTABLE,
             shared: hold_owner(scheduler),
-            hold: Cell::new(Hold::Local),
+            hold: facade::UnsafeCell::new(Hold::Local),
             strong: AtomicUsize::new(1),
             local: Cell::new(1),
             woken: AtomicBool::new(false),
@@ -889,7 +899,7 @@ where
             header: Header {
                 vtable: &Self::VTABLE,
                 shared: hold_owner(scheduler),
-                hold: Cell::new(Hold::Local),
+                hold: facade::UnsafeCell::new(Hold::Local),
                 strong: AtomicUsize::new(1),
                 // Three initial local references: the handle, the scheduler's
                 // task table, and the run queue.

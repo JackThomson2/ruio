@@ -127,7 +127,7 @@ where
             header: Header {
                 vtable: &Self::VTABLE,
                 shared: owner,
-                hold: Cell::new(Hold::Atomic),
+                hold: UnsafeCell::new(Hold::Atomic),
                 // The handle's reference and the remote queue's.
                 strong: AtomicUsize::new(2),
                 local: Cell::new(0),
