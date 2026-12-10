@@ -72,15 +72,24 @@ impl WriteBuf {
                 .ok()
                 .flatten()
                 .unwrap_or_default();
-            data.reserve_exact(len);
+            debug_assert!(data.is_empty());
+            if data.capacity() < len {
+                // Allocate fresh instead of calling `realloc` on an empty
+                // buffer, which would copy dead bytes and look like
+                // incremental growth to custom allocators.
+                drop(data);
+                data = Vec::with_capacity(len);
+            }
             data
         } else {
             let mut data = mem::take(spare);
-            // Keep amortized growth without doubling past KEPT_WRITE.
-            if data.capacity() < len && data.capacity() > KEPT_WRITE / 2 {
-                data.reserve_exact(KEPT_WRITE);
-            } else {
-                data.reserve(len);
+            debug_assert!(data.is_empty());
+            // Keep amortized growth without doubling past KEPT_WRITE, and
+            // allocate fresh rather than `realloc`-ing an empty buffer.
+            if data.capacity() < len {
+                let next = data.capacity().saturating_mul(2).clamp(len, KEPT_WRITE);
+                drop(data);
+                data = Vec::with_capacity(next);
             }
             data
         };
@@ -204,5 +213,24 @@ mod tests {
         cache.put(&mut grow);
         assert_eq!(cache.take(MAX_WRITE).unwrap().capacity(), MAX_WRITE);
         assert!(cache.take(KEPT_WRITE + 1).is_none());
+    }
+
+    #[test]
+    fn undersized_large_buffer_is_replaced_without_losing_cache_capacity() {
+        let mut spare = Vec::new();
+        let small_large = vec![7u8; 64 << 10];
+        let first =
+            WriteBuf::copy_from(&mut spare, &[IoSlice::new(&small_large)], small_large.len());
+        drop(first);
+
+        let bigger = vec![9u8; MAX_WRITE];
+        let second = WriteBuf::copy_from(&mut spare, &[IoSlice::new(&bigger)], bigger.len());
+        assert_eq!(second.0.as_slice(), bigger.as_slice());
+        assert_eq!(second.0.capacity(), MAX_WRITE);
+        let ptr = second.stable_ptr();
+        drop(second);
+
+        let third = WriteBuf::copy_from(&mut spare, &[IoSlice::new(&bigger)], bigger.len());
+        assert_eq!(third.stable_ptr(), ptr);
     }
 }

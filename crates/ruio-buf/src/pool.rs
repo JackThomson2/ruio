@@ -287,7 +287,7 @@ impl Pool {
             return None;
         }
         let size = self.size as usize;
-        if self.count == 1 || remaining == 1 || size >= SLAB_TARGET_BYTES {
+        if size > SLAB_TARGET_BYTES || ((self.count == 1 || remaining == 1) && size < PAGE_ALIGN) {
             self.allocated.set(allocated + 1);
             // SAFETY: `free` is only accessed on this thread without re-entry.
             unsafe { (*self.free.get()).reserve(1) };
@@ -1257,5 +1257,21 @@ mod tests {
                 assert!(lease.iter().all(|&b| b == (i + 1) as u8));
             }
         }
+    }
+
+    #[test]
+    fn slab_target_sized_buffers_stay_page_aligned() {
+        let pool = BufPool::new(2, SLAB_TARGET_BYTES as u32).expect("256 KiB pool");
+        let first = pool.take().expect("first 256 KiB slot");
+        let second = pool.take().expect("second 256 KiB slot");
+        assert!(!first.boxed);
+        assert!(!second.boxed);
+        assert_eq!(first.stable_ptr().addr() % PAGE_ALIGN, 0);
+        assert_eq!(second.stable_ptr().addr() % PAGE_ALIGN, 0);
+        // SAFETY: tests access `slabs` exclusively on this thread.
+        assert_eq!(unsafe { (*pool.pool.slabs.get()).len() }, 2);
+        drop(first);
+        drop(second);
+        assert_eq!(pool.available(), 2);
     }
 }
