@@ -70,12 +70,12 @@ impl Expiration {
     }
 }
 
-/// Timers with wakers, ordered by deadline.
-pub(crate) struct Wheel {
+/// Timers with alarms, ordered by deadline.
+pub(crate) struct Wheel<A = Alarm> {
     /// The current tick. Every queued timer is due after it.
     elapsed: u64,
     levels: [Level; LEVELS],
-    entries: Vec<Entry>,
+    entries: Vec<Entry<A>>,
     /// Head of the list of free entries.
     free: u32,
     /// The timers of a slot being processed, kept to reuse the allocation.
@@ -96,15 +96,13 @@ struct Level {
     heads: [u32; SLOTS],
 }
 
-struct Entry {
+struct Entry<A> {
     generation: u32,
     /// How many ticks after its deadline the timer may fire.
     slack: u32,
     deadline: u64,
-    /// The task waiting for the timer, held as the thread holds wakers: a
-    /// task of its runtime by a local reference, which costs no atomic
-    /// operation to take, wake or drop.
-    waker: Option<Alarm>,
+    /// The alarm to take when the timer fires.
+    waker: Option<A>,
     state: State,
 }
 
@@ -128,7 +126,7 @@ enum State {
     Fired,
 }
 
-impl Wheel {
+impl<A> Wheel<A> {
     pub(crate) fn new() -> Self {
         Self {
             elapsed: 0,
@@ -160,7 +158,7 @@ impl Wheel {
     /// tick, and allowed to fire `slack` ticks after it, to wake `waker`. A
     /// deadline beyond the wheel's reach is brought in to its edge, so the
     /// timer fires early there and its owner has to check the time.
-    pub(crate) fn insert(&mut self, deadline: u64, slack: u32, waker: Alarm) -> Key {
+    pub(crate) fn insert(&mut self, deadline: u64, slack: u32, waker: A) -> Key {
         debug_assert!(
             deadline > self.elapsed,
             "{deadline} is not after {}",
@@ -220,17 +218,9 @@ impl Wheel {
             .is_none_or(|entry| matches!(entry.state, State::Fired))
     }
 
-    /// Only a pending ordinary sleep has a task waker to replace.
-    pub(crate) fn task_waker(&mut self, key: Key) -> Option<&mut HeldWaker> {
-        match self.entry_mut(key)?.waker.as_mut()? {
-            Alarm::Task(saved) => Some(saved),
-            Alarm::Remote(_) => None,
-        }
-    }
-
     /// Removes a timer, fired or not. Returns its waker, if it still had one,
     /// for the caller to drop after releasing the wheel.
-    pub(crate) fn remove(&mut self, key: Key) -> Option<Alarm> {
+    pub(crate) fn remove(&mut self, key: Key) -> Option<A> {
         let entry = self.entry(key)?;
         let queued = matches!(entry.state, State::Queued { .. });
         let tolerant = entry.slack != 0 && queued;
@@ -306,7 +296,7 @@ impl Wheel {
 
     /// Moves time forward to `now`, collecting the wakers of the timers that
     /// are due by then.
-    pub(crate) fn advance(&mut self, now: u64, wakers: &mut Vec<Alarm>) {
+    pub(crate) fn advance(&mut self, now: u64, wakers: &mut Vec<A>) {
         while let Some((level, slot, tick)) = self.next_slot() {
             if tick > now {
                 break;
@@ -341,13 +331,13 @@ impl Wheel {
         self.elapsed = self.elapsed.max(now);
     }
 
-    fn entry(&self, key: Key) -> Option<&Entry> {
+    fn entry(&self, key: Key) -> Option<&Entry<A>> {
         let entry = self.entries.get(key.index as usize)?;
         let live = entry.generation == key.generation && !matches!(entry.state, State::Free { .. });
         live.then_some(entry)
     }
 
-    fn entry_mut(&mut self, key: Key) -> Option<&mut Entry> {
+    fn entry_mut(&mut self, key: Key) -> Option<&mut Entry<A>> {
         let entry = self.entries.get_mut(key.index as usize)?;
         let live = entry.generation == key.generation && !matches!(entry.state, State::Free { .. });
         live.then_some(entry)
@@ -467,6 +457,16 @@ impl Wheel {
     }
 }
 
+impl Wheel<Alarm> {
+    /// Only a pending ordinary sleep has a task waker to replace.
+    pub(crate) fn task_waker(&mut self, key: Key) -> Option<&mut HeldWaker> {
+        match self.entry_mut(key)?.waker.as_mut()? {
+            Alarm::Task(saved) => Some(saved),
+            Alarm::Remote(_) => None,
+        }
+    }
+}
+
 impl Level {
     /// The first occupied slot at or after the one `elapsed` falls in, and
     /// the tick that slot begins.
@@ -517,6 +517,9 @@ fn level_for(elapsed: u64, deadline: u64) -> usize {
 fn slot_for(deadline: u64, level: usize) -> usize {
     ((deadline >> (level as u32 * SLOT_BITS)) % SLOTS as u64) as usize
 }
+
+#[cfg(kani)]
+mod proofs;
 
 #[cfg(test)]
 mod tests {
