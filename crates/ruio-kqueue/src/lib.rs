@@ -12,6 +12,7 @@
 //! No thread blocks on the socket and no user buffer is handed to kqueue.
 
 mod engine;
+pub mod msgx;
 mod portable;
 mod process;
 mod readiness;

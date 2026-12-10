@@ -16,6 +16,7 @@ use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
+use crate::msgx;
 use crate::sys::{self, Event};
 use crate::{Handle, Registration};
 
@@ -39,8 +40,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// including when its chosen inbox overflows. Each inbox holds up to 256
 /// packets or 1 MiB of payload, dropping new arrivals at either limit.
 /// Small payload allocations are recycled; an empty inbox retains at most
-/// 28 KiB of spare payload capacity. Each group uses one 64 KiB receive
-/// scratch buffer.
+/// 28 KiB of spare payload capacity. Each group uses a batched receive
+/// scratch buffer (lazily page-faulted per slot).
 /// Packets the kernel delivers to other processes or to distinct (e.g.
 /// wildcard and specific) binds are outside the group.
 ///
@@ -388,6 +389,23 @@ impl Group {
         }
 
         impl<'a> ActiveInbox<'a> {
+            fn route(
+                &mut self,
+                state: &'a State,
+                member: &'a Member,
+                packet: native::Datagram<'_>,
+            ) {
+                let peer = peer_key(packet.from);
+                let target = if packet.unicast {
+                    state.target(peer)
+                } else {
+                    Some(member).filter(|m| m.peer.is_none_or(|p| p == peer))
+                };
+                if let Some(target) = target {
+                    self.push(&target.inbox, packet);
+                }
+            }
+
             fn push(&mut self, inbox: &'a Arc<Mutex<Inbox>>, packet: native::Datagram<'_>) {
                 if let Some(active) = &mut self.slot {
                     if Arc::ptr_eq(active.inbox, inbox) {
@@ -421,17 +439,80 @@ impl Group {
         }
 
         let mut active = ActiveInbox { slot: None };
-        for _ in 0..16 {
+
+        // Use `recvmsg_x` when no EOF flag is set: `recvmsg_x` does not report
+        // `shutdown(SHUT_RD)` as a 0-length nameless packet, so `EV_EOF` events
+        // fall back to single `recvmsg`.
+        let can_batch = event.flags & libc::EV_EOF == 0 && msgx::recv_available();
+        let mut remaining = native::BATCH;
+        if can_batch && scratch.prefer_batch() {
+            loop {
+                match scratch.recv_batch(&member.socket, self.bound.ip(), remaining, |packet| {
+                    active.route(state, member, packet);
+                }) {
+                    Ok(_) => return Ok(()),
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                    Err(error) if error.raw_os_error() == Some(libc::ENOSYS) => break,
+                    Err(error) => {
+                        if matches!(
+                            error.raw_os_error(),
+                            Some(libc::EBADF | libc::ENOTSOCK | libc::EINVAL | libc::ENOTCONN)
+                        ) {
+                            return Err(error);
+                        }
+                        active.flush();
+                        lock(&member.inbox).note_error(error);
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
+        let mut received = 0usize;
+        while remaining > 0 {
             match scratch.recv(&member.socket, self.bound.ip()) {
                 Ok(Some(packet)) => {
-                    let peer = peer_key(packet.from);
-                    let target = if packet.unicast {
-                        state.target(peer)
-                    } else {
-                        Some(member).filter(|m| m.peer.is_none_or(|p| p == peer))
-                    };
-                    if let Some(target) = target {
-                        active.push(&target.inbox, packet);
+                    active.route(state, member, packet);
+                    received += 1;
+                    remaining -= 1;
+                    if received == 2 && can_batch && remaining > 0 {
+                        // A second packet arrived without hitting WouldBlock:
+                        // switch back to `recvmsg_x` for the rest of this burst.
+                        scratch.note_burst();
+                        loop {
+                            match scratch.recv_batch(
+                                &member.socket,
+                                self.bound.ip(),
+                                remaining,
+                                |packet| active.route(state, member, packet),
+                            ) {
+                                Ok(_) => return Ok(()),
+                                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                                    continue;
+                                }
+                                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                                    return Ok(());
+                                }
+                                Err(error) if error.raw_os_error() == Some(libc::ENOSYS) => break,
+                                Err(error) => {
+                                    if matches!(
+                                        error.raw_os_error(),
+                                        Some(
+                                            libc::EBADF
+                                                | libc::ENOTSOCK
+                                                | libc::EINVAL
+                                                | libc::ENOTCONN
+                                        )
+                                    ) {
+                                        return Err(error);
+                                    }
+                                    active.flush();
+                                    lock(&member.inbox).note_error(error);
+                                    return Ok(());
+                                }
+                            }
+                        }
                     }
                 }
                 Ok(None) => return Err(eof_error(event)),
