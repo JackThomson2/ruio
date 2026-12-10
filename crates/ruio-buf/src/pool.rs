@@ -8,19 +8,83 @@
 //! to ask for, or for one that came later to take. A reader dropped before
 //! it takes the buffer it was handed leaves the buffer to the next.
 
-use std::cell::{Cell, RefCell};
+use std::alloc::{self, Layout};
+use std::cell::{Cell, RefCell, UnsafeCell};
 use std::collections::VecDeque;
 use std::fmt;
 use std::io;
 use std::iter;
 use std::mem;
 use std::ops::{Deref, DerefMut};
+use std::ptr::{self, NonNull};
 use std::rc::Rc;
 use std::slice;
 use std::task::{Context, Poll, Waker};
 use std::vec;
 
 use crate::{IoBuf, IoBufMut, IoBufs};
+
+/// Hardware page alignment used for multi-buffer slabs (16 KiB on Apple
+/// platforms, 4 KiB elsewhere).
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "watchos"))]
+const PAGE_ALIGN: usize = 16 << 10;
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "watchos")))]
+const PAGE_ALIGN: usize = 4 << 10;
+
+/// Target size of each lazily allocated contiguous slab chunk (256 KiB).
+/// Large enough to pack many buffers per TLB entry while keeping memory
+/// proportional to actual concurrent demand and within macOS medium-zone
+/// allocator limits.
+const SLAB_TARGET_BYTES: usize = 256 << 10;
+
+/// A contiguous zero-initialized slab allocation owned by a [`Pool`].
+struct Slab {
+    ptr: NonNull<u8>,
+    layout: Layout,
+}
+
+impl Drop for Slab {
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` was allocated with `alloc::alloc_zeroed(self.layout)`
+        // and `Slab` is only dropped in `Pool::drop` after every lease is gone.
+        unsafe { alloc::dealloc(self.ptr.as_ptr(), self.layout) };
+    }
+}
+
+/// Raw handle to one buffer slot (`Pool.size` initialized bytes).
+///
+/// When `boxed` is `false`, `ptr` points into a [`Slab`] owned by [`Pool`] and
+/// stays valid until `Pool::drop`. When `boxed` is `true`, `ptr` owns a
+/// standalone `Box<[u8]>` of length `Pool.size` (created via `Box::into_raw`).
+#[derive(Clone, Copy)]
+struct Slot {
+    ptr: NonNull<u8>,
+    boxed: bool,
+}
+
+impl Slot {
+    fn from_boxed_slice(buf: Box<[u8]>) -> Self {
+        let raw = Box::into_raw(buf).cast::<u8>();
+        // SAFETY: `Box::into_raw` never returns a null pointer.
+        let ptr = unsafe { NonNull::new_unchecked(raw) };
+        Self { ptr, boxed: true }
+    }
+
+    /// Reconstructs the standalone `Box<[u8]>` backing a `boxed` slot.
+    ///
+    /// # Safety
+    ///
+    /// `self.boxed` must be `true`, `self.ptr` must have come from
+    /// [`Self::from_boxed_slice`] with slice length `len`, and the caller must
+    /// have exclusive ownership of the allocation.
+    unsafe fn into_boxed_slice(self, len: usize) -> Box<[u8]> {
+        debug_assert!(self.boxed);
+        let slice = ptr::slice_from_raw_parts_mut(self.ptr.as_ptr(), len);
+        // SAFETY: caller guarantees `self.ptr` came from `Box::into_raw` with
+        // length `len` and exclusive ownership.
+        unsafe { Box::from_raw(slice) }
+    }
+}
 
 /// A thread-local pool of equal-sized buffers for input streams.
 ///
@@ -44,14 +108,34 @@ struct Pool {
     /// How many buffers have been allocated: those leased, those handed to
     /// readers, and those in `free`.
     allocated: Cell<u16>,
+    /// Contiguous page-aligned slabs backing non-boxed slots. Dropped only
+    /// when the last `Rc<Pool>` (including every `BufLease`) is dropped.
+    slabs: UnsafeCell<Vec<Slab>>,
     /// The allocated buffers that nothing holds, the last to return last.
-    /// It is empty while a reader waits in the line.
-    free: RefCell<Vec<Box<[u8]>>>,
+    /// It is empty while a reader waits in the line. Never borrowed across
+    /// user code or re-entrant calls.
+    free: UnsafeCell<Vec<Slot>>,
+    /// Number of entries currently in `line`; lets the uncontended `put` fast
+    /// path skip borrowing `line`.
+    line_len: Cell<usize>,
     /// Who waits for a buffer to return, in the order they came.
     line: RefCell<VecDeque<Waiting>>,
     /// How many readers in the line were dropped as they waited. The place
     /// of one stays where it is, to be passed over when its turn comes.
     gone: Cell<usize>,
+}
+
+impl Drop for Pool {
+    fn drop(&mut self) {
+        let len = self.size as usize;
+        for slot in self.free.get_mut().drain(..) {
+            if slot.boxed {
+                // SAFETY: `slot` is a standalone `Box<[u8]>` of length `len`
+                // exclusively owned by this pool's free list.
+                drop(unsafe { slot.into_boxed_slice(len) });
+            }
+        }
+    }
 }
 
 /// One who waits in a pool's line.
@@ -70,7 +154,7 @@ struct Place {
     waker: Cell<Option<Waker>>,
     /// The buffer that returned when the reader was the first in the line,
     /// until the reader takes it.
-    handed: Cell<Option<Box<[u8]>>>,
+    handed: Cell<Option<Slot>>,
 }
 
 impl BufPool {
@@ -95,7 +179,9 @@ impl BufPool {
                 count,
                 size,
                 allocated: Cell::new(0),
-                free: RefCell::new(Vec::new()),
+                slabs: UnsafeCell::new(Vec::new()),
+                free: UnsafeCell::new(Vec::new()),
+                line_len: Cell::new(0),
                 line: RefCell::new(VecDeque::new()),
                 gone: Cell::new(0),
             }),
@@ -139,36 +225,30 @@ impl BufPool {
         if !asked {
             // Cloned outside the borrow, as cloning runs code of the task's.
             let waker = cx.waker().clone();
-            self.pool.line.borrow_mut().push_back(Waiting::Task(waker));
+            let mut line = self.pool.line.borrow_mut();
+            line.push_back(Waiting::Task(waker));
+            self.pool.line_len.set(line.len());
         }
         Poll::Pending
     }
 
     /// A buffer, as a lease that holds no data yet, unless every buffer is
     /// leased or handed to a reader.
+    #[inline]
     fn take(&self) -> Option<BufLease> {
-        let pool = &self.pool;
-        let free = pool.free.borrow_mut().pop();
-        let buf = match free {
-            Some(buf) => buf,
-            None => {
-                let allocated = pool.allocated.get();
-                if allocated == pool.count {
-                    return None;
-                }
-                pool.allocated.set(allocated + 1);
-                vec![0; pool.size as usize].into_boxed_slice()
-            }
-        };
-        Some(self.lease(buf))
+        let slot = self.pool.take_slot()?;
+        Some(self.lease(slot))
     }
 
-    /// The lease of `buf`, a buffer of the pool's, which holds no data yet.
-    fn lease(&self, buf: Box<[u8]>) -> BufLease {
+    /// The lease of `slot`, a buffer of the pool's, which holds no data yet.
+    #[inline]
+    fn lease(&self, slot: Slot) -> BufLease {
         BufLease {
-            buf,
+            ptr: slot.ptr,
             start: 0,
             len: 0,
+            buf_len: self.pool.size,
+            boxed: slot.boxed,
             pool: Rc::clone(&self.pool),
         }
     }
@@ -177,17 +257,102 @@ impl BufPool {
 impl Pool {
     /// How many buffers nothing holds: those to allocate yet, and those
     /// that returned with no reader waiting.
+    #[inline]
     fn available(&self) -> usize {
-        usize::from(self.count - self.allocated.get()) + self.free.borrow().len()
+        // SAFETY: `free` is only accessed on this thread and never re-entrantly.
+        let free_len = unsafe { (*self.free.get()).len() };
+        usize::from(self.count - self.allocated.get()) + free_len
     }
 
-    /// Takes back a buffer: hands it to the first reader that waits in the
-    /// line, or keeps it if none does, and wakes the tasks that asked
-    /// before either.
-    fn put(&self, buf: Box<[u8]>) {
+    /// Pops a free slot, or lazily allocates a new contiguous slab chunk.
+    #[inline]
+    fn take_slot(&self) -> Option<Slot> {
+        // SAFETY: `free` is only accessed on this thread and never across user
+        // code or re-entrant calls.
+        let popped = unsafe { (*self.free.get()).pop() };
+        match popped {
+            Some(slot) => Some(slot),
+            None => self.grow(),
+        }
+    }
+
+    /// Allocates the next contiguous slab chunk (or a single standalone boxed
+    /// buffer for 1-buffer / large-buffer pools) and returns one slot.
+    #[cold]
+    #[inline(never)]
+    fn grow(&self) -> Option<Slot> {
+        let allocated = self.allocated.get();
+        let remaining = usize::from(self.count - allocated);
+        if remaining == 0 {
+            return None;
+        }
+        let size = self.size as usize;
+        if self.count == 1 || remaining == 1 || size >= SLAB_TARGET_BYTES {
+            self.allocated.set(allocated + 1);
+            // SAFETY: `free` is only accessed on this thread without re-entry.
+            unsafe { (*self.free.get()).reserve(1) };
+            return Some(Slot::from_boxed_slice(vec![0; size].into_boxed_slice()));
+        }
+        let chunk_slots = (SLAB_TARGET_BYTES / size).clamp(1, remaining);
+        let chunk_bytes = chunk_slots * size;
+        let align = if chunk_bytes >= PAGE_ALIGN {
+            PAGE_ALIGN
+        } else if chunk_bytes >= 64 {
+            64
+        } else {
+            1
+        };
+        let layout = Layout::from_size_align(chunk_bytes, align)
+            .expect("slab chunk size and alignment fit Layout");
+        // SAFETY: `chunk_bytes >= size >= 1`, so `layout` has non-zero size.
+        let raw = unsafe { alloc::alloc_zeroed(layout) };
+        let Some(base) = NonNull::new(raw) else {
+            alloc::handle_alloc_error(layout);
+        };
+        // SAFETY: `slabs` is only accessed on this thread without re-entry.
+        unsafe { (*self.slabs.get()).push(Slab { ptr: base, layout }) };
+        self.allocated.set(allocated + chunk_slots as u16);
+        // SAFETY: `free` is only accessed on this thread without re-entry.
+        let free = unsafe { &mut *self.free.get() };
+        // Reserve room for every slot in this chunk (including slot 0) so
+        // returning leases on the uncontended `put` path never reallocates.
+        free.reserve(chunk_slots);
+        // Push in reverse so subsequent `pop()`s hand out slots in ascending
+        // contiguous address order.
+        for i in (1..chunk_slots).rev() {
+            // SAFETY: `i * size < chunk_bytes`, strictly within the slab.
+            let ptr = unsafe { base.add(i * size) };
+            free.push(Slot { ptr, boxed: false });
+        }
+        Some(Slot {
+            ptr: base,
+            boxed: false,
+        })
+    }
+
+    /// Takes back a buffer: pushes directly onto `free` on the uncontended
+    /// path, or hands it to the first waiting reader / wakes waiting tasks.
+    #[inline]
+    fn put(&self, slot: Slot) {
+        if self.line_len.get() == 0 {
+            // SAFETY: `free` is only accessed on this thread without re-entry.
+            unsafe { (*self.free.get()).push(slot) };
+            return;
+        }
+        self.put_contended(slot);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn put_contended(&self, slot: Slot) {
         let mut tasks = Vec::new();
         let reader = loop {
-            let next = self.line.borrow_mut().pop_front();
+            let next = {
+                let mut line = self.line.borrow_mut();
+                let popped = line.pop_front();
+                self.line_len.set(line.len());
+                popped
+            };
             match next {
                 None => break None,
                 Some(Waiting::Task(waker)) => tasks.push(waker),
@@ -201,11 +366,12 @@ impl Pool {
         };
         let waker = match reader {
             Some(place) => {
-                place.handed.set(Some(buf));
+                place.handed.set(Some(slot));
                 place.waker.take()
             }
             None => {
-                self.free.borrow_mut().push(buf);
+                // SAFETY: `free` is only accessed on this thread without re-entry.
+                unsafe { (*self.free.get()).push(slot) };
                 None
             }
         };
@@ -235,6 +401,7 @@ impl Pool {
             Waiting::Task(_) => true,
             Waiting::Reader(place) => place.waiting.get(),
         });
+        self.line_len.set(line.len());
         self.gone.set(0);
     }
 }
@@ -276,12 +443,14 @@ impl Claim {
 
     /// A buffer, as a lease that holds no data yet: the one the reader was
     /// handed as it waited, or one of the pool's, if it has one.
+    #[inline]
     pub fn take(&mut self) -> Option<BufLease> {
-        let handed = self.place.as_ref().and_then(|place| place.handed.take());
-        match handed {
-            Some(buf) => Some(self.pool.lease(buf)),
-            None => self.pool.take(),
+        if let Some(place) = &self.place
+            && let Some(slot) = place.handed.take()
+        {
+            return Some(self.pool.lease(slot));
         }
+        self.pool.take()
     }
 
     /// A buffer, as a lease that holds no data yet, once there is one for
@@ -305,7 +474,9 @@ impl Claim {
         place.waker.set(Some(waker));
         if !place.waiting.replace(true) {
             let waiting = Waiting::Reader(Rc::clone(place));
-            self.pool.pool.line.borrow_mut().push_back(waiting);
+            let mut line = self.pool.pool.line.borrow_mut();
+            line.push_back(waiting);
+            self.pool.pool.line_len.set(line.len());
         }
         Poll::Pending
     }
@@ -338,12 +509,17 @@ impl Drop for Claim {
 /// A lease is also a buffer of its own, to write its data out, or read more
 /// into, up to its [`capacity`](BufLease::capacity).
 pub struct BufLease {
-    /// The buffer, all of it initialized.
-    buf: Box<[u8]>,
+    /// Start of the full buffer (`buf_len` initialized bytes), owned exclusively
+    /// until returned to `pool` in `Drop`.
+    ptr: NonNull<u8>,
     /// Where in the buffer the lease's room starts. The bytes before it are
     /// none of the lease's, as the room a datagram's header takes.
-    start: usize,
-    len: usize,
+    start: u32,
+    len: u32,
+    buf_len: u32,
+    /// Whether `ptr` owns a standalone `Box<[u8]>` rather than a slice of a
+    /// [`Pool`] slab.
+    boxed: bool,
     pool: Rc<Pool>,
 }
 
@@ -351,7 +527,7 @@ impl BufLease {
     /// How many bytes of data the lease holds.
     #[inline]
     pub fn len(&self) -> usize {
-        self.len
+        self.len as usize
     }
 
     /// Whether the lease holds no data.
@@ -364,14 +540,14 @@ impl BufLease {
     /// before the data that a datagram's lease leaves out.
     #[inline]
     pub fn capacity(&self) -> usize {
-        self.buf.len() - self.start
+        (self.buf_len - self.start) as usize
     }
 
     /// Leaves the first `room` bytes of the buffer out of the lease, or all
     /// of them if it has fewer: its data and its room start after them. The
     /// lease holds no data then.
     pub fn leave_out(&mut self, room: usize) {
-        self.start = room.min(self.buf.len());
+        self.start = room.min(self.buf_len as usize) as u32;
         self.len = 0;
     }
 
@@ -379,9 +555,14 @@ impl BufLease {
     /// and says how many bytes it put at its start: the data the lease then
     /// holds.
     pub fn fill(&mut self, read: impl FnOnce(&mut [u8]) -> io::Result<usize>) -> io::Result<usize> {
-        let room = &mut self.buf[self.start..];
+        let cap = self.capacity();
+        // SAFETY: `self.start <= self.buf_len`, staying within the buffer.
+        let start = unsafe { self.ptr.as_ptr().add(self.start as usize) };
+        // SAFETY: `cap` initialized bytes starting at `start` are exclusively
+        // owned by this lease while `&mut self` is held.
+        let room = unsafe { slice::from_raw_parts_mut(start, cap) };
         let len = read(room)?.min(room.len());
-        self.len = len;
+        self.len = len as u32;
         Ok(len)
     }
 
@@ -393,11 +574,29 @@ impl BufLease {
     /// Returns `InvalidInput` without changing either buffer if the sizes
     /// differ or the payload does not fit.
     pub fn swap_filled(&mut self, storage: &mut Box<[u8]>, len: usize) -> io::Result<()> {
-        if storage.len() != self.buf.len() || len > self.capacity() {
+        let buf_len = self.buf_len as usize;
+        if storage.len() != buf_len || len > self.capacity() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        mem::swap(&mut self.buf, storage);
-        self.len = len;
+        let old = if self.boxed {
+            let slot = Slot {
+                ptr: self.ptr,
+                boxed: true,
+            };
+            // SAFETY: `self.boxed` is true, so `self.ptr` owns a standalone
+            // `Box<[u8]>` of length `buf_len`, replaced immediately below.
+            unsafe { slot.into_boxed_slice(buf_len) }
+        } else {
+            // Transition this slot from slab-backed to standalone `Box<[u8]>`
+            // once (retiring the slab slice until `Pool::drop`) so all future
+            // swaps of this slot are pure pointer exchanges with no copy.
+            vec![0; buf_len].into_boxed_slice()
+        };
+        let incoming = mem::replace(storage, old);
+        let slot = Slot::from_boxed_slice(incoming);
+        self.ptr = slot.ptr;
+        self.boxed = true;
+        self.len = len as u32;
         Ok(())
     }
 }
@@ -407,29 +606,38 @@ impl Deref for BufLease {
 
     #[inline]
     fn deref(&self) -> &[u8] {
-        &self.buf[self.start..self.start + self.len]
+        // SAFETY: `self.start <= self.buf_len`, staying within the buffer.
+        let start = unsafe { self.ptr.as_ptr().add(self.start as usize) };
+        // SAFETY: `self.start + self.len <= self.buf_len` initialized bytes
+        // are exclusively owned by this lease while it lives.
+        unsafe { slice::from_raw_parts(start, self.len as usize) }
     }
 }
 
 impl DerefMut for BufLease {
     #[inline]
     fn deref_mut(&mut self) -> &mut [u8] {
-        &mut self.buf[self.start..self.start + self.len]
+        // SAFETY: `self.start <= self.buf_len`, staying within the buffer.
+        let start = unsafe { self.ptr.as_ptr().add(self.start as usize) };
+        // SAFETY: `self.start + self.len <= self.buf_len` initialized bytes
+        // are exclusively owned by this lease while `&mut self` is held.
+        unsafe { slice::from_raw_parts_mut(start, self.len as usize) }
     }
 }
 
-// SAFETY: the buffer is on the heap, which moving the lease leaves in
-// place, and is the lease's alone until it is dropped. All of it is
-// initialized, and the lease's room is the end of it, from `start`.
+// SAFETY: the backing slab or boxed allocation is on the heap, which moving
+// the lease leaves in place, and is the lease's alone until it is dropped.
+// All of it is initialized, and the lease's room is the end of it, from `start`.
 unsafe impl IoBuf for BufLease {
     #[inline]
     fn stable_ptr(&self) -> *const u8 {
-        self.buf[self.start..].as_ptr()
+        // SAFETY: `self.start <= self.buf_len`, staying within the buffer.
+        unsafe { self.ptr.as_ptr().add(self.start as usize) }
     }
 
     #[inline]
     fn bytes_init(&self) -> usize {
-        self.len
+        self.len as usize
     }
 
     #[inline]
@@ -443,19 +651,23 @@ unsafe impl IoBuf for BufLease {
 unsafe impl IoBufMut for BufLease {
     #[inline]
     fn stable_mut_ptr(&mut self) -> *mut u8 {
-        self.buf[self.start..].as_mut_ptr()
+        // SAFETY: `self.start <= self.buf_len`, staying within the buffer.
+        unsafe { self.ptr.as_ptr().add(self.start as usize) }
     }
 
     #[inline]
     unsafe fn set_init(&mut self, pos: usize) {
-        self.len = self.len.max(pos.min(self.capacity()));
+        self.len = self.len.max(pos.min(self.capacity()) as u32);
     }
 }
 
 impl Drop for BufLease {
     #[inline]
     fn drop(&mut self) {
-        self.pool.put(mem::take(&mut self.buf));
+        self.pool.put(Slot {
+            ptr: self.ptr,
+            boxed: self.boxed,
+        });
     }
 }
 
@@ -952,5 +1164,98 @@ mod tests {
         drop(leases);
         assert_eq!(pool.available(), 4);
         assert!(BufBundle::of(pool.take().expect("a buffer")).is_empty());
+    }
+
+    #[test]
+    fn multi_buffer_pools_use_contiguous_page_aligned_slabs() {
+        let pool = BufPool::new(64, 4096).expect("a pool");
+        let leases: Vec<_> = (0..64).map(|_| pool.take().expect("slot")).collect();
+        assert_eq!(pool.available(), 0);
+        let base = leases[0].stable_ptr() as usize;
+        assert_eq!(base % PAGE_ALIGN, 0, "slab base must be page-aligned");
+        for (i, lease) in leases.iter().enumerate() {
+            assert_eq!(lease.stable_ptr() as usize, base + i * 4096);
+        }
+        // SAFETY: tests access `slabs` exclusively on this thread.
+        assert_eq!(unsafe { (*pool.pool.slabs.get()).len() }, 1);
+        drop(leases);
+        assert_eq!(pool.available(), 64);
+        assert_eq!(pool.pool.line_len.get(), 0);
+    }
+
+    #[test]
+    fn large_pools_allocate_slabs_lazily_in_chunks() {
+        let pool = BufPool::new(256, 4096).expect("a pool");
+        // No slabs allocated before the first take.
+        // SAFETY: tests access `slabs` exclusively on this thread.
+        assert_eq!(unsafe { (*pool.pool.slabs.get()).len() }, 0);
+        let first = pool.take().expect("first slot");
+        // First chunk is SLAB_TARGET_BYTES / 4096 = 64 slots.
+        assert_eq!(pool.pool.allocated.get(), 64);
+        assert_eq!(pool.available(), 255);
+        // SAFETY: tests access `slabs` exclusively on this thread.
+        assert_eq!(unsafe { (*pool.pool.slabs.get()).len() }, 1);
+        let mut rest = Vec::with_capacity(255);
+        for _ in 0..255 {
+            rest.push(pool.take().expect("slot"));
+        }
+        assert_eq!(pool.available(), 0);
+        assert!(pool.take().is_none());
+        // SAFETY: tests access `slabs` exclusively on this thread.
+        assert_eq!(unsafe { (*pool.pool.slabs.get()).len() }, 4);
+        drop(first);
+        drop(rest);
+        assert_eq!(pool.available(), 256);
+    }
+
+    #[test]
+    fn swap_filled_on_slab_pool_transitions_to_reusable_boxed_storage() {
+        let pool = BufPool::new(4, 64).expect("a pool");
+        let mut lease = pool.take().expect("slab slot");
+        assert!(!lease.boxed);
+        let mut first_buf = vec![0xABu8; 64].into_boxed_slice();
+        let first_ptr = first_buf.as_ptr();
+        lease.swap_filled(&mut first_buf, 10).unwrap();
+        assert!(lease.boxed);
+        assert_eq!(lease.stable_ptr(), first_ptr);
+        assert_eq!(&*lease, &[0xABu8; 10]);
+        assert_eq!(first_buf.len(), 64);
+        drop(lease);
+        assert_eq!(pool.available(), 4);
+
+        // Next take pops the now-boxed slot (LIFO), so a second swap exchanges
+        // exact pointers with zero allocation.
+        let mut lease2 = pool.take().expect("reused boxed slot");
+        assert!(lease2.boxed);
+        assert_eq!(lease2.stable_ptr(), first_ptr);
+        let mut second_buf = vec![0xCDu8; 64].into_boxed_slice();
+        let second_ptr = second_buf.as_ptr();
+        lease2.swap_filled(&mut second_buf, 5).unwrap();
+        assert_eq!(lease2.stable_ptr(), second_ptr);
+        assert_eq!(second_buf.as_ptr(), first_ptr);
+        assert_eq!(&*lease2, &[0xCDu8; 5]);
+        drop(lease2);
+        assert_eq!(pool.available(), 4);
+    }
+
+    #[test]
+    fn odd_sized_slab_buffers_keep_exact_bounds() {
+        for size in [1u32, 3, 7] {
+            let pool = BufPool::new(8, size).expect("odd pool");
+            let mut leases: Vec<_> = (0..8).map(|_| pool.take().expect("slot")).collect();
+            for (i, lease) in leases.iter_mut().enumerate() {
+                let byte = (i + 1) as u8;
+                let filled = lease
+                    .fill(|dst| {
+                        dst.fill(byte);
+                        Ok(dst.len())
+                    })
+                    .unwrap();
+                assert_eq!(filled, size as usize);
+            }
+            for (i, lease) in leases.iter().enumerate() {
+                assert!(lease.iter().all(|&b| b == (i + 1) as u8));
+            }
+        }
     }
 }
