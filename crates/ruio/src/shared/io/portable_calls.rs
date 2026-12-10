@@ -169,9 +169,10 @@ impl Nonblocking {
         moved: impl Fn(&T) -> usize,
     ) -> Poll<io::Result<T>> {
         let proceed = ready!(coop::poll_proceed(cx));
+        let mut waiting = wait.is_waiting();
         // Relaxed: a hint, which says only whether the call or the wait
         // comes first.
-        if !wait.is_waiting()
+        if !waiting
             && let Some(hint) = hint
             && hint.first.swap(false, Ordering::Relaxed)
         {
@@ -193,10 +194,11 @@ impl Nonblocking {
             }
         }
         loop {
-            if wait.is_waiting() {
+            if waiting {
                 // Woken for something else, or by the wait: the wait knows
                 // which, and costs no call to ask.
                 ready!(self.poll_engine(cx, events, wait))?;
+                waiting = false;
             }
             match call(self) {
                 Ok(made) => {
