@@ -14,12 +14,27 @@ impl<S: Adaptable> AsyncRead for Compat<S> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let room = buf.remaining();
-        ready!(
-            self.get_mut()
-                .poll_copy(cx, room, |data| buf.put_slice(data))
-        )?;
-        Poll::Ready(Ok(()))
+        #[cfg(ruio_kqueue)]
+        {
+            let this = self.get_mut();
+            // SAFETY: the read writes only initialized bytes, so it
+            // de-initializes nothing.
+            let unfilled = unsafe { buf.unfilled_mut() };
+            let read = ready!(this.poll_read_uninit(cx, unfilled))?;
+            // SAFETY: the read initialized the first `read` unfilled bytes.
+            unsafe { buf.assume_init(read) };
+            buf.advance(read);
+            Poll::Ready(Ok(()))
+        }
+        #[cfg(not(ruio_kqueue))]
+        {
+            let room = buf.remaining();
+            ready!(
+                self.get_mut()
+                    .poll_copy(cx, room, |data| buf.put_slice(data))
+            )?;
+            Poll::Ready(Ok(()))
+        }
     }
 }
 

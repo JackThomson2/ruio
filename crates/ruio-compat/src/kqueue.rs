@@ -1,19 +1,25 @@
+#[cfg(any(feature = "futures-io", feature = "tokio"))]
+use std::task::ready;
 #[cfg(any(feature = "futures-io", feature = "hyper", feature = "tokio"))]
 use std::{
     io::{self, IoSlice},
-    task::{Context, Poll, ready},
+    mem::MaybeUninit,
+    task::{Context, Poll},
 };
 
 use ruio::net::PollStream;
 pub use ruio::net::StreamSocket as Adaptable;
 
 /// A local kqueue stream with Tokio, futures-io and Hyper I/O traits.
-/// Reads share one read-ahead buffer; writes go directly to the socket.
+/// Reads share one read-ahead buffer allocated on demand; writes go directly
+/// to the socket.
 #[derive(Debug)]
 pub struct Compat<S> {
     stream: PollStream<S>,
     buf: Vec<u8>,
     pos: usize,
+    #[cfg(any(feature = "futures-io", feature = "tokio"))]
+    capacity: usize,
 }
 
 impl<S: Adaptable> Compat<S> {
@@ -31,8 +37,10 @@ impl<S: Adaptable> Compat<S> {
         assert!(capacity > 0, "a read buffer holds at least one byte");
         Self {
             stream: PollStream::new(stream),
-            buf: Vec::with_capacity(capacity),
+            buf: Vec::new(),
             pos: 0,
+            #[cfg(any(feature = "futures-io", feature = "tokio"))]
+            capacity,
         }
     }
 
@@ -49,10 +57,27 @@ impl<S: Adaptable> Compat<S> {
 
 #[cfg(any(feature = "futures-io", feature = "hyper", feature = "tokio"))]
 impl<S: Adaptable> Compat<S> {
+    #[cfg(any(feature = "futures-io", feature = "tokio"))]
+    pub(crate) fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    pub(crate) fn poll_stream_read(
+        &mut self,
+        cx: &mut Context<'_>,
+        dst: &mut [MaybeUninit<u8>],
+    ) -> Poll<io::Result<usize>> {
+        self.stream.poll_read(cx, dst)
+    }
+
+    #[cfg(any(feature = "futures-io", feature = "tokio"))]
     pub(crate) fn poll_fill_buf(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<&[u8]>> {
         if self.pos == self.buf.len() {
             self.buf.clear();
             self.pos = 0;
+            if self.buf.capacity() == 0 {
+                self.buf.reserve_exact(self.capacity);
+            }
             let n = ready!(self.stream.poll_read(cx, self.buf.spare_capacity_mut()))?;
             // SAFETY: poll_read initialized the first n bytes of the empty
             // buffer's spare capacity and retained no reference to them.
