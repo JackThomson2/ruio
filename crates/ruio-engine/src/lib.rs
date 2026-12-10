@@ -29,6 +29,7 @@
 
 pub mod conformance;
 pub mod park;
+mod sync;
 mod wake;
 
 use std::fmt;

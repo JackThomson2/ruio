@@ -15,11 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-#[cfg(all(test, ruio_loom))]
-use loom::sync::{Arc, Condvar, Mutex, atomic::AtomicBool};
-#[cfg(not(all(test, ruio_loom)))]
-use std::sync::{Arc, Condvar, Mutex, atomic::AtomicBool};
-
+use crate::sync::{Arc, AtomicBool, Condvar, Mutex};
 use crate::{Build, Engine, Unpark, WakeTimers, Window};
 
 /// The ID of the next parker.
