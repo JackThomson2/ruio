@@ -41,13 +41,11 @@ pub fn budgeted<R>(poll: impl FnOnce() -> R) -> R {
     impl Drop for Restore {
         #[inline]
         fn drop(&mut self) {
-            let _ = LEFT.try_with(|left| left.set(self.0));
+            LEFT.set(self.0);
         }
     }
 
-    let before = LEFT
-        .try_with(|left| left.replace(SPENT + BUDGET))
-        .unwrap_or(UNLIMITED);
+    let before = LEFT.replace(SPENT + BUDGET);
     let _restore = Restore(before);
     poll()
 }
@@ -57,7 +55,7 @@ pub fn budgeted<R>(poll: impl FnOnce() -> R) -> R {
 /// enabled).
 #[inline]
 pub(crate) fn in_async_runtime() -> bool {
-    if LEFT.try_with(Cell::get).is_ok_and(|left| left != UNLIMITED) {
+    if LEFT.get() != UNLIMITED {
         return true;
     }
     #[cfg(feature = "tokio-coop")]
@@ -79,7 +77,7 @@ pub(crate) fn in_async_runtime() -> bool {
 /// costs the budget nothing. Outside a runtime it is always ready.
 #[inline]
 pub fn poll_proceed(cx: &mut Context<'_>) -> Poll<Proceed> {
-    if let Ok(SPENT) = LEFT.try_with(Cell::get) {
+    if LEFT.get() == SPENT {
         std::hint::cold_path();
         cx.waker().wake_by_ref();
         return Poll::Pending;
@@ -130,12 +128,10 @@ impl Proceed {
 
 #[inline]
 fn spend_ruio_step() {
-    let _ = LEFT.try_with(|left| {
-        let encoded = left.get();
-        if encoded > SPENT {
-            left.set(encoded - 1);
-        }
-    });
+    let encoded = LEFT.get();
+    if encoded > SPENT {
+        LEFT.set(encoded - 1);
+    }
 }
 
 /// Wraps a future so that each poll checks [`poll_proceed`] and spends a

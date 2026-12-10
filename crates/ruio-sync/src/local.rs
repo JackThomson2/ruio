@@ -61,6 +61,7 @@ impl WakerCell {
     /// Asks for `waker` to be woken by the next [`wake`](Self::wake). The
     /// caller then looks again for what it waits for, as cloning a waker
     /// can run any code.
+    #[inline]
     pub fn register(&self, waker: &Waker) {
         self.waiting.set(true);
         if self
@@ -78,10 +79,12 @@ impl WakerCell {
     }
 
     /// Wakes the registered waker, if its task waits.
+    #[inline]
     pub fn wake(&self) {
-        if !self.waiting.replace(false) {
+        if !self.waiting.get() {
             return;
         }
+        self.waiting.set(false);
         let Some(waker) = self.waker.borrow_mut().take() else {
             return;
         };
