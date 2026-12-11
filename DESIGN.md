@@ -4610,6 +4610,48 @@ The fork copies the page tables of all that is mapped, and its spawn and
 wait take 5.1 ms, where the clone's take 0.4 ms and those of a child that
 leads no session 0.3 ms; [Processes](#processes) has the spawn alone.
 
+`select ready`, `select recv`, the two `select` round trips, `join ready`,
+`try join ready` and the `task local` rows, added with the macros, set
+each against tokio's, over its own runtime's channels and cancellation
+token. `select ready` and `join ready` are the macros alone, over futures
+that are ready when first polled; `select recv` takes a message that is
+there from a channel, with a token's cancellation as the branch after it.
+The round trips are `unbounded channel` with that select in the echo
+task, which has to wait for each message: `select round trip` makes the
+token's wait anew each time round, and `select kept round trip` pins it
+outside the loop and selects on a reference to it. `task local poll`
+polls a scope whose future reads the value, of 8 bytes and of 128, and
+`task local read` reads one inside a scope. Medians of five runs taken
+in turns, on an idle core of a Xeon 8488C:
+
+| Step | tokio | ruio |
+|---|---:|---:|
+| unbounded channel | 2.10M | 7.52M (3.58×) |
+| select ready | 74.36M | 123.33M (1.66×) |
+| select recv | 11.37M | 26.09M (2.29×) |
+| select round trip | 1.74M | 5.85M (3.37×) |
+| select kept round trip | 1.89M | 7.38M (3.91×) |
+| join ready | 63.85M | 105.34M (1.65×) |
+| try join ready | 51.91M | 99.52M (1.92×) |
+| task local poll | 199.57M | 451.52M (2.26×) |
+| task local poll 128 | 62.98M | 431.20M (6.85×) |
+| task local read | 604.91M | 1072.87M (1.77×) |
+
+A step of `select ready` and `join ready` is mostly the timing loop's
+own. In a loop of nothing else, a select of two futures whose first is
+ready takes 1.9 ns against 12.5 for tokio's, which draws a random branch
+to begin with, and a join of three ready futures 7.5 ns against 12.3,
+where awaiting the three in turn takes 7.3: a poll that finds every
+future ready compiles to the same instructions as the awaits. In
+`select recv` the random branch is the token's every other time, whose
+wait tokio's select arms and drops for nothing. The round trips are the
+runtimes' and the channels' before they are the macros': against
+`unbounded channel`, the same echo without a select, the select costs
+ruio 22% with the token's wait made each time round and 2% with it kept,
+and tokio 17% and 10%. A task-local's poll costs tokio the more the
+larger the value, which it moves into a thread-local and out again, and
+ruio the same two writes of a pointer.
+
 `portable write read`, `round trip`, `portable round trip`, `hyper get` and
 `hyper get 16`, added with the portable sockets, measure them. `portable
 write read` is `write read` on a pair of portable streams, whose send and

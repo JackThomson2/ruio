@@ -66,7 +66,7 @@ macro_rules! pair {
     };
 }
 
-fn measure(load: &Load, step: impl AsyncFnMut()) -> io::Result<f64> {
+pub(super) fn measure(load: &Load, step: impl AsyncFnMut()) -> io::Result<f64> {
     rate(load.measure, step)
         .now_or_never()
         .ok_or_else(|| io::Error::other("a benchmark step did not finish on its driving poll"))

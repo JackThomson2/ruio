@@ -19,7 +19,9 @@ hyper-util = { version = "0.1.21", features = ["client-legacy", "http1", "tokio"
 libc.workspace = true
 ruio = { workspace = true, features = ["futures"] }
 ruio-compat = { workspace = true, features = ["client", "tokio", "tokio-reactor"] }
-tokio = { version = "1.53.1", features = ["fs", "io-util", "net", "process", "rt", "rt-multi-thread", "signal", "sync"] }
+# `macros` for `select!`, `join!`, `try_join!` and `task_local!`, which
+# ruio's are measured against.
+tokio = { version = "1.53.1", features = ["fs", "io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync"] }
 # For `UnboundedReceiverStream`, which gives tokio's channels the `Stream`
 # ruio's have.
 tokio-stream = { version = "0.1.17", default-features = false }

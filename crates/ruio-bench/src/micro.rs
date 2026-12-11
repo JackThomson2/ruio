@@ -202,6 +202,10 @@
 //! - `reactor child pipes`: `child pipes` polled by tokio's current-thread
 //!   runtime with the same reactor, against tokio's own pipes: what an MCP
 //!   server on a child's standard streams costs a tokio program.
+//! - `select ready`, `select recv`, `select round trip`, `select kept round
+//!   trip`, `join ready`, `try join ready`, `task local poll`, `task local
+//!   poll 128` and `task local read`: `select!`, `join!`, `try_join!` and
+//!   `task_local!` against tokio's; [`macros`] says what each step does.
 //! - `hyper get`: hyper-util's client sending GETs one at a time over one
 //!   pooled connection to a server thread on another core, which answers
 //!   each with five bytes: ruio's through `ruio_compat::client`'s connector
@@ -210,6 +214,7 @@
 //! - `hyper get 16`: the same from 16 tasks at once through one client and
 //!   its pool, the server a thread a connection over eight other cores.
 
+mod macros;
 pub(crate) mod portable_tcp;
 mod pty;
 pub(crate) mod sync;
@@ -687,6 +692,15 @@ pub(crate) const ALL: &[Micro] = &[
         ruio: ruio_hyper_get_many,
         tokio: Some(tokio_hyper_get_many),
     },
+    macros::SELECT_READY,
+    macros::SELECT_RECV,
+    macros::SELECT_ROUND_TRIP,
+    macros::SELECT_KEPT_ROUND_TRIP,
+    macros::JOIN_READY,
+    macros::TRY_JOIN_READY,
+    macros::TASK_LOCAL_POLL,
+    macros::TASK_LOCAL_POLL_128,
+    macros::TASK_LOCAL_READ,
 ];
 
 /// How many tasks `sleep` runs.
