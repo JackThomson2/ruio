@@ -172,7 +172,9 @@ runs on a fast core or an efficient one; at those two, a lower priority
 for the disk; and timer slack, 4 ms and 30 ms at those two, by which the
 ring's timer comes late as the thread's own sleeps do. The same hundred
 tasks woke one runtime 50% and 88% less often than at the default class.
-A setting the kernel lacks or refuses is left out.
+A setting the kernel lacks or refuses is left out. A child process spawned
+with `process::Command::qos` runs in a class as well, and at those two at
+a nice value of 10 and 19, which it has no need to take back.
 
 A sleep or interval given a tolerance with `set_tolerance` may end that
 much late, so that the runtime wakes once for the timers due within each

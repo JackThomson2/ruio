@@ -35,6 +35,7 @@ use std::ptr;
 
 use super::Spawned;
 use super::command::{Command, Repr, Stdio};
+use crate::Qos;
 
 /// The child's stack until it execs, of which it touches a page or two,
 /// above a page that faults if it runs over.
@@ -81,6 +82,9 @@ pub(super) struct Lead {
     /// The signal it is sent as the thread that spawned it exits, or zero
     /// for none.
     pub(super) death_signal: c_int,
+    /// The quality-of-service class it runs in, if not the spawning
+    /// thread's.
+    pub(super) qos: Option<Qos>,
 }
 
 /// What a command was given as one of its standard streams.
@@ -595,6 +599,9 @@ impl Plan {
             if unsafe { libc::getppid() } != self.parent {
                 return Err(libc::ESRCH);
             }
+        }
+        if let Some(qos) = self.lead.qos {
+            qos.enter_for_exec();
         }
         self.reset_signals()?;
         Err(self.exec_first())

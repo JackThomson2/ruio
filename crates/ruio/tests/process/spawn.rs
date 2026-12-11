@@ -469,6 +469,33 @@ async fn a_child_dies_with_the_thread_that_spawned_it() -> io::Result<()> {
     Ok(())
 }
 
+/// The nice value in a `stat` file of `/proc`: the nineteenth field, the
+/// seventeenth past the name in its brackets, which may have spaces.
+fn nice(stat: &str) -> i32 {
+    let fields = &stat[stat.rfind(')').unwrap()..];
+    fields.split_whitespace().nth(17).unwrap().parse().unwrap()
+}
+
+/// The child runs in the class the command gives it, by what a process
+/// reads of itself: its nice value and its timer slack.
+#[ruio::test]
+async fn a_child_runs_in_the_class_of_the_command() -> io::Result<()> {
+    let ours = nice(&fs::read_to_string("/proc/thread-self/stat")?);
+    for (qos, nice_value, slack) in [
+        (ruio::Qos::Utility, ours.max(10), "4000000"),
+        (ruio::Qos::Background, 19, "30000000"),
+    ] {
+        let output = Command::new("cat")
+            .args(["/proc/self/stat", "/proc/self/timerslack_ns"])
+            .qos(qos)
+            .output();
+        let output = String::from_utf8(within(output).await?.stdout).unwrap();
+        let (stat, timer_slack) = output.trim_end().rsplit_once('\n').unwrap();
+        assert_eq!((nice(stat), timer_slack), (nice_value, slack), "{qos:?}");
+    }
+    Ok(())
+}
+
 /// What ruio has not seen a command told it does not spawn itself, and so
 /// not as a session leader, rather than spawn it without.
 #[ruio::test]

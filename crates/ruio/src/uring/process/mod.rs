@@ -13,18 +13,18 @@
 //!
 //! A child that leads a session ([`setsid`](Command::setsid)), takes a
 //! terminal for it
-//! ([`controlling_terminal`](Command::controlling_terminal)), or dies with
-//! its parent ([`parent_death_signal`](Command::parent_death_signal)), is
-//! one the standard library could only fork, with a hook: a copy of the
-//! page tables of all the parent maps, made on the thread that spawns,
-//! which takes milliseconds of a parent of a few hundred megabytes. Such a
-//! command ruio spawns itself, with the clone `posix_spawn` makes, whose
-//! child does these things before it execs. It spawns what `Command` has
-//! seen: the command's streams have to be [`Stdio`]s made as ruio's, and
-//! the command one with no `pre_exec` hook, user or group, and with nothing
-//! set through [`as_std_mut`](Command::as_std_mut) or before it was made of
-//! a standard command. The spawn of any other fails, rather than fork after
-//! all.
+//! ([`controlling_terminal`](Command::controlling_terminal)), dies with
+//! its parent ([`parent_death_signal`](Command::parent_death_signal)) or
+//! runs in a class of its own ([`qos`](Command::qos)) is one the standard
+//! library could only fork, with a hook: a copy of the page tables of all
+//! the parent maps, made on the thread that spawns, which takes
+//! milliseconds of a parent of a few hundred megabytes. Such a command ruio
+//! spawns itself, with the clone `posix_spawn` makes, whose child does
+//! these things before it execs. It spawns what `Command` has seen: the
+//! command's streams have to be [`Stdio`]s made as ruio's, and the command
+//! one with no `pre_exec` hook, user or group, and with nothing set through
+//! [`as_std_mut`](Command::as_std_mut) or before it was made of a standard
+//! command. The spawn of any other fails, rather than fork after all.
 //!
 //! [`Child::wait`] tries to reap the child with a nonblocking `waitid(2)`.
 //! Only if the child is still running does it poll the pidfd on the ring,
@@ -110,6 +110,7 @@ use std::task::{Context, Poll};
 use ruio_uring::buf::{IoBuf, IoBufMut};
 use ruio_uring::{PortableFd, ReadyWait};
 
+use crate::Qos;
 use crate::io::{AsyncRead, AsyncWrite, Kind, Nonblocking, PortableRead, PortableWrite};
 
 #[path = "../../shared/process/command.rs"]
@@ -173,6 +174,18 @@ impl Command {
     /// [`setsid`](Self::setsid), ruio spawns the child itself.
     pub fn parent_death_signal(&mut self, signal: i32) -> &mut Self {
         self.native.lead.death_signal = signal;
+        self
+    }
+
+    /// Runs the child in the quality-of-service class `qos`, and with it
+    /// what the child starts: as [`Qos::enter_for_exec`] puts a process in
+    /// one, with what the class gives a thread and, at [`Qos::Utility`]
+    /// and [`Qos::Background`], a nice value of 10 and 19. A child given
+    /// no class runs as the thread that spawns it does.
+    ///
+    /// As with [`setsid`](Self::setsid), ruio spawns the child itself.
+    pub fn qos(&mut self, qos: Qos) -> &mut Self {
+        self.native.lead.qos = Some(qos);
         self
     }
 
