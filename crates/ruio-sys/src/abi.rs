@@ -1,4 +1,5 @@
-//! Structures and constants from `include/uapi/linux/io_uring.h`.
+//! Structures and constants from `include/uapi/linux/io_uring.h` and
+//! `include/uapi/linux/io_uring/query.h`.
 //!
 //! Names match the kernel's so that the header, the man pages and this crate
 //! can be read side by side.
@@ -195,6 +196,48 @@ pub struct io_uring_probe {
     pub resv2: [u32; 3],
     /// The per-opcode entries.
     pub ops: [io_uring_probe_op; 0],
+}
+
+/// One query for [`IORING_REGISTER_QUERY`]. Pass the first header as the
+/// argument and zero as the argument count.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct io_uring_query_hdr {
+    /// Address of the next header, or zero for the last.
+    pub next_entry: u64,
+    /// Address of the query's data, such as an [`io_uring_query_opcode`].
+    pub query_data: u64,
+    /// Which query to make.
+    pub query_op: u32,
+    /// Buffer size in bytes on entry, bytes returned on exit.
+    pub size: u32,
+    /// Zero on entry. The kernel writes a negative errno here on failure,
+    /// even when the system call succeeds.
+    pub result: i32,
+    /// Reserved.
+    pub __resv: [u32; 3],
+}
+
+/// The result of [`IO_URING_QUERY_OPCODES`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct io_uring_query_opcode {
+    /// Number of request opcodes, including any compiled out of this kernel.
+    pub nr_request_opcodes: u32,
+    /// Number of registration opcodes.
+    pub nr_register_opcodes: u32,
+    /// Supported `IORING_FEAT_*` bits.
+    pub feature_flags: u64,
+    /// Supported `IORING_SETUP_*` flags.
+    pub ring_setup_flags: u64,
+    /// Supported `IORING_ENTER_*` flags.
+    pub enter_flags: u64,
+    /// Supported `IOSQE_*` flags.
+    pub sqe_flags: u64,
+    /// Number of query opcodes.
+    pub nr_query_opcodes: u32,
+    /// Reserved.
+    pub __pad: u32,
 }
 
 /// Extended arguments of `io_uring_enter(2)`, with [`IORING_ENTER_EXT_ARG`].
@@ -1022,6 +1065,14 @@ consts! {
     pub const PROBE_OP_FLAGS: [u16] = [
         /// The kernel supports the opcode.
         IO_URING_OP_SUPPORTED = 1 << 0,
+    ];
+}
+
+consts! {
+    /// Queries for [`io_uring_query_hdr::query_op`].
+    pub const QUERY_OPCODES: [u32] = [
+        /// Return the opcode counts and supported flags in [`io_uring_query_opcode`].
+        IO_URING_QUERY_OPCODES = 0,
     ];
 }
 

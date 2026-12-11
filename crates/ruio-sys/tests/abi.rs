@@ -2,9 +2,9 @@
 //!
 //! The test writes a C program that prints the size, alignment and field
 //! offsets of each structure and the value of each constant, compiles it
-//! against `linux/io_uring.h`, and compares the output with the Rust
-//! definitions. Names the header does not contain (it may predate them) are
-//! skipped and listed.
+//! against `linux/io_uring.h` and, where present, `linux/io_uring/query.h`,
+//! and compares the output with the Rust definitions. Names the headers
+//! do not contain (they may predate them) are skipped and listed.
 //!
 //! The header is `$RUIO_UAPI_HEADER` if set, otherwise the running kernel's
 //! from its headers package, otherwise the copy in `/usr/include`. The C
@@ -158,6 +158,24 @@ const LAYOUTS: &[Layout] = &[
         resv2 => resv2,
         ops => ops,
     }),
+    layout!(io_uring_query_hdr, in_header: true, {
+        next_entry => next_entry,
+        query_data => query_data,
+        query_op => query_op,
+        size => size,
+        result => result,
+        __resv => __resv,
+    }),
+    layout!(io_uring_query_opcode, in_header: true, {
+        nr_request_opcodes => nr_request_opcodes,
+        nr_register_opcodes => nr_register_opcodes,
+        feature_flags => feature_flags,
+        ring_setup_flags => ring_setup_flags,
+        enter_flags => enter_flags,
+        sqe_flags => sqe_flags,
+        nr_query_opcodes => nr_query_opcodes,
+        __pad => __pad,
+    }),
     layout!(io_uring_getevents_arg, in_header: true, {
         sigmask => sigmask,
         sigmask_sz => sigmask_sz,
@@ -287,23 +305,35 @@ fn tables() -> Vec<(&'static str, Vec<(&'static str, u64)>)> {
         URING_CMD_FLAGS,
         SOCKET_URING_OPS,
         PROBE_OP_FLAGS,
+        QUERY_OPCODES,
         MISC_CONSTANTS,
     ]
 }
 
 /// A C program printing one `key value` line per check, with the value Rust
 /// expects for each key.
-struct Program<'a> {
-    header_text: &'a str,
+struct Program {
+    header_text: String,
     source: String,
     expected: Vec<(String, u64)>,
     skipped: Vec<String>,
 }
 
-impl<'a> Program<'a> {
-    fn new(header: &Path, header_text: &'a str) -> Self {
+impl Program {
+    fn new(header: &Path) -> Self {
         let mut source = String::from("#include <stddef.h>\n#include <stdio.h>\n");
-        writeln!(source, "#include \"{}\"", header.display()).unwrap();
+        let mut header_text = String::new();
+        let mut include = |path: &Path| {
+            let text = fs::read_to_string(path)
+                .unwrap_or_else(|err| panic!("reading {}: {err}", path.display()));
+            header_text.push_str(&text);
+            writeln!(source, "#include \"{}\"", path.display()).unwrap();
+        };
+        include(header);
+        let query = header.with_file_name("io_uring/query.h");
+        if query.is_file() {
+            include(&query);
+        }
         source.push_str("int main(void) {\n");
         Self {
             header_text,
@@ -315,7 +345,7 @@ impl<'a> Program<'a> {
 
     /// Whether the header declares `name`, or the check applies regardless.
     fn present(&mut self, name: &str, always: bool) -> bool {
-        let found = always || contains_word(self.header_text, name);
+        let found = always || contains_word(&self.header_text, name);
         if !found {
             self.skipped.push(name.to_owned());
         }
@@ -375,10 +405,7 @@ fn abi_matches_kernel_header() {
     let Some(header) = find_header() else {
         return skip("no linux/io_uring.h found; set RUIO_UAPI_HEADER");
     };
-    let header_text = fs::read_to_string(&header)
-        .unwrap_or_else(|err| panic!("reading {}: {err}", header.display()));
-
-    let mut program = Program::new(&header, &header_text);
+    let mut program = Program::new(&header);
     for layout in LAYOUTS {
         if !program.present(layout.name, !layout.in_header) {
             continue;
@@ -392,7 +419,8 @@ fn abi_matches_kernel_header() {
         );
         // The original NAPI ABI ended in a reserved u64. Its size and used
         // offsets are unchanged; newer headers split it into two u32s.
-        if name != "io_uring_napi" || contains_word(&header_text, "IO_URING_NAPI_TRACKING_DYNAMIC")
+        if name != "io_uring_napi"
+            || contains_word(&program.header_text, "IO_URING_NAPI_TRACKING_DYNAMIC")
         {
             program.check(
                 format!("align {name}"),
