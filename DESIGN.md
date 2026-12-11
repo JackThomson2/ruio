@@ -1152,8 +1152,12 @@ baseline are used only when probed.
   with no tolerance, under WSL 2, woke their runtime 2,004 times at the
   default class, 996 at `Utility` and 237 in the background, the sleeps
   ending 1.0, 2.5 and 9.6 ms late on average; spread over eight runtimes,
-  at 2,194, 1,001 and 242 distinct moments. Elsewhere a class changes
-  nothing.
+  at 2,194, 1,001 and 242 distinct moments. A process about to exec takes
+  nothing back, so `Qos::enter_for_exec` puts the calling thread in a
+  class for good and, at `Utility` and in the background, at a nice value
+  of 10 and 19 too: with system calls alone, and without the class ruio
+  keeps for the thread, for a child to call between its fork and its
+  exec. Elsewhere a class changes nothing.
   `Qos::raise` raises the calling thread's class to at least the requested
   one until its `!Send` `QosGuard` drops, without lowering a thread that is
   already at or above it. Live guards are counted per class in thread-local

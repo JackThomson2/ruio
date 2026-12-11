@@ -146,6 +146,23 @@ impl Qos {
         })
     }
 
+    /// Puts the calling thread in this class for good, as a process does
+    /// that is about to exec: a child between its fork and its exec, in a
+    /// `pre_exec` hook say, whose program then runs in the class, with
+    /// what it starts. It gives the thread what the class gives any (see
+    /// [`Qos`]) and, at [`Utility`](Self::Utility) and
+    /// [`Background`](Self::Background), a nice value of 10 and 19 if its
+    /// own is lower, which a thread could not take back and such a process
+    /// need not. What the kernel lacks or refuses is left as it was.
+    ///
+    /// It makes system calls and nothing else, and leaves the class ruio
+    /// remembers for the thread alone (see [`raise`](Self::raise)), so a
+    /// child may call it that shares its parent's memory until it execs.
+    #[cfg(target_os = "linux")]
+    pub fn enter_for_exec(self) {
+        system::enter_for_exec(self);
+    }
+
     /// Puts the calling thread in this class.
     pub(crate) fn apply(self) -> io::Result<()> {
         self.class().enter()

@@ -4,7 +4,8 @@
 //! kernel may end its timed waits to end them together with others, its
 //! timer slack; and its priority for the disk. Each is the thread's own,
 //! and one a thread may take back, unlike a higher nice value or
-//! `SCHED_IDLE`, which only a privileged thread may leave.
+//! `SCHED_IDLE`, which only a privileged thread may leave. A process about
+//! to exec takes nothing back, and has the nice value too.
 
 use std::io;
 use std::ptr;
@@ -54,10 +55,24 @@ const IO_IDLE: libc::c_int = 3 << 13;
 /// Every class sets each of them, the default class to the kernel's own,
 /// as a thread starts with its maker's.
 pub(super) fn enter(to: Qos, _from: Qos) -> io::Result<()> {
+    settle(to);
+    Ok(())
+}
+
+/// Puts the calling thread in `to` for good, as a process about to exec is
+/// put: as [`enter`] puts it and, at utility and in the background, at a
+/// nice value as well. It makes system calls alone, as a child must that
+/// shares its parent's memory until it execs.
+pub(super) fn enter_for_exec(to: Qos) {
+    settle(to);
+    renice(to);
+}
+
+/// Gives the calling thread each of the settings of `to`.
+fn settle(to: Qos) {
     clamp(to);
     slacken(to);
     prioritize_io(to);
-    Ok(())
 }
 
 /// Clamps the utilization the scheduler reckons the calling thread to
@@ -120,4 +135,23 @@ fn prioritize_io(qos: Qos) {
     // SAFETY: ioprio_set takes no pointer, and sets the calling thread's
     // priority alone.
     unsafe { libc::syscall(libc::SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0, priority) };
+}
+
+/// Raises the calling thread's nice value to 10 at utility and to 19 in the
+/// background, if it is lower: less of the processor beside others' work,
+/// which no thread can take back.
+fn renice(qos: Qos) {
+    let nice: libc::c_int = match qos {
+        Qos::UserInteractive | Qos::UserInitiated | Qos::Default => return,
+        Qos::Utility => 10,
+        Qos::Background => 19,
+    };
+    // SAFETY: getpriority takes two numbers, and touches no memory. The
+    // system call itself returns 20 less the nice value, so that none reads
+    // as its failure, as -1 does from the C library's function.
+    let rank = unsafe { libc::syscall(libc::SYS_getpriority, libc::PRIO_PROCESS, 0) };
+    if rank > libc::c_long::from(20 - nice) {
+        // SAFETY: setpriority takes three numbers, and touches no memory.
+        unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, nice) };
+    }
 }

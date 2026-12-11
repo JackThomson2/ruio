@@ -451,4 +451,40 @@ mod linux {
         .join()
         .unwrap();
     }
+
+    /// The calling thread's nice value: the system call returns 20 less.
+    fn nice() -> i64 {
+        // SAFETY: getpriority takes two numbers, and touches no memory.
+        20 - unsafe { libc::syscall(libc::SYS_getpriority, libc::PRIO_PROCESS, 0) }
+    }
+
+    #[test]
+    fn enter_for_exec_sets_a_nice_value_too_and_remembers_nothing() {
+        thread::spawn(|| {
+            let before = nice();
+            Qos::Utility.enter_for_exec();
+            let utility = settings();
+            assert_eq!((utility.0, utility.1), (4_000_000, 2 << 13 | 7));
+            assert_eq!(nice(), before.max(10));
+
+            Qos::Background.enter_for_exec();
+            let background = settings();
+            assert_eq!((background.0, background.1), (30_000_000, 3 << 13));
+            assert_eq!(nice(), 19);
+
+            // ruio still takes the thread for one of the default class,
+            // which a guard for a lower one has nothing to raise.
+            let guard = Qos::Utility.raise().unwrap();
+            assert_eq!(settings().0, 30_000_000);
+            drop(guard);
+            assert_eq!(settings().0, 30_000_000);
+
+            // The class's settings go back; the nice value cannot.
+            Qos::Default.enter_for_exec();
+            assert_eq!(settings().0, 50_000);
+            assert_eq!(nice(), 19);
+        })
+        .join()
+        .unwrap();
+    }
 }
