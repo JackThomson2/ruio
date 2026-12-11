@@ -12,7 +12,7 @@
 //! is made again once the socket is ready. A future that moves to another
 //! thread mid-wait takes the wait along, which its ring finishes, as for any
 //! portable operation. Each read and write that moves data spends a step of
-//! the task's budget ([`coop`](crate::coop)), so a peer that keeps a socket
+//! the task's budget ([`coop`]), so a peer that keeps a socket
 //! full cannot hold up the thread. Nothing is read but what a read returns,
 //! so a read dropped while it waits loses nothing.
 //!
