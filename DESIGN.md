@@ -901,6 +901,25 @@ baseline are used only when probed.
   budget before the others are asked would do so in every poll, so the
   poll after one that the budget cut short begins one future further on,
   and goes round.
+- `task_local!` declares a key for a value that a future and whatever it
+  awaits can read without being handed it: `KEY.scope(value, future)` is
+  a future that runs `future` with the value, and `KEY.with` reads it.
+  Tasks take turns on a thread, so the value cannot simply live in a
+  thread-local; tokio's lives in one for the length of a poll, swapped in
+  from the scope as the poll begins and out as it ends, which copies the
+  value twice a poll. Here the value stays in the scope, and a poll
+  writes a pointer to it into a thread-local of the key's and the pointer
+  that was there back as it returns: two writes of a word whatever the
+  value's size, and a read is a load of that word and a check that it is
+  not null. The scope publishes the pointer while its future is dropped
+  too, for destructors that read the value. The thread-local is a
+  constant of a type the macro declares beside the key and names it by,
+  as `FastPtr` is named by its backing, so that a read compiles to the
+  thread-local's load in whichever crate it is; a key that held the
+  thread-local would be asked for it through a pointer that no other
+  crate can see through. The cell is of a type only the module reads and
+  writes, so that what it reads is null or a live value's address
+  whoever declared the key.
 - Panics in tasks are caught and reported through `JoinError`; the payload
   only leaves by value, so `JoinError` is `Send + Sync`. Dropping the runtime
   drops every unfinished future on its thread before the driver drains their

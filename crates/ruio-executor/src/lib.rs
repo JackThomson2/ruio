@@ -54,6 +54,8 @@ thread pool (`blocking`, `spawn_blocking`) is omitted."
 //! that is always ready would keep the rest waiting. [`join!`] and
 //! [`try_join!`] run several futures on one task until all have finished,
 //! at the cost of awaiting them in turn when none has to wait.
+//! [`task_local!`] declares a value that a future and whatever it awaits
+//! can read without being handed it, which each task finds its own of.
 //!
 //! ```
 //! use std::time::Duration;
@@ -97,6 +99,7 @@ mod runtime;
 mod scheduler;
 mod select;
 mod task;
+pub mod task_local;
 pub mod time;
 mod wheel;
 

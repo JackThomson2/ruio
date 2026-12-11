@@ -215,7 +215,7 @@ pub use ruio_executor::{
 };
 #[cfg(not(ruio_single_threaded))]
 pub use ruio_executor::{blocking, spawn_blocking};
-pub use ruio_executor::{coop, sync, time};
+pub use ruio_executor::{coop, sync, task_local, time};
 pub use ruio_macros::{main, test};
 
 pub mod buf;
