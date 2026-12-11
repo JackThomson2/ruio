@@ -10,6 +10,9 @@ env:
   RUIO_REQUIRE_ABI_CHECK: "1"
   # Fail instead of skipping if a cross-check target is not installed.
   RUIO_REQUIRE_CROSS_CHECK: "1"
+  # Fail instead of skipping if the epoll engine's tests cannot hide
+  # epoll_pwait2 from themselves, or the kernel lacks it.
+  RUIO_REQUIRE_EPOLL_CHECKS: "1"
 
 jobs:
   check:

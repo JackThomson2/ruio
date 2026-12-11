@@ -53,6 +53,7 @@ crates/
   ruio-buf/       shared buffer traits, slices and aligned buffers; an optional thread-local pool
   ruio-iocp/      the I/O completion port engine of Windows; files, named pipes, TCP and UDP sockets, a pool of buffers; a proof of concept
   ruio-kqueue/    the kqueue engine of macOS, iOS and watchOS and descriptor readiness waits
+  ruio-epoll/     the epoll engine of Linux, for where io_uring cannot run; no I/O yet
   ruio-uring/     one ring: setup, SQ/CQ, operation table, Op<T> futures, pools,
                   registered buffers and files, capability probe; the io_uring engine
   ruio-executor/  per-thread scheduler, tasks, timer wheel, thread-per-core builder
@@ -1365,7 +1366,7 @@ TCP, UDP, descriptor and file I/O described below. Park runs no I/O.
   engine through the contract alone and fails where it breaks the
   contract in a way a test with no I/O can see: unparks lost or adding
   up, a timeout or a timer that ends a park early or never. The tests of
-  the driver, park, kqueue and the completion port run it.
+  the driver, park, kqueue, epoll and the completion port run it.
 - **macOS, iOS and watchOS: readiness, not completion.** Each runtime has its
   own kqueue. `kevent` waits for descriptor readiness, a timeout bounded by the
   next timer deadline, or an unpark via `EVFILT_USER`. `ruio::io::AsyncFd`
@@ -3039,7 +3040,7 @@ sketch's `send_all(chunk).timeout(d)` is `write_all(chunk).timeout(d)`;
   shutdown. Others check the blocking pool's queue (idle wake credits
   against retirement, the spinner's handoff) and job completion, the
   park engine's unpark handshake, the sticky unpark permit that the
-  kqueue and completion port engines share, the io_uring driver's unpark
+  kqueue, epoll and completion port engines share, the io_uring driver's unpark
   handshake with its work flag, its remote queue and foreign tickets,
   and `ruio`'s foreign registrations against reactor wakes and its
   signal handler's pending bits and eventfd. The first group runs on the

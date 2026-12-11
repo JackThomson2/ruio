@@ -17,6 +17,7 @@ ruio-buf = { path = "crates/ruio-buf", version = "0.0.0" }
 ruio-build = { path = "crates/ruio-build", version = "0.0.0" }
 ruio-compat = { path = "crates/ruio-compat", version = "0.0.0" }
 ruio-engine = { path = "crates/ruio-engine", version = "0.0.0" }
+ruio-epoll = { path = "crates/ruio-epoll", version = "0.0.0" }
 ruio-executor = { path = "crates/ruio-executor", version = "0.0.0" }
 ruio-iocp = { path = "crates/ruio-iocp", version = "0.0.0" }
 ruio-kqueue = { path = "crates/ruio-kqueue", version = "0.0.0" }
