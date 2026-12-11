@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Runs the checks CI runs: formatting, lints, tests and documentation, on the
-# io_uring engine and on the park engine, the adapters of ruio-compat that
-# Windows has on io_uring, and cross-target library builds.
+# io_uring engine and on the park and epoll engines, the adapters of
+# ruio-compat that Windows has on io_uring, and cross-target library builds.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -12,14 +12,27 @@ cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo test --workspace --all-features --locked
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked
 
-# The executor and ruio on Linux with the park engine instead of io_uring,
-# which shows that the executor needs nothing of an engine but the contract,
-# and that ruio offers its runtime without io_uring. The cfg changes every
-# unit's flags, so it builds in a target directory of its own.
-park=(env RUSTFLAGS="$park_cfg" CARGO_TARGET_DIR=target/park)
-"${park[@]}" cargo clippy -p ruio-sync -p ruio-executor -p ruio --all-targets --all-features --locked -- -D warnings
-"${park[@]}" cargo test -p ruio-sync -p ruio-executor -p ruio --all-features --locked
-"${park[@]}" RUSTDOCFLAGS="-D warnings" cargo doc -p ruio-sync -p ruio-executor -p ruio --all-features --no-deps --locked
+# The executor and ruio on Linux with another engine instead of io_uring:
+# park, which shows that the executor needs nothing of an engine but the
+# contract, and that ruio offers its runtime without io_uring; and epoll,
+# which a build asks for where io_uring cannot run. A cfg changes every
+# unit's flags, so each builds in a target directory of its own.
+for engine in park epoll; do
+    cfg="${engine}_cfg"
+    other=(env RUSTFLAGS="${!cfg}" CARGO_TARGET_DIR="target/$engine")
+    "${other[@]}" cargo clippy -p ruio-sync -p ruio-executor -p ruio --all-targets --all-features --locked -- -D warnings
+    "${other[@]}" cargo test -p ruio-sync -p ruio-executor -p ruio --all-features --locked
+    "${other[@]}" RUSTDOCFLAGS="-D warnings" cargo doc -p ruio-sync -p ruio-executor -p ruio --all-features --no-deps --locked
+done
+
+# A build for io_uring has nothing of epoll's among its dependencies, nor one
+# for epoll anything of io_uring's: neither compiles the other's engine.
+uring_deps=$(cargo tree -p ruio -e normal --prefix none --locked)
+epoll_deps=$(RUSTFLAGS="$epoll_cfg" cargo tree -p ruio -e normal --prefix none --locked)
+if grep -q '^ruio-epoll ' <<<"$uring_deps" || grep -Eq '^ruio-(uring|sys) ' <<<"$epoll_deps"; then
+    echo "error: a build for io_uring or for epoll depends on the other's engine" >&2
+    exit 1
+fi
 
 # ruio-compat's adapter for the engines whose streams lend themselves to
 # their own operations, which is the adapter on Windows, built for io_uring,

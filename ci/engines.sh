@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # What CI knows of the engines, in one place: the targets it cross-checks,
-# the crate of the engine each system builds, and the cfgs that choose the
-# park engine or ruio-compat's generic adapter instead. The scripts source
-# it, and the workflow runs it:
+# the crate of the engine each system builds, and the cfgs that choose
+# another engine, or ruio-compat's generic adapter, instead. The scripts
+# source it, and the workflow runs it:
 #
 #   ci/engines.sh cross-targets     the targets ci/check.sh lints unrun
 #   ci/engines.sh crate [TARGET]    the engine crate of TARGET, or the host's
@@ -38,10 +38,12 @@ engine_crate() {
     esac
 }
 
-# For RUSTFLAGS: the park engine in place of the target's own, the JS host
-# engine on wasm32-unknown-unknown, and ruio-compat's generic adapter in place
-# of the ring's.
+# For RUSTFLAGS: the park engine in place of the target's own, the epoll
+# engine in place of io_uring on Linux, the JS host engine on
+# wasm32-unknown-unknown, and ruio-compat's generic adapter in place of the
+# ring's.
 park_cfg='--cfg ruio_engine="park"'
+epoll_cfg='--cfg ruio_engine="epoll"'
 js_cfg='--cfg ruio_engine="js"'
 generic_cfg='--cfg ruio_compat="generic"'
 

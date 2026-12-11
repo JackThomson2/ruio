@@ -1427,6 +1427,10 @@ epoll none yet.
   `ruio` on it has what it has on park, the executor's API and the
   shared buffers. What it is to offer is the first column of the table
   below, on descriptor readiness, as kqueue offers it.
+  `ci/check.sh` lints, tests and documents the executor and `ruio` with
+  the cfg, as with park's, and fails if a build for io_uring has
+  `ruio-epoll` among its dependencies, or one for epoll `ruio-uring` or
+  `ruio-sys`.
 - **macOS, iOS and watchOS: readiness, not completion.** Each runtime has its
   own kqueue. `kevent` waits for descriptor readiness, a timeout bounded by the
   next timer deadline, or an unpark via `EVFILT_USER`. `ruio::io::AsyncFd`
