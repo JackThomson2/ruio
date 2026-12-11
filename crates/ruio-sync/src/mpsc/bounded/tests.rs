@@ -208,6 +208,41 @@ fn ring_handles_62_bit_sequence_wraparound() {
 }
 
 #[test]
+fn partial_batch_drain_rearms_remaining_sender() {
+    let (tx, mut rx) = channel(4);
+    for value in 0..4 {
+        tx.try_send(value).unwrap();
+    }
+    let mut sends = [4, 5, 6].map(|value| Box::pin(tx.send(value)));
+    let wakes = sends.each_mut().map(|send| {
+        let counter = Arc::new(WakeCounter::default());
+        let waker = Waker::from(counter.clone());
+        let mut cx = Context::from_waker(&waker);
+        assert!(send.as_mut().poll(&mut cx).is_pending());
+        counter
+    });
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut buf = Vec::new();
+
+    assert_eq!(rx.poll_recv_many(&mut cx, &mut buf, 2), Poll::Ready(2));
+    assert_eq!(buf, [0, 1]);
+    assert_eq!(tx.capacity(), 0);
+    assert_eq!(wakes[0].0.load(Ordering::Relaxed), 1);
+    assert_eq!(wakes[1].0.load(Ordering::Relaxed), 1);
+    assert_eq!(wakes[2].0.load(Ordering::Relaxed), 0);
+
+    // Neither of the first two senders has repolled to claim its grant.
+    assert_eq!(rx.try_recv(), Ok(2));
+    assert_eq!(wakes[2].0.load(Ordering::Relaxed), 1);
+    for send in &mut sends {
+        assert_eq!(send.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
+    }
+    for value in 3..7 {
+        assert_eq!(rx.try_recv(), Ok(value));
+    }
+}
+
+#[test]
 fn fifo_waiter_fairness_and_no_barge_in() {
     crate::test_rt::block_on(async {
         for cap in [1usize, 2, 3, 8, FLAT_MAX_CAP + 4] {

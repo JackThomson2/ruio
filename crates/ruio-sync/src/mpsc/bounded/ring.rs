@@ -40,6 +40,7 @@ const T_CLOSED: u64 = 2;
 const T_STEP: u64 = 4;
 pub(super) const T_SHIFT: u32 = 2;
 pub(super) const SEQ_MASK: u64 = (1u64 << 62) - 1;
+const H_WAITERS: u64 = 1 << 63;
 
 #[inline(always)]
 pub(super) fn seq_add(seq: u64, n: u64) -> u64 {
@@ -48,10 +49,10 @@ pub(super) fn seq_add(seq: u64, n: u64) -> u64 {
 
 #[inline(always)]
 pub(super) fn seq_diff(tail: u64, head: u64) -> u64 {
+    // The mask also strips H_WAITERS from a published head.
     tail.wrapping_sub(head) & SEQ_MASK
 }
 
-const TX_WAITERS: u8 = 2;
 const TX_CLOSED: u8 = 4;
 
 #[inline(always)]
@@ -126,6 +127,8 @@ pub(super) struct Ring<T> {
     mask: usize,
     slots: Box<[Slot<T>]>,
     pub(super) tail: Aligned<AtomicU64>,
+    // Only the receiver advances the sequence. A nonempty wait list has
+    // H_WAITERS set unless the receiver has consumed it and owes a wake pass.
     pub(super) head_pub: Aligned<AtomicU64>,
     tx_state: Aligned<AtomicU8>,
     pub(super) tx_count: Aligned<AtomicUsize>,
@@ -446,7 +449,7 @@ impl<T> Ring<T> {
             {
                 w.granted += 1;
                 if w.len == 0 {
-                    self.tx_state.0.fetch_and(!TX_WAITERS, Ordering::Release);
+                    self.clear_waiter_hint();
                 }
                 self.active_permits
                     .store(w.active_permits, Ordering::Release);
@@ -597,16 +600,16 @@ impl<T> Ring<T> {
                 return Poll::Ready(Err(()));
             }
             if w.len == 0 {
-                // Dekker pair with `Ring::publish_head`: publish `TX_WAITERS`,
-                // issue a `SeqCst` fence, then recheck `head_pub`.
-                self.tx_state.0.fetch_or(TX_WAITERS, Ordering::Relaxed);
-                fence(Ordering::SeqCst);
-                let head = self.head_pub.0.load(Ordering::Acquire);
+                // Either we acquire the head from an earlier publication or
+                // the next publication takes our hint and locks the wait list
+                // after we link the node. Hint changes are RMWs so Acquire
+                // still pairs with the receiver's Release through them.
+                let head = self.head_pub.0.fetch_or(H_WAITERS, Ordering::Acquire);
                 let res = w.reserved();
                 let cur_t = self.tail.0.load(Ordering::Relaxed);
                 let seq = cur_t >> T_SHIFT;
                 if seq_diff(seq, head) + (res as u64) < self.cap {
-                    self.tx_state.0.fetch_and(!TX_WAITERS, Ordering::Release);
+                    self.clear_waiter_hint();
                     let out = if FOR_PERMIT {
                         w.active_permits += 1;
                         self.active_permits
@@ -657,7 +660,7 @@ impl<T> Ring<T> {
                     // SAFETY: We hold `waiters.0` and verified `NODE_WAITING`.
                     let ow = unsafe { w.unlink(node) };
                     if w.len == 0 {
-                        self.tx_state.0.fetch_and(!TX_WAITERS, Ordering::Release);
+                        self.clear_waiter_hint();
                         if w.reserved() == 0 && !w.rx_closed {
                             self.tail.0.fetch_and(!T_SLOW, Ordering::Release);
                         }
@@ -681,7 +684,7 @@ impl<T> Ring<T> {
                             self.tail.0.fetch_and(!T_SLOW, Ordering::Release);
                         }
                     } else if w.len == 0 {
-                        self.tx_state.0.fetch_and(!TX_WAITERS, Ordering::Release);
+                        self.clear_waiter_hint();
                     }
                     (nw, None)
                 }
@@ -690,6 +693,11 @@ impl<T> Ring<T> {
         };
         drop(old_waker);
         wake(next_sender);
+    }
+
+    // Hold the waiter lock so clearing the hint cannot erase a registration.
+    fn clear_waiter_hint(&self) {
+        self.head_pub.0.fetch_and(!H_WAITERS, Ordering::Relaxed);
     }
 
     #[cold]
@@ -716,11 +724,10 @@ impl<T> Ring<T> {
                 w.granted += granted_now;
                 self.reserved.store(w.reserved(), Ordering::Release);
             }
-            if w.len == 0 {
-                self.tx_state.0.fetch_and(!TX_WAITERS, Ordering::Release);
-                if w.reserved() == 0 {
-                    self.tail.0.fetch_and(!T_SLOW, Ordering::Release);
-                }
+            if w.len != 0 {
+                // Re-arm under the lock so cancellation cannot clear the
+                // hint before we set it again.
+                self.head_pub.0.fetch_or(H_WAITERS, Ordering::Relaxed);
             }
         }
         wakes.wake_all();
@@ -728,9 +735,7 @@ impl<T> Ring<T> {
 
     #[inline(always)]
     fn publish_head(&self, new_head: u64) {
-        self.head_pub.0.store(new_head, Ordering::Release);
-        fence(Ordering::SeqCst);
-        if (self.tx_state.0.load(Ordering::Relaxed) & TX_WAITERS) != 0 {
+        if self.head_pub.0.swap(new_head, Ordering::Release) & H_WAITERS != 0 {
             self.wake_senders(new_head);
         }
     }
@@ -800,6 +805,9 @@ impl<T> Ring<T> {
             let first_close = !w.rx_closed;
             if first_close {
                 self.tx_state.0.store(TX_CLOSED, Ordering::Release);
+                if w.len != 0 {
+                    self.clear_waiter_hint();
+                }
                 // SAFETY: We hold `waiters.0`.
                 unsafe { w.close_all(&mut wakes) };
             }
