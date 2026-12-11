@@ -29,6 +29,9 @@ thread_local! {
     /// `UNLIMITED` outside a budget, otherwise `SPENT` plus the steps left.
     /// Neither sentinel moves when a previously obtained step is spent.
     static LEFT: Cell<u8> = const { Cell::new(UNLIMITED) };
+
+    /// How many passes the thread's scheduler has begun.
+    static PASS: Cell<u32> = const { Cell::new(0) };
 }
 
 /// Runs `poll`, a poll of a task or of the future given to `block_on`,
@@ -48,6 +51,25 @@ pub fn budgeted<R>(poll: impl FnOnce() -> R) -> R {
     let before = LEFT.replace(SPENT + BUDGET);
     let _restore = Restore(before);
     poll()
+}
+
+/// Counts a pass of the thread's scheduler over its ready tasks, which the
+/// scheduler calls as it begins one.
+#[inline]
+pub fn next_pass() {
+    PASS.set(PASS.get().wrapping_add(1));
+}
+
+/// How many passes the thread's scheduler has begun, modulo 2^32: the same
+/// for every poll of a pass, and zero where no scheduler counts them.
+///
+/// A combinator that prefers one of its futures takes turns by it: preferring
+/// another on one pass in so many costs the others a read of this, and every
+/// task of the thread changes its preference at once, so that none can keep
+/// in step with the count and never see it change.
+#[inline]
+pub fn pass() -> u32 {
+    PASS.get()
 }
 
 /// Returns `true` when the calling thread is currently polling inside a
@@ -90,6 +112,26 @@ pub fn poll_proceed(cx: &mut Context<'_>) -> Poll<Proceed> {
     #[cfg(not(feature = "tokio-coop"))]
     {
         Poll::Ready(Proceed(()))
+    }
+}
+
+/// Whether the poll may still take a step. Once it may not, every primitive
+/// asked is `Pending` whatever it holds, so a combinator that finds its
+/// futures pending cannot tell from them which are ready; it can tell from
+/// this that the task's next poll is the time to ask them in another order.
+/// Outside a runtime there is always a step.
+#[inline]
+pub fn has_budget_remaining() -> bool {
+    if LEFT.get() == SPENT {
+        return false;
+    }
+    #[cfg(feature = "tokio-coop")]
+    {
+        tokio::task::coop::has_budget_remaining()
+    }
+    #[cfg(not(feature = "tokio-coop"))]
+    {
+        true
     }
 }
 
@@ -193,6 +235,29 @@ mod tests {
             assert_eq!(spend_up_to(BUDGET), BUDGET - 1);
         });
         assert_eq!(spend_up_to(BUDGET + 1), BUDGET + 1);
+    }
+
+    #[test]
+    fn a_spent_budget_is_reported_until_the_next_poll() {
+        assert!(has_budget_remaining());
+        budgeted(|| {
+            assert_eq!(spend_up_to(BUDGET - 1), BUDGET - 1);
+            assert!(has_budget_remaining());
+            assert_eq!(spend_up_to(1), 1);
+            assert!(!has_budget_remaining());
+            assert_eq!(spend_up_to(1), 0);
+        });
+        assert!(has_budget_remaining());
+        budgeted(|| assert!(has_budget_remaining()));
+    }
+
+    #[test]
+    fn passes_are_counted_per_thread() {
+        let before = pass();
+        next_pass();
+        assert_eq!(pass(), before.wrapping_add(1));
+        #[cfg(not(target_family = "wasm"))]
+        std::thread::spawn(|| assert_eq!(pass(), 0)).join().unwrap();
     }
 
     #[test]

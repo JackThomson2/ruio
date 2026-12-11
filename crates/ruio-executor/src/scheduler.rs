@@ -798,8 +798,11 @@ impl Scheduler {
         None
     }
 
+    /// Begins a pass: how many polls it may run, counted for the futures
+    /// that take turns by the pass ([`coop::pass`](ruio_sync::coop::pass)).
     #[inline]
     fn take_budget(&self) -> usize {
+        crate::coop::next_pass();
         let budget = self.budget.get();
         if budget < BUDGET {
             self.budget.set((budget * 2).min(BUDGET));

@@ -15,6 +15,12 @@
 //! a read of a nonblocking socket that finds data waiting, or a future of
 //! its own that wraps a queue.
 //!
+//! A future that waits on several others and finds them all pending asks
+//! [`has_budget_remaining`] why: once the budget is spent every primitive
+//! is pending, ready or not, and the task's next poll is the time to ask
+//! them in another order, so that one that is always ready does not keep
+//! the rest waiting.
+//!
 //! ```
 //! use std::collections::VecDeque;
 //! use std::future::poll_fn;
@@ -41,5 +47,5 @@
 //! # });
 //! ```
 
-pub(crate) use ruio_sync::coop::budgeted;
-pub use ruio_sync::coop::{Proceed, poll_proceed};
+pub use ruio_sync::coop::{Proceed, has_budget_remaining, poll_proceed};
+pub(crate) use ruio_sync::coop::{budgeted, next_pass};
