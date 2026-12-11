@@ -21,7 +21,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
-use super::{Instant, Sleep, deadline_after, sleep_until};
+use super::{Instant, Sleep, deadline_after, later, sleep_until};
 
 /// Ticks every `period`, the first tick at once.
 ///
@@ -227,14 +227,4 @@ impl MissedTickBehavior {
             }
         }
     }
-}
-
-/// The instant `duration` after `instant`, or a century after it if that
-/// is later than an `Instant` can hold.
-#[inline]
-fn later(instant: Instant, duration: Duration) -> Instant {
-    instant
-        .checked_add(duration)
-        .or_else(|| instant.checked_add(Duration::from_secs(100 * 365 * 24 * 60 * 60)))
-        .unwrap_or(instant)
 }

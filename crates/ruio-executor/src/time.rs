@@ -531,10 +531,17 @@ impl From<Elapsed> for io::Error {
 /// The instant `duration` from now, or a century from now if that is later
 /// than an `Instant` can hold.
 fn deadline_after(duration: Duration) -> Instant {
-    let now = Instant::now();
-    now.checked_add(duration)
-        .or_else(|| now.checked_add(Duration::from_secs(100 * 365 * 24 * 60 * 60)))
-        .unwrap_or(now)
+    later(Instant::now(), duration)
+}
+
+/// The instant `duration` after `instant`, or a century after it if that
+/// is later than an `Instant` can hold.
+#[inline]
+fn later(instant: Instant, duration: Duration) -> Instant {
+    instant
+        .checked_add(duration)
+        .or_else(|| instant.checked_add(Duration::from_secs(100 * 365 * 24 * 60 * 60)))
+        .unwrap_or(instant)
 }
 
 /// `duration` in whole ticks, or as many as a slack can hold.
