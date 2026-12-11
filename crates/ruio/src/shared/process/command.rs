@@ -4,13 +4,88 @@ use std::future::poll_fn;
 use std::io;
 use std::mem::MaybeUninit;
 #[cfg(unix)]
+use std::os::fd::OwnedFd;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::pin::pin;
-use std::process::{ExitStatus, Output, Stdio};
+use std::process::{ExitStatus, Output};
 use std::task::{Context, Poll, ready};
 
 use super::{Child, ChildStderr, ChildStdout};
+
+/// What one of a child's standard streams is. This is the standard
+/// library's [`Stdio`](std::process::Stdio) as a type of ruio's. Whatever
+/// converts to the standard library's converts to it, and is the standard
+/// library's still, which does not say what it holds. One made here, by
+/// [`piped`](Self::piped), [`null`](Self::null), [`inherit`](Self::inherit)
+/// or [`fd`](Self::fd), does, so that a [`Command`] can read its streams
+/// back.
+#[derive(Debug)]
+pub struct Stdio(pub(super) Repr);
+
+/// What a [`Stdio`] was made as.
+#[derive(Debug)]
+pub(super) enum Repr {
+    Inherit,
+    Null,
+    Piped,
+    /// A descriptor, which the command has from then on.
+    #[cfg(unix)]
+    Fd(OwnedFd),
+    /// The standard library's, which only it can read.
+    Std(std::process::Stdio),
+}
+
+impl Stdio {
+    /// A new pipe between the child and the parent, whose end of it the
+    /// [`Child`] has.
+    #[must_use]
+    pub fn piped() -> Self {
+        Self(Repr::Piped)
+    }
+
+    /// The null device: nothing to read, and nowhere for what is written.
+    #[must_use]
+    pub fn null() -> Self {
+        Self(Repr::Null)
+    }
+
+    /// The parent's own stream.
+    #[must_use]
+    pub fn inherit() -> Self {
+        Self(Repr::Inherit)
+    }
+
+    /// The descriptor `fd`, which the command has from then on: a file, an
+    /// end of a pipe, a terminal.
+    #[cfg(unix)]
+    #[must_use]
+    pub fn fd(fd: impl Into<OwnedFd>) -> Self {
+        Self(Repr::Fd(fd.into()))
+    }
+
+    /// The standard library's `Stdio` that this one is.
+    #[must_use]
+    pub fn into_std(self) -> std::process::Stdio {
+        match self.0 {
+            Repr::Inherit => std::process::Stdio::inherit(),
+            Repr::Null => std::process::Stdio::null(),
+            Repr::Piped => std::process::Stdio::piped(),
+            #[cfg(unix)]
+            Repr::Fd(fd) => fd.into(),
+            Repr::Std(stdio) => stdio,
+        }
+    }
+}
+
+/// Whatever makes the standard library's `Stdio` makes this one, as the
+/// standard library's: its own `Stdio`, a file, a descriptor, a pipe.
+impl<T: Into<std::process::Stdio>> From<T> for Stdio {
+    fn from(stream: T) -> Self {
+        Self(Repr::Std(stream.into()))
+    }
+}
 
 /// A process to spawn. Arguments, environment, working directory and
 /// inherited standard streams follow [`std::process::Command`].
@@ -79,22 +154,28 @@ impl Command {
 
     /// Sets standard input. [`Stdio::piped`] makes the parent's end available in [`Child::stdin`].
     pub fn stdin(&mut self, cfg: impl Into<Stdio>) -> &mut Self {
-        self.std.stdin(cfg);
-        self.stdio_set[0] = true;
-        self
+        self.stream(0, cfg.into())
     }
 
     /// Sets standard output. [`Stdio::piped`] makes the parent's end available in [`Child::stdout`].
     pub fn stdout(&mut self, cfg: impl Into<Stdio>) -> &mut Self {
-        self.std.stdout(cfg);
-        self.stdio_set[1] = true;
-        self
+        self.stream(1, cfg.into())
     }
 
     /// Sets standard error. [`Stdio::piped`] makes the parent's end available in [`Child::stderr`].
     pub fn stderr(&mut self, cfg: impl Into<Stdio>) -> &mut Self {
-        self.std.stderr(cfg);
-        self.stdio_set[2] = true;
+        self.stream(2, cfg.into())
+    }
+
+    /// Sets the standard stream the child has as descriptor `index`.
+    fn stream(&mut self, index: usize, stdio: Stdio) -> &mut Self {
+        let stdio = stdio.into_std();
+        match index {
+            0 => self.std.stdin(stdio),
+            1 => self.std.stdout(stdio),
+            _ => self.std.stderr(stdio),
+        };
+        self.stdio_set[index] = true;
         self
     }
 

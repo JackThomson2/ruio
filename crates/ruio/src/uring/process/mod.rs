@@ -55,10 +55,8 @@
 //!
 //! ```no_run
 //! # ruio::Runtime::new().unwrap().block_on(async {
-//! use std::process::Stdio;
-//!
 //! use ruio::io::AsyncRead;
-//! use ruio::process::Command;
+//! use ruio::process::{Command, Stdio};
 //!
 //! let mut child = Command::new("sh")
 //!     .args(["-c", "echo hello; sleep 1 & wait"])
@@ -102,7 +100,7 @@ use crate::io::{AsyncRead, AsyncWrite, Kind, Nonblocking, PortableRead, Portable
 #[path = "../../shared/process/command.rs"]
 mod command;
 mod reaper;
-pub use command::Command;
+pub use command::{Command, Stdio};
 
 /// The flag of `pidfd_send_signal(2)` that sends the signal to the process
 /// group the pidfd's process leads (Linux 6.9).

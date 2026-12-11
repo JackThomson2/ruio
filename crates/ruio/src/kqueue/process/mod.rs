@@ -24,7 +24,7 @@ mod command;
 mod pipe;
 mod reaper;
 
-pub use command::Command;
+pub use command::{Command, Stdio};
 pub use pipe::{ChildStderr, ChildStdin, ChildStdout, PipeRead, PipeWrite};
 use reaper::{Process, Reaper};
 

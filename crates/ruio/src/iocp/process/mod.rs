@@ -52,10 +52,8 @@
 //!
 //! ```
 //! # ruio::Runtime::new().unwrap().block_on(async {
-//! use std::process::Stdio;
-//!
 //! use ruio::io::AsyncRead;
-//! use ruio::process::Command;
+//! use ruio::process::{Command, Stdio};
 //!
 //! let mut child = Command::new("cmd")
 //!     .args(["/d", "/c", "echo", "hello"])
@@ -101,7 +99,7 @@ use crate::io::{
 
 #[path = "../../shared/process/command.rs"]
 mod command;
-pub use command::Command;
+pub use command::{Command, Stdio};
 
 impl Command {
     /// Adds `arg` to the command line as it is, with no quoting, as the

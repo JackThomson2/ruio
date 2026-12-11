@@ -151,6 +151,42 @@ async fn output_collects_both_streams_with_no_input() -> io::Result<()> {
     Ok(())
 }
 
+/// A stream given as a descriptor, which the command keeps: the pipe ends
+/// for its reader once the command has gone too.
+#[ruio::test]
+async fn a_descriptor_is_a_childs_stream() -> io::Result<()> {
+    use std::io::Read;
+
+    let (mut read, write) = io::pipe()?;
+    let mut command = shell("echo there");
+    command.stdout(ruio::process::Stdio::fd(write));
+    assert!(within(command.status()).await?.success());
+    drop(command);
+    let mut out = String::new();
+    read.read_to_string(&mut out)?;
+    assert_eq!(out, "there\n");
+    Ok(())
+}
+
+/// Whatever the standard library takes for a stream is one here, passed on
+/// by a function generic over it too, as a command that wraps this one and
+/// another runtime's passes its own on.
+#[ruio::test]
+async fn a_stream_is_whatever_the_standard_library_takes() -> io::Result<()> {
+    fn pass_on(command: &mut Command, cfg: impl Into<Stdio>) {
+        command.stdout(cfg);
+    }
+    let (mut read, write) = io::pipe()?;
+    let mut command = shell("echo there");
+    pass_on(&mut command, write);
+    assert!(within(command.status()).await?.success());
+    drop(command);
+    let mut out = String::new();
+    io::Read::read_to_string(&mut read, &mut out)?;
+    assert_eq!(out, "there\n");
+    Ok(())
+}
+
 /// A megabyte through `cat`, written by one task while another reads, so
 /// that neither pipe's buffer stalls the child.
 #[ruio::test]

@@ -2669,9 +2669,9 @@ a read that took more than the caller has goes there too.
 
 ## Processes
 
-`ruio::process` has `Command`, `Child`, and the pipes `ChildStdin`,
-`ChildStdout` and `ChildStderr`; a `Child` and every future in it are
-`Send`.
+`ruio::process` has `Command`, `Stdio`, `Child`, and the pipes
+`ChildStdin`, `ChildStdout` and `ChildStderr`; a `Child` and every future
+in it are `Send`.
 
 - `Command` wraps the standard library's, with its settings and defaults,
   and spawns as it does: with `posix_spawn(3)`, a clone that shares the
@@ -2680,6 +2680,11 @@ a read that took more than the caller has goes there too.
   which costs the more the more memory the parent maps. `process_group`
   keeps the fast way. The child's pidfd is opened at once; unreaped, the
   child cannot have given its number to another process.
+- A stream is given as a `Stdio` of ruio's. Whatever converts to the
+  standard library's converts to it and is the standard library's still,
+  which keeps what it holds to itself; one made by ruio's own `piped`,
+  `null`, `inherit` or `fd` says what it is. A command takes either, and
+  hands the standard library its own.
 - `wait` closes the child's input, as the standard library does, then
   calls `try_wait` to reap with a nonblocking `waitid(2)` and cache the
   status. If the child is still running, `wait` uses a portable
