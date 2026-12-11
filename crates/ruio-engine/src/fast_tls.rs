@@ -9,10 +9,15 @@
 //! standard `thread_local!` if the OS ABI does not match.
 //!
 //! On Linux (ELF local-exec TLS), WebAssembly, Miri, and Loom builds,
-//! [`FastPtr`] forwards directly to the provided `thread_local!`.
+//! [`FastPtr`] forwards directly to the `thread_local!` its [`Backing`]
+//! names. A type names it, rather than a reference in the slot, so that the
+//! key is a constant wherever the slot is used: a key read out of the slot is
+//! called through its accessor pointer, which the compiler cannot inline and,
+//! outside the crate that declares the slot, cannot even resolve.
 
 use std::cell::Cell;
 use std::fmt;
+use std::marker::PhantomData;
 use std::thread::LocalKey;
 
 #[cfg(all(
@@ -34,8 +39,8 @@ mod os {
     const UNINIT: usize = 0;
     const FALLBACK: usize = usize::MAX;
 
-    /// A thread-local `*const ()` slot backed by a verified OS TSD/TEB slot
-    /// with a portable `thread_local!` fallback.
+    /// A thread-local `*const ()` slot backed by a verified OS TSD/TEB slot,
+    /// with the `thread_local!` its caller names as the portable fallback.
     pub(super) struct Slot {
         /// `UNINIT` before first `set`, `FALLBACK` if direct TSD/TEB probing
         /// failed, or the verified byte offset into TSD / TEB.
@@ -43,25 +48,19 @@ mod os {
         /// OS TLS key (`pthread_key_t` on macOS, `TlsAlloc` index on Windows).
         key: AtomicUsize,
         init: OnceLock<()>,
-        fallback: &'static LocalKey<Cell<*const ()>>,
     }
 
-    // SAFETY: `offset`, `key`, and `init` coordinate one-time initialization
-    // across threads; every thread reads/writes only its own TSD/TEB entry.
-    unsafe impl Sync for Slot {}
-
     impl Slot {
-        pub(super) const fn new(fallback: &'static LocalKey<Cell<*const ()>>) -> Self {
+        pub(super) const fn new() -> Self {
             Self {
                 offset: AtomicUsize::new(UNINIT),
                 key: AtomicUsize::new(0),
                 init: OnceLock::new(),
-                fallback,
             }
         }
 
         #[inline(always)]
-        pub(super) fn get(&self) -> *const () {
+        pub(super) fn get(&self, backing: &'static LocalKey<Cell<*const ()>>) -> *const () {
             // `Relaxed` is sound: `offset` is written at most once after
             // `OnceLock` initialization, any thread that called `set` already
             // synchronized with `init_slot`, and `read_direct(offset)` only
@@ -78,17 +77,17 @@ mod os {
             if offset == UNINIT {
                 return ptr::null();
             }
-            self.get_fallback()
+            Self::get_fallback(backing)
         }
 
         #[cold]
         #[inline(never)]
-        fn get_fallback(&self) -> *const () {
-            self.fallback.get()
+        fn get_fallback(backing: &'static LocalKey<Cell<*const ()>>) -> *const () {
+            backing.get()
         }
 
         #[inline]
-        pub(super) fn set(&self, value: *const ()) {
+        pub(super) fn set(&self, backing: &'static LocalKey<Cell<*const ()>>, value: *const ()) {
             let mut offset = self.offset.load(Ordering::Acquire);
             if offset == UNINIT {
                 offset = self.init_slot();
@@ -99,7 +98,7 @@ mod os {
                 // `init_slot` and stays valid for the process lifetime.
                 unsafe { write_os(key, value.cast::<c_void>()) };
             } else {
-                self.fallback.set(value);
+                backing.set(value);
             }
         }
 
@@ -296,56 +295,100 @@ mod os {
     use std::cell::Cell;
     use std::thread::LocalKey;
 
-    pub(super) struct Slot {
-        fallback: &'static LocalKey<Cell<*const ()>>,
-    }
+    /// The `thread_local!` its caller names, and nothing of its own.
+    pub(super) struct Slot;
 
-    // SAFETY: `LocalKey` is `Sync` and accesses only the current thread's cell.
-    unsafe impl Sync for Slot {}
+    // A key kept in the slot would be read out of it on every access and
+    // called through, which the compiler cannot inline: the slot holds
+    // nothing, and the key stays a constant of the code that uses it.
+    const _: () = assert!(size_of::<super::FastPtr<()>>() == 0);
 
     impl Slot {
-        pub(super) const fn new(fallback: &'static LocalKey<Cell<*const ()>>) -> Self {
-            Self { fallback }
+        pub(super) const fn new() -> Self {
+            Self
         }
 
         #[inline(always)]
-        pub(super) fn get(&self) -> *const () {
-            self.fallback.get()
+        pub(super) fn get(&self, backing: &'static LocalKey<Cell<*const ()>>) -> *const () {
+            backing.get()
         }
 
         #[inline(always)]
-        pub(super) fn set(&self, value: *const ()) {
-            self.fallback.set(value);
+        pub(super) fn set(&self, backing: &'static LocalKey<Cell<*const ()>>, value: *const ()) {
+            backing.set(value);
         }
     }
 }
 
-/// A thread-local `*const ()` slot with a verified direct TSD/TEB read path on
-/// macOS ARM64 and Windows x86-64, and a standard `thread_local!` backing
-/// elsewhere.
-pub struct FastPtr(os::Slot);
+/// The `thread_local!` that backs a [`FastPtr`]: all there is to the slot
+/// where it has no direct read path, and what the slot falls back to where
+/// the probe for one fails. A type names it for one slot, as two slots of the
+/// same backing would share its key.
+///
+/// ```
+/// use std::cell::Cell;
+/// use std::ptr;
+/// use std::thread::LocalKey;
+///
+/// use ruio_engine::{Backing, FastPtr};
+///
+/// thread_local! {
+///     static FALLBACK: Cell<*const ()> = const { Cell::new(ptr::null()) };
+/// }
+///
+/// struct Fallback;
+///
+/// impl Backing for Fallback {
+///     const KEY: &'static LocalKey<Cell<*const ()>> = &FALLBACK;
+/// }
+///
+/// static CURRENT: FastPtr<Fallback> = FastPtr::new();
+///
+/// assert!(CURRENT.get().is_null());
+/// ```
+pub trait Backing {
+    /// The key, whose value is null on every thread until set.
+    const KEY: &'static LocalKey<Cell<*const ()>>;
+}
 
-impl FastPtr {
-    /// Creates a fast pointer slot with `fallback` as its portable
+/// A thread-local `*const ()` slot with a verified direct TSD/TEB read path on
+/// macOS ARM64 and Windows x86-64, and the `thread_local!` of its [`Backing`]
+/// elsewhere.
+pub struct FastPtr<B> {
+    slot: os::Slot,
+    backing: PhantomData<B>,
+}
+
+impl<B: Backing> FastPtr<B> {
+    /// Creates a fast pointer slot with `B`'s key as its portable
     /// `thread_local!` backing.
-    pub const fn new(fallback: &'static LocalKey<Cell<*const ()>>) -> Self {
-        Self(os::Slot::new(fallback))
+    pub const fn new() -> Self {
+        Self {
+            slot: os::Slot::new(),
+            backing: PhantomData,
+        }
     }
 
     /// Reads the calling thread's current pointer value, or null if unset.
     #[inline(always)]
     pub fn get(&self) -> *const () {
-        self.0.get()
+        self.slot.get(B::KEY)
     }
 
     /// Sets the calling thread's pointer value.
     #[inline]
     pub fn set(&self, value: *const ()) {
-        self.0.set(value);
+        self.slot.set(B::KEY, value);
     }
 }
 
-impl fmt::Debug for FastPtr {
+impl<B: Backing> Default for FastPtr<B> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<B> fmt::Debug for FastPtr<B> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FastPtr").finish_non_exhaustive()
     }
@@ -355,14 +398,21 @@ impl fmt::Debug for FastPtr {
 mod tests {
     use std::cell::Cell;
     use std::ptr;
+    use std::thread::LocalKey;
 
-    use super::FastPtr;
+    use super::{Backing, FastPtr};
 
     thread_local! {
         static TEST_FALLBACK: Cell<*const ()> = const { Cell::new(ptr::null()) };
     }
 
-    static TEST_SLOT: FastPtr = FastPtr::new(&TEST_FALLBACK);
+    struct TestFallback;
+
+    impl Backing for TestFallback {
+        const KEY: &'static LocalKey<Cell<*const ()>> = &TEST_FALLBACK;
+    }
+
+    static TEST_SLOT: FastPtr<TestFallback> = FastPtr::new();
 
     #[test]
     fn fast_ptr_is_thread_local_and_starts_null() {
@@ -379,7 +429,7 @@ mod tests {
                 all(target_os = "windows", target_arch = "x86_64"),
             )
         ))]
-        assert!(TEST_SLOT.0.is_direct());
+        assert!(TEST_SLOT.slot.is_direct());
 
         #[cfg(not(ruio_single_threaded))]
         std::thread::spawn(move || {

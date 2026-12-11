@@ -9,9 +9,12 @@ use std::ptr;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::thread::LocalKey;
 use std::time::{Duration, Instant};
 
-use ruio_engine::{Build, Engine, FastPtr, LocalWaker, ParkPermit, Unpark, WakeTimers, Window};
+use ruio_engine::{
+    Backing, Build, Engine, FastPtr, LocalWaker, ParkPermit, Unpark, WakeTimers, Window,
+};
 
 use crate::portable::ready::{self, Afd};
 use crate::portable::wait::Waits;
@@ -72,10 +75,17 @@ thread_local! {
     static CURRENT_FALLBACK: Cell<*const ()> = const { Cell::new(ptr::null()) };
 }
 
+/// Names [`CURRENT_FALLBACK`] as what backs [`CURRENT`].
+struct CurrentFallback;
+
+impl Backing for CurrentFallback {
+    const KEY: &'static LocalKey<Cell<*const ()>> = &CURRENT_FALLBACK;
+}
+
 /// The engine the thread entered last, as a raw strong `Rc<Inner>` pointer
 /// (or null if none is entered), for what is made on the thread without being
 /// handed one.
-static CURRENT: FastPtr = FastPtr::new(&CURRENT_FALLBACK);
+static CURRENT: FastPtr<CurrentFallback> = FastPtr::new();
 
 /// An engine on an I/O completion port; see the [crate] documentation.
 ///

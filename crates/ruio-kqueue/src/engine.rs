@@ -9,10 +9,12 @@ use std::ptr;
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak as SyncWeak};
+#[cfg(target_pointer_width = "64")]
+use std::thread::LocalKey;
 use std::time::{Duration, Instant};
 
 #[cfg(target_pointer_width = "64")]
-use ruio_engine::FastPtr;
+use ruio_engine::{Backing, FastPtr};
 use ruio_engine::{Build, Engine, LocalWaker, ParkPermit, Unpark, WakeTimers, Window};
 
 use crate::portable::{PORTABLE, PortableWaits};
@@ -30,8 +32,17 @@ thread_local! {
     static CURRENT_ID: Cell<u64> = const { Cell::new(0) };
 }
 
+/// Names [`CURRENT_ID_FALLBACK`] as what backs [`CURRENT_ID_FAST`].
 #[cfg(target_pointer_width = "64")]
-static CURRENT_ID_FAST: FastPtr = FastPtr::new(&CURRENT_ID_FALLBACK);
+struct CurrentIdFallback;
+
+#[cfg(target_pointer_width = "64")]
+impl Backing for CurrentIdFallback {
+    const KEY: &'static LocalKey<Cell<*const ()>> = &CURRENT_ID_FALLBACK;
+}
+
+#[cfg(target_pointer_width = "64")]
+static CURRENT_ID_FAST: FastPtr<CurrentIdFallback> = FastPtr::new();
 
 #[inline(always)]
 fn current_id_get() -> u64 {

@@ -39,7 +39,7 @@ use std::io;
 use std::task::RawWakerVTable;
 use std::time::Duration;
 
-pub use fast_tls::FastPtr;
+pub use fast_tls::{Backing, FastPtr};
 pub use permit::ParkPermit;
 pub use wake::WakeTimers;
 

@@ -13,8 +13,9 @@ use crate::scheduler::{Scheduler, Shared};
 mod active {
     use std::cell::Cell;
     use std::ptr;
+    use std::thread::LocalKey;
 
-    use ruio_engine::FastPtr;
+    use ruio_engine::{Backing, FastPtr};
 
     use crate::scheduler::Scheduler;
 
@@ -22,7 +23,14 @@ mod active {
         static FALLBACK: Cell<*const ()> = const { Cell::new(ptr::null()) };
     }
 
-    static ACTIVE: FastPtr = FastPtr::new(&FALLBACK);
+    /// Names [`FALLBACK`] as what backs [`ACTIVE`].
+    struct Fallback;
+
+    impl Backing for Fallback {
+        const KEY: &'static LocalKey<Cell<*const ()>> = &FALLBACK;
+    }
+
+    static ACTIVE: FastPtr<Fallback> = FastPtr::new();
 
     #[inline(always)]
     pub(super) fn get() -> *const Scheduler {
