@@ -158,11 +158,6 @@
 //!   a wake and a run.
 //! - `cancel`: arm a wait for a token's cancellation by polling it once,
 //!   then drop it.
-//! - `pin`: a future of 4 KiB that does nothing, from a function the
-//!   compiler cannot see into, as it cannot into a library's that builds a
-//!   connection's, pinned with the runtime's `pin!` in its `let` form and
-//!   awaited, by a task. ruio's has the function write the future into the
-//!   task's state; tokio's has it written to the stack, and moves it.
 //! - `spawn wait`: `/bin/true` spawned and waited for: `posix_spawn(3)`, a
 //!   pidfd, and a wait the kernel completes on the ring as the child exits,
 //!   then the reap. The child inherits the runtime's CPU, so the parent is
@@ -209,8 +204,9 @@
 //!   server on a child's standard streams costs a tokio program.
 //! - `select ready`, `select recv`, `select round trip`, `select kept round
 //!   trip`, `join ready`, `try join ready`, `task local poll`, `task local
-//!   poll 128` and `task local read`: `select!`, `join!`, `try_join!` and
-//!   `task_local!` against tokio's; [`macros`] says what each step does.
+//!   poll 128`, `task local read` and `pin`: `select!`, `join!`,
+//!   `try_join!`, `task_local!` and `pin!` against tokio's; [`macros`] says
+//!   what each step does.
 //! - `hyper get`: hyper-util's client sending GETs one at a time over one
 //!   pooled connection to a server thread on another core, which answers
 //!   each with five bytes: ruio's through `ruio_compat::client`'s connector
@@ -232,11 +228,11 @@ use std::io;
 use std::mem;
 use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::pin::{Pin, pin};
+use std::pin::pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, mpsc as std_mpsc};
-use std::task::{Context, Poll};
+use std::task::Poll;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -612,11 +608,6 @@ pub(crate) const ALL: &[Micro] = &[
         tokio: Some(tokio_cancel),
     },
     Micro {
-        name: "pin",
-        ruio: ruio_pin,
-        tokio: Some(tokio_pin),
-    },
-    Micro {
         name: "spawn wait",
         ruio: ruio_spawn_wait,
         tokio: Some(tokio_spawn_wait),
@@ -711,6 +702,7 @@ pub(crate) const ALL: &[Micro] = &[
     macros::TASK_LOCAL_POLL,
     macros::TASK_LOCAL_POLL_128,
     macros::TASK_LOCAL_READ,
+    macros::PIN,
 ];
 
 /// How many tasks `sleep` runs.
@@ -3052,63 +3044,6 @@ fn tokio_cancel(load: &Load) -> io::Result<f64> {
             arm_and_drop(token.cancelled()).await;
         })
         .await)
-    })
-}
-
-/// How big the future that `pin` pins is: a page, as the buffer of a task
-/// that reads into one of its own is.
-const PINNED: usize = 4096;
-
-/// A future of [`PINNED`] bytes, unwritten as a task's buffer is before
-/// its first poll, that is ready at once.
-struct Idle([mem::MaybeUninit<u8>; PINNED]);
-
-impl Idle {
-    /// The function that makes one, as the compiler sees a library's that
-    /// it has not inlined: a call, which returns the future whole.
-    fn constructor() -> fn() -> Self {
-        black_box(|| Self([mem::MaybeUninit::uninit(); PINNED]))
-    }
-}
-
-impl Future for Idle {
-    type Output = ();
-
-    /// Ready at once, having read the future as far as the compiler can
-    /// tell, as a poll reads its own.
-    fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
-        black_box(&self.0);
-        Poll::Ready(())
-    }
-}
-
-/// An [`Idle`] made, pinned with the runtime's `pin!` and awaited, by a
-/// task, whose state the pinned future is in as it is in a server's.
-fn ruio_pin(load: &Load) -> io::Result<f64> {
-    let measure = load.measure;
-    let make = Idle::constructor();
-    ruio_runtime()?.block_on(async move {
-        let pinning = ruio::spawn(rate(measure, async move || {
-            ruio::pin! {
-                let idle = make();
-            }
-            idle.await;
-        }));
-        pinning.await.map_err(io::Error::other)
-    })
-}
-
-fn tokio_pin(load: &Load) -> io::Result<f64> {
-    let measure = load.measure;
-    let make = Idle::constructor();
-    tokio_runtime()?.block_on(async move {
-        let pinning = tokio::spawn(rate(measure, async move || {
-            tokio::pin! {
-                let idle = make();
-            }
-            idle.await;
-        }));
-        pinning.await.map_err(io::Error::other)
     })
 }
 

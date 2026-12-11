@@ -1,5 +1,5 @@
-//! `select!`, `join!`, `try_join!` and `task_local!` against tokio's, each
-//! over its own runtime's channels and cancellation token.
+//! `select!`, `join!`, `try_join!`, `task_local!` and `pin!` against
+//! tokio's, each over its own runtime's channels and cancellation token.
 //!
 //! `select ready` and `join ready` are the macros alone, over futures that
 //! are ready when first polled and that the compiler cannot see into.
@@ -11,10 +11,17 @@
 //! reference, the wait first. `task local poll` polls a scope whose future
 //! reads the value and is pending, with a value of 8 bytes and one of 128;
 //! `task local read` reads a value inside a scope.
+//!
+//! `pin` makes a future of 4 KiB that does nothing, with a function the
+//! compiler cannot see into, as it cannot into a library's that builds a
+//! connection's, pins it with the `let` form of `pin!` and awaits it, in a
+//! task. ruio's has the function write the future into the task's state;
+//! tokio's has it written to the stack, and moves it.
 
 use std::future::{Future, poll_fn};
 use std::hint::black_box;
 use std::io;
+use std::mem::MaybeUninit;
 use std::pin::{Pin, pin};
 use std::task::{Context, Poll};
 
@@ -25,7 +32,7 @@ use super::{Micro, rate};
 
 mod on_ruio {
     pub(super) use ruio::sync::{CancellationToken, mpsc};
-    pub(super) use ruio::{join, select, spawn, task_local, try_join};
+    pub(super) use ruio::{join, pin, select, spawn, task_local, try_join};
 
     pub(super) fn runtime() -> std::io::Result<ruio::Runtime> {
         ruio::Runtime::new()
@@ -34,7 +41,7 @@ mod on_ruio {
 
 mod on_tokio {
     pub(super) use tokio::sync::mpsc;
-    pub(super) use tokio::{join, select, spawn, task_local, try_join};
+    pub(super) use tokio::{join, pin, select, spawn, task_local, try_join};
     pub(super) use tokio_util::sync::CancellationToken;
 
     pub(super) fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
@@ -240,4 +247,47 @@ pub(super) const TASK_LOCAL_READ: Micro = pair!("task local read", |rt, load| {
         )
         .now_or_never()
         .ok_or_else(|| io::Error::other("a benchmark step did not finish on its driving poll"))
+});
+
+/// How big the future that `pin` pins is: a page, as the buffer of a task
+/// that reads into one of its own is.
+const PINNED: usize = 4096;
+
+/// A future of [`PINNED`] bytes, unwritten as a task's buffer is before
+/// its first poll, that is ready at once.
+struct Idle([MaybeUninit<u8>; PINNED]);
+
+impl Idle {
+    /// The function that makes one, as the compiler sees a library's that
+    /// it has not inlined: a call, which returns the future whole.
+    fn constructor() -> fn() -> Self {
+        black_box(|| Self([MaybeUninit::uninit(); PINNED]))
+    }
+}
+
+impl Future for Idle {
+    type Output = ();
+
+    /// Ready at once, having read the future as far as the compiler can
+    /// tell, as a poll reads its own.
+    fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
+        black_box(&self.0);
+        Poll::Ready(())
+    }
+}
+
+/// The timed loop is a task's, and not `measure`'s, so that the pinned
+/// future is in a task's state, as it is in a server's.
+pub(super) const PIN: Micro = pair!("pin", |rt, load| {
+    let measure = load.measure;
+    let make = Idle::constructor();
+    rt::runtime()?.block_on(async move {
+        let pinning = rt::spawn(rate(measure, async move || {
+            rt::pin! {
+                let idle = make();
+            }
+            idle.await;
+        }));
+        pinning.await.map_err(io::Error::other)
+    })
 });
