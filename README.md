@@ -551,6 +551,9 @@ On a Xeon Platinum 8488C with Linux 7.0, over loopback (see
   awaited make 2.9 times the round trips of tokio's `spawn_blocking`, 858k
   a second with the pool and the runtime spinning, and a directory of a
   thousand entries lists 2.4 times as fast as through `tokio::fs::read_dir`.
+  `pin!` pins a 4 KiB future in the task's state as a library's function
+  builds it there, in 2 ns, where tokio's `pin!` has it built on the stack
+  and copies it, in 26.
   Nothing blocks the runtime's thread: host names resolve and directories
   are read on the blocking pool, directories read ahead so that a task
   taking the entries waits for the pool once. A relay between two

@@ -1340,7 +1340,10 @@ baseline are used only when probed.
   that borrowed it, would be free to move once that had ended. The
   standard library's `pin!` evaluates in place as well, but inside a
   labelled block, which its value cannot `break` or `continue` out of as
-  a value of tokio's can, so ruio's pins by hand.
+  a value of tokio's can, so ruio's pins by hand. In `ruio-bench micro` a
+  task pins a 4 KiB future from a function the compiler cannot see into,
+  and awaits it, 567M times a second, against 38M through tokio's (see
+  [The runtime itself](#the-runtime-itself)).
 
 ### Keeping work stealing possible
 
@@ -4752,6 +4755,30 @@ nothing. A first version made every read and write under the reactor's
 readiness, and the pipes ran 1.5% slower than through the foreign ring;
 what they lack against tokio's own pipes is ruio's owned-buffer futures
 over the system calls, the same on the foreign ring.
+
+`pin`, added with `ruio::pin!`, measures the copy that pinning a future in
+the place it is made in saves. The future is 4 KiB that nothing has
+written, as a task's buffer is before its first poll, and is ready at
+once; it comes from a function the compiler cannot see into, as it cannot
+into a library's that builds a connection's future, and a task pins it
+with the runtime's `pin!` in its `let` form and awaits it. Medians of
+fifteen runs taken in turns, on CPU 6, with the host quiet (a load average
+of 6):
+
+| Step | tokio | ruio |
+|---|---:|---:|
+| pin | 38.2M | 567M (14.83×) |
+
+A step takes 1.8 ns with ruio's macro, the call and the poll, and 26 ns
+with tokio's, which has the function write the future into the poll's
+stack frame and copies its 4 KiB from there into the task's state; three
+such passes put tokio's at 37M to 42M and ruio's at 567M to 576M. The gain
+is the copy, so it is as large as the future: 2 ns for 64 bytes and 100 ns
+for 16 KiB, in a harness of its own. There is none where the compiler sees
+into the constructor, as it does into an `async fn`'s, and builds the
+future in the task's state under either macro, though a debug build
+copies there too; and none for a value pinned by its name, `pin!(name)`,
+which both macros move once.
 
 ### Portable TCP receive
 
