@@ -439,6 +439,36 @@ async fn kill_on_drop_kills_the_group_of_a_session_leader() -> io::Result<()> {
     Ok(())
 }
 
+/// A child is sent the signal it is to die by as the thread that spawned
+/// it exits, and not while that thread lives. It need lead no session
+/// for ruio to spawn it, in the group the command gives it.
+#[ruio::test]
+async fn a_child_dies_with_the_thread_that_spawned_it() -> io::Result<()> {
+    let mut command = shell("exec /bin/sleep 30");
+    command.parent_death_signal(libc::SIGTERM);
+    let mut child = thread::spawn(move || command.spawn()).join().unwrap()?;
+    let status = within(child.wait()).await?;
+    assert_eq!(status.signal(), Some(libc::SIGTERM));
+
+    let before = forks();
+    let mut child = shell("exec /bin/sleep 30")
+        .parent_death_signal(libc::SIGTERM)
+        .process_group(0)
+        .spawn()?;
+    assert_eq!(forks(), before);
+    let pid = child.id().unwrap().cast_signed();
+    // SAFETY: getpgid reads a process's group.
+    assert_eq!(unsafe { libc::getpgid(pid) }, pid, "it leads its group");
+    // SAFETY: getsid reads a process's session.
+    assert_ne!(unsafe { libc::getsid(pid) }, pid, "and no session");
+    assert!(child.try_wait()?.is_none(), "its thread lives");
+    within(child.kill()).await?;
+
+    let err = shell("exit 0").parent_death_signal(-1).spawn().unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
+    Ok(())
+}
+
 /// What ruio has not seen a command told it does not spawn itself, and so
 /// not as a session leader, rather than spawn it without.
 #[ruio::test]

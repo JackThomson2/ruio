@@ -78,6 +78,9 @@ pub(super) struct Lead {
     /// Whether it takes the terminal on its standard input as its
     /// session's.
     pub(super) terminal: bool,
+    /// The signal it is sent as the thread that spawned it exits, or zero
+    /// for none.
+    pub(super) death_signal: c_int,
 }
 
 /// What a command was given as one of its standard streams.
@@ -220,6 +223,7 @@ pub(super) fn spawn(command: &Command) -> io::Result<Spawned> {
         streams: streams.theirs,
         pgroup: native.pgroup,
         lead: native.lead,
+        parent: std::process::id().cast_signed(),
         blocked: blocked.0,
         error: 0,
     };
@@ -526,6 +530,9 @@ struct Plan {
     streams: [Option<RawFd>; 3],
     pgroup: Option<libc::pid_t>,
     lead: Lead,
+    /// The parent, without which a child that is to die with it does not
+    /// exec.
+    parent: libc::pid_t,
     /// The signals the spawning thread has blocked, which the child has
     /// blocked as it execs.
     blocked: libc::sigset_t,
@@ -576,6 +583,18 @@ impl Plan {
             // SAFETY: TIOCSCTTY takes a number, not a pointer: zero, to take
             // the terminal only if no session has it.
             check(unsafe { libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY as _, 0) })?;
+        }
+        if self.lead.death_signal != 0 {
+            let signal = libc::c_ulong::from(self.lead.death_signal.cast_unsigned());
+            // SAFETY: PR_SET_PDEATHSIG takes a signal's number.
+            check(unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, signal) })?;
+            // A parent that died before the kernel was asked sends nothing
+            // now. The spawning thread waits for the exec, so it is with
+            // its whole process that it has died.
+            // SAFETY: getppid takes nothing.
+            if unsafe { libc::getppid() } != self.parent {
+                return Err(libc::ESRCH);
+            }
         }
         self.reset_signals()?;
         Err(self.exec_first())

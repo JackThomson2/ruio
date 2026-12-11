@@ -11,18 +11,20 @@
 //! as long as the `Child` lives, so signalling it never reaches another
 //! process that took its number.
 //!
-//! A child that leads a session ([`setsid`](Command::setsid)), and takes a
+//! A child that leads a session ([`setsid`](Command::setsid)), takes a
 //! terminal for it
-//! ([`controlling_terminal`](Command::controlling_terminal)), is one the
-//! standard library could only fork, with a hook: a copy of the page tables
-//! of all the parent maps, made on the thread that spawns, which takes
-//! milliseconds of a parent of a few hundred megabytes. Such a command ruio
-//! spawns itself, with the clone `posix_spawn` makes, whose child does
-//! these things before it execs. It spawns what `Command` has seen: the
-//! command's streams have to be [`Stdio`]s made as ruio's, and the command
-//! one with no `pre_exec` hook, user or group, and with nothing set through
-//! [`as_std_mut`](Command::as_std_mut) or before it was made of a standard
-//! command. The spawn of any other fails, rather than fork after all.
+//! ([`controlling_terminal`](Command::controlling_terminal)), or dies with
+//! its parent ([`parent_death_signal`](Command::parent_death_signal)), is
+//! one the standard library could only fork, with a hook: a copy of the
+//! page tables of all the parent maps, made on the thread that spawns,
+//! which takes milliseconds of a parent of a few hundred megabytes. Such a
+//! command ruio spawns itself, with the clone `posix_spawn` makes, whose
+//! child does these things before it execs. It spawns what `Command` has
+//! seen: the command's streams have to be [`Stdio`]s made as ruio's, and
+//! the command one with no `pre_exec` hook, user or group, and with nothing
+//! set through [`as_std_mut`](Command::as_std_mut) or before it was made of
+//! a standard command. The spawn of any other fails, rather than fork after
+//! all.
 //!
 //! [`Child::wait`] tries to reap the child with a nonblocking `waitid(2)`.
 //! Only if the child is still running does it poll the pidfd on the ring,
@@ -155,6 +157,22 @@ impl Command {
     /// the child itself.
     pub fn controlling_terminal(&mut self, take: bool) -> &mut Self {
         self.native.lead.terminal = take;
+        self
+    }
+
+    /// Has the kernel send the child `signal` as the thread that spawns it
+    /// exits, with `PR_SET_PDEATHSIG`, so that the child does not outlive
+    /// its parent; zero, as at first, asks for no signal. The thread is
+    /// what the kernel takes for the parent: it exits with its process,
+    /// but before it too, as a runtime's thread does when the runtime is
+    /// dropped. A child whose parent dies as it is spawned does not exec.
+    ///
+    /// The signal is the child's alone, not what it starts in its turn,
+    /// and the kernel forgets it if the child execs a program that runs as
+    /// another user or group, a set-user-ID one say. As with
+    /// [`setsid`](Self::setsid), ruio spawns the child itself.
+    pub fn parent_death_signal(&mut self, signal: i32) -> &mut Self {
+        self.native.lead.death_signal = signal;
         self
     }
 
