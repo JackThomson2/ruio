@@ -11,6 +11,19 @@
 //! as long as the `Child` lives, so signalling it never reaches another
 //! process that took its number.
 //!
+//! A child that leads a session ([`setsid`](Command::setsid)), and takes a
+//! terminal for it
+//! ([`controlling_terminal`](Command::controlling_terminal)), is one the
+//! standard library could only fork, with a hook: a copy of the page tables
+//! of all the parent maps, made on the thread that spawns, which takes
+//! milliseconds of a parent of a few hundred megabytes. Such a command ruio
+//! spawns itself, with the clone `posix_spawn` makes, whose child does
+//! these things before it execs. It spawns what `Command` has seen: the
+//! command's streams have to be [`Stdio`]s made as ruio's, and the command
+//! one with no `pre_exec` hook, user or group, and with nothing set through
+//! [`as_std_mut`](Command::as_std_mut) or before it was made of a standard
+//! command. The spawn of any other fails, rather than fork after all.
+//!
 //! [`Child::wait`] tries to reap the child with a nonblocking `waitid(2)`.
 //! Only if the child is still running does it poll the pidfd on the ring,
 //! retrying the reap when notified. No thread blocks or handles `SIGCHLD`
@@ -100,6 +113,7 @@ use crate::io::{AsyncRead, AsyncWrite, Kind, Nonblocking, PortableRead, Portable
 #[path = "../../shared/process/command.rs"]
 mod command;
 mod reaper;
+mod spawn;
 pub use command::{Command, Stdio};
 
 /// The flag of `pidfd_send_signal(2)` that sends the signal to the process
@@ -113,24 +127,57 @@ const READABLE: u32 = libc::POLLIN as u32;
 const WRITABLE: u32 = libc::POLLOUT as u32;
 
 impl Command {
-    /// Spawns the child, as the standard library does, and opens its pidfd.
+    /// Makes the child the leader of a new session, with `setsid(2)`, if
+    /// `setsid` is true: one with no controlling terminal, in which the
+    /// child leads a process group as well, so that
+    /// [`Child::signal_group`] and [`kill_on_drop`](Self::kill_on_drop)
+    /// reach it and what it starts.
+    ///
+    /// The standard library has a child do this in a
+    /// [`pre_exec`](Self::pre_exec) hook, for which it forks. ruio spawns
+    /// the child itself instead, without a fork, and can spawn only a
+    /// command it has seen whole (see the [module](self)): for any other,
+    /// [`spawn`](Self::spawn) fails with `InvalidInput`.
+    pub fn setsid(&mut self, setsid: bool) -> &mut Self {
+        self.native.lead.session = setsid;
+        self
+    }
+
+    /// Makes the terminal on the child's standard input the controlling
+    /// terminal of the session it leads, with `TIOCSCTTY`, if `take` is
+    /// true: for a child spawned with [`setsid`](Self::setsid) on a
+    /// terminal, the secondary end of a pseudo-terminal say, which then
+    /// gets the terminal's signals and opens it as `/dev/tty`.
+    ///
+    /// The spawn fails with `EPERM` if the child leads no session, or the
+    /// terminal is another session's, and with `ENOTTY` if its standard
+    /// input is no terminal. As with [`setsid`](Self::setsid), ruio spawns
+    /// the child itself.
+    pub fn controlling_terminal(&mut self, take: bool) -> &mut Self {
+        self.native.lead.terminal = take;
+        self
+    }
+
+    /// Spawns the child, and has its pidfd: as the standard library spawns
+    /// it, after which the pidfd is opened, or with a clone of ruio's own,
+    /// which the pidfd comes from, if the child is to do what the standard
+    /// library would fork for (see the [module](self)).
     ///
     /// # Errors
     ///
     /// What spawning reports, such as `NotFound` for a program that is not
     /// there, and what `pidfd_open(2)` does; a child whose pidfd cannot be
-    /// opened is killed and reaped.
+    /// opened is killed and reaped. `InvalidInput` for a command ruio is
+    /// to spawn itself and has not seen whole.
     pub fn spawn(&mut self) -> io::Result<Child> {
-        let mut child = self.std.spawn()?;
-        let pid = child.id();
-        let pidfd = match pidfd_open(pid) {
-            Ok(pidfd) => pidfd,
-            Err(err) => {
-                // Not to be waited for here, it is not left running either.
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(err);
-            }
+        let Spawned {
+            pid,
+            pidfd,
+            pipes: [stdin, stdout, stderr],
+        } = if self.native.leads() {
+            spawn::spawn(self)?
+        } else {
+            self.spawn_std()?
         };
         let mut spawned = Child {
             pid,
@@ -143,11 +190,44 @@ impl Command {
         };
         // A pipe that cannot be made nonblocking leaves the child to its
         // `Drop`, which reaps it, or has it killed.
-        spawned.stdin = child.stdin.take().map(ChildStdin::try_from).transpose()?;
-        spawned.stdout = child.stdout.take().map(ChildStdout::try_from).transpose()?;
-        spawned.stderr = child.stderr.take().map(ChildStderr::try_from).transpose()?;
+        spawned.stdin = stdin.map(ChildStdin::new).transpose()?;
+        spawned.stdout = stdout.map(ChildStdout::new).transpose()?;
+        spawned.stderr = stderr.map(ChildStderr::new).transpose()?;
         Ok(spawned)
     }
+
+    /// Spawns the child as the standard library does, and opens its pidfd.
+    fn spawn_std(&mut self) -> io::Result<Spawned> {
+        let mut child = self.std.spawn()?;
+        let pid = child.id();
+        let pidfd = match pidfd_open(pid) {
+            Ok(pidfd) => pidfd,
+            Err(err) => {
+                // Not to be waited for here, it is not left running either.
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err);
+            }
+        };
+        Ok(Spawned {
+            pid,
+            pidfd,
+            pipes: [
+                child.stdin.take().map(OwnedFd::from),
+                child.stdout.take().map(OwnedFd::from),
+                child.stderr.take().map(OwnedFd::from),
+            ],
+        })
+    }
+}
+
+/// A child as it was spawned, either way.
+struct Spawned {
+    pid: u32,
+    pidfd: OwnedFd,
+    /// The parent's ends of the pipes to the child's standard input, output
+    /// and error, blocking still.
+    pipes: [Option<OwnedFd>; 3],
 }
 
 /// A spawned child process, which [`Command::spawn`] makes.
@@ -408,6 +488,15 @@ pub struct ChildStdin {
 }
 
 impl ChildStdin {
+    /// Takes over the parent's end of the pipe, the writing one, which it
+    /// makes nonblocking.
+    fn new(pipe: OwnedFd) -> io::Result<Self> {
+        Ok(Self {
+            pipe: Nonblocking::new(pipe, Kind::Pipe)?,
+            wait: ReadyWait::new(),
+        })
+    }
+
     /// Writes `buf`'s initialized bytes, or as many as the pipe has room
     /// for, waiting for room if it has none.
     pub fn write<B: IoBuf>(&self, buf: B) -> PortableWrite<'_, B> {
@@ -495,10 +584,7 @@ impl TryFrom<std::process::ChildStdin> for ChildStdin {
     type Error = io::Error;
 
     fn try_from(stdin: std::process::ChildStdin) -> io::Result<Self> {
-        Ok(Self {
-            pipe: Nonblocking::new(stdin.into(), Kind::Pipe)?,
-            wait: ReadyWait::new(),
-        })
+        Self::new(stdin.into())
     }
 }
 
@@ -596,6 +682,15 @@ pub struct ChildStdout {
 }
 
 impl ChildStdout {
+    /// Takes over the parent's end of the pipe, the reading one, which it
+    /// makes nonblocking.
+    fn new(pipe: OwnedFd) -> io::Result<Self> {
+        Ok(Self {
+            pipe: Nonblocking::new(pipe, Kind::Pipe)?,
+            wait: PipeReadWait::default(),
+        })
+    }
+
     /// Reads into `buf`, up to its capacity, what has arrived, waiting for
     /// something to if nothing has; 0 bytes at the end, once the child, and
     /// whatever else holds the pipe, has closed it.
@@ -626,10 +721,7 @@ impl TryFrom<std::process::ChildStdout> for ChildStdout {
     type Error = io::Error;
 
     fn try_from(stdout: std::process::ChildStdout) -> io::Result<Self> {
-        Ok(Self {
-            pipe: Nonblocking::new(stdout.into(), Kind::Pipe)?,
-            wait: PipeReadWait::default(),
-        })
+        Self::new(stdout.into())
     }
 }
 
@@ -641,6 +733,15 @@ pub struct ChildStderr {
 }
 
 impl ChildStderr {
+    /// Takes over the parent's end of the pipe, the reading one, which it
+    /// makes nonblocking.
+    fn new(pipe: OwnedFd) -> io::Result<Self> {
+        Ok(Self {
+            pipe: Nonblocking::new(pipe, Kind::Pipe)?,
+            wait: PipeReadWait::default(),
+        })
+    }
+
     /// Reads into `buf`, up to its capacity; see [`ChildStdout::read`].
     pub fn read<B: IoBufMut>(&self, buf: B) -> PortableRead<'_, B> {
         self.pipe.read(buf)
@@ -669,10 +770,7 @@ impl TryFrom<std::process::ChildStderr> for ChildStderr {
     type Error = io::Error;
 
     fn try_from(stderr: std::process::ChildStderr) -> io::Result<Self> {
-        Ok(Self {
-            pipe: Nonblocking::new(stderr.into(), Kind::Pipe)?,
-            wait: PipeReadWait::default(),
-        })
+        Self::new(stderr.into())
     }
 }
 

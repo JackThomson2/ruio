@@ -12,6 +12,8 @@ use std::pin::pin;
 use std::process::{ExitStatus, Output};
 use std::task::{Context, Poll, ready};
 
+#[cfg(ruio_uring)]
+use super::spawn::Native;
 use super::{Child, ChildStderr, ChildStdout};
 
 /// What one of a child's standard streams is. This is the standard
@@ -21,6 +23,13 @@ use super::{Child, ChildStderr, ChildStdout};
 /// [`piped`](Self::piped), [`null`](Self::null), [`inherit`](Self::inherit)
 /// or [`fd`](Self::fd), does, so that a [`Command`] can read its streams
 /// back.
+#[cfg_attr(
+    ruio_uring,
+    doc = r#"
+On Linux that is what lets ruio spawn a command itself, where the standard
+library would fork: a child that leads a session
+([`setsid`](Command::setsid)) has to have its streams made here."#
+)]
 #[derive(Debug)]
 pub struct Stdio(pub(super) Repr);
 
@@ -93,16 +102,28 @@ pub struct Command {
     pub(super) std: std::process::Command,
     pub(super) kill_on_drop: bool,
     stdio_set: [bool; 3],
+    /// What io_uring's engine keeps of the command to spawn it itself.
+    #[cfg(ruio_uring)]
+    pub(super) native: Native,
 }
 
 impl Command {
     /// A command to run `program`, found as the standard library finds it.
     pub fn new(program: impl AsRef<OsStr>) -> Self {
-        std::process::Command::new(program).into()
+        let program = program.as_ref();
+        Self {
+            std: std::process::Command::new(program),
+            kill_on_drop: false,
+            stdio_set: [false; 3],
+            #[cfg(ruio_uring)]
+            native: Native::new(program),
+        }
     }
 
     /// Adds an argument.
     pub fn arg(&mut self, arg: impl AsRef<OsStr>) -> &mut Self {
+        #[cfg(ruio_uring)]
+        self.native.string(arg.as_ref());
         self.std.arg(arg);
         self
     }
@@ -113,7 +134,9 @@ impl Command {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        self.std.args(args);
+        for arg in args {
+            self.arg(arg);
+        }
         self
     }
 
@@ -142,12 +165,16 @@ impl Command {
 
     /// Gives the child no environment but what is set after this.
     pub fn env_clear(&mut self) -> &mut Self {
+        #[cfg(ruio_uring)]
+        self.native.env_clear();
         self.std.env_clear();
         self
     }
 
     /// Sets the child's working directory.
     pub fn current_dir(&mut self, dir: impl AsRef<Path>) -> &mut Self {
+        #[cfg(ruio_uring)]
+        self.native.string(dir.as_ref().as_os_str());
         self.std.current_dir(dir);
         self
     }
@@ -169,6 +196,8 @@ impl Command {
 
     /// Sets the standard stream the child has as descriptor `index`.
     fn stream(&mut self, index: usize, stdio: Stdio) -> &mut Self {
+        #[cfg(ruio_uring)]
+        self.native.stream(index, &stdio);
         let stdio = stdio.into_std();
         match index {
             0 => self.std.stdin(stdio),
@@ -199,6 +228,8 @@ impl Command {
 
     /// The standard command, to configure options not exposed here.
     pub fn as_std_mut(&mut self) -> &mut std::process::Command {
+        #[cfg(ruio_uring)]
+        self.native.miss();
         &mut self.std
     }
 
@@ -230,24 +261,32 @@ impl Command {
 impl Command {
     /// Sets the child's process group. Zero makes it leader of a new group.
     pub fn process_group(&mut self, pgroup: i32) -> &mut Self {
+        #[cfg(ruio_uring)]
+        self.native.process_group(pgroup);
         self.std.process_group(pgroup);
         self
     }
 
     /// Runs the child as the user `id`.
     pub fn uid(&mut self, id: u32) -> &mut Self {
+        #[cfg(ruio_uring)]
+        self.native.miss();
         self.std.uid(id);
         self
     }
 
     /// Runs the child as the group `id`.
     pub fn gid(&mut self, id: u32) -> &mut Self {
+        #[cfg(ruio_uring)]
+        self.native.miss();
         self.std.gid(id);
         self
     }
 
     /// Sets `argv[0]` for the child.
     pub fn arg0(&mut self, arg: impl AsRef<OsStr>) -> &mut Self {
+        #[cfg(ruio_uring)]
+        self.native.arg0(arg.as_ref());
         self.std.arg0(arg);
         self
     }
@@ -262,6 +301,8 @@ impl Command {
     where
         F: FnMut() -> io::Result<()> + Send + Sync + 'static,
     {
+        #[cfg(ruio_uring)]
+        self.native.miss();
         // SAFETY: the caller upholds the standard library's contract.
         unsafe { self.std.pre_exec(f) };
         self
@@ -274,6 +315,8 @@ impl From<std::process::Command> for Command {
             std,
             kill_on_drop: false,
             stdio_set: [false; 3],
+            #[cfg(ruio_uring)]
+            native: Native::unseen(),
         }
     }
 }

@@ -2130,7 +2130,7 @@ datagrams are not portable sockets.
 | `net` | The TCP, UDP and Unix sockets: binding, connecting, `accept` and `incoming`, `read`, `write`, `read_exact`, `write_all`, `write_all_vectored`, `write_behind`, `flush`, `shutdown`, `recv_stream`, the datagrams' `send_to`, `recv_from` and `recv_from_stream`, the options and addresses, `TcpListener::bind_reuseport`, `UdpSocket::bind_reuseport`, and moving a stream to another core with a plain descriptor; the futures' `timeout`; `ToSocketAddrs` and `lookup_host`; `net::portable` | `fd()`; direct descriptors (`set_direct`, `is_direct`), and moving one to another core's ring; `send_zc`; `recv_stream_incremental` | Unix sockets on Unix |
 | `fs` | `File` and `OpenOptions` as the standard library's; reads and writes at an offset and at the position, `read_exact_at`, `write_all_at`, `sync_all`, `sync_data`, `set_len`, `allocate`, `metadata`, `close` and `read_stream`; the path functions and `read_dir`; `fs::portable` | `fd()`; `read_fixed_at` and `write_fixed_at`; chains (`FileOp::link`); polled I/O (`OpenOptions::polled`); direct descriptors (`OpenOptions::direct_descriptor`); `read_stream_incremental` | `fallocate`, `sync_range`, `start_sync_range` and `advise` on Linux |
 | `io` | `AsyncRead`, `AsyncWrite`, `copy` and the futures built on them; the foreign reactor | | `AsyncFd` and `io::portable::AsyncFd` on Unix; `splice` on Linux |
-| `process`, `signal` | Spawning and waiting for children, their pipes; signals to tasks, `ctrl_c` among them | | `Child::pidfd`, `signal` and `signal_group` on Linux; `Command::process_group`, `uid`, `gid`, `arg0` and `pre_exec`, and Unix signal kinds, on Unix; `Command::creation_flags` and `raw_arg`, and the console's control events, on Windows |
+| `process`, `signal` | Spawning and waiting for children, their pipes; signals to tasks, `ctrl_c` among them | | `Child::pidfd`, `signal` and `signal_group`, and `Command::setsid` and `controlling_terminal`, on Linux; `Command::process_group`, `uid`, `gid`, `arg0` and `pre_exec`, and Unix signal kinds, on Unix; `Command::creation_flags` and `raw_arg`, and the console's control events, on Windows |
 | Futures | The names: `net::Read`, `fs::SyncAll` and the rest | Their types: `SocketOp`, `FileOp`, `FdOp`, `PortableOp` | |
 | Crate root | | `uring`, `driver` | |
 
@@ -2685,6 +2685,38 @@ in it are `Send`.
   which keeps what it holds to itself; one made by ruio's own `piped`,
   `null`, `inherit` or `fd` says what it is. A command takes either, and
   hands the standard library its own.
+- A child that leads a session (`setsid`), and takes the terminal on its
+  input as the session's (`controlling_terminal`), is one the standard
+  library could only fork, through `pre_exec`. On Linux ruio spawns it
+  itself, with the clone `posix_spawn` makes,
+  `CLONE_VM | CLONE_VFORK | CLONE_PIDFD`: the child shares the parent's
+  memory and holds the spawning thread until it has execed, and the clone
+  returns its pidfd. The child does what the command says with system
+  calls alone, from a plan the parent laid out, strings and descriptors
+  made: its streams, directory and group, the session and its terminal,
+  then the exec of each path `execvp(3)` would try. An error is left in
+  the plan, and the child reaped before the spawn returns it.
+- That child must not run a handler of the parent's, in the parent's
+  memory, so the parent blocks every signal around the clone. The child
+  asks how each signal is handled and ignores what the parent handles
+  until it has the thread's own blocked signals back, which drops a signal
+  sent meanwhile, as a forked child's copy of the handler would have taken
+  it; then it gives each its default action, and `SIGPIPE` its own, as the
+  standard library does. glibc's `posix_spawn` has the kernel reset the
+  handlers in the clone, with `CLONE_CLEAR_SIGHAND`, and asks nothing: a
+  handled signal sent to the group as a child is spawned kills that child.
+- ruio spawns what `Command` has seen. The standard command says its
+  program, arguments, directory and changes to the environment; `Command`
+  notes the rest as it is set, and keeps a duplicate of a stream's
+  descriptor. A command given a stream that is the standard library's,
+  a `pre_exec` hook, a user or a group, or anything through `as_std_mut`,
+  is refused with `InvalidInput` rather than forked after all. Every other
+  command spawns through the standard library as before, which is the
+  quicker for a child with nothing else to do.
+- With 400 MiB mapped, on a Xeon 8488C, a session leader spawns in
+  0.18 ms, where the fork for a `pre_exec` hook takes 7.5 ms; with nothing
+  mapped, 0.18 ms and 0.31 ms. A child that leads no session spawns in
+  0.08 ms.
 - `wait` closes the child's input, as the standard library does, then
   calls `try_wait` to reap with a nonblocking `waitid(2)` and cache the
   status. If the child is still running, `wait` uses a portable
@@ -4804,10 +4836,11 @@ Since M7:
   flight (see [Portable operations](#portable-operations) and
   [Files](#files)).
 - `ruio::process` spawns child processes as the standard library does, with
-  a pidfd each, reaps them without a ring request if already waitable,
-  otherwise polling the pidfd for exit without consuming the status. It
-  signals them and the groups they lead through their pidfds, kills the
-  group on drop if asked, and reaps
+  a pidfd each, and those that lead a session itself, without the fork the
+  standard library needs for one. It reaps them without a ring request if
+  already waitable, otherwise polling the pidfd for exit without consuming
+  the status. It signals them and the groups they lead through their
+  pidfds, kills the group on drop if asked, and reaps
   dropped children on a thread of its own; its pipes are nonblocking, read
   and written at once and waited for with portable polls, as fast as
   tokio's (see [Processes](#processes)).

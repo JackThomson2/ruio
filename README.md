@@ -580,7 +580,10 @@ On a Xeon Platinum 8488C with Linux 7.0, over loopback (see
   sizes its buffer from the file and reads it in one turn of the ring, so a
   cold read of a tree makes the device reads `std::fs::read` makes.
   Child processes spawn as tokio's do, and waiting for exit uses the ring
-  only while the child is still running, with no `SIGCHLD` handler.
+  only while the child is still running, with no `SIGCHLD` handler. A
+  child that leads a session spawns without the fork a `pre_exec` hook
+  takes: in 0.18 ms, where the fork takes 7.5 ms of a process with 400 MiB
+  mapped.
   64 bytes go through a child's pipes and back as often as through tokio's.
 - **Send sockets and hyper-util's client**: the streams of `net::portable`
   are `Send` and read and write with system calls made at once on

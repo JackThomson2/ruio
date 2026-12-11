@@ -5,6 +5,9 @@
 
 #![cfg(all(ruio_io, unix))]
 
+#[cfg(ruio_uring)]
+#[path = "process/spawn.rs"]
+mod spawn;
 mod support;
 
 use std::future::{Future, poll_fn};
