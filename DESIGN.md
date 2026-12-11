@@ -692,11 +692,17 @@ runs and as it shuts down.
 
 ### Capability probe
 
-`ruio_uring::Probe` uses throwaway rings to learn the kernel's feature bits,
-which setup flags it accepts and which opcodes it supports
-(`IORING_REGISTER_PROBE`), and whether it consumes provided buffers
-incrementally, by registering such a buffer ring in memory the kernel
-allocates. `Probe::check_baseline` names every missing
+`ruio_uring::Probe` asks for the supported setup flags in one call
+(`IORING_REGISTER_QUERY`, Linux 6.18). If the query is unavailable it tries
+each flag on a ring of its own, even starting a polling thread for `SQPOLL`.
+Both paths check the same flags and their prerequisites. The query reports
+kernel support, not permission to use a flag.
+
+The probe still creates a ring to check that io_uring is usable, read the
+feature bits and learn which opcodes the kernel supports
+(`IORING_REGISTER_PROBE`): the query gives only a count. It tests incremental
+consumption by registering a provided-buffer ring in kernel memory and
+vectorized send on a second ring. `Probe::check_baseline` names every missing
 capability when the kernel is below the 6.10 baseline. Features past the
 baseline are used only when probed.
 

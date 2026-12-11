@@ -87,7 +87,7 @@ const BASELINE_OPCODES: &[u8] = &[
     sys::IORING_OP_FTRUNCATE,
 ];
 
-/// The setup flags [`Probe::detect`] tries, each with the flags it requires.
+/// The setup flags [`Probe::detect`] reports, each with the flags it requires.
 ///
 /// Flags that need resources the probe does not create are left out:
 /// `SQ_AFF` (a CPU), `ATTACH_WQ` (another ring), and `NO_MMAP` and
@@ -145,14 +145,10 @@ impl Probe {
     pub fn detect() -> io::Result<Self> {
         let (ring, params) = setup(0)?;
         let (opcodes, last_opcode) = probe_opcodes(&ring)?;
-        let setup_flags = PROBED_SETUP_FLAGS
-            .iter()
-            .filter(|&&(flag, required)| setup(flag | required).is_ok())
-            .fold(0, |accepted, &(flag, _)| accepted | flag);
         Ok(Self {
             kernel_release: kernel_release(),
             features: params.features,
-            setup_flags,
+            setup_flags: probe_setup_flags(query_setup_flags(&ring)),
             opcodes,
             last_opcode,
             incremental_buffers: probe_incremental_buffers(&ring),
@@ -191,17 +187,18 @@ impl Probe {
         self.features & mask == mask
     }
 
-    /// The `IORING_SETUP_*` flags the kernel accepted.
+    /// The `IORING_SETUP_*` flags the kernel supports.
     ///
-    /// Each flag is tried on its own, together with any flag it requires, so
-    /// a combination of accepted flags may still be rejected. `SQ_AFF`,
-    /// `ATTACH_WQ`, `NO_MMAP` and `REGISTERED_FD_ONLY` are not tried and never
+    /// The kernel reports these flags directly where possible. Otherwise
+    /// each flag is tried together with any flag it requires. Support does
+    /// not guarantee permission to use a flag or that a combination works.
+    /// `SQ_AFF`, `ATTACH_WQ`, `NO_MMAP` and `REGISTERED_FD_ONLY` are never
     /// reported.
     pub fn setup_flags(&self) -> u32 {
         self.setup_flags
     }
 
-    /// Whether the kernel accepted every `IORING_SETUP_*` flag in `mask`; see
+    /// Whether the kernel supports every `IORING_SETUP_*` flag in `mask`; see
     /// [`Probe::setup_flags`].
     pub fn supports_setup_flags(&self, mask: u32) -> bool {
         self.setup_flags & mask == mask
@@ -430,6 +427,43 @@ fn setup(flags: u32) -> io::Result<(OwnedFd, sys::io_uring_params)> {
     Ok((ring, params))
 }
 
+/// Linux 6.18 can report all the setup flags in one call. Its opcode
+/// count, unlike `IORING_REGISTER_PROBE`, cannot tell which operations
+/// were compiled out.
+fn query_setup_flags(ring: &OwnedFd) -> Option<u32> {
+    let mut data = sys::io_uring_query_opcode::default();
+    let size = size_of_val(&data) as u32;
+    let mut header = sys::io_uring_query_hdr {
+        query_op: sys::IO_URING_QUERY_OPCODES,
+        query_data: ptr::from_mut(&mut data).expose_provenance() as u64,
+        size,
+        ..Default::default()
+    };
+    let arg = ptr::from_mut(&mut header).cast();
+    // SAFETY: `header` names one writable buffer of `size` bytes and no
+    // next header. The kernel reads and writes both only during the call.
+    unsafe { sys::io_uring_register(ring.as_raw_fd(), sys::IORING_REGISTER_QUERY, arg, 0) }.ok()?;
+    // The call can succeed even when an individual query fails.
+    (header.result == 0 && header.size == size).then_some(data.ring_setup_flags as u32)
+}
+
+/// Check the same flags and prerequisites whether the kernel reports a
+/// mask or we have to try creating rings.
+fn probe_setup_flags(reported: Option<u32>) -> u32 {
+    let mut supported = 0;
+    for &(flag, required) in PROBED_SETUP_FLAGS {
+        let flags = flag | required;
+        let accepted = match reported {
+            Some(mask) => mask & flags == flags,
+            None => setup(flags).is_ok(),
+        };
+        if accepted {
+            supported |= flag;
+        }
+    }
+    supported
+}
+
 /// A probe buffer with room for every opcode an SQE can name.
 #[repr(C)]
 struct OpcodeProbe {
@@ -604,6 +638,18 @@ mod tests {
             .iter()
             .fold(0, |all, &(flag, _)| all | flag);
         assert_eq!(BASELINE_SETUP_FLAGS & !probed, 0);
+    }
+
+    #[test]
+    fn queried_flags_exclude_unprobed_flags_and_need_their_prerequisites() {
+        let reported =
+            sys::IORING_SETUP_NO_MMAP | sys::IORING_SETUP_CQSIZE | sys::IORING_SETUP_DEFER_TASKRUN;
+        assert_eq!(probe_setup_flags(Some(reported)), sys::IORING_SETUP_CQSIZE);
+        let reported = reported | sys::IORING_SETUP_SINGLE_ISSUER;
+        assert_eq!(
+            probe_setup_flags(Some(reported)),
+            reported & !sys::IORING_SETUP_NO_MMAP
+        );
     }
 
     #[test]
