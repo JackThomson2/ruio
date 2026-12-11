@@ -859,6 +859,32 @@ baseline are used only when probed.
   waiting is, asks `poll_proceed` before it does anything, and spends the
   step with `Proceed::made_progress` if it was ready. The portable sockets
   and a child's pipes do.
+- `select!` waits on several futures on one task and runs the branch of
+  the first to finish. Its futures are the arms of a list, a pair of the
+  first arm and the list of the rest, and polling the list is a function
+  of its type that the compiler inlines arm by arm, so the macro itself
+  expands to little: it makes the list, awaits it, and matches which arm
+  won. The arms are polled in the order written, and the first poll of a
+  `select!` whose first future is ready is that future's poll and nothing
+  more: no later future is polled, so none arms a wait only to drop it,
+  as half the futures of a select that begins at a random branch do. An
+  order alone would let a future that is ready every time keep the others
+  from ever winning, so a select begins a poll with a later arm, and goes
+  round to the first, where that can happen: after a poll that found every
+  arm pending with the task's budget spent (`coop::has_budget_remaining`),
+  which is how a task that never has to wait is stopped, and on one pass
+  of the scheduler in sixty-four, which reaches a task whose own waits
+  keep its budget from running out. The scheduler counts its passes in a
+  thread-local cell as it begins each, and a select reads the count: every
+  task of a thread sees it change at once, so none can keep in step with
+  it and miss its turn, as it could with a count of polls. `biased;` polls
+  in order always, for a select whose order is a priority. A guard is
+  evaluated before any future is made, and a branch whose guard is false
+  makes no future; a pattern has to match whatever its future gives, as a
+  `let` does, so that a branch is never left out without a word, and an
+  `else` branch, for when no guard holds, is wanted exactly when every
+  branch has one. The handlers run after the futures are dropped, in the
+  enclosing function.
 - Panics in tasks are caught and reported through `JoinError`; the payload
   only leaves by value, so `JoinError` is `Send + Sync`. Dropping the runtime
   drops every unfinished future on its thread before the driver drains their

@@ -48,6 +48,11 @@ thread pool (`blocking`, `spawn_blocking`) is omitted."
 //! others or the engine. [`coop`] lets the primitives of other crates take
 //! part.
 //!
+//! [`select!`] waits on several futures on one task and takes the first to
+//! finish. It polls them in the order written, so that a first future that
+//! is ready costs its own poll and no more, and takes turns only where one
+//! that is always ready would keep the rest waiting.
+//!
 //! ```
 //! use std::time::Duration;
 //!
@@ -87,6 +92,7 @@ mod loom_support;
 mod qos;
 mod runtime;
 mod scheduler;
+mod select;
 mod task;
 pub mod time;
 mod wheel;
@@ -108,6 +114,15 @@ pub use join_set::JoinSet;
 pub use qos::{Qos, QosGuard};
 pub use runtime::{Builder, Runtime, ThreadInfo};
 pub use task::{AbortHandle, JoinError, JoinHandle, RemoteAbortHandle, RemoteJoinHandle};
+
+/// What the expansions of the crate's macros name.
+#[doc(hidden)]
+pub mod __private {
+    /// The parts of [`select!`](crate::select).
+    pub mod select {
+        pub use crate::select::{Always, Guarded, Select, Won, biased, fair};
+    }
+}
 
 /// A handle that spawns tasks onto the thread's runtime from any thread;
 /// see [`Handle`].

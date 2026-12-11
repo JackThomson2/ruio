@@ -48,4 +48,4 @@
 //! ```
 
 pub use ruio_sync::coop::{Proceed, has_budget_remaining, poll_proceed};
-pub(crate) use ruio_sync::coop::{budgeted, next_pass};
+pub(crate) use ruio_sync::coop::{budgeted, next_pass, pass};

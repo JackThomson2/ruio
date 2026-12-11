@@ -211,7 +211,7 @@ intervals implement the `Stream` and `FusedStream` of futures-core."#
 pub use ruio_executor::{
     AbortHandle, Builder, Core, Cores, Handle, JoinError, JoinHandle, JoinSet, Qos, QosGuard,
     RemoteAbortHandle, RemoteJoinHandle, Runtime, ThreadInfo, core, core_count, handle, handle_of,
-    spawn, spawn_on, try_handle, yield_now,
+    select, spawn, spawn_on, try_handle, yield_now,
 };
 #[cfg(not(ruio_single_threaded))]
 pub use ruio_executor::{blocking, spawn_blocking};
