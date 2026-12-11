@@ -3,11 +3,15 @@
 //! Drop-in replacement for `tokio::sync::Mutex` ([`Mutex`], [`MutexGuard`],
 //! [`OwnedMutexGuard`], [`MappedMutexGuard`], [`OwnedMappedMutexGuard`]):
 //!
-//! - Uses a 3-state `AtomicU16` (`UNLOCKED`, `LOCKED`, `LOCKED_CONTENDED`),
-//!   a 1-byte queue lock and an intrusive FIFO (`24` bytes total header on
-//!   64-bit targets, zero heap allocations, `const fn const_new`).
+//! - Uses one `AtomicU16` for ownership (`UNLOCKED`, `LOCKED`,
+//!   `LOCKED_CONTENDED`) and for the lock of its intrusive FIFO
+//!   (`QUEUE_LOCKED`): `24` bytes total header on 64-bit targets, zero heap
+//!   allocations, `const fn const_new`.
 //! - Uncontended `try_lock`, `lock`, and **guard `Drop`** complete with a
 //!   single atomic read-modify-write and **zero** waitlist lock acquisitions.
+//! - A waitlist edit locks the queue with the compare-exchange that reads
+//!   the ownership state, and unlocks it with the plain store that publishes
+//!   the state it leaves.
 //! - Contended unlocks perform direct FIFO handoff without releasing to
 //!   bargers, downgrade `LOCKED_CONTENDED` back to `LOCKED` when the queue
 //!   empties so the next unlock takes the lock-free fast path, and keep
@@ -29,13 +33,17 @@ use crate::TryLockError;
 use crate::blocking::{assert_not_in_async_context, block_on_sync_future};
 use crate::notify::waker_eq;
 use crate::sync::atomic::{AtomicPtr, AtomicU8, AtomicU16, Ordering};
-use crate::sync::lock::RawWaitLock;
+// Loom's models yield to the queue's holder instead of backing off.
+#[cfg(all(test, ruio_loom))]
+use crate::sync::spin_wait as back_off;
 
 // Clearing bit zero releases LOCKED and leaves LOCKED_CONTENDED alone.
 // 16 bits is the smallest operand for x86's bit test and reset.
 const UNLOCKED: u16 = 0;
 const LOCKED: u16 = 1;
 const LOCKED_CONTENDED: u16 = 2;
+/// Set beside the ownership state while a [`WaitGuard`] edits the queue.
+const QUEUE_LOCKED: u16 = 4;
 
 const STAGE_INIT: u8 = 0;
 const STAGE_PARKED: u8 = 1;
@@ -53,32 +61,62 @@ struct Waiter {
 }
 
 // SAFETY: `granted` is atomic; `waker`, `prev`, and `next` are mutated
-// exclusively under `MutexCore::wait_lock` (and `Waker: Send`).
+// exclusively under the queue lock (and `Waker: Send`).
 unsafe impl Send for Waiter {}
 // SAFETY: `granted` is atomic; `waker`, `prev`, and `next` are synchronized by
-// `MutexCore::wait_lock` (and read-only `waker_eq` while parked).
+// the queue lock (and read-only `waker_eq` while parked).
 unsafe impl Sync for Waiter {}
 
 /// Only the guard follows pointers or modifies the queue. Other threads may
 /// sample whether the tail is null, but never dereference it.
-struct WaitGuard<'a>(&'a MutexCore);
+///
+/// `state` is the ownership state the guard publishes as it is dropped, which
+/// unlocks the queue: the state it found, until its holder changes it. No
+/// waker runs while a guard is held, so contenders wait only for a list edit.
+struct WaitGuard<'a> {
+    core: &'a MutexCore,
+    state: u16,
+}
 
 impl WaitGuard<'_> {
+    /// Sends the owner's unlock to the queue, for a waiter about to join an
+    /// empty one. Until the word says `LOCKED_CONTENDED` the owner can still
+    /// release the mutex with its bit reset, without waiting for this edit:
+    /// then the mutex is the caller's to take, and the state `UNLOCKED`.
+    #[inline]
+    fn contend(&mut self) {
+        if self.state != LOCKED {
+            return;
+        }
+        // A failure reads the owner's release, and `Acquire` hands what the
+        // mutex protects on to the caller, who takes the mutex next.
+        let contended = self.core.state.compare_exchange(
+            QUEUE_LOCKED | LOCKED,
+            QUEUE_LOCKED | LOCKED_CONTENDED,
+            Ordering::Relaxed,
+            Ordering::Acquire,
+        );
+        self.state = match contended {
+            Ok(_) => LOCKED_CONTENDED,
+            Err(_) => UNLOCKED,
+        };
+    }
+
     #[inline]
     fn head(&self) -> Option<NonNull<Waiter>> {
         // SAFETY: Holding the guard excludes changes to the head.
-        unsafe { *self.0.head.get() }
+        unsafe { *self.core.head.get() }
     }
 
     #[inline]
     fn set_head(&mut self, head: Option<NonNull<Waiter>>) {
         // SAFETY: Holding the guard grants exclusive access to the head.
-        unsafe { *self.0.head.get() = head };
+        unsafe { *self.core.head.get() = head };
     }
 
     #[inline]
     fn set_tail(&mut self, tail: Option<NonNull<Waiter>>) {
-        self.0
+        self.core
             .tail
             .store(tail.map_or(null_mut(), NonNull::as_ptr), Ordering::Relaxed);
     }
@@ -91,20 +129,20 @@ impl WaitGuard<'_> {
     /// Push `node` onto the back of the FIFO queue.
     ///
     /// # Safety
-    /// Caller holds `wait_lock` and `node` is pinned and unlinked.
+    /// Caller holds the queue lock and `node` is pinned and unlinked.
     #[inline]
     unsafe fn push_back(&mut self, node: NonNull<Waiter>) {
-        // SAFETY: Caller holds `wait_lock` and `node` is an initialized, pinned `Waiter`.
+        // SAFETY: Caller holds the queue lock and `node` is an initialized, pinned `Waiter`.
         let waiter = unsafe { node.as_ref() };
-        let tail = NonNull::new(self.0.tail.load(Ordering::Relaxed));
-        // SAFETY: Caller holds `wait_lock`, granting exclusive access to `waiter.prev`.
+        let tail = NonNull::new(self.core.tail.load(Ordering::Relaxed));
+        // SAFETY: Caller holds the queue lock, granting exclusive access to `waiter.prev`.
         unsafe { *waiter.prev.get() = tail };
-        // SAFETY: Caller holds `wait_lock`, granting exclusive access to `waiter.next`.
+        // SAFETY: Caller holds the queue lock, granting exclusive access to `waiter.next`.
         unsafe { *waiter.next.get() = None };
         if let Some(tail) = tail {
-            // SAFETY: Caller holds `wait_lock` and `tail` is a linked, initialized `Waiter`.
+            // SAFETY: Caller holds the queue lock and `tail` is a linked, initialized `Waiter`.
             let tail_waiter = unsafe { tail.as_ref() };
-            // SAFETY: Caller holds `wait_lock`, granting exclusive access to `tail_waiter.next`.
+            // SAFETY: Caller holds the queue lock, granting exclusive access to `tail_waiter.next`.
             unsafe { *tail_waiter.next.get() = Some(node) };
         } else {
             self.set_head(Some(node));
@@ -116,18 +154,18 @@ impl WaitGuard<'_> {
     #[inline]
     fn pop_front(&mut self) -> Option<NonNull<Waiter>> {
         let head = self.head()?;
-        // SAFETY: Caller holds `wait_lock` and `head` is a linked, initialized `Waiter`.
+        // SAFETY: Caller holds the queue lock and `head` is a linked, initialized `Waiter`.
         let head_waiter = unsafe { head.as_ref() };
-        // SAFETY: Caller holds `wait_lock`, granting exclusive access to `head_waiter.next`.
+        // SAFETY: Caller holds the queue lock, granting exclusive access to `head_waiter.next`.
         let next = unsafe { (*head_waiter.next.get()).take() };
-        // SAFETY: Caller holds `wait_lock`, granting exclusive access to `head_waiter.prev`.
+        // SAFETY: Caller holds the queue lock, granting exclusive access to `head_waiter.prev`.
         unsafe { *head_waiter.prev.get() = None };
         self.set_head(next);
         match next {
             Some(n) => {
-                // SAFETY: Caller holds `wait_lock` and `n` is a linked, initialized `Waiter`.
+                // SAFETY: Caller holds the queue lock and `n` is a linked, initialized `Waiter`.
                 let next_waiter = unsafe { n.as_ref() };
-                // SAFETY: Caller holds `wait_lock`, granting exclusive access to `next_waiter.prev`.
+                // SAFETY: Caller holds the queue lock, granting exclusive access to `next_waiter.prev`.
                 unsafe { *next_waiter.prev.get() = None };
             }
             None => self.set_tail(None),
@@ -138,29 +176,29 @@ impl WaitGuard<'_> {
     /// Unlink `node` from anywhere in the queue.
     ///
     /// # Safety
-    /// Caller holds `wait_lock` and `node` is linked in `self`.
+    /// Caller holds the queue lock and `node` is linked in `self`.
     #[inline]
     unsafe fn remove(&mut self, node: NonNull<Waiter>) {
-        // SAFETY: Caller holds `wait_lock` and `node` is a linked, initialized `Waiter`.
+        // SAFETY: Caller holds the queue lock and `node` is a linked, initialized `Waiter`.
         let waiter = unsafe { node.as_ref() };
-        // SAFETY: Caller holds `wait_lock`, granting exclusive access to `waiter.prev`.
+        // SAFETY: Caller holds the queue lock, granting exclusive access to `waiter.prev`.
         let prev = unsafe { (*waiter.prev.get()).take() };
-        // SAFETY: Caller holds `wait_lock`, granting exclusive access to `waiter.next`.
+        // SAFETY: Caller holds the queue lock, granting exclusive access to `waiter.next`.
         let next = unsafe { (*waiter.next.get()).take() };
         match prev {
             Some(pr) => {
-                // SAFETY: Caller holds `wait_lock` and `pr` is a linked, initialized `Waiter`.
+                // SAFETY: Caller holds the queue lock and `pr` is a linked, initialized `Waiter`.
                 let prev_waiter = unsafe { pr.as_ref() };
-                // SAFETY: Caller holds `wait_lock`, granting exclusive access to `prev_waiter.next`.
+                // SAFETY: Caller holds the queue lock, granting exclusive access to `prev_waiter.next`.
                 unsafe { *prev_waiter.next.get() = next };
             }
             None => self.set_head(next),
         }
         match next {
             Some(nx) => {
-                // SAFETY: Caller holds `wait_lock` and `nx` is a linked, initialized `Waiter`.
+                // SAFETY: Caller holds the queue lock and `nx` is a linked, initialized `Waiter`.
                 let next_waiter = unsafe { nx.as_ref() };
-                // SAFETY: Caller holds `wait_lock`, granting exclusive access to `next_waiter.prev`.
+                // SAFETY: Caller holds the queue lock, granting exclusive access to `next_waiter.prev`.
                 unsafe { *next_waiter.prev.get() = prev };
             }
             None => self.set_tail(prev),
@@ -171,12 +209,11 @@ impl WaitGuard<'_> {
 /// Type-erased synchronization header shared by [`Mutex`] and [`MappedMutexGuard`].
 struct MutexCore {
     state: AtomicU16,
-    wait_lock: RawWaitLock,
     head: UnsafeCell<Option<NonNull<Waiter>>>,
     tail: AtomicPtr<Waiter>,
 }
 
-// SAFETY: `wait_lock` guards the queue links and both endpoints. The only
+// SAFETY: `QUEUE_LOCKED` guards the queue links and both endpoints. The only
 // unlocked access to either endpoint is an atomic null check on `tail`.
 unsafe impl Send for MutexCore {}
 // SAFETY: The same synchronization protects access through shared references.
@@ -187,8 +224,48 @@ impl std::panic::RefUnwindSafe for MutexCore {}
 impl Drop for WaitGuard<'_> {
     #[inline(always)]
     fn drop(&mut self) {
-        // SAFETY: `WaitGuard` currently holds `wait_lock`.
-        unsafe { self.0.wait_lock.unlock() };
+        // Only the owner's bit reset changes a word that says QUEUE_LOCKED,
+        // and not once the word says LOCKED_CONTENDED, which a waiter's
+        // guard sees to before it counts on the mutex being held; see
+        // `WaitGuard::contend`. So a plain store publishes the state
+        // without losing an update.
+        #[cfg(not(all(test, ruio_loom)))]
+        self.core.state.store(self.state, Ordering::Release);
+        // Loom orders a plain store after the writes its thread has seen
+        // only, and would let an owner whose bit reset changed nothing read
+        // its own write forever. An exchange is ordered after them all, and
+        // shows the word the store relies on: one that says LOCKED_CONTENDED
+        // for a guard that leaves the mutex so, and LOCKED for the owner's
+        // guard that leaves it free.
+        #[cfg(all(test, ruio_loom))]
+        {
+            let word = self.core.state.swap(self.state, Ordering::Release);
+            let expected = match self.state {
+                LOCKED_CONTENDED => QUEUE_LOCKED | LOCKED_CONTENDED,
+                UNLOCKED => QUEUE_LOCKED | LOCKED,
+                _ => word | QUEUE_LOCKED,
+            };
+            assert_eq!(word, expected);
+        }
+    }
+}
+
+/// Waits a round for the edit that has the queue locked: twice as long as
+/// the round before, up to sixteen pauses, as every look at the word takes
+/// its cache line from the editor, who is writing the queue's ends beside
+/// it. The rounds from the seventh on yield as well, in case the editor has
+/// lost its processor. They go on until the edit is over: the store that
+/// unlocks the queue could not wake a contender that slept.
+#[cfg(not(all(test, ruio_loom)))]
+#[inline]
+fn back_off(round: &mut u32) {
+    for _ in 0..1u32 << (*round).min(4) {
+        spin_loop();
+    }
+    if *round < 6 {
+        *round += 1;
+    } else {
+        std::thread::yield_now();
     }
 }
 
@@ -198,17 +275,61 @@ impl MutexCore {
         const fn new() -> Self {
             Self {
                 state: AtomicU16::new(UNLOCKED),
-                wait_lock: RawWaitLock::new(),
                 head: UnsafeCell::new(None),
                 tail: AtomicPtr::new(null_mut()),
             }
         }
     }
 
+    /// Locks the queue with the compare-exchange that reads the ownership
+    /// state: `state` is the caller's guess at it, which a miss corrects.
     #[inline(always)]
-    fn lock_waiters(&self) -> WaitGuard<'_> {
-        self.wait_lock.lock();
-        WaitGuard(self)
+    fn lock_waiters(&self, state: u16) -> WaitGuard<'_> {
+        match self.try_lock_waiters(state) {
+            Ok(guard) => guard,
+            Err(actual) => self.lock_waiters_slow(actual),
+        }
+    }
+
+    /// Locks the queue if the word is `state`, or returns the word.
+    #[inline(always)]
+    fn try_lock_waiters(&self, state: u16) -> Result<WaitGuard<'_>, u16> {
+        self.state
+            .compare_exchange(
+                state,
+                state | QUEUE_LOCKED,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            )
+            .map(|_| WaitGuard { core: self, state })
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn lock_waiters_slow(&self, mut state: u16) -> WaitGuard<'_> {
+        let mut round = 0;
+        loop {
+            if state & QUEUE_LOCKED != 0 {
+                back_off(&mut round);
+                // Look before trying again, which leaves the word's cache
+                // line with the edit under way. Loom may show a load the
+                // locked word forever, so its models guess that the edit is
+                // over, and try.
+                #[cfg(not(all(test, ruio_loom)))]
+                {
+                    state = self.state.load(Ordering::Relaxed);
+                    continue;
+                }
+                #[cfg(all(test, ruio_loom))]
+                {
+                    state &= !QUEUE_LOCKED;
+                }
+            }
+            match self.try_lock_waiters(state) {
+                Ok(guard) => return guard,
+                Err(actual) => state = actual,
+            }
+        }
     }
 
     /// This is a routing hint. A null tail still requires an atomic state
@@ -236,14 +357,14 @@ impl MutexCore {
     #[cold]
     #[inline(never)]
     fn unlock_slow(&self) {
-        let mut q = self.lock_waiters();
+        let mut q = self.lock_waiters(LOCKED_CONTENDED);
         if let Some(node) = q.pop_front() {
             // If no further waiters remain behind `node`, downgrade to `LOCKED`
             // so `node`'s eventual unlock takes the fast lock-free path.
             if q.is_empty() {
-                self.state.store(LOCKED, Ordering::Relaxed);
+                q.state = LOCKED;
             }
-            // SAFETY: `node` was popped under `wait_lock`; storing `granted = 1`
+            // SAFETY: `node` was popped under the queue lock; storing `granted = 1`
             // with `Release` publishes the previous holder's writes and is the
             // final access to `node`.
             let waker = unsafe { finish_waiter(node) };
@@ -251,7 +372,7 @@ impl MutexCore {
             waker.wake();
             return;
         }
-        self.state.store(UNLOCKED, Ordering::Release);
+        q.state = UNLOCKED;
     }
 }
 
@@ -259,10 +380,10 @@ impl MutexCore {
 /// `Release` as the final access to `node`.
 ///
 /// # Safety
-/// Caller holds `wait_lock` and has already unlinked `node`.
+/// Caller holds the queue lock and has already unlinked `node`.
 #[inline]
 unsafe fn finish_waiter(node: NonNull<Waiter>) -> Waker {
-    // SAFETY: Caller holds `wait_lock` and `node` is an initialized, pinned `Waiter`
+    // SAFETY: Caller holds the queue lock and `node` is an initialized, pinned `Waiter`
     // that remains alive until the final `Release` store to `granted`.
     let waiter = unsafe { node.as_ref() };
     // SAFETY: `node` was queued until the caller unlinked it, so `waker` is
@@ -330,7 +451,7 @@ unsafe fn poll_lock_slow(
     let p = node.as_ptr();
     if *stage == STAGE_PARKED {
         let cloned = cx.waker().clone();
-        let guard = core.lock_waiters();
+        let guard = core.lock_waiters(LOCKED_CONTENDED);
         // SAFETY: `node` is pinned, initialized while parked, and alive while polled.
         let waiter = unsafe { node.as_ref() };
         if waiter.granted.load(Ordering::Relaxed) != 0 {
@@ -340,24 +461,30 @@ unsafe fn poll_lock_slow(
             return poll_granted(stage, cx);
         }
         let waker_ptr = waiter.waker.get().cast::<Waker>();
-        // SAFETY: Still queued under `wait_lock`; `waker` is initialized and exclusively accessed.
+        // SAFETY: Still queued under the queue lock; `waker` is initialized and exclusively accessed.
         let old = unsafe { waker_ptr.read() };
-        // SAFETY: Still queued under `wait_lock`; write replacement waker into the vacated slot.
+        // SAFETY: Still queued under the queue lock; write replacement waker into the vacated slot.
         unsafe { waker_ptr.write(cloned) };
         drop(guard);
         drop(old);
         return Poll::Pending;
     }
 
-    // Park from `STAGE_INIT`: clone waker outside `wait_lock`.
+    // Park from `STAGE_INIT`: clone waker outside the queue lock.
     let cloned = cx.waker().clone();
-    let mut q = core.lock_waiters();
+    let guess = if core.may_have_waiters() {
+        LOCKED_CONTENDED
+    } else {
+        LOCKED
+    };
+    let mut q = core.lock_waiters(guess);
 
     // A nonempty queue already pins the state at LOCKED_CONTENDED. The first
     // waiter either redirects the owner's unlock to this queue or, if the
     // unlock won the race, acquires the mutex itself.
-    if q.is_empty() && core.state.swap(LOCKED_CONTENDED, Ordering::Acquire) == UNLOCKED {
-        core.state.store(LOCKED, Ordering::Relaxed);
+    q.contend();
+    if q.state == UNLOCKED {
+        q.state = LOCKED;
         *stage = STAGE_GRANTED;
         drop(q);
         drop(cloned);
@@ -376,7 +503,7 @@ unsafe fn poll_lock_slow(
             _pin: PhantomPinned,
         });
     }
-    // SAFETY: We hold `wait_lock` and `node` is initialized, pinned, and unlinked.
+    // SAFETY: We hold the queue lock and `node` is initialized, pinned, and unlinked.
     unsafe { q.push_back(node) };
     *stage = STAGE_PARKED;
     Poll::Pending
@@ -397,14 +524,14 @@ unsafe fn drop_lock_common(core: &MutexCore, stage: u8, node: NonNull<Waiter>) {
         return;
     }
 
-    let mut q = core.lock_waiters();
+    let mut q = core.lock_waiters(LOCKED_CONTENDED);
     if waiter.granted.load(Ordering::Relaxed) != 0 {
         drop(q);
         core.unlock();
         return;
     }
     // Still queued: unlink and extract waker.
-    // SAFETY: We hold `wait_lock` and `node` is linked in `q` while `granted == 0`.
+    // SAFETY: We hold the queue lock and `node` is linked in `q` while `granted == 0`.
     unsafe { q.remove(node) };
     // SAFETY: `node` was queued until the line above, so `waker` is
     // initialized, and no one else can take it out now.
@@ -412,7 +539,7 @@ unsafe fn drop_lock_common(core: &MutexCore, stage: u8, node: NonNull<Waiter>) {
     if q.is_empty() {
         // Only the queue holder can change LOCKED_CONTENDED. An owner that
         // already tried to unlock will recheck the list under this lock.
-        core.state.store(LOCKED, Ordering::Relaxed);
+        q.state = LOCKED;
     }
     drop(q);
     drop(waker);
@@ -499,7 +626,7 @@ impl<T: ?Sized> Mutex<T> {
                 if self.core.try_lock() {
                     return MutexGuard { lock: self };
                 }
-            } else if s == LOCKED_CONTENDED {
+            } else if s & LOCKED_CONTENDED != 0 {
                 break;
             }
             for _ in 0..backoff {
@@ -538,7 +665,7 @@ impl<T: ?Sized> Mutex<T> {
                 if self.core.try_lock() {
                     return OwnedMutexGuard { lock: self };
                 }
-            } else if s == LOCKED_CONTENDED {
+            } else if s & LOCKED_CONTENDED != 0 {
                 break;
             }
             for _ in 0..backoff {
