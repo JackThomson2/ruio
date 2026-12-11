@@ -51,7 +51,9 @@ thread pool (`blocking`, `spawn_blocking`) is omitted."
 //! [`select!`] waits on several futures on one task and takes the first to
 //! finish. It polls them in the order written, so that a first future that
 //! is ready costs its own poll and no more, and takes turns only where one
-//! that is always ready would keep the rest waiting.
+//! that is always ready would keep the rest waiting. [`join!`] and
+//! [`try_join!`] run several futures on one task until all have finished,
+//! at the cost of awaiting them in turn when none has to wait.
 //!
 //! ```
 //! use std::time::Duration;
@@ -86,6 +88,7 @@ mod facade;
 #[cfg(feature = "futures")]
 mod futures_impls;
 mod handle;
+mod join;
 mod join_set;
 #[cfg(all(test, ruio_loom))]
 mod loom_support;
@@ -118,6 +121,11 @@ pub use task::{AbortHandle, JoinError, JoinHandle, RemoteAbortHandle, RemoteJoin
 /// What the expansions of the crate's macros name.
 #[doc(hidden)]
 pub mod __private {
+    /// The parts of [`join!`](crate::join) and [`try_join!`](crate::try_join).
+    pub mod join {
+        pub use crate::join::{All, Join, Policy, Slot, Slots, Try, all, slot, try_all};
+    }
+
     /// The parts of [`select!`](crate::select).
     pub mod select {
         pub use crate::select::{Always, Guarded, Select, Won, biased, fair};

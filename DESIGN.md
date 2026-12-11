@@ -885,6 +885,22 @@ baseline are used only when probed.
   `else` branch, for when no guard holds, is wanted exactly when every
   branch has one. The handlers run after the futures are dropped, in the
   enclosing function.
+- `join!` and `try_join!` run several futures on one task until all have
+  finished, or, for `try_join!`, until one gives an `Err`. The futures are
+  the slots of a list, as a select's are its arms. A slot is a union of its
+  future and the value the future gives, and two bits a slot of one word
+  of the join say which it holds, so that making a join writes that word
+  beside the futures, where a tagged slot each would write a tag each. A
+  future's value goes into its slot only when the future finishes in a
+  poll in which another does not: a poll in which every future finishes
+  hands the values over in registers and writes no slot, the futures left
+  where they are for the join's drop, and so costs what awaiting them one
+  after another does. One implementation serves both macros, generic over
+  what an output is made into, a value or the end of the join. The
+  futures are polled in the order written; one that spends the task's
+  budget before the others are asked would do so in every poll, so the
+  poll after one that the budget cut short begins one future further on,
+  and goes round.
 - Panics in tasks are caught and reported through `JoinError`; the payload
   only leaves by value, so `JoinError` is `Send + Sync`. Dropping the runtime
   drops every unfinished future on its thread before the driver drains their

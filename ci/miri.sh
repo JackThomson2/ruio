@@ -12,7 +12,7 @@ test=(cargo "+${RUIO_NIGHTLY:-nightly}" miri test --locked)
 
 "${test[@]}" -p ruio-executor --features futures --test runtime --test handle --test abort \
     --test local --test coop --test stream --test join_set --test time --test remote_time --test interval \
-    --test select
+    --test select --test join
 "${test[@]}" -p ruio-executor --test unbounded local
 "${test[@]}" -p ruio-executor --lib wheel::tests::
 "${test[@]}" -p ruio-buf --features local-pool --lib
