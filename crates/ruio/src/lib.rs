@@ -221,6 +221,7 @@ pub use ruio_macros::{main, test};
 pub mod buf;
 #[cfg(ruio_io)]
 mod facade;
+mod macros;
 
 // The io_uring driver's own API.
 #[cfg(ruio_uring)]

@@ -1,6 +1,10 @@
-//! `#[ruio::test]`, and through it the expansion `#[ruio::main]` shares.
+//! `#[ruio::test]`, and through it the expansion `#[ruio::main]` shares;
+//! and `pin!`.
 
+use std::future::{Future, poll_fn};
 use std::io;
+use std::pin::Pin;
+use std::task::Poll;
 use std::time::Duration;
 
 #[ruio::test]
@@ -82,4 +86,51 @@ async fn early_returns_leave_the_body() {
         return;
     }
     unreachable!();
+}
+
+/// `value`, a turn of the scheduler later.
+async fn after_a_yield(value: u32) -> u32 {
+    ruio::yield_now().await;
+    value
+}
+
+/// Each name `pin!` declares, in either form, is a pinned reference: a poll
+/// through `&mut` leaves the future there for the next to go on from.
+#[ruio::test]
+async fn pin_declares_pinned_references() {
+    async fn poll_once<F: Future + Unpin>(future: &mut F) -> Poll<F::Output> {
+        poll_fn(|cx| Poll::Ready(Pin::new(&mut *future).poll(cx))).await
+    }
+
+    ruio::pin! {
+        let first = after_a_yield(1);
+        let second = after_a_yield(2);
+    }
+    let third = after_a_yield(3);
+    let fourth = after_a_yield(4);
+    ruio::pin!(third, fourth,);
+
+    assert!(poll_once(&mut first).await.is_pending());
+    assert!(poll_once(&mut third).await.is_pending());
+    assert_eq!(first.await, 1);
+    assert_eq!(second.await, 2);
+    assert_eq!(third.await, 3);
+    assert_eq!(fourth.await, 4);
+}
+
+/// The value of a `pin!` is an initializer like any other, which may leave
+/// a loop of the caller's.
+#[ruio::test]
+async fn a_pinned_value_may_leave_a_loop() {
+    let mut total = 0;
+    for value in [Some(1), None, Some(3)] {
+        ruio::pin! {
+            let future = match value {
+                Some(value) => after_a_yield(value),
+                None => continue,
+            };
+        }
+        total += future.await;
+    }
+    assert_eq!(total, 4);
 }
