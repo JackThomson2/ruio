@@ -7,6 +7,8 @@ use std::env;
 pub enum Engine {
     /// Linux io_uring.
     Uring,
+    /// Linux epoll (`--cfg ruio_engine="epoll"`), which runs no I/O yet.
+    Epoll,
     /// Windows I/O completion port.
     Iocp,
     /// Apple kqueue.
@@ -53,10 +55,12 @@ pub fn configure_target() {
 ///
 /// Park, whether requested explicitly (`--cfg ruio_engine="park"`) or selected
 /// as the fallback for a target without an engine, emits `cfg(ruio_park)`.
+/// On Linux `--cfg ruio_engine="epoll"` selects epoll in place of io_uring,
+/// as `cfg(ruio_epoll)`; on another system the request changes nothing.
 pub fn configure_engine() -> Engine {
     println!("cargo::rerun-if-changed=build.rs");
     println!(
-        "cargo::rustc-check-cfg=cfg(ruio_uring, ruio_iocp, ruio_kqueue, ruio_wasip2, ruio_wasip1, ruio_wasm_js, ruio_park, ruio_io)"
+        "cargo::rustc-check-cfg=cfg(ruio_uring, ruio_epoll, ruio_iocp, ruio_kqueue, ruio_wasip2, ruio_wasip1, ruio_wasm_js, ruio_park, ruio_io)"
     );
     configure_target();
     if cfg_contains("CARGO_CFG_RUIO_ENGINE", "park") {
@@ -71,6 +75,9 @@ pub fn configure_engine() -> Engine {
         return Engine::WasmJs;
     }
     let (engine, cfg, full_io) = match (os.as_str(), target_env.as_str()) {
+        ("linux", _) if cfg_contains("CARGO_CFG_RUIO_ENGINE", "epoll") => {
+            (Engine::Epoll, "ruio_epoll", false)
+        }
         ("linux", _) => (Engine::Uring, "ruio_uring", true),
         ("windows", _) => (Engine::Iocp, "ruio_iocp", true),
         ("macos" | "ios" | "watchos", _) => (Engine::Kqueue, "ruio_kqueue", true),

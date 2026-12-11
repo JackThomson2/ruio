@@ -1,10 +1,13 @@
-//! The engine the executor runs on, chosen when the crate is built: the
-//! io_uring driver of `ruio-uring` on Linux, the I/O completion port of
-//! `ruio-iocp` on Windows, `ruio-kqueue` on macOS, iOS and watchOS, and the
-//! park engine, which runs no I/O, elsewhere and wherever the build asks for
-//! it with `--cfg ruio_engine="park"`. build.rs makes the choice, as
-//! `cfg(ruio_uring)`, `cfg(ruio_iocp)` or `cfg(ruio_kqueue)`, and Cargo.toml chooses the
-//! dependencies by the same rule.
+//! The engine the executor runs on, chosen when the crate is built: on
+//! Linux the io_uring driver of `ruio-uring`, or the epoll engine of
+//! `ruio-epoll` where the build asks for it with
+//! `--cfg ruio_engine="epoll"`; the I/O completion port of `ruio-iocp` on
+//! Windows; `ruio-kqueue` on macOS, iOS and watchOS; and the park engine,
+//! which runs no I/O, elsewhere and wherever the build asks for it with
+//! `--cfg ruio_engine="park"`. build.rs makes the choice, as
+//! `cfg(ruio_uring)`, `cfg(ruio_epoll)`, `cfg(ruio_iocp)` or
+//! `cfg(ruio_kqueue)`, and Cargo.toml chooses the dependencies by the same
+//! rule.
 //!
 //! The executor names its engine `Native` and drives it through the
 //! contract of `ruio-engine` alone, calling each method by its trait,
@@ -34,6 +37,8 @@ pub(crate) use uring::{Native, Remote, public};
 #[cfg(ruio_park)]
 pub(crate) use ruio_engine::park::Parker as Native;
 pub(crate) use ruio_engine::{Build, Engine};
+#[cfg(ruio_epoll)]
+pub(crate) use ruio_epoll::Epoll as Native;
 #[cfg(ruio_iocp)]
 pub(crate) use ruio_iocp::Iocp as Native;
 #[cfg(ruio_kqueue)]

@@ -196,16 +196,16 @@ the kqueue I/O modules."#
 #![cfg_attr(
     not(ruio_io),
     doc = r#"
-Built for a system whose engine ruio offers no I/O on yet, ruio has the
-executor's API alone. This also holds wherever it is built with
-`--cfg ruio_engine="park"`, on the park engine of `ruio-engine`, which
-runs no I/O. That is runtimes, tasks, timers, the channels and locks of
-[`sync`], the blocking pool, [`Cores`] with the same platform-specific
-placement as on the I/O engines, and the shared buffer traits of [`buf`].
-This build has no `net`, `fs`, `io`, `process`, `signal`, buffer pools,
-registered buffers, `uring` or `driver`. With the
-`futures` feature, the channels' receivers and intervals implement the
-`Stream` and `FusedStream` of futures-core."#
+Built for an engine ruio offers no I/O on yet, ruio has the executor's API
+alone: for the epoll engine, which `--cfg ruio_engine="epoll"` chooses on
+Linux, and for the park engine of `ruio-engine`, which runs none, where a
+system has no other or `--cfg ruio_engine="park"` chooses it. That is
+runtimes, tasks, timers, the channels and locks of [`sync`], the blocking
+pool, [`Cores`] with the same platform-specific placement as on the I/O
+engines, and the shared buffer traits of [`buf`]. This build has no `net`,
+`fs`, `io`, `process`, `signal`, buffer pools, registered buffers, `uring`
+or `driver`. With the `futures` feature, the channels' receivers and
+intervals implement the `Stream` and `FusedStream` of futures-core."#
 )]
 
 pub use ruio_executor::{

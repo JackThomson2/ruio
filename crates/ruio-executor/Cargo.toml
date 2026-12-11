@@ -20,10 +20,17 @@ ruio-engine.workspace = true
 ruio-sync.workspace = true
 
 # The io_uring engine, which the executor runs on on Linux unless it is
-# built with `--cfg ruio_engine="park"`. build.rs tells the code the same,
-# as `cfg(ruio_uring)`.
-[target.'cfg(all(target_os = "linux", not(ruio_engine = "park")))'.dependencies]
+# built with `--cfg ruio_engine="epoll"` or `--cfg ruio_engine="park"`.
+# build.rs tells the code the same, as `cfg(ruio_uring)`.
+[target.'cfg(all(target_os = "linux", not(ruio_engine = "epoll"), not(ruio_engine = "park")))'.dependencies]
 ruio-uring.workspace = true
+
+# The epoll engine, which the executor runs on on Linux when it is built
+# with `--cfg ruio_engine="epoll"`, in place of io_uring's, which that
+# build does not compile. build.rs tells the code the same, as
+# `cfg(ruio_epoll)`.
+[target.'cfg(all(target_os = "linux", ruio_engine = "epoll", not(ruio_engine = "park")))'.dependencies]
+ruio-epoll.workspace = true
 
 # The I/O completion port engine, which the executor runs on on Windows
 # unless it is built with `--cfg ruio_engine="park"`. build.rs tells the

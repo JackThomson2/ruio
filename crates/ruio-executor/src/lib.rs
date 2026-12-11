@@ -10,13 +10,13 @@
 //!
 //! The engine is the thread's source of events, which the runtime turns
 //! between its tasks and parks on while none is ready: on Linux, the
-//! io_uring ring of `ruio-uring`; on Windows, the I/O completion port of
+//! io_uring ring of `ruio-uring`, or the epoll instance of `ruio-epoll` with
+//! `--cfg ruio_engine="epoll"`; on Windows, the I/O completion port of
 //! `ruio-iocp`; on macOS, iOS and watchOS, the kqueue of `ruio-kqueue`;
-//! elsewhere, the park engine of `ruio-engine`, which runs no I/O, and
-//! which building with `--cfg ruio_engine="park"` chooses on any target. The
-//! runtime drives its engine through the contract of `ruio-engine` alone,
-//! so the engine is chosen when the crate is built, and no engine pays at
-//! run time for the others being possible.
+//! elsewhere, and on any target with `--cfg ruio_engine="park"`, the park
+//! engine of `ruio-engine`, which runs no I/O. The runtime drives its engine
+//! through the contract of `ruio-engine` alone, so the engine is chosen when
+//! the crate is built, and none pays at run time for the others.
 //!
 //! [`Cores`] runs a runtime on each of several threads. Linux and Windows
 //! pin each thread to its selected CPU. Elsewhere the selection is logical;

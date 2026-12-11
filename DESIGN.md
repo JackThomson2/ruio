@@ -5,7 +5,9 @@ the fastest way to do network and file I/O from Rust on current kernels, with
 an API that still reads like ordinary async Rust.
 Other systems get engines of their own, chosen when a program is built and
 at no cost to io_uring: Windows has a proof of concept on I/O completion
-ports, and macOS, iOS and watchOS use kqueue for descriptor readiness (see
+ports, and macOS, iOS and watchOS use kqueue for descriptor readiness.
+Linux has a second engine, on epoll, for the kernels and sandboxes that
+cannot run io_uring, which a build asks for and which runs no I/O yet (see
 [Engines](#engines)).
 
 ## Goals
@@ -34,7 +36,7 @@ ports, and macOS, iOS and watchOS use kqueue for descriptor readiness (see
 | Topic | Decision | Reason |
 |---|---|---|
 | Execution model | Thread-per-core: one ring and one executor per thread; spawned tasks need not be `Send`. | `SINGLE_ISSUER` and `DEFER_TASKRUN` assume one submitting thread, registered files and buffers belong to a single ring, and the hot path needs no atomics or locks. |
-| Engines | One engine per build: io_uring on Linux, kqueue on macOS, iOS and watchOS, an I/O completion port on Windows, and park (no I/O) elsewhere or with `--cfg ruio_engine="park"`. The executor drives its engine through the contract of `ruio-engine`, by type. See [Engines](#engines). | The io_uring build must cost nothing for the others: no dispatch, wrapper or field, and the calls compile to the driver's own. Features unify, so a feature would let any dependency move a whole binary off io_uring; a `--cfg` belongs to the binary. |
+| Engines | One engine per build: io_uring on Linux, or epoll there with `--cfg ruio_engine="epoll"`, kqueue on macOS, iOS and watchOS, an I/O completion port on Windows, and park (no I/O) elsewhere or with `--cfg ruio_engine="park"`. The executor drives its engine through the contract of `ruio-engine`, by type. See [Engines](#engines). | The io_uring build must cost nothing for the others: no dispatch, wrapper or field, and the calls compile to the driver's own. Features unify, so a feature would let any dependency move a whole binary off io_uring; a `--cfg` belongs to the binary. |
 | Work stealing | Not in the first release, but kept possible (see [Keeping work stealing possible](#keeping-work-stealing-possible)). | It fights per-ring state, but some workloads want it. |
 | Send I/O | Portable operations (`PortableOp`, and `PortableFd` for a descriptor) run on the ring of the thread that polls them, and where no driver is current, on another executor's thread, on the foreign ring the embedder sets, or fail with `ENOSYS` (`Unsupported`) if none is set; `fs::portable`'s file runs its operations as portable ones, and `net::portable`'s sockets and a child's pipes are plain nonblocking descriptors whose reads and writes are system calls made at once, which wait on the polling thread's ring only when there is nothing to read or no room, and on another executor's thread on that executor's reactor, once the embedder sets it as the foreign one (`ruio_compat::TokioReactor` is tokio's); the sockets and files of `net` and `fs` stay with their ring. | Futures that must be `Send`, as `async_trait`'s, hyper-util's client and those spawned onto another core are, could hold no I/O of the ring; a portable operation costs a comparison a poll while it stays on its thread, and a portable socket makes the system calls tokio's does, and on tokio's threads waits as tokio's does. |
 | Minimum kernel | Linux 6.10. Detected by capability, not by version string. | 6.1, the oldest LTS with `DEFER_TASKRUN`, had everything the core needs, but 6.10 adds bundles, which send and receive several provided buffers per request: the network path needs them to beat epoll on large messages (see [Benchmarks](#benchmarks)). It also brings `NO_SQARRAY` (6.6), multishot read (6.7) and socket options through `URING_CMD` (6.7). Distribution kernels backport features, so version numbers mislead. |
@@ -1289,17 +1291,20 @@ baseline are used only when probed.
 
 An engine is a thread's source of events, which the executor turns
 between its tasks and parks on while none is ready: io_uring's ring on
-Linux, an I/O completion port on Windows, and kqueue on macOS, iOS and watchOS.
+Linux, or an epoll instance where a build asks for one, an I/O completion
+port on Windows, and kqueue on macOS, iOS and watchOS.
 io_uring stays the engine ruio is measured by, and the others must cost it
 nothing. `ruio` builds on any engine. Its I/O runs in full on io_uring;
 on Windows a part of `net`, `fs` and `io`, with their portable sockets
 and file, and `process` and `signal` run on the completion port, a
 proof of concept, and `ruio-compat` adapts its streams and files, so
 that hyper and rustls run there. On macOS, iOS and watchOS it offers the local
-TCP, UDP, descriptor and file I/O described below. Park runs no I/O.
+TCP, UDP, descriptor and file I/O described below. Park runs no I/O, and
+epoll none yet.
 
 - **One engine per build.** The engine is chosen when a binary is built,
-  never at run time: io_uring on Linux; an I/O completion port on
+  never at run time: io_uring on Linux, or epoll there with
+  `--cfg ruio_engine="epoll"`; an I/O completion port on
   Windows; kqueue on macOS, iOS and watchOS; the park engine of `ruio-engine`
   elsewhere and on any target with
   `--cfg ruio_engine="park"`, in `RUSTFLAGS` or the binary's
@@ -1310,7 +1315,8 @@ TCP, UDP, descriptor and file I/O described below. Park runs no I/O.
   `cfg(ruio_iocp)` or `cfg(ruio_kqueue)`, and with any of them
   `cfg(ruio_io)`: what every engine with I/O offers is gated on that,
   and an engine is named only where it differs from the others, so that
-  a new one is a row of `ruio-build`'s. The Cargo manifests select the
+  a new one is a row of `ruio-build`'s. `cfg(ruio_epoll)` comes without
+  `cfg(ruio_io)` until the engine has I/O to offer. The Cargo manifests select the
   matching engine dependency, so a build for one engine does not compile
   the others at all. Cargo evaluates a `--cfg` of `RUSTFLAGS` in
   target-specific dependency tables, and a build with another gets a
@@ -1347,6 +1353,18 @@ TCP, UDP, descriptor and file I/O described below. Park runs no I/O.
   steps furthest off, `blocking`, `yield`, `nop 64` and `cancel`, run
   three times more in turns, came within the old build's own spread from
   run to run, at 0.99 to 1.09 times it.
+  The epoll engine, which came later, adds nothing to what an io_uring
+  build compiles: its crate is no dependency of that build, and the line
+  that names it in `engine.rs` is under `cfg(ruio_epoll)`. The release
+  `ruio-bench` built before it and after has the same bytes in every
+  section that is loaded, its instructions, data and unwind tables, but
+  the linker's build ID, which is a hash of the whole file. The symbol
+  table has the same symbols at the same addresses, and 401 of its
+  24,651 names end in another `.llvm.` suffix: the hash of the codegen
+  unit that a local symbol shared between a crate's units comes from,
+  which covers where the compiler's source map has each piece of the
+  unit's inline assembly, `black_box`'s here, and so changes with the
+  length of any source file of the crate, a comment's included.
 - **What only one engine has stays its own.** io_uring's queue sizes,
   registered files and direct descriptors, and the rings other threads
   send them to, are no part of the contract. The executor offers them
@@ -1367,6 +1385,48 @@ TCP, UDP, descriptor and file I/O described below. Park runs no I/O.
   contract in a way a test with no I/O can see: unparks lost or adding
   up, a timeout or a timer that ends a park early or never. The tests of
   the driver, park, kqueue, epoll and the completion port run it.
+- **Linux without io_uring: epoll.** io_uring does not run everywhere
+  Linux does: a kernel older than 6.10 lacks what the driver needs, and
+  Docker's default seccomp profile and the `kernel.io_uring_disabled`
+  sysctl refuse a ring where the kernel has one. A program for such a
+  system is built with `--cfg ruio_engine="epoll"`, and its executor
+  runs on `ruio_epoll::Epoll`, an epoll instance to each runtime. That
+  is the build's choice, as every engine is: a binary built for io_uring
+  still fails to start where it has no ring, and one built for epoll
+  uses none where it could have one.
+  A park waits on the instance until the earlier of its timeout and the
+  timers' wake, with `epoll_pwait2`, whose timeout is in nanoseconds,
+  or, where a kernel older than 5.11 lacks it or a sandbox refuses it,
+  with `epoll_wait`, whose timeout is in milliseconds, rounded up; the
+  engine finds out which as it is built, with a wait that does not wait.
+  The kernel takes a time to wake the thread at, not a window, so a
+  park that begins before the timers' window ends at its roundest
+  time. One that begins within the window ends at once, as on kqueue:
+  the wake may come then, and the thread is awake for it. A wait ends
+  later than its time by as long as the kernel puts a timed wait for
+  descriptors off
+  (`select_estimate_accuracy`): the thread's timer slack, 50 µs unless
+  its quality-of-service class sets another, or where that is more a
+  thousandth of the wait, a two-hundredth for a thread that is niced,
+  up to 100 ms. On Linux 7.0 a park of a millisecond ends 55 µs late,
+  as the park engine's does, one of 100 ms 120 µs late and one of a
+  second 1.02 ms late, where the park engine's end 70 µs late.
+  An unpark that finds the engine parked writes to an eventfd in the
+  instance, which reports it edge-triggered: each write is an event,
+  whatever count the eventfd holds, so nothing reads it. A write may
+  come after its park has ended, which took the unpark by the permit's
+  state, and ends no later park. An unpark that finds the engine awake
+  sets the permit and makes no system call. A thread unparks a parked
+  engine and is unparked by it in 5.0 to 5.5 µs, where the park engine
+  takes 4.8 to 5.1.
+  The engine's tests run the conformance check a second time on a
+  thread whose seccomp filter fails `epoll_pwait2` with `ENOSYS`, as a
+  kernel older than the call does. What a system cannot run of them
+  skips, or fails under `RUIO_REQUIRE_EPOLL_CHECKS`, which CI sets.
+  The engine runs no I/O yet: its instance holds the eventfd alone, and
+  `ruio` on it has what it has on park, the executor's API and the
+  shared buffers. What it is to offer is the first column of the table
+  below, on descriptor readiness, as kqueue offers it.
 - **macOS, iOS and watchOS: readiness, not completion.** Each runtime has its
   own kqueue. `kevent` waits for descriptor readiness, a timeout bounded by the
   next timer deadline, or an unpark via `EVFILT_USER`. `ruio::io::AsyncFd`
@@ -2066,6 +2126,9 @@ Adding an engine takes:
    and name it `Native` in `ruio-executor/src/engine.rs`.
    `Remote` holds its unparker. An engine that needs more can provide its
    own remote handle and public API, as `engine/uring.rs` does.
+   An engine that a build asks for on a system with another, as epoll
+   is on Linux, is a row ahead of that system's own in `ruio-build`,
+   and the manifests' tables for the other engine leave its request out.
 3. The I/O API on it: its part of `ruio`'s modules in a directory of its
    own under `src/`, as `src/iocp/` holds the completion port's, each
    module in the file its path names, so that `src/iocp/net/mod.rs` is
@@ -5031,3 +5094,18 @@ Since M7:
   seen again or explained. `ReadStream` and `AcceptStream` take the same
   path from submission to poll, and single-shot receives have no cap; none
   has shown a stall.
+- The epoll engine's I/O. `ruio-epoll` keeps the engine contract and
+  watches no descriptor yet. What it is to run is what kqueue runs,
+  nonblocking system calls retried on readiness, so the open choices are
+  how much of `src/kqueue/` the two can share through `src/shared/`, and
+  how a registration keeps readiness: edge-triggered and cached, which
+  costs one `epoll_ctl` in a descriptor's life, as kqueue's read filter
+  costs one change, or armed for each wait. Its timers are another: a
+  wait for descriptors ends a thousandth of its length late, a second's
+  by a millisecond, where io_uring's timeout and the park engine's wait
+  end within the thread's slack. A timerfd in the instance, or a wait
+  cut short by that thousandth and then finished, would end them on
+  time, for a system call or a wake more. And whether a runtime is to
+  spin on it (`Engine::SPINS`): a look for work reads the permit and
+  the clock so far, and will be a system call once the instance has
+  descriptors to report, which made spinning a loss on kqueue.

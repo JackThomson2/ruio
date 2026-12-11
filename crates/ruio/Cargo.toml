@@ -27,9 +27,9 @@ ruio-udp.workspace = true
 libc.workspace = true
 
 # The io_uring driver and the kernel's ABI, which the I/O runs on: on Linux,
-# unless built with `--cfg ruio_engine="park"`. build.rs tells the code the
-# same, as `cfg(ruio_uring)`.
-[target.'cfg(all(target_os = "linux", not(ruio_engine = "park")))'.dependencies]
+# unless built with `--cfg ruio_engine="epoll"` or `--cfg ruio_engine="park"`.
+# build.rs tells the code the same, as `cfg(ruio_uring)`.
+[target.'cfg(all(target_os = "linux", not(ruio_engine = "epoll"), not(ruio_engine = "park")))'.dependencies]
 ruio-sys.workspace = true
 ruio-uring.workspace = true
 

@@ -741,6 +741,7 @@ dependencies = [
  "memchr",
  "ruio-build",
  "ruio-engine",
+ "ruio-epoll",
  "ruio-iocp",
  "ruio-kqueue",
  "ruio-sync",
