@@ -9,8 +9,8 @@
 //!   `cap` means zero-initialized slots (`pos = 0, rem = 0, locked = 0`) never
 //!   match any receiver cursor without running a per-slot init loop.
 //! - **Publication:** the tail position, closed flag and waiter shard mask
-//!   share one word. Its lock bit serializes updates; ready receivers can
-//!   sample the published position without taking the lock.
+//!   share one word. Its lock bit serializes publication; waiters can set
+//!   shard bits while it is unlocked, and ready receivers only sample it.
 //! - **Packed 32-bit slot state + zero-clone last-reader move:** each slot
 //!   packs `SLOT_LOCKED` (bit `31`) and `rem` (bits `0..31`) in one
 //!   `AtomicU32`. Non-lagging sends observing `state == 0` write the slot with
@@ -47,7 +47,7 @@ const NUM_SHARDS: usize = 4;
 const B_CLOSED: u64 = 1 << 0;
 /// Bits `1..5`: active waiter shards.
 const SHARD_MASK: u64 = 0b1111 << 1;
-/// Bit `5`: exclusive lock for all changes to the tail word and `rx_cnt`.
+/// Bit `5`: exclusive access to update `pub_state` and `rx_cnt` while set.
 const B_SENDING: u64 = 1 << 5;
 const POS_SHIFT: u32 = 6;
 const POS_RAW_MASK: u64 = u64::MAX >> POS_SHIFT;
@@ -495,8 +495,10 @@ struct SharedHeader<T> {
     _marker: PhantomData<T>,
 }
 
-/// Only the owner of B_SENDING can change the tail, membership or shard
-/// bits. `word` is the next unlocked state; dropping the guard publishes it.
+/// Only the owner of `B_SENDING` can advance the tail, close the channel or
+/// change receiver membership. Registrations can add shard bits only while
+/// unlocked, so `word` captures a stable mask as well as the tail position.
+/// Dropping the guard publishes the next unlocked state.
 struct TailGuard<'a> {
     tail: &'a AtomicU64,
     word: u64,
@@ -506,17 +508,6 @@ impl TailGuard<'_> {
     #[inline]
     fn position(&self) -> u64 {
         self.word >> POS_SHIFT
-    }
-
-    /// Mark a shard only while the receiver still needs a wake. The caller
-    /// holds the shard lock through insertion, even after releasing the tail.
-    #[inline]
-    fn register(mut self, next: u64, bit: u64) -> bool {
-        if self.position() != next || self.word & B_CLOSED != 0 {
-            return false;
-        }
-        self.word |= bit;
-        true
     }
 
     /// Publish and unlock in one store. Registrations not in the returned
@@ -656,6 +647,27 @@ impl<T> SharedHeader<T> {
                 return word;
             }
         }
+    }
+
+    /// Mark the shard if the channel is still empty for this receiver.
+    /// The caller holds the shard lock from this check through list insertion.
+    #[inline]
+    fn try_register_shard(&self, next: u64, bit: u64) -> bool {
+        let word = self.pub_state.load(Ordering::Relaxed);
+        if word & !SHARD_MASK != next << POS_SHIFT {
+            return false;
+        }
+        // If a publisher has already claimed this bit, it either still has
+        // to take the shard lock or its drain happened before we took it.
+        // In the latter case the load cannot see the pre-publication word.
+        if word & bit != 0 {
+            return true;
+        }
+        // The shard lock publishes the list insertion. This relaxed RMW
+        // preserves the release sequence of the last tail store.
+        self.pub_state
+            .compare_exchange(word, word | bit, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
     }
 
     /// Return a reference to slot `idx`.
@@ -1463,7 +1475,7 @@ unsafe fn poll_recv_slow<T: Clone>(
     stage: &mut u8,
     cx: &mut Context<'_>,
 ) -> Poll<Result<T, error::RecvError>> {
-    loop {
+    'receive: loop {
         if *stage == STAGE_PARKED {
             // SAFETY: `node` is pinned for the duration of the wait.
             let waiter = unsafe { node.as_ref() };
@@ -1524,18 +1536,24 @@ unsafe fn poll_recv_slow<T: Clone>(
             return Poll::Ready(Err(error::RecvError::Closed));
         }
 
-        // Park on one of 4 shards; clone waker outside shard lock.
+        // Clone outside the shard lock, and retain the clone across retries.
         let shard = shard_for(node);
         let bit = 1u64 << (1 + shard);
         let cloned = cx.waker().clone();
-        let mut list = shared.shards[shard].lock();
-        // Lock order is shard then tail. Publishers release the tail before
-        // draining any shard, so the list is stable across this registration.
-        if !shared.lock_tail().register(*next, bit) {
+        let mut spins = 0;
+        let mut list = loop {
+            let list = shared.shards[shard].lock();
+            if shared.try_register_shard(*next, bit) {
+                break list;
+            }
             drop(list);
-            drop(cloned);
-            continue;
-        }
+            // Let a publisher finish without holding up the shard drain.
+            let word = shared.pub_state.load(Ordering::Relaxed);
+            if word >> POS_SHIFT != *next || word & B_CLOSED != 0 {
+                continue 'receive;
+            }
+            spin_wait(&mut spins);
+        };
         // SAFETY: `node` is pinned and live for the duration of the wait.
         let waiter = unsafe { node.as_ref() };
         waiter.woken.store(0, Ordering::Relaxed);
@@ -1633,6 +1651,8 @@ fn unlink_waiter<T>(shared: &SharedHeader<T>, waiter: &Waiter, shard: u8, stage:
         // SAFETY: Still parked in `list` while `woken == 0`.
         unsafe { list.remove(node) };
         if list.head.is_none() {
+            // No same-shard registration can race this clear. A publisher
+            // drops the tail lock before taking any shard lock.
             shared.lock_tail().word &= !(1u64 << (1 + shard));
         }
         // SAFETY: Shard lock synchronizes `has_waker` while `woken == 0`.

@@ -1,11 +1,14 @@
+use std::future::poll_fn;
+use std::ptr::NonNull;
 use std::sync::Arc;
+use std::task::{Context, Waker};
 
 use loom::cell::Cell;
 use loom::future::block_on;
 use loom::sync::atomic::{AtomicUsize, Ordering};
 use loom::thread;
 
-use super::{RecvError, TryRecvError, channel};
+use super::{NUM_SHARDS, RecvError, TryRecvError, channel, shard_for};
 
 fn model(f: impl Fn() + Send + Sync + 'static) {
     let mut model = loom::model::Builder::new();
@@ -28,6 +31,59 @@ fn publication_races_receiver_registration() {
         assert_eq!(block_on(rx.recv()).unwrap().get(), 42);
         worker.join().unwrap();
     });
+}
+
+#[test]
+fn same_shard_registration_and_cancel_race_send_or_close() {
+    for message in [Some(42), None] {
+        model(move || {
+            let tx = super::Sender::new(1);
+            // One more waiter than shards guarantees a collision without
+            // depending on how Loom allocates the futures.
+            let mut receivers: [_; NUM_SHARDS + 1] = std::array::from_fn(|_| tx.subscribe());
+            let futures = receivers.each_mut().map(|rx| Box::pin(rx.recv()));
+            let mut by_shard: [Option<_>; NUM_SHARDS] = Default::default();
+            let (mut first, mut second) = futures
+                .into_iter()
+                .find_map(|fut| {
+                    let shard = shard_for(NonNull::from(&fut.waiter));
+                    match by_shard[shard].take() {
+                        Some(first) => Some((first, fut)),
+                        None => {
+                            by_shard[shard] = Some(fut);
+                            None
+                        }
+                    }
+                })
+                .unwrap();
+            drop(by_shard);
+            assert!(
+                first
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+
+            // Don't let close rescue a missed wake in the send case.
+            let _keep_open = message.map(|_| tx.clone());
+            let worker = thread::spawn(move || {
+                if let Some(value) = message {
+                    tx.send(value).unwrap();
+                }
+                drop(tx);
+            });
+            let mut cancelled = Some(first);
+            let received = block_on(poll_fn(|cx| {
+                let result = second.as_mut().poll(cx);
+                // If both waiters parked, cancelling the first must leave
+                // the shared bit (or the already claimed wake) for the second.
+                drop(cancelled.take());
+                result
+            }));
+            assert_eq!(received, message.ok_or(RecvError::Closed));
+            worker.join().unwrap();
+        });
+    }
 }
 
 #[test]
