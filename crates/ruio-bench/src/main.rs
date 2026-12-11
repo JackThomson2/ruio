@@ -1012,7 +1012,9 @@ fn medians_take_the_middle() {
 fn thousands(rate: f64) -> String {
     if rate >= 1e6 {
         format!("{:.2}M", rate / 1e6)
-    } else {
+    } else if rate >= 1e3 {
         format!("{:.0}k", rate / 1e3)
+    } else {
+        format!("{rate:.0}")
     }
 }

@@ -4466,6 +4466,21 @@ with one as much as the noise. `metadata`, a portable operation now, reads
 pipes` read 0.85× tokio's when the pipes were read and written through the
 ring; [Processes](#processes) has what its profile showed.
 
+`spawn session`, added with the children ruio spawns itself, is `spawn
+wait` with a child that leads a session, in a process with 256 MiB mapped,
+as one that runs its tools so has: ruio's by its own clone, tokio's with a
+`pre_exec` hook that calls `setsid`, for which the standard library forks.
+Medians of five runs taken in turns, on an idle core:
+
+| Step | tokio | ruio |
+|---|---:|---:|
+| spawn wait | 3k | 3k (1.01×) |
+| spawn session | 198 | 2k (12.15×) |
+
+The fork copies the page tables of all that is mapped, and its spawn and
+wait take 5.1 ms, where the clone's take 0.4 ms and those of a child that
+leads no session 0.3 ms; [Processes](#processes) has the spawn alone.
+
 `portable write read`, `round trip`, `portable round trip`, `hyper get` and
 `hyper get 16`, added with the portable sockets, measure them. `portable
 write read` is `write read` on a pair of portable streams, whose send and

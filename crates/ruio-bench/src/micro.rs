@@ -162,6 +162,12 @@
 //!   pidfd, and a wait the kernel completes on the ring as the child exits,
 //!   then the reap. The child inherits the runtime's CPU, so the parent is
 //!   descheduled while it runs, on either runtime.
+//! - `spawn session`: `spawn wait` with a child that leads a session of its
+//!   own, in a process with 256 MiB mapped, as one that runs its tools so
+//!   has. ruio spawns the child with a clone of its own, which shares that
+//!   memory until the exec; tokio's `pre_exec` hook calls `setsid`, and the
+//!   standard library forks for a hook, which copies the page tables of
+//!   all of it.
 //! - `spawn output`: `/bin/echo` spawned, its output read from a pipe to
 //!   the end, and waited for.
 //! - `child drain`: a child spawned and waited for as in `spawn output`,
@@ -599,6 +605,11 @@ pub(crate) const ALL: &[Micro] = &[
         name: "spawn wait",
         ruio: ruio_spawn_wait,
         tokio: Some(tokio_spawn_wait),
+    },
+    Micro {
+        name: "spawn session",
+        ruio: ruio_spawn_session,
+        tokio: Some(tokio_spawn_session),
     },
     Micro {
         name: "spawn output",
@@ -3037,6 +3048,57 @@ fn tokio_spawn_wait(load: &Load) -> io::Result<f64> {
     let measure = load.measure;
     tokio_runtime()?.block_on(async move {
         let mut command = tokio::process::Command::new("/bin/true");
+        Ok(rate(measure, async || {
+            let status = command.status().await.expect("the child runs");
+            assert!(status.success());
+        })
+        .await)
+    })
+}
+
+/// How much `spawn session` has mapped as it spawns.
+const MAPPED: usize = 256 << 20;
+
+/// [`MAPPED`] bytes of memory, a byte of each page written, so that all of
+/// it is the process's until it is dropped.
+fn mapped() -> Vec<u8> {
+    let mut memory = vec![0; MAPPED];
+    for page in memory.chunks_mut(4096) {
+        page[0] = 1;
+    }
+    memory
+}
+
+/// `/bin/true` spawned to lead a session and waited for, by a process with
+/// [`MAPPED`] bytes mapped.
+fn ruio_spawn_session(load: &Load) -> io::Result<f64> {
+    let measure = load.measure;
+    let _mapped = mapped();
+    ruio_runtime()?.block_on(async move {
+        let mut command = ruio::process::Command::new("/bin/true");
+        command.setsid(true);
+        Ok(rate(measure, async || {
+            let status = command.status().await.expect("the child runs");
+            assert!(status.success());
+        })
+        .await)
+    })
+}
+
+fn tokio_spawn_session(load: &Load) -> io::Result<f64> {
+    let measure = load.measure;
+    let _mapped = mapped();
+    tokio_runtime()?.block_on(async move {
+        let mut command = tokio::process::Command::new("/bin/true");
+        let lead = || {
+            // SAFETY: setsid takes nothing.
+            if unsafe { libc::setsid() } == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        };
+        // SAFETY: the hook makes one system call, which a forked child may.
+        unsafe { command.pre_exec(lead) };
         Ok(rate(measure, async || {
             let status = command.status().await.expect("the child runs");
             assert!(status.success());
