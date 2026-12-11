@@ -1,14 +1,14 @@
-//! The macros that `ruio` exports itself, beside the attributes of
-//! `ruio-macros`.
+//! Pinning values in place: [`pin!`](crate::pin!).
 
 /// Pins values in place, without allocating: each name it declares is a
 /// `Pin<&mut T>` to a value that stays put until the enclosing block ends
 /// and drops it.
 ///
 /// A future that is polled through a reference, as one that outlasts the
-/// turns of the loop waiting for it is, must be pinned by its owner first.
-/// [`Box::pin`] allocates for that; `pin!` keeps the value in the block: on
-/// the stack or, in an `async` block or function, in its future.
+/// turns of a loop of [`select!`](crate::select) is, must be pinned by its
+/// owner first. [`Box::pin`] allocates for that; `pin!` keeps the value in
+/// the block: on the stack or, in an `async` block or function, in its
+/// future.
 ///
 /// `pin! { let name = value; }` evaluates `value` into the place it stays
 /// in, so a future that a function returns is written there by the
@@ -17,11 +17,10 @@
 /// ```
 /// use std::time::Duration;
 ///
-/// use ruio::time::{sleep, timeout};
+/// use ruio_executor::time::{sleep, timeout};
 ///
-/// # #[ruio::main]
-/// # async fn main() {
-/// ruio::pin! {
+/// # ruio_executor::Runtime::new()?.block_on(async {
+/// ruio_executor::pin! {
 ///     let work = sleep(Duration::from_millis(5));
 /// }
 /// // A timeout that runs out drops the reference it was lent, not the
@@ -29,7 +28,8 @@
 /// while timeout(Duration::from_millis(1), &mut work).await.is_err() {
 ///     println!("still at work");
 /// }
-/// # }
+/// # });
+/// # Ok::<(), std::io::Error>(())
 /// ```
 ///
 /// `pin!(name)` pins a value that has its name already, as a function's
@@ -41,11 +41,11 @@
 /// use std::future::Future;
 /// use std::time::Duration;
 ///
-/// use ruio::time::{sleep, timeout};
+/// use ruio_executor::time::{sleep, timeout};
 ///
 /// /// Waits for `work`, with a word for every `period` it takes.
 /// async fn watch<F: Future>(work: F, period: Duration) -> F::Output {
-///     ruio::pin!(work);
+///     ruio_executor::pin!(work);
 ///     loop {
 ///         match timeout(period, &mut work).await {
 ///             Ok(output) => return output,
@@ -54,20 +54,33 @@
 ///     }
 /// }
 ///
-/// # #[ruio::main]
-/// # async fn main() {
+/// # ruio_executor::Runtime::new()?.block_on(async {
 /// let work = async {
 ///     sleep(Duration::from_millis(5)).await;
 ///     7
 /// };
 /// assert_eq!(watch(work, Duration::from_millis(1)).await, 7);
-/// # }
+/// # });
+/// # Ok::<(), std::io::Error>(())
 /// ```
 ///
 /// Both forms take several at once, as `pin! { let a = one(); let b = two(); }`
 /// and `pin!(a, b)`, and are those of tokio's `pin!`. Where a pinned
 /// reference is wanted as an expression rather than under a name,
 /// [`std::pin::pin!`] makes one.
+///
+/// # Errors when built
+///
+/// A value that `pin!(name)` took, used after the block it was pinned in:
+/// the value is that block's, and is dropped with it, not left free to move.
+///
+/// ```compile_fail
+/// let name = String::new();
+/// {
+///     ruio_executor::pin!(name);
+/// }
+/// drop(name);
+/// ```
 #[macro_export]
 macro_rules! pin {
     // Not `core::pin::pin!`, whose expansion is a labelled block: `$value`
@@ -92,16 +105,3 @@ macro_rules! pin {
         }
     };
 }
-
-/// `pin!` takes what it names, so that a value pinned in an inner block is
-/// gone when the block ends, not free to move:
-///
-/// ```compile_fail
-/// let name = String::new();
-/// {
-///     ruio::pin!(name);
-/// }
-/// drop(name);
-/// ```
-#[cfg(doctest)]
-struct PinErrors;

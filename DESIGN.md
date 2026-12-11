@@ -920,6 +920,25 @@ baseline are used only when probed.
   crate can see through. The cell is of a type only the module reads and
   writes, so that what it reads is null or a live value's address
   whoever declared the key.
+- `pin!` pins values in place, in the two forms of tokio's: `pin! {
+  let name = value; }`, and `pin!(name)` for a value that has its name
+  already. The first is a `let` of the value and a second that shadows it
+  with the pinned reference, so the value is evaluated into the place it
+  stays in, and a future that a call returns is written there by the
+  callee: in an `async fn`, into the task's own state. tokio's binds the
+  value and then pins the name as its other form does, by a move into a
+  second binding, which in an `async fn` copies the whole future from the
+  poll's stack frame into that state unless the compiler can see into the
+  constructor and so build the future where it goes. Naming a value costs
+  that move here too, and has to: the move makes the value the block's
+  own, where a name pinned as it stood, in an inner block or in a closure
+  that borrowed it, would be free to move once that had ended. The
+  standard library's `pin!` evaluates in place as well, but inside a
+  labelled block, which its value cannot `break` or `continue` out of as
+  a value of tokio's can, so ruio's pins by hand. In `ruio-bench micro` a
+  task pins a 4 KiB future from a function the compiler cannot see into,
+  and awaits it, 567M times a second, against 38M through tokio's (see
+  [The runtime itself](#the-runtime-itself)).
 - Panics in tasks are caught and reported through `JoinError`; the payload
   only leaves by value, so `JoinError` is `Send + Sync`. Dropping the runtime
   drops every unfinished future on its thread before the driver drains their
@@ -1325,25 +1344,6 @@ baseline are used only when probed.
   task that waits on the token and gives up with every turn of a loop, as
   one selecting between the token and its work does, allocates nothing
   after the first. Children are held weakly, and pruned as one is added.
-- `ruio::pin!` pins values in place, in the two forms of tokio's: `pin! {
-  let name = value; }`, and `pin!(name)` for a value that has its name
-  already. The first is a `let` of the value and a second that shadows it
-  with the pinned reference, so the value is evaluated into the place it
-  stays in, and a future that a call returns is written there by the
-  callee: in an `async fn`, into the task's own state. tokio's binds the
-  value and then pins the name as its other form does, by a move into a
-  second binding, which in an `async fn` copies the whole future from the
-  poll's stack frame into that state unless the compiler can see into the
-  constructor and so build the future where it goes. Naming a value costs
-  that move here too, and has to: the move makes the value the block's
-  own, where a name pinned as it stood, in an inner block or in a closure
-  that borrowed it, would be free to move once that had ended. The
-  standard library's `pin!` evaluates in place as well, but inside a
-  labelled block, which its value cannot `break` or `continue` out of as
-  a value of tokio's can, so ruio's pins by hand. In `ruio-bench micro` a
-  task pins a 4 KiB future from a function the compiler cannot see into,
-  and awaits it, 567M times a second, against 38M through tokio's (see
-  [The runtime itself](#the-runtime-itself)).
 
 ### Keeping work stealing possible
 
