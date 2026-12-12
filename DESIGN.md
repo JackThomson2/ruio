@@ -1201,10 +1201,14 @@ baseline are used only when probed.
   behind one word of
   state, handed over as a `oneshot`'s value is: the worker that takes the
   job checks for cancellation with one load, and publishes its output and
-  finds the waker with one read-modify-write. A queue entry is an erased
-  `Arc` that the worker consumes. `Pool::spawn_batch` prepares bounded
-  groups outside the mutex and enqueues each with one lock; workers
-  still take just one job at a time. An idle worker waits on a
+  finds the waker with one read-modify-write. The worker consumes an
+  erased `Arc` per job. `Pool::spawn_batch` prepares bounded groups
+  outside the mutex and enqueues each with one lock. A full group goes
+  into the FIFO as a single entry. Workers share a cursor on the front
+  group and claim one job at a time without retaking the lock until
+  the group is drained. A slow job therefore holds up no other job in
+  the group. Shorter groups go in as individual jobs, without a shared
+  cursor. An idle worker waits on a
   condition variable, and a job wakes one, counting it out of the idle
   threads as tokio's pool does, or makes a thread if none is idle or
   spinning and the limit allows, so that no job waits for a thread that is

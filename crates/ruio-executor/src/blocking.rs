@@ -18,10 +18,12 @@
 //! one read-modify-write. Once the job is complete, the handle can take
 //! the output and be dropped without writing the state. The queue mutex
 //! is taken once to submit a job or a group from [`Pool::spawn_batch`].
-//! A worker takes one job at a time. Idle workers wait on a condition
-//! variable, and a job wakes one worker, if one waits, or makes a thread if
-//! none does and the limit allows, so that no job waits for a thread that
-//! is not coming. A pool may let one worker spin before sleeping, so that
+//! Workers take one job at a time. For a full group, they share a cursor
+//! so that taking the next job does not require taking the queue mutex
+//! again. Idle workers wait on a condition variable. A job wakes one
+//! worker, if one waits, or makes a thread if none does and the limit
+//! allows. No job waits for a thread that is not coming. A pool may
+//! let one worker spin before sleeping, so that
 //! a job that comes soon after the last is taken without a system call.
 //! Spinning is off unless set, as it takes a core from a runtime pinned there.
 //! A job runs in the quality-of-service class of the thread that submitted
@@ -212,7 +214,7 @@ impl Builder {
         Pool {
             inner: Arc::new(Inner {
                 shared: Mutex::new(Shared {
-                    queue: VecDeque::new(),
+                    queue: Queue::default(),
                     threads: 0,
                     idle: 0,
                     notified: 0,
@@ -308,7 +310,7 @@ struct Inner {
 
 struct Shared {
     /// The jobs waiting for a thread, oldest first.
-    queue: VecDeque<Runnable>,
+    queue: Queue,
     /// How many threads the pool has, those being made included.
     threads: usize,
     /// How many threads wait on the condition variable without a wake
@@ -338,8 +340,97 @@ impl Shared {
     }
 }
 
+/// Only the batch at the front can have jobs claimed from it. A worker
+/// can keep a reference to it, not a reservation on any further jobs.
+#[derive(Default)]
+struct Queue {
+    entries: VecDeque<Entry>,
+    /// Includes the entire front batch until it is removed.
+    jobs: usize,
+}
+
+enum Entry {
+    One(Runnable),
+    Batch(Arc<Batch>),
+}
+
+impl Queue {
+    fn len(&self) -> usize {
+        match self.entries.front() {
+            Some(Entry::Batch(batch)) => self.jobs - batch.next.load(Ordering::Relaxed),
+            _ => self.jobs,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Take a single job or share the front batch. It may drain before
+    /// this worker gets to claim a job from it.
+    fn front(&mut self) -> Option<Entry> {
+        while let Some(Entry::Batch(batch)) = self.entries.front() {
+            if batch.next.load(Ordering::Relaxed) < batch.jobs.len() {
+                return Some(Entry::Batch(Arc::clone(batch)));
+            }
+            // The last job has been claimed, not necessarily finished.
+            // No reference a worker still holds can yield another job.
+            self.jobs -= batch.jobs.len();
+            self.entries.pop_front();
+        }
+        let job = self.entries.pop_front()?;
+        self.jobs -= 1;
+        Some(job)
+    }
+}
+
+struct Batch {
+    next: AtomicUsize,
+    jobs: Vec<UnsafeCell<Option<Runnable>>>,
+}
+
+// SAFETY: only the worker that advances `next` past a slot can access it.
+unsafe impl Sync for Batch {}
+
+impl Batch {
+    fn new(jobs: Vec<Runnable>) -> Self {
+        Self {
+            next: AtomicUsize::new(0),
+            jobs: jobs
+                .into_iter()
+                .map(|job| UnsafeCell::new(Some(job)))
+                .collect(),
+        }
+    }
+
+    fn drain(&self) {
+        while let Some(job) = self.claim() {
+            job.run();
+        }
+    }
+
+    fn claim(&self) -> Option<Runnable> {
+        // The queue lock published the jobs. The cursor only assigns
+        // indices, each to a single worker, never past the end.
+        let mut i = self.next.load(Ordering::Relaxed);
+        while let Some(slot) = self.jobs.get(i) {
+            match self
+                .next
+                .compare_exchange_weak(i, i + 1, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => {
+                    // SAFETY: this worker alone claimed i.
+                    return slot.with_mut(|p| unsafe { (*p).take() });
+                }
+                Err(next) => i = next,
+            }
+        }
+        None
+    }
+}
+
 /// The unique right to run a job. The `Arc` keeps the allocation alive
-/// during submission; the queue entry itself is not cloneable.
+/// during submission; the runnable itself is not cloneable.
 struct Runnable {
     job: Arc<dyn Run>,
     /// The class of the thread that submitted the job.
@@ -348,6 +439,22 @@ struct Runnable {
     /// from moving until the job is over: the task's wait for it takes no
     /// time on that clock.
     hold: Option<Hold>,
+}
+
+impl Runnable {
+    fn run(self) {
+        let Self { job, class, hold } = self;
+        // The worker's class as it is, which the job before may have
+        // changed. One the system refuses leaves the worker in its own,
+        // and the job runs there.
+        if !cfg!(all(test, ruio_loom)) && class != Class::current() {
+            let _ = class.enter();
+        }
+        job.run();
+        // Only now that the job has woken whoever awaits it: a clock
+        // let go of sooner could move on before the wake is taken.
+        drop(hold);
+    }
 }
 
 trait Run: Send + Sync {
@@ -362,24 +469,29 @@ impl Inner {
     }
 
     fn push(self: &Arc<Self>, job: Runnable) {
-        self.enqueue(1, |queue| queue.push_back(job));
+        self.enqueue(1, |queue| queue.push_back(Entry::One(job)));
     }
 
-    fn push_batch(self: &Arc<Self>, jobs: &mut Vec<Runnable>) {
-        self.enqueue(jobs.len(), |queue| queue.extend(jobs.drain(..)));
+    fn push_batch(self: &Arc<Self>, mut jobs: Vec<Runnable>) {
+        let count = jobs.len();
+        if count < SUBMIT_CHUNK {
+            // Short bursts need no shared allocation or cursor.
+            self.enqueue(count, |queue| queue.extend(jobs.drain(..).map(Entry::One)));
+            return;
+        }
+        let batch = Arc::new(Batch::new(jobs));
+        self.enqueue(count, |queue| queue.push_back(Entry::Batch(batch)));
     }
 
     /// Queues already prepared jobs, never running a caller's iterator
     /// under the mutex. Reserve workers here; wake or start them outside.
-    fn enqueue(self: &Arc<Self>, count: usize, append: impl FnOnce(&mut VecDeque<Runnable>)) {
-        if count == 0 {
-            return;
-        }
+    fn enqueue(self: &Arc<Self>, count: usize, append: impl FnOnce(&mut VecDeque<Entry>)) {
         let (notify, wake_all, make) = {
             let mut shared = lock(&self.shared);
             // A spinner covers one new job only if none was queued before.
             let spin = shared.spinning && shared.queue.is_empty();
-            append(&mut shared.queue);
+            append(&mut shared.queue.entries);
+            shared.queue.jobs += count;
             if spin {
                 self.spin_ready.store(true, Ordering::Relaxed);
             }
@@ -457,27 +569,21 @@ impl Inner {
                 let _ = own.enter();
             }
         }
-        while let Some(Runnable { job, class, hold }) = self.next_job() {
-            // The worker's class as it is, which the job before may have
-            // changed. One the system refuses leaves the worker in its own,
-            // and the job runs there.
-            if !cfg!(all(test, ruio_loom)) && class != Class::current() {
-                let _ = class.enter();
+        while let Some(entry) = self.next_job() {
+            match entry {
+                Entry::One(job) => job.run(),
+                Entry::Batch(batch) => batch.drain(),
             }
-            job.run();
-            // Only now that the job has woken whoever awaits it: a clock
-            // let go of sooner could move on before the wake is taken.
-            drop(hold);
         }
     }
 
-    /// The next job for a worker, waiting for one; or `None` once the worker
-    /// is to go, counted out of the pool's threads.
-    fn next_job(&self) -> Option<Runnable> {
+    /// Waits for a job or a share in a batch. Returns `None` once the
+    /// worker is to go, counted out of the pool's threads.
+    fn next_job(&self) -> Option<Entry> {
         let mut shared = lock(&self.shared);
         loop {
-            if let Some(job) = shared.queue.pop_front() {
-                return Some(job);
+            if let Some(entry) = shared.queue.front() {
+                return Some(entry);
             }
             if shared.closed {
                 shared.threads -= 1;
@@ -618,21 +724,27 @@ impl Pool {
         F: FnOnce() -> R + Send + 'static,
         R: Send + 'static,
     {
-        let closures = closures.into_iter();
-        let capacity = closures.size_hint().0.min(SUBMIT_CHUNK);
-        let mut handles = Vec::with_capacity(capacity);
-        let mut jobs = Vec::with_capacity(capacity);
+        let mut closures = closures.into_iter();
+        let mut handles = Vec::with_capacity(closures.size_hint().0.min(SUBMIT_CHUNK));
         let class = self.inner.job_class();
-        for f in closures {
-            let (job, handle) = prepare(f, class);
-            jobs.push(job);
-            handles.push(handle);
-            if jobs.len() == SUBMIT_CHUNK {
-                self.inner.push_batch(&mut jobs);
+        loop {
+            let jobs: Vec<_> = closures
+                .by_ref()
+                .take(SUBMIT_CHUNK)
+                .map(|f| {
+                    let (job, handle) = prepare(f, class);
+                    handles.push(handle);
+                    job
+                })
+                .collect();
+            let count = jobs.len();
+            if count != 0 {
+                self.inner.push_batch(jobs);
+            }
+            if count < SUBMIT_CHUNK {
+                return handles;
             }
         }
-        self.inner.push_batch(&mut jobs);
-        handles
     }
 
     /// How many threads the pool has at the moment, busy or idle.
@@ -932,6 +1044,34 @@ mod tests {
             received.recv_timeout(patience),
             Err(mpsc::RecvTimeoutError::Disconnected)
         );
+    }
+
+    #[test]
+    fn a_blocked_job_holds_up_neither_its_batch_nor_the_next() {
+        use std::sync::mpsc;
+
+        let pool = Pool::builder().threads(2).build();
+        let (release, gate) = mpsc::channel();
+        let mut gate = Some(gate);
+        let (sent, received) = mpsc::channel();
+        let count = 2 * SUBMIT_CHUNK + 1;
+        let jobs = pool.spawn_batch((0..count).map(|i| {
+            let gate = gate.take();
+            let sent = sent.clone();
+            move || match gate {
+                Some(gate) => gate.recv().unwrap(),
+                None => sent.send(i).unwrap(),
+            }
+        }));
+        drop(pool);
+
+        // One worker owns job zero. The other must be able to take
+        // everything else in order, including the unbatched tail.
+        for i in 1..count {
+            assert_eq!(received.recv_timeout(Duration::from_secs(20)), Ok(i));
+        }
+        assert!(!jobs[0].is_finished());
+        release.send(()).unwrap();
     }
 
     /// A worker has made its last empty probe but not reacquired the lock.

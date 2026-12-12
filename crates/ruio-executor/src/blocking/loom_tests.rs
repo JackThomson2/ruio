@@ -9,7 +9,7 @@ use loom::model::Builder;
 use loom::sync::mpsc;
 use loom::{future::block_on, thread};
 
-use super::{Inner, Pool, lock, prepare};
+use super::{Batch, Inner, Pool, lock, prepare};
 use crate::qos::Qos;
 
 fn race_poll(replace: bool) {
@@ -64,6 +64,22 @@ fn complete_during_handle_drop() {
         drop(handle);
         worker.join().unwrap();
         assert_eq!(Arc::strong_count(&witness), 1, "output or waker leaked");
+    });
+}
+
+#[test]
+fn workers_share_the_last_jobs_of_a_batch() {
+    loom::model(|| {
+        let (a, first) = prepare(|| 1, Qos::Default.class());
+        let (b, second) = prepare(|| 2, Qos::Default.class());
+        let batch = Arc::new(Batch::new(vec![a, b]));
+        let other = Arc::clone(&batch);
+        let worker = thread::spawn(move || other.drain());
+        batch.drain();
+        worker.join().unwrap();
+        assert!(first.is_finished() && second.is_finished());
+        assert_eq!(block_on(first).unwrap(), 1);
+        assert_eq!(block_on(second).unwrap(), 2);
     });
 }
 
