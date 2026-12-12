@@ -18,9 +18,26 @@
 //! write once, so that nothing reads it; one that finds the engine awake
 //! leaves it a mark for its next park, and makes no system call.
 //!
-//! The engine runs no I/O yet: the eventfd is all its instance holds.
+//! A [`Registration`] is a descriptor the engine waits on, made through
+//! the engine's [`Handle`]. A socket operation tries its nonblocking
+//! syscall unless the registration knows that it would block. On
+//! `WouldBlock`, record that with [`Registration::clear_ready`], await
+//! [`Registration::ready`] and retry the syscall: readiness is a hint,
+//! including at the end of a stream, not the result of the operation. No
+//! thread blocks on the descriptor and no user buffer is handed to the
+//! kernel across a wait.
+//!
+//! The instance watches a registered descriptor in a direction from the
+//! first wait in it on, edge-triggered, so that it reports each time a
+//! call in that direction becomes worth making and the registration keeps
+//! what it reported. A wait after a call that would block then costs no
+//! system call, and a direction one in the descriptor's life.
+//! [`Registration::readable`] and [`Registration::writable`] ask the
+//! kernel anew instead, with one call.
 
 mod engine;
+mod readiness;
 mod sys;
 
-pub use engine::{Builder, Entered, Epoll, Unparker};
+pub use engine::{Builder, Entered, Epoll, Handle, Unparker};
+pub use readiness::{Interest, Readiness, Registration};

@@ -327,8 +327,9 @@ the executor and shared buffer types, but no `ruio::net`, `io` or `fs`.
 
 On Linux, `RUSTFLAGS='--cfg ruio_engine="epoll"'` builds for an engine on
 epoll in place of io_uring, for the kernels and sandboxes that cannot run a
-ring. So far it runs the executor, as park does, with no `ruio::net`, `io`
-or `fs`. Neither build compiles the other's engine.
+ring. So far it runs the executor, as park does, and waits for descriptors
+(`ruio_epoll::Registration`), with no `ruio::net`, `io` or `fs` yet. Neither
+build compiles the other's engine.
 
 On macOS, iOS and watchOS, to echo one TCP connection until EOF, reusing the
 received buffers:
@@ -496,7 +497,7 @@ for battery to the app:
 | [`ruio-compat`](crates/ruio-compat) | `Compat`, which gives ruio's streams, files and `AsyncFd`s the `AsyncRead`, `AsyncBufRead` and `AsyncWrite` of `tokio::io` and of futures-io, and hyper's own I/O traits, for hyper, rustls and the rest of the ecosystem; `Executor`, which runs hyper's HTTP/2 on ruio's tasks; `Timer`, which gives hyper ruio's timers for its timeouts; `PortableCompat`, which gives the portable streams and a child's pipes those traits with no buffers of its own, and the portable file them and `AsyncSeek`; and, with the `client` feature, a connector that runs hyper-util's client on them; on Windows, a `Compat` for TCP streams and files, built on the traits of `io`, with `Executor` and `Timer`, and `PortableCompat`, the client and `TokioReactor` as on Linux |
 | [`ruio-executor`](crates/ruio-executor) | The per-thread scheduler, tasks, timers and the thread-per-core builder, over the engine chosen at build time: io_uring on Linux, or epoll where the build asks for it, kqueue on macOS, iOS and watchOS, IOCP on Windows, park elsewhere or when forced |
 | [`ruio-kqueue`](crates/ruio-kqueue) | The engine of macOS, iOS and watchOS and its descriptor readiness registrations |
-| [`ruio-epoll`](crates/ruio-epoll) | An engine on epoll, for the Linux systems that cannot run io_uring: it parks, wakes and keeps time, and runs no I/O yet |
+| [`ruio-epoll`](crates/ruio-epoll) | An engine on epoll, for the Linux systems that cannot run io_uring, and its descriptor readiness registrations, under the names of kqueue's; `ruio` has no I/O on it yet |
 | [`ruio-readiness`](crates/ruio-readiness) | The source that the readiness engines, on kqueue and on epoll, compile in common: the waits that follow a task to the engine polling it. No crate depends on it; its tests run the source over a queue with no kernel behind it |
 | [`ruio-engine`](crates/ruio-engine) | The contract between the executor and its I/O engine, a check that an engine keeps it, and the park engine |
 | [`ruio-iocp`](crates/ruio-iocp) | The I/O completion port engine of Windows, files, named pipes and TCP and UDP sockets that read and write through it with owned buffers, operations that time out, streams that move from one engine's port to another's, and a pool of buffers that streams, UDP sockets and files read into; and, in `portable`, waits for handles and sockets that any thread may hold and poll, and the sockets, pipes and file reads and writes that any thread makes: a proof of concept |

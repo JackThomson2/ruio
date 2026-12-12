@@ -1,18 +1,45 @@
-//! The engine's system calls: an epoll instance, the waits on it, and the
-//! clock their timeouts run on.
+//! The engine's system calls: an epoll instance, what it watches, the waits
+//! on it, and the clock their timeouts run on.
 
 use std::ffi::{c_int, c_long};
 use std::fs::File;
 use std::io;
-use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::mem::MaybeUninit;
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::ptr;
 use std::time::Duration;
 
 /// What an instance reports of one of its descriptors.
 pub(crate) type Event = libc::epoll_event;
 
-/// An event that reports nothing, for a wait to write over.
-pub(crate) const NO_EVENT: Event = Event { events: 0, u64: 0 };
+/// The events that say a read is worth making: data, or the peer's end of
+/// the stream.
+pub(crate) const READABLE: u32 = (libc::EPOLLIN | libc::EPOLLRDHUP) as u32;
+
+/// The events that say a read has nothing more to wait for: the peer has
+/// ended the stream, or hung up.
+pub(crate) const END: u32 = (libc::EPOLLRDHUP | libc::EPOLLHUP) as u32;
+
+/// The event that says a write is worth making.
+pub(crate) const WRITABLE: u32 = libc::EPOLLOUT as u32;
+
+/// The events an instance reports whatever it was asked for, an error and
+/// a hang-up, which a call in either direction finds.
+pub(crate) const BROKEN: u32 = (libc::EPOLLERR | libc::EPOLLHUP) as u32;
+
+/// What an instance is asked of a descriptor it watches in the directions
+/// given, reads first: each edge-triggered, so that it is reported once as
+/// it becomes ready, and not for as long as it stays so.
+fn asked([read, write]: [bool; 2]) -> u32 {
+    let mut events = libc::EPOLLET as u32;
+    if read {
+        events |= READABLE;
+    }
+    if write {
+        events |= WRITABLE;
+    }
+    events
+}
 
 /// The kernel's `struct __kernel_timespec`, whose seconds are 64 bits wide
 /// on every architecture, where libc's `timespec` has them as wide as a
@@ -38,7 +65,8 @@ impl Resolution {
     /// does not wait finds out. The instance must have nothing to report,
     /// as that wait would take it.
     pub(crate) fn probe(instance: &OwnedFd) -> io::Result<Self> {
-        match wait(instance, &mut [NO_EVENT], Some(Duration::ZERO), Self::Nanos) {
+        let mut events = [MaybeUninit::uninit()];
+        match wait(instance, &mut events, Some(Duration::ZERO), Self::Nanos) {
             Ok(_) => Ok(Self::Nanos),
             // A kernel older than the call does not know its number. Nor
             // does a sandbox's filter written before it, which may refuse
@@ -84,27 +112,60 @@ pub(crate) fn eventfd() -> io::Result<File> {
     unsafe { owned(fd) }.map(File::from)
 }
 
-/// Has `instance` report when `fd` has something to read, edge-triggered:
-/// once as it arrives, not for as long as it is left unread.
-pub(crate) fn add_readable(instance: &OwnedFd, fd: BorrowedFd<'_>) -> io::Result<()> {
-    let mut event = Event {
-        events: (libc::EPOLLIN | libc::EPOLLET) as u32,
-        u64: 0,
-    };
-    // SAFETY: both descriptors are open, and the kernel copies `event`
-    // during the call.
-    let added = unsafe {
-        libc::epoll_ctl(
-            instance.as_raw_fd(),
-            libc::EPOLL_CTL_ADD,
-            fd.as_raw_fd(),
-            &mut event,
-        )
-    };
-    if added < 0 {
+/// Changes what `instance` watches of `fd` as `op` says, an
+/// `EPOLL_CTL_*`, to `events`, reported with `key`.
+fn control(instance: &OwnedFd, op: c_int, fd: RawFd, events: u32, key: u64) -> io::Result<()> {
+    let mut event = Event { events, u64: key };
+    // SAFETY: the kernel copies `event` during the call, and takes the
+    // descriptors as numbers: one that names no open file fails the call.
+    let changed = unsafe { libc::epoll_ctl(instance.as_raw_fd(), op, fd, &mut event) };
+    if changed < 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// Has `instance` report, with `key`, each time `fd` has something to
+/// read, as an unparker's eventfd does once it is written to.
+pub(crate) fn watch_readable(instance: &OwnedFd, fd: BorrowedFd<'_>, key: u64) -> io::Result<()> {
+    let events = (libc::EPOLLIN | libc::EPOLLET) as u32;
+    control(instance, libc::EPOLL_CTL_ADD, fd.as_raw_fd(), events, key)
+}
+
+/// Has `instance` report, with `key`, each time a call on `fd` becomes
+/// worth making in one of `directions`, reads first, and first what is
+/// worth making now: all it is to report of the descriptor from now on,
+/// which it watches already or does not, as `watched` says. Asked again
+/// what it was asked before, it reports anew what holds now.
+///
+/// # Errors
+///
+/// With `EPERM` for a file that is always ready, as one on a disk is.
+pub(crate) fn watch(
+    instance: &OwnedFd,
+    fd: BorrowedFd<'_>,
+    key: u64,
+    directions: [bool; 2],
+    watched: bool,
+) -> io::Result<()> {
+    let op = if watched {
+        libc::EPOLL_CTL_MOD
+    } else {
+        libc::EPOLL_CTL_ADD
+    };
+    control(instance, op, fd.as_raw_fd(), asked(directions), key)
+}
+
+/// Has `instance` report no more of `fd`, which it watches. Closing the
+/// descriptor would not: an instance watches the open file, and goes on
+/// reporting it while another descriptor, a duplicate's, keeps it open.
+///
+/// `fd` is a number, for a registration to give as it is dropped, ahead of
+/// the descriptor it owns.
+pub(crate) fn unwatch(instance: &OwnedFd, fd: RawFd) {
+    // Fails only if the instance does not watch the descriptor, which
+    // leaves nothing to undo.
+    let _ = control(instance, libc::EPOLL_CTL_DEL, fd, 0, 0);
 }
 
 /// The time on `CLOCK_MONOTONIC`, from its zero: the clock the kernel
@@ -130,21 +191,22 @@ fn millis(timeout: Duration) -> c_int {
 }
 
 /// Waits until `instance` has events to report, for `timeout` at the most
-/// or, with none, for as long as that takes, and returns how many it wrote
-/// to `events`, which has room for one at least: none if the timeout
-/// passed first.
+/// or, with none, for as long as that takes, and returns those it wrote to
+/// `events`, which has room for one at least: none if the timeout passed
+/// first.
 ///
 /// # Errors
 ///
 /// With [`io::ErrorKind::Interrupted`] if a signal's handler ran instead,
 /// and at [`Resolution::Nanos`] with `ENOSYS` on a kernel without the call.
-pub(crate) fn wait(
+pub(crate) fn wait<'a>(
     instance: &OwnedFd,
-    events: &mut [Event],
+    events: &'a mut [MaybeUninit<Event>],
     timeout: Option<Duration>,
     resolution: Resolution,
-) -> io::Result<usize> {
+) -> io::Result<&'a [Event]> {
     let room = c_int::try_from(events.len()).unwrap_or(c_int::MAX);
+    let written = events.as_mut_ptr().cast::<Event>();
     let reported = match resolution {
         Resolution::Nanos => {
             let timeout = timeout.map(|timeout| Timespec {
@@ -160,7 +222,7 @@ pub(crate) fn wait(
                 libc::syscall(
                     libc::SYS_epoll_pwait2,
                     instance.as_raw_fd(),
-                    events.as_mut_ptr(),
+                    written,
                     room,
                     timeout.as_ref().map_or(ptr::null(), ptr::from_ref),
                     ptr::null::<libc::sigset_t>(),
@@ -171,13 +233,14 @@ pub(crate) fn wait(
         Resolution::Millis => {
             let timeout = timeout.map_or(-1, millis);
             // SAFETY: the kernel writes at most `room` events to `events`.
-            let reported = unsafe {
-                libc::epoll_wait(instance.as_raw_fd(), events.as_mut_ptr(), room, timeout)
-            };
+            let reported =
+                unsafe { libc::epoll_wait(instance.as_raw_fd(), written, room, timeout) };
             c_long::from(reported)
         }
     };
-    usize::try_from(reported).map_err(|_| io::Error::last_os_error())
+    let reported = usize::try_from(reported).map_err(|_| io::Error::last_os_error())?;
+    // SAFETY: the kernel wrote the first `reported` events.
+    Ok(unsafe { events[..reported].assume_init_ref() })
 }
 
 #[cfg(test)]

@@ -2,12 +2,14 @@
 #![cfg(target_os = "linux")]
 
 use std::io;
+use std::os::fd::AsFd;
+use std::os::unix::net::UnixStream;
 use std::ptr;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use ruio_engine::{Build, Engine, conformance};
-use ruio_epoll::{Builder, Epoll};
+use ruio_epoll::{Builder, Epoll, Handle};
 
 /// Says that a test skips what the system cannot run.
 ///
@@ -93,7 +95,7 @@ fn hide_epoll_pwait2() -> io::Result<()> {
 
 #[test]
 fn the_engine_keeps_the_contract() {
-    conformance::check::<Epoll>(&Builder::default());
+    conformance::check::<Epoll>(&Builder::new());
 }
 
 /// A timeout in milliseconds, rounded up, would take one whole.
@@ -102,7 +104,7 @@ fn a_park_keeps_time_within_the_millisecond() {
     if !has_epoll_pwait2() {
         return skipped("the kernel has no epoll_pwait2");
     }
-    let engine = Builder::default().build().unwrap();
+    let engine = Builder::new().build().unwrap();
     let timeout = Duration::from_micros(100);
     // The shortest of several, which nothing else delayed.
     let parks = (0..16).map(|_| {
@@ -125,7 +127,57 @@ fn the_engine_keeps_the_contract_without_epoll_pwait2() {
             return skipped(&format!("no seccomp filter may be installed: {refused}"));
         }
         assert!(!has_epoll_pwait2(), "the filter hides the call");
-        conformance::check::<Epoll>(&Builder::default());
+        conformance::check::<Epoll>(&Builder::new());
     });
     older_kernel.join().unwrap();
+}
+
+#[test]
+fn nested_entry_restores_the_previous_handle() {
+    assert!(Handle::current().is_none());
+    assert!(!Handle::has_current());
+    let (socket, _peer) = UnixStream::pair().unwrap();
+    let outer = Builder::new().build().unwrap();
+    let entered = outer.enter();
+    let inner = Builder::new().build().unwrap();
+    let inner_guard = inner.enter();
+    let inside = Handle::current().unwrap();
+    drop(inner_guard);
+    drop(inner);
+    assert!(inside.register(socket.as_fd()).is_err());
+    let registration = Handle::current().unwrap().register(socket.as_fd()).unwrap();
+    assert!(registration.is_current());
+    drop(entered);
+    assert!(!registration.is_current());
+    assert!(Handle::current().is_none());
+    assert!(!Handle::has_current());
+}
+
+#[test]
+fn an_engine_dropped_while_entered_is_current_no_more() {
+    let outer = Builder::new().build().unwrap();
+    let _outer_entered = outer.enter();
+    let inner = Builder::new().build().unwrap();
+    let _inner_entered = inner.enter();
+    let (socket, _peer) = UnixStream::pair().unwrap();
+    drop(inner);
+    let registration = Handle::current().unwrap().register(socket.as_fd()).unwrap();
+    assert!(
+        registration.is_current(),
+        "the outer engine is current again"
+    );
+    drop(outer);
+    assert!(Handle::current().is_none());
+    assert!(!Handle::has_current());
+}
+
+#[test]
+fn dropping_an_older_guard_does_not_leave_a_stale_current_engine() {
+    let engine = Builder::new().build().unwrap();
+    let first = engine.enter();
+    let second = engine.enter();
+    drop(first);
+    assert!(Handle::current().is_some());
+    drop(second);
+    assert!(Handle::current().is_none());
 }

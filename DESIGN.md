@@ -7,7 +7,8 @@ Other systems get engines of their own, chosen when a program is built and
 at no cost to io_uring: Windows has a proof of concept on I/O completion
 ports, and macOS, iOS and watchOS use kqueue for descriptor readiness.
 Linux has a second engine, on epoll, for the kernels and sandboxes that
-cannot run io_uring, which a build asks for and which runs no I/O yet (see
+cannot run io_uring, which a build asks for and which waits for
+descriptors but offers none of `ruio`'s I/O yet (see
 [Engines](#engines)).
 
 ## Goals
@@ -55,7 +56,7 @@ crates/
   ruio-buf/       shared buffer traits, slices and aligned buffers; an optional thread-local pool
   ruio-iocp/      the I/O completion port engine of Windows; files, named pipes, TCP and UDP sockets, a pool of buffers; a proof of concept
   ruio-kqueue/    the kqueue engine of macOS, iOS and watchOS and descriptor readiness waits
-  ruio-epoll/     the epoll engine of Linux, for where io_uring cannot run; no I/O yet
+  ruio-epoll/     the epoll engine of Linux, for where io_uring cannot run, and descriptor readiness waits
   ruio-readiness/ source the readiness engines compile in common: the waits that follow a task between them
   ruio-uring/     one ring: setup, SQ/CQ, operation table, Op<T> futures, pools,
                   registered buffers and files, capability probe; the io_uring engine
@@ -1473,7 +1474,7 @@ and file, and `process` and `signal` run on the completion port, a
 proof of concept, and `ruio-compat` adapts its streams and files, so
 that hyper and rustls run there. On macOS, iOS and watchOS it offers the local
 TCP, UDP, descriptor and file I/O described below. Park runs no I/O, and
-epoll none yet.
+`ruio` has none on epoll yet.
 
 - **One engine per build.** The engine is chosen when a binary is built,
   never at run time: io_uring on Linux, or epoll there with
@@ -1628,10 +1629,48 @@ epoll none yet.
   thread whose seccomp filter fails `epoll_pwait2` with `ENOSYS`, as a
   kernel older than the call does. What a system cannot run of them
   skips, or fails under `RUIO_REQUIRE_EPOLL_CHECKS`, which CI sets.
-  The engine runs no I/O yet: its instance holds the eventfd alone, and
-  `ruio` on it has what it has on park, the executor's API and the
-  shared buffers. What it is to offer is the first column of the table
-  below, on descriptor readiness, as kqueue offers it.
+  A descriptor is registered through the engine's `Handle`, under the
+  names and with the meanings kqueue's registrations have, so that the
+  I/O written to those can be compiled for both: `Registration`, its
+  `ready`, `clear_ready` and `is_ready`, `readable` and `writable`, and
+  the `Readiness` they return. What is behind them is epoll's own. The
+  instance watches a registered descriptor in a direction from the first
+  wait in it on, edge-triggered, and reports each time a call in that
+  direction becomes worth making; the registration keeps what was
+  reported, for a write as for a read, so that a wait after a call that
+  would block costs no system call. kqueue arms each write wait anew, as
+  its filter reports every acknowledgement of a send. Linux reports a
+  TCP socket writable only once a write has found it full, but a
+  datagram socket each time one of its datagrams is taken, so a write is
+  watched only once one has waited: a descriptor costs one `epoll_ctl`
+  for its first read wait, one for its first write wait, and none after.
+  `readable()` and `writable()` keep their level meaning: the
+  registration forgets what the engine took of it before, and one
+  `epoll_ctl` has the kernel report what holds now. An instance watches
+  the open file, not the descriptor it was given, and would go on
+  reporting a file whose duplicate alone was closed, so a registration
+  takes its descriptor out of the instance before it closes it. One
+  event of the kernel's names both directions; the engine keeps them as
+  two reports and delivers them one at a time, so that a waker that
+  turns the engine again finds the other. A short read has drained a
+  stream, but a read that fills its buffer says nothing, as epoll gives
+  no count of what is left. The engine holds the executor's tasks by the
+  reference the executor counts (`LocalWaker`), as the other engines do,
+  each in its own code: kqueue's registrations hold theirs the same way,
+  but with the holding moved to source the two could share, kqueue's
+  poll compiled to 790 instructions where it has 813, and what cannot be
+  run here is left as it is.
+  A look for work is a system call, as on kqueue, yet a runtime may spin
+  on it (`Engine::SPINS`), as it may not there: with a server on one
+  core echoing 64 bytes over loopback TCP to a blocking client on
+  another, a spin budget of 20 µs took round trips from 50 to 109
+  thousand a second, at 9.2 µs of the server's CPU each where they took
+  8.9, and with both on one core cost one in a hundred of them. Between
+  tasks the engine looks at the instance only while a task waits for a
+  descriptor.
+  `ruio` on it still has what it has on park, the executor's API and the
+  shared buffers: its I/O modules are to be kqueue's, compiled for both,
+  the first column of the table below.
   `ci/check.sh` lints, tests and documents the executor and `ruio` with
   the cfg, as with park's, and fails if a build for io_uring has
   `ruio-epoll` among its dependencies, or one for epoll `ruio-uring` or
@@ -5375,18 +5414,17 @@ Since M7:
   seen again or explained. `ReadStream` and `AcceptStream` take the same
   path from submission to poll, and single-shot receives have no cap; none
   has shown a stall.
-- The epoll engine's I/O. `ruio-epoll` keeps the engine contract and
-  watches no descriptor yet. What it is to run is what kqueue runs,
-  nonblocking system calls retried on readiness, so the open choices are
-  how much of `src/kqueue/` the two can share through `src/shared/`, and
-  how a registration keeps readiness: edge-triggered and cached, which
-  costs one `epoll_ctl` in a descriptor's life, as kqueue's read filter
-  costs one change, or armed for each wait. Its timers are another: a
-  wait for descriptors ends a thousandth of its length late, a second's
-  by a millisecond, where io_uring's timeout and the park engine's wait
-  end within the thread's slack. A timerfd in the instance, or a wait
-  cut short by that thousandth and then finished, would end them on
-  time, for a system call or a wake more. And whether a runtime is to
-  spin on it (`Engine::SPINS`): a look for work reads the permit and
-  the clock so far, and will be a system call once the instance has
-  descriptors to report, which made spinning a loss on kqueue.
+- The epoll engine's I/O. `ruio-epoll` waits for descriptors as
+  `ruio-kqueue` does, under the same names, and `ruio` has no I/O on it
+  yet. What is to come is kqueue's modules compiled for both from
+  `src/shared/`, with a backend for what Darwin alone has: its resolver,
+  `recvmsg_x`, its shared UDP sockets, `EVFILT_PROC` and its file
+  controls. Its timers are another question: a wait for descriptors ends
+  a thousandth of its length late, a second's by a millisecond, where
+  io_uring's timeout and the park engine's wait end within the thread's
+  slack. A timerfd in the instance, or a wait cut short by that
+  thousandth and then finished, would end them on time, for a system
+  call or a wake more. And a write that has waited once stays watched,
+  which on a datagram socket reports every datagram taken from then on:
+  unwatching it when a report finds no wait would cost two `epoll_ctl`s
+  for each time a send blocks.
