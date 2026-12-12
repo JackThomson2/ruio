@@ -8,7 +8,7 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{Context, Poll, ready};
 
-use super::{AsyncRead, AsyncWrite, BufReader, BufferedRead, DEFAULT_CAPACITY, Lines};
+use super::{AsyncRead, AsyncWrite, BufReader, BufferedRead, DEFAULT_CAPACITY, LineBatch, Lines};
 use crate::buf::{BufResult, IoBuf, IoBufMut};
 
 /// Collects small writes and sends large owned buffers directly, after
@@ -366,6 +366,12 @@ impl<S: AsyncRead> BufStream<S> {
     #[inline]
     pub fn read_line(&mut self, dst: &mut String) -> impl Future<Output = io::Result<usize>> {
         self.0.read_line(dst)
+    }
+
+    /// Borrows a batch of complete lines, consuming the whole batch.
+    #[inline]
+    pub fn read_lines(&mut self) -> impl Future<Output = io::Result<Option<LineBatch<'_>>>> {
+        self.0.read_lines()
     }
 
     /// Borrows a UTF-8 line including the newline.

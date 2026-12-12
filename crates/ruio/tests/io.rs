@@ -205,6 +205,56 @@ fn buffered_lines_validate_whole_records_and_recover_after_invalid_utf8() {
 }
 
 #[test]
+fn batches_keep_terminators_and_recover_after_individual_utf8_errors() {
+    futures_executor::block_on(async {
+        let data = "a\r\n\npear:🍐\nlast";
+        for chunk in 1..=data.len() {
+            let mut reader = BufReader::new(Pieces::new(data.as_bytes().to_vec(), chunk));
+            let mut expected = data.split_inclusive('\n');
+            while let Some(batch) = reader.read_lines().await.unwrap() {
+                for line in batch {
+                    assert_eq!(line.unwrap(), expected.next().unwrap());
+                }
+            }
+            assert!(expected.next().is_none());
+        }
+        let mut reader = BufReader::new(Pieces::new(b"a\n\xff\nb\nc".to_vec(), 32));
+        let mut batch = reader.read_lines().await.unwrap().unwrap();
+        assert_eq!(batch.next().unwrap().unwrap(), "a\n");
+        assert_eq!(
+            batch.next().unwrap().unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+        assert_eq!(batch.next().unwrap().unwrap(), "b\n");
+        assert!(batch.next().is_none());
+        assert_eq!(reader.read_line_ref().await.unwrap(), "c");
+    });
+}
+
+#[test]
+fn batch_scanning_checks_every_lane_and_preserves_the_following_record() {
+    futures_executor::block_on(async {
+        for len in 1..=289 {
+            let mut data = vec![b'x'; len];
+            data.extend_from_slice(b"\na\n");
+            let mut reader = BufReader::new(Pieces::new(data.clone(), 512));
+            let mut batch = reader.read_lines().await.unwrap().unwrap();
+            assert_eq!(batch.next().unwrap().unwrap().as_bytes(), &data[..=len]);
+            assert_eq!(batch.next().unwrap().unwrap(), "a\n");
+
+            data[len - 1] = 0xff;
+            let mut reader = BufReader::new(Pieces::new(data, 512));
+            let mut batch = reader.read_lines().await.unwrap().unwrap();
+            assert_eq!(
+                batch.next().unwrap().unwrap_err().kind(),
+                ErrorKind::InvalidData
+            );
+            assert_eq!(batch.next().unwrap().unwrap(), "a\n");
+        }
+    });
+}
+
+#[test]
 fn ascii_fast_path_rechecks_each_window_including_the_tail() {
     futures_executor::block_on(async {
         for offset in 0..34 {

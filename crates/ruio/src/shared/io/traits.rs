@@ -14,7 +14,7 @@ use crate::buf::{BufResult, IoBuf, IoBufMut, Slice};
 
 #[path = "reader.rs"]
 mod reader;
-pub use reader::{BufReader, BufferedRead, Lines};
+pub use reader::{BufReader, BufferedRead, LineBatch, Lines};
 #[path = "writer.rs"]
 mod writer;
 pub use writer::{BufStream, BufWriter, BufferedWrite};

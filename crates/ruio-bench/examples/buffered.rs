@@ -220,8 +220,28 @@ fn tokio_binary(data: &[u8]) -> (usize, usize) {
     })
 }
 
+async fn batches(source: impl AsyncRead) -> io::Result<(usize, usize)> {
+    let mut reader = BufReader::with_capacity(CAP, source);
+    let mut records = 0;
+    let mut bytes = 0;
+    while let Some(batch) = reader.read_lines().await? {
+        for line in batch {
+            records += 1;
+            bytes += black_box(line?).len();
+        }
+    }
+    Ok((records, bytes))
+}
+
 fn lines(name: &str, data: &[u8], records: usize) {
     let expected = (records, data.len());
+    compare(
+        &format!("{name} batch"),
+        records,
+        expected,
+        || run(batches(Source(Cell::new(data)))),
+        || tokio_lines(data),
+    );
     compare(
         &format!("{name} read_line"),
         records,

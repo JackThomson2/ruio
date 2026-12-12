@@ -227,6 +227,35 @@ impl<R: AsyncRead> BufReader<R> {
         Ok(dst.len() - start)
     }
 
+    /// Borrows one or more complete lines, including their terminators.
+    /// Returns `None` at EOF. A final unterminated line is included.
+    ///
+    /// The entire batch is consumed even if iteration stops early. The
+    /// iterator never waits for more input. Only a line that crosses a
+    /// window needs scratch space. As with [`read_line_ref`](Self::read_line_ref),
+    /// cancellation can discard a partial line.
+    #[inline]
+    pub async fn read_lines(&mut self) -> io::Result<Option<LineBatch<'_>>> {
+        let window = self.window.get_mut();
+        window.ensure_data(&self.inner, self.capacity).await?;
+        let bytes = window.unread();
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        if let Some(end) = memchr::memrchr(b'\n', bytes) {
+            let n = end + 1;
+            window.pos += n;
+            return Ok(Some(LineBatch::new(
+                &window.bytes[window.pos - n..window.pos],
+            )));
+        }
+        self.spill.clear();
+        window
+            .finish_line(&self.inner, self.capacity, &mut self.spill)
+            .await?;
+        Ok(Some(LineBatch::new(&self.spill)))
+    }
+
     /// Borrows a UTF-8 line, including its newline if present, or `""`
     /// at EOF. Only lines spanning windows need a copy. Invalid UTF-8
     /// consumes the line and returns `InvalidData`. On error or
@@ -315,6 +344,98 @@ fn ascii(bytes: &[u8]) -> bool {
 #[inline]
 fn utf8(bytes: &[u8]) -> io::Result<&str> {
     str::from_utf8(bytes).map_err(|_| io::ErrorKind::InvalidData.into())
+}
+
+/// Complete records borrowed from [`BufReader::read_lines`].
+/// Lines include the newline if present. Invalid UTF-8 gives `InvalidData`
+/// for just that line; iteration can continue with the next one.
+#[derive(Debug)]
+pub struct LineBatch<'a> {
+    rest: &'a [u8],
+}
+
+impl<'a> LineBatch<'a> {
+    fn new(rest: &'a [u8]) -> Self {
+        Self { rest }
+    }
+}
+
+impl<'a> Iterator for LineBatch<'a> {
+    type Item = io::Result<&'a str>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.rest.is_empty() {
+            return None;
+        }
+        if let Some((n, line)) = first_line(self.rest) {
+            self.rest = &self.rest[n..];
+            Some(line)
+        } else {
+            Some(utf8(mem::take(&mut self.rest)))
+        }
+    }
+}
+
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "neon",
+    target_endian = "little"
+))]
+#[inline]
+#[target_feature(enable = "neon")]
+fn scan_short(bytes: &[u8]) -> Option<(usize, bool)> {
+    use std::arch::aarch64::*;
+    // Fuse the scans for short lines. For long lines memchr's
+    // unrolled search and a separate reduction win.
+    let mut high = vdupq_n_u8(0);
+    for (i, block) in bytes.as_chunks::<16>().0.iter().take(16).enumerate() {
+        // SAFETY: block is exactly 16 readable bytes; the load accepts
+        // unaligned input and NEON is enabled at compile time.
+        let v = unsafe { vld1q_u8(block.as_ptr()) };
+        high = vorrq_u8(high, v);
+        let eq = vceqq_u8(v, vdupq_n_u8(b'\n'));
+        // Pack adjacent comparison bytes into a pair of nibbles.
+        // On little endian, byte zero occupies the lowest nibble.
+        let pairs = vshrn_n_u16::<4>(vreinterpretq_u16_u8(eq));
+        let mask = vget_lane_u64::<0>(vreinterpret_u64_u8(pairs));
+        if mask != 0 {
+            let len = 16 * i + mask.trailing_zeros() as usize / 4 + 1;
+            return Some((len, vmaxvq_u8(high) < 128));
+        }
+    }
+    None
+}
+
+// Find the first LF and prove whether its entire prefix is ASCII.
+// A false negative (a high byte after LF in the same block) merely
+// sends the line through the ordinary UTF-8 check.
+#[inline]
+fn scan(bytes: &[u8]) -> Option<(usize, bool)> {
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    // SAFETY: NEON is enabled at compile time.
+    if let Some(found) = unsafe { scan_short(bytes) } {
+        return Some(found);
+    }
+    let n = memchr(b'\n', bytes)? + 1;
+    Some((n, ascii(&bytes[..n])))
+}
+
+#[inline]
+fn first_line(bytes: &[u8]) -> Option<(usize, io::Result<&str>)> {
+    let (n, is_ascii) = scan(bytes)?;
+    let line = &bytes[..n];
+    let text = if is_ascii {
+        // SAFETY: scan checked every byte of the prefix, including LF.
+        Ok(unsafe { str::from_utf8_unchecked(line) })
+    } else {
+        utf8(line)
+    };
+    Some((n, text))
 }
 
 /// UTF-8 lines from [`BufReader::lines`].
