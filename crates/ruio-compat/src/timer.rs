@@ -24,7 +24,10 @@ use ruio::time;
 /// A sleep's timer is in the wheel of the runtime that polls it, which for
 /// hyper is that of the task serving the connection. ruio's sleeps are
 /// `Send` and `Sync`, as hyper asks of a timer's, and the timer resets one
-/// by moving its deadline, without making a new one.
+/// by moving its deadline, without making a new one. The time it tells
+/// hyper, which hyper counts its deadlines from, is the runtime's
+/// ([`ruio::time::now`]), so that a test with its clock paused finds
+/// hyper's timeouts on that clock too.
 #[derive(Clone, Copy, Debug, Default)]
 #[non_exhaustive]
 pub struct Timer;
@@ -43,6 +46,10 @@ impl rt::Timer for Timer {
 
     fn sleep_until(&self, deadline: Instant) -> Pin<Box<dyn rt::Sleep>> {
         Box::pin(Sleep(time::sleep_until(deadline)))
+    }
+
+    fn now(&self) -> Instant {
+        time::now()
     }
 
     fn reset(&self, sleep: &mut Pin<Box<dyn rt::Sleep>>, new_deadline: Instant) {

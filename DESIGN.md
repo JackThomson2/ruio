@@ -3138,8 +3138,11 @@ hyper's timeouts, such as the one for reading a request's head, need a
 timer, whose sleeps hyper boxes as `Send` and `Sync`. `ruio_compat::Timer`,
 behind the `hyper` feature, is one whose sleeps are ruio's: hyper polls
 them in the task serving the connection, so their timers go in the wheel of
-that task's runtime, and a reset moves a sleep's deadline in place. Given
-it, hyper's server cuts off a client that takes longer than 30 seconds,
+that task's runtime, and a reset moves a sleep's deadline in place. The
+time it tells hyper, which hyper counts a deadline from, is the runtime's
+(`time::now`), so that under a paused clock hyper's timeouts are on that
+clock too, as hyper-util's timer has them on tokio's. Given the timer,
+hyper's server cuts off a client that takes longer than 30 seconds,
 unless set otherwise, to send a request's head, as the examples' servers
 do. hyper's upgrades need `Send` streams, which the thread's are not and
 the portable ones are.

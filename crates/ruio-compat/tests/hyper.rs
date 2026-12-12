@@ -322,4 +322,17 @@ mod timeouts {
         timer.sleep_until(deadline).await;
         assert!(Instant::now() >= deadline);
     }
+
+    /// The timer tells hyper the runtime's time, which hyper counts a head's
+    /// deadline from: on a clock that a test has paused and moved an hour
+    /// on, the deadline comes a head's time later by that clock.
+    #[ruio::test(start_paused = true)]
+    async fn the_timer_tells_the_runtimes_time() {
+        let timer = Timer::new();
+        ruio::time::advance(Duration::from_secs(3600)).await;
+        let start = ruio::time::now();
+        assert_eq!(timer.now(), start);
+        timer.sleep_until(timer.now() + HEAD_TIMEOUT).await;
+        assert_eq!(ruio::time::now() - start, HEAD_TIMEOUT);
+    }
 }
