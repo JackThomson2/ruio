@@ -11,7 +11,7 @@ use ruio_wasip2::{Handle, Ready};
 #[path = "../../shared/io/traits.rs"]
 mod traits;
 
-pub use traits::{AsyncRead, AsyncWrite, Copy, ReadExact, ReadToEnd, WriteAll, copy};
+pub use traits::*;
 
 pub(crate) fn current() -> io::Result<Handle> {
     Handle::current().ok_or_else(|| io::Error::other("no current WASI Preview 2 runtime"))

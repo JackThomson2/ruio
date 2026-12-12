@@ -1,0 +1,349 @@
+//! One read-ahead window for both borrowed and owned reads.
+
+use std::cell::{RefCell, RefMut};
+use std::fmt;
+use std::io;
+use std::mem;
+use std::pin::Pin;
+use std::task::{Context, Poll, ready};
+
+use memchr::memchr;
+
+use super::{AsyncRead, AsyncWrite, DEFAULT_CAPACITY};
+use crate::buf::{BufResult, IoBuf, IoBufMut};
+
+/// Reads ahead on small reads. A read at least as large as the window
+/// goes straight to the source if there are no buffered bytes.
+///
+/// Use [`fill_buf`](Self::fill_buf) and [`consume`](Self::consume) to
+/// parse without copying. Like other owned reads, a pending read can lose
+/// data if cancelled after submission. Overlapping reads fail with
+/// [`AlreadyExists`](io::ErrorKind::AlreadyExists). Writes pass through.
+#[derive(Debug)]
+pub struct BufReader<R> {
+    inner: R,
+    capacity: usize,
+    // Owned reads have only &self. Borrowed reads use get_mut, with
+    // neither a dynamic borrow nor a guard on the parsing path.
+    window: RefCell<Window>,
+    spill: Vec<u8>,
+}
+
+#[derive(Debug, Default)]
+struct Window {
+    bytes: Vec<u8>,
+    pos: usize,
+}
+
+impl Window {
+    #[inline]
+    fn unread(&self) -> &[u8] {
+        &self.bytes[self.pos..]
+    }
+
+    // While a refill owns the allocation the window is empty. If the
+    // refill is dropped, the next one allocates a replacement.
+    fn take(&mut self, capacity: usize) -> Vec<u8> {
+        self.pos = 0;
+        let mut bytes = mem::take(&mut self.bytes);
+        bytes.clear();
+        bytes.reserve_exact(capacity);
+        bytes
+    }
+
+    fn restore(&mut self, (result, mut bytes): BufResult<usize, Vec<u8>>) -> io::Result<()> {
+        bytes.truncate(result.as_ref().copied().unwrap_or(0));
+        self.bytes = bytes;
+        result.map(|_| ())
+    }
+
+    #[inline]
+    fn copy_to<B: IoBufMut>(&mut self, mut dst: B) -> BufResult<usize, B> {
+        let src = self.unread();
+        let n = src.len().min(dst.bytes_total());
+        if n != 0 {
+            // SAFETY: dst owns writable space for n bytes, distinct from
+            // the private window, whose first n unread bytes are initialized.
+            unsafe {
+                dst.stable_mut_ptr()
+                    .copy_from_nonoverlapping(src.as_ptr(), n)
+            };
+            // SAFETY: the copy initialized those n bytes.
+            unsafe { dst.set_init(n) };
+            self.pos += n;
+        }
+        (Ok(n), dst)
+    }
+
+    #[inline]
+    async fn ensure_data<R: AsyncRead>(&mut self, inner: &R, capacity: usize) -> io::Result<()> {
+        if self.unread().is_empty() {
+            let bytes = self.take(capacity);
+            self.restore(inner.read(bytes).await)?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    async fn append_until<R: AsyncRead>(
+        &mut self,
+        inner: &R,
+        capacity: usize,
+        delimiter: u8,
+        dst: &mut Vec<u8>,
+    ) -> io::Result<()> {
+        loop {
+            self.ensure_data(inner, capacity).await?;
+            let bytes = self.unread();
+            if let Some(i) = memchr(delimiter, bytes) {
+                dst.extend_from_slice(&bytes[..=i]);
+                self.pos += i + 1;
+                return Ok(());
+            }
+            if bytes.is_empty() {
+                return Ok(());
+            }
+            dst.extend_from_slice(bytes);
+            self.pos = self.bytes.len();
+        }
+    }
+}
+
+impl<R> BufReader<R> {
+    /// Reads ahead 8 KiB at a time.
+    pub fn new(inner: R) -> Self {
+        Self::with_capacity(DEFAULT_CAPACITY, inner)
+    }
+
+    /// Reads ahead `capacity` bytes at a time (at least one).
+    pub fn with_capacity(capacity: usize, inner: R) -> Self {
+        Self {
+            inner,
+            capacity: capacity.max(1),
+            window: RefCell::default(),
+            spill: Vec::new(),
+        }
+    }
+
+    /// Size of the read-ahead window in bytes.
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// The source. Reading it directly skips any unread bytes.
+    pub fn get_ref(&self) -> &R {
+        &self.inner
+    }
+
+    /// The source, with exclusive access.
+    pub fn get_mut(&mut self) -> &mut R {
+        &mut self.inner
+    }
+
+    /// Returns the source, discarding any unread bytes in the window.
+    pub fn into_inner(self) -> R {
+        self.inner
+    }
+
+    /// Bytes available now, without reading.
+    #[inline]
+    pub fn buffer(&mut self) -> &[u8] {
+        self.window.get_mut().unread()
+    }
+
+    /// Discards up to `amount` bytes from the current window.
+    #[inline]
+    pub fn consume(&mut self, amount: usize) {
+        let window = self.window.get_mut();
+        window.pos += amount.min(window.unread().len());
+    }
+
+    /// Reads lines without their LF or CRLF terminators.
+    pub fn lines(self) -> Lines<R> {
+        Lines {
+            reader: self,
+            partial: Vec::new(),
+        }
+    }
+}
+
+impl<R: AsyncRead> BufReader<R> {
+    /// Returns the current window, reading only when empty. An empty
+    /// slice means EOF. Call [`consume`](Self::consume) to advance.
+    #[inline]
+    pub async fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        let window = self.window.get_mut();
+        window.ensure_data(&self.inner, self.capacity).await?;
+        Ok(window.unread())
+    }
+
+    /// Appends bytes through `delimiter` (inclusive) or EOF, returning
+    /// the number appended. On error or cancellation bytes already
+    /// consumed from the window remain in `dst`.
+    #[inline]
+    pub async fn read_until(&mut self, delimiter: u8, dst: &mut Vec<u8>) -> io::Result<usize> {
+        let start = dst.len();
+        self.window
+            .get_mut()
+            .append_until(&self.inner, self.capacity, delimiter, dst)
+            .await?;
+        Ok(dst.len() - start)
+    }
+
+    /// Borrows a UTF-8 line, including its newline if present, or `""`
+    /// at EOF. Only lines spanning windows need a copy. Invalid UTF-8
+    /// consumes the line and returns `InvalidData`. On error or
+    /// cancellation a partial line may be lost; use [`Lines`] to retain it.
+    #[inline]
+    pub async fn read_line_ref(&mut self) -> io::Result<&str> {
+        let window = self.window.get_mut();
+        window.ensure_data(&self.inner, self.capacity).await?;
+        let start = window.pos;
+        if let Some(i) = memchr(b'\n', window.unread()) {
+            window.pos += i + 1;
+            return utf8(&window.bytes[start..window.pos]);
+        }
+        if window.unread().is_empty() {
+            return Ok("");
+        }
+        self.spill.clear();
+        self.spill.extend_from_slice(window.unread());
+        window.pos = window.bytes.len();
+        window
+            .append_until(&self.inner, self.capacity, b'\n', &mut self.spill)
+            .await?;
+        utf8(&self.spill)
+    }
+
+    /// Appends a UTF-8 line, including the newline, returning how many
+    /// bytes were appended (0 at EOF). On error `dst` is unchanged.
+    /// Cancellation has the same effect as for [`read_line_ref`](Self::read_line_ref).
+    #[inline]
+    pub async fn read_line(&mut self, dst: &mut String) -> io::Result<usize> {
+        let line = self.read_line_ref().await?;
+        dst.push_str(line);
+        Ok(line.len())
+    }
+}
+
+#[inline]
+fn utf8(bytes: &[u8]) -> io::Result<&str> {
+    str::from_utf8(bytes).map_err(|_| io::ErrorKind::InvalidData.into())
+}
+
+/// UTF-8 lines from [`BufReader::lines`].
+#[derive(Debug)]
+pub struct Lines<R> {
+    reader: BufReader<R>,
+    partial: Vec<u8>,
+}
+
+impl<R: AsyncRead> Lines<R> {
+    /// Returns the next line, omitting LF or CRLF, or `None` at EOF.
+    /// A prefix already consumed from the window survives cancellation
+    /// or an I/O error. Invalid UTF-8 consumes just the offending line.
+    pub async fn next_line(&mut self) -> io::Result<Option<String>> {
+        self.reader.read_until(b'\n', &mut self.partial).await?;
+        let mut bytes = mem::take(&mut self.partial);
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        if bytes.last() == Some(&b'\n') {
+            bytes.pop();
+            if bytes.last() == Some(&b'\r') {
+                bytes.pop();
+            }
+        }
+        String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|_| io::ErrorKind::InvalidData.into())
+    }
+}
+
+impl<R: AsyncRead> AsyncRead for BufReader<R> {
+    type Read<'a, B: IoBufMut>
+        = BufferedRead<'a, R, B>
+    where
+        Self: 'a;
+
+    #[inline]
+    fn read<B: IoBufMut>(&self, buf: B) -> Self::Read<'_, B> {
+        BufferedRead(Read::Start(self, buf))
+    }
+}
+
+impl<R: AsyncWrite> AsyncWrite for BufReader<R> {
+    type Write<'a, B: IoBuf>
+        = R::Write<'a, B>
+    where
+        Self: 'a;
+
+    #[inline]
+    fn write<B: IoBuf>(&self, buf: B) -> Self::Write<'_, B> {
+        self.inner.write(buf)
+    }
+}
+
+/// An owned read through a [`BufReader`].
+#[must_use = "a read does nothing until polled"]
+pub struct BufferedRead<'a, R: AsyncRead, B: IoBufMut>(Read<'a, R, B>);
+
+enum Read<'a, R: AsyncRead, B: IoBufMut> {
+    Start(&'a BufReader<R>, B),
+    Direct(R::Read<'a, B>, RefMut<'a, Window>),
+    Refill(R::Read<'a, Vec<u8>>, RefMut<'a, Window>, Option<B>),
+    Done,
+}
+
+impl<R: AsyncRead, B: IoBufMut> fmt::Debug for BufferedRead<'_, R, B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BufferedRead").finish_non_exhaustive()
+    }
+}
+
+impl<R: AsyncRead, B: IoBufMut> Future for BufferedRead<'_, R, B> {
+    type Output = BufResult<usize, B>;
+
+    #[inline]
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        // SAFETY: only the two inner futures are pinned. We replace their
+        // variants by assignment (dropping in place), never by moving them.
+        let state = &mut unsafe { self.get_unchecked_mut() }.0;
+        if matches!(state, Read::Start(..)) {
+            let Read::Start(reader, buf) = mem::replace(state, Read::Done) else {
+                unreachable!()
+            };
+            let Ok(mut window) = reader.window.try_borrow_mut() else {
+                return Poll::Ready((Err(io::ErrorKind::AlreadyExists.into()), buf));
+            };
+            if !window.unread().is_empty() || buf.bytes_total() == 0 {
+                return Poll::Ready(window.copy_to(buf));
+            }
+            *state = if buf.bytes_total() >= reader.capacity {
+                Read::Direct(reader.inner.read(buf), window)
+            } else {
+                let bytes = window.take(reader.capacity);
+                Read::Refill(reader.inner.read(bytes), window, Some(buf))
+            };
+        }
+        let output = match state {
+            Read::Direct(future, _guard) => {
+                // SAFETY: the future stays in place as above.
+                ready!(unsafe { Pin::new_unchecked(future) }.poll(cx))
+            }
+            Read::Refill(future, window, dst) => {
+                // SAFETY: as above.
+                let result = ready!(unsafe { Pin::new_unchecked(future) }.poll(cx));
+                let restored = window.restore(result);
+                let dst = dst.take().expect("one read result");
+                match restored {
+                    Ok(()) => window.copy_to(dst),
+                    Err(err) => (Err(err), dst),
+                }
+            }
+            _ => panic!("`BufferedRead` polled after completion"),
+        };
+        *state = Read::Done;
+        Poll::Ready(output)
+    }
+}

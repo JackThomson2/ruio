@@ -86,7 +86,7 @@ pub use nonblocking::{
     PortableRead, PortableReadExact, PortableWrite, PortableWriteAll, PortableWriteAllVectored,
 };
 pub use ruio_iocp::portable::{clear_foreign_handle_port, set_foreign_handle_port};
-pub use traits::{AsyncRead, AsyncWrite, Copy, ReadExact, ReadToEnd, WriteAll, copy};
+pub use traits::*;
 
 impl AsyncRead for TcpStream {
     type Read<'a, B: IoBufMut> = net::Read<'a, B>;

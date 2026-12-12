@@ -651,6 +651,7 @@ dependencies = [
  "futures-util",
  "libc",
  "loom",
+ "memchr",
  "ruio-buf",
  "ruio-build",
  "ruio-engine",

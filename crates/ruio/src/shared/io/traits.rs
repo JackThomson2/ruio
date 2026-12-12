@@ -12,6 +12,12 @@ use std::task::{Context, Poll, ready};
 
 use crate::buf::{BufResult, IoBuf, IoBufMut, Slice};
 
+#[path = "reader.rs"]
+mod reader;
+pub use reader::{BufReader, BufferedRead, Lines};
+
+const DEFAULT_CAPACITY: usize = 8 << 10;
+
 /// How many bytes each of [`copy`]'s two buffers holds.
 const COPY_BUF: usize = 64 << 10;
 

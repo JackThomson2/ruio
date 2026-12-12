@@ -3,4 +3,4 @@
 #[path = "../../shared/io/traits.rs"]
 mod traits;
 
-pub use traits::{AsyncRead, AsyncWrite, Copy, ReadExact, ReadToEnd, WriteAll, copy};
+pub use traits::*;

@@ -18,6 +18,7 @@ futures = ["dep:futures-core", "ruio-executor/futures", "ruio-uring/futures"]
 
 [dependencies]
 futures-core = { workspace = true, optional = true }
+memchr = "2.8.3"
 ruio-buf.workspace = true
 ruio-executor.workspace = true
 ruio-macros.workspace = true

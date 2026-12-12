@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use ruio::buf::{BufResult, IoBuf, IoBufMut};
 use ruio::fs::{File, OpenOptions};
-use ruio::io::{AsyncRead, AsyncWrite, copy};
+use ruio::io::{AsyncRead, AsyncWrite, BufReader, copy};
 #[cfg(unix)]
 use ruio::net::UnixStream;
 use ruio::net::{TcpListener, TcpStream};
@@ -139,6 +139,101 @@ async fn fill<R: AsyncRead>(reader: &R, buf: Vec<u8>) -> BufResult<(), Vec<u8>> 
 /// Writes all of `buf` through the trait, however many writes it takes.
 async fn drain<W: AsyncWrite, B: IoBuf>(writer: &W, buf: B) -> BufResult<(), B> {
     writer.write_all(buf).await
+}
+
+#[test]
+fn buffered_reads_share_the_window_and_bypass_it_when_empty() {
+    futures_executor::block_on(async {
+        let data = pattern(32);
+        let mut reader = BufReader::with_capacity(8, Pieces::new(data.clone(), 32));
+        let (empty, _) = reader.read(Vec::new()).await;
+        assert_eq!(empty.unwrap(), 0);
+        assert_eq!(reader.get_ref().reads.get(), 0);
+
+        let (read, buf) = fill(&reader, Vec::with_capacity(3)).await;
+        read.unwrap();
+        assert_eq!(buf, &data[..3]);
+        assert_eq!(reader.fill_buf().await.unwrap(), &data[3..8]);
+        reader.consume(2);
+        let (read, buf) = reader.read(Vec::with_capacity(16)).await;
+        assert_eq!(read.unwrap(), 3);
+        assert_eq!(buf, &data[5..8]);
+        assert_eq!(reader.get_ref().reads.get(), 1);
+
+        let (read, buf) = reader.read(buf).await;
+        assert_eq!(read.unwrap(), 16);
+        assert_eq!(buf, &data[8..24]);
+        assert_eq!(reader.get_ref().reads.get(), 2);
+        assert_eq!(reader.fill_buf().await.unwrap(), &data[24..]);
+        reader.consume(usize::MAX);
+        assert!(reader.fill_buf().await.unwrap().is_empty());
+    });
+}
+
+#[test]
+fn buffered_lines_validate_whole_records_and_recover_after_invalid_utf8() {
+    futures_executor::block_on(async {
+        let data = b"a:\xf0\x9f\x8d\x90\r\nx\n\xff\n\nend\r";
+        for chunk in 1..=data.len() {
+            let mut reader = BufReader::new(Pieces::new(data.to_vec(), chunk));
+            let mut bytes = vec![b'>'];
+            assert_eq!(reader.read_until(b':', &mut bytes).await.unwrap(), 2);
+            assert_eq!(bytes, b">a:");
+            let mut dst = String::from("prefix:");
+            assert_eq!(reader.read_line(&mut dst).await.unwrap(), 6);
+            assert_eq!(dst, "prefix:🍐\r\n");
+            assert_eq!(reader.read_line_ref().await.unwrap(), "x\n");
+            let err = reader.read_line(&mut dst).await.unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidData);
+            assert_eq!(dst, "prefix:🍐\r\n");
+            assert_eq!(reader.read_line_ref().await.unwrap(), "\n");
+            assert_eq!(reader.read_line_ref().await.unwrap(), "end\r");
+            assert_eq!(reader.read_line(&mut dst).await.unwrap(), 0);
+
+            let mut lines = BufReader::new(Pieces::new(data.to_vec(), chunk)).lines();
+            assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("a:🍐"));
+            assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("x"));
+            assert_eq!(
+                lines.next_line().await.unwrap_err().kind(),
+                ErrorKind::InvalidData
+            );
+            assert_eq!(lines.next_line().await.unwrap().as_deref(), Some(""));
+            assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("end\r"));
+            assert!(lines.next_line().await.unwrap().is_none());
+        }
+    });
+}
+
+#[test]
+fn cancelled_refill_releases_the_window_and_preserves_a_line_prefix() {
+    struct Pause(Pieces, Cell<bool>);
+
+    impl AsyncRead for Pause {
+        type Read<'a, B: IoBufMut> = Pin<Box<dyn Future<Output = BufResult<usize, B>> + 'a>>;
+
+        fn read<B: IoBufMut>(&self, buf: B) -> Self::Read<'_, B> {
+            if self.1.replace(false) {
+                return Box::pin(std::future::pending());
+            }
+            self.1.set(true);
+            self.0.read(buf)
+        }
+    }
+
+    futures_executor::block_on(async {
+        let source = Pause(Pieces::new(b"prefix\n".to_vec(), 4), Cell::new(true));
+        let reader = BufReader::new(source);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        {
+            let mut pending = std::pin::pin!(reader.read(Vec::with_capacity(1)));
+            assert!(pending.as_mut().poll(&mut cx).is_pending());
+            let (other, _) = reader.read(Vec::with_capacity(1)).await;
+            assert_eq!(other.unwrap_err().kind(), ErrorKind::AlreadyExists);
+        }
+        let mut lines = reader.lines();
+        assert!(std::pin::pin!(lines.next_line()).poll(&mut cx).is_pending());
+        assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("prefix"));
+    });
 }
 
 #[test]
