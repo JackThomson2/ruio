@@ -351,6 +351,40 @@ async fn main() -> std::io::Result<()> {
 }
 ```
 
+## Buffered I/O
+
+`ruio::io::{BufReader, BufWriter, BufStream}` wrap owned-buffer I/O.
+They default to 8 KiB per direction. Use `fill_buf` and `consume` to parse
+bytes in place, `read_until` for binary records, or `read_line` to append
+a UTF-8 line to a reusable string. `read_line_ref` borrows a line, including
+the newline, until the next mutable access. Only lines crossing a buffer
+boundary need scratch space. `lines().next_line()` returns an owned string
+without the LF or CRLF.
+
+```rust
+use ruio::io::{AsyncRead, AsyncWrite, BufStream};
+
+async fn reply<S: AsyncRead + AsyncWrite>(stream: S) -> std::io::Result<()> {
+    let mut stream = BufStream::new(stream);
+    if stream.read_line_ref().await? == "ping\n" {
+        stream.write_bytes(b"pong\n").await?;
+        stream.flush().await?;
+    }
+    Ok(())
+}
+```
+
+Use `write_bytes` for short borrowed slices and `AsyncWrite::write_all`
+for large owned buffers that can go straight to the sink. Flush explicitly
+before waiting for a response, dropping a writer or calling `into_inner`.
+Neither reads nor drop flush output.
+
+`cargo run --release -p ruio-bench --example buffered` compares in-memory
+line reading and buffered writes with Tokio using identical buffer sizes
+and records. It reports medians from 11 alternating samples. The borrowed
+line comparison avoids the copy into a caller's string; `read_line` on
+both sides includes it.
+
 ## Optional Linux I/O paths
 
 These are native io_uring APIs. The ordinary file, socket and splice paths
