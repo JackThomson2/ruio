@@ -1,5 +1,6 @@
-//! Descriptor readiness and executor timers on the macOS engine.
-#![cfg(ruio_kqueue)]
+//! Descriptor readiness and executor timers on the engines whose
+//! descriptors are waited for to be ready: kqueue's and epoll's.
+#![cfg(any(ruio_kqueue, ruio_epoll))]
 
 use std::io::{Read, Write};
 use std::os::fd::AsFd;
@@ -8,7 +9,10 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(ruio_epoll)]
+use ruio_epoll::Handle;
 use ruio_executor::{Builder, Runtime, spawn, time::sleep};
+#[cfg(ruio_kqueue)]
 use ruio_kqueue::Handle;
 
 #[test]
@@ -55,17 +59,33 @@ fn thread_cpu() -> Duration {
     )
 }
 
-/// Each look for work on kqueue is a system call, so a runtime parks at
-/// once, whatever spin budget it was built with.
-#[test]
-fn a_spin_budget_does_not_keep_the_thread_polling() {
+/// How long a runtime built with a spin budget of a second ran, and how
+/// long it took, to sleep twenty times for 2 ms.
+fn sleeps_with_a_spin_budget() -> (Duration, Duration) {
     let runtime = Builder::new().spin(Duration::from_secs(1)).build().unwrap();
-    let (cpu, wall) = runtime.block_on(async {
+    runtime.block_on(async {
         let (cpu, wall) = (thread_cpu(), Instant::now());
         for _ in 0..20 {
             sleep(Duration::from_millis(2)).await;
         }
         (thread_cpu() - cpu, wall.elapsed())
-    });
+    })
+}
+
+/// Each look for work on kqueue is a system call, so a runtime parks at
+/// once, whatever spin budget it was built with.
+#[cfg(ruio_kqueue)]
+#[test]
+fn a_spin_budget_does_not_keep_the_thread_polling() {
+    let (cpu, wall) = sleeps_with_a_spin_budget();
     assert!(cpu < wall / 10, "{cpu:?} of CPU in {wall:?}");
+}
+
+/// Each look for work on epoll is a system call too, but one that costs
+/// less than the wake it saves, so a runtime spins as it was built to.
+#[cfg(ruio_epoll)]
+#[test]
+fn a_spin_budget_keeps_the_thread_polling() {
+    let (cpu, wall) = sleeps_with_a_spin_budget();
+    assert!(cpu > wall / 4, "{cpu:?} of CPU in {wall:?}");
 }

@@ -1191,7 +1191,11 @@ mod tests {
     use super::*;
     use crate::Runtime;
 
-    #[cfg(all(ruio_park, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+    // On the engines that keep their timers as park does and may be spun on.
+    #[cfg(all(
+        any(ruio_park, ruio_epoll),
+        not(all(target_arch = "wasm32", target_os = "unknown"))
+    ))]
     #[test]
     fn the_submit_before_spinning_cannot_consume_the_wheels_wake() {
         use std::future::Future;
