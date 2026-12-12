@@ -255,6 +255,33 @@ fn batch_scanning_checks_every_lane_and_preserves_the_following_record() {
 }
 
 #[test]
+fn binary_scan_honors_the_delimiter_and_leaves_following_text_unread() {
+    futures_executor::block_on(async {
+        for delimiter in [0, 0x80, 0xff] {
+            for n in [0, 1, 15, 16, 17, 255, 256, 257] {
+                let mut data = vec![b'\n'; n];
+                data.push(delimiter);
+                let prefix = data.clone();
+                data.extend_from_slice(b"next\n\xff\nlast\n");
+                let mut reader = BufReader::new(Pieces::new(data, 512));
+                let mut bytes = Vec::new();
+                assert_eq!(
+                    reader.read_until(delimiter, &mut bytes).await.unwrap(),
+                    n + 1
+                );
+                assert_eq!(bytes, prefix);
+                assert_eq!(reader.read_line_ref().await.unwrap(), "next\n");
+                assert_eq!(
+                    reader.read_line_ref().await.unwrap_err().kind(),
+                    ErrorKind::InvalidData
+                );
+                assert_eq!(reader.read_line_ref().await.unwrap(), "last\n");
+            }
+        }
+    });
+}
+
+#[test]
 fn ascii_fast_path_rechecks_each_window_including_the_tail() {
     futures_executor::block_on(async {
         for offset in 0..34 {

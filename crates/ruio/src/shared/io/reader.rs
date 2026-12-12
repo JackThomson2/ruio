@@ -33,7 +33,6 @@ pub struct BufReader<R> {
 struct Window {
     bytes: Vec<u8>,
     pos: usize,
-    ascii: Option<bool>,
 }
 
 impl Window {
@@ -46,7 +45,6 @@ impl Window {
     // refill is dropped, the next one allocates a replacement.
     fn take(&mut self, capacity: usize) -> Vec<u8> {
         self.pos = 0;
-        self.ascii = None;
         let mut bytes = mem::take(&mut self.bytes);
         bytes.clear();
         bytes.reserve_exact(capacity);
@@ -77,28 +75,20 @@ impl Window {
         (Ok(n), dst)
     }
 
-    // None means we must save the prefix before refilling. An empty
-    // window just after a refill is EOF, represented by the empty line.
+    // Return offsets instead of a borrow: the caller may have to refill
+    // if the record is incomplete. Consume a malformed record too.
     #[inline]
-    fn line_len(&self) -> Option<usize> {
-        if self.unread().is_empty() {
-            Some(0)
-        } else {
-            memchr(b'\n', self.unread()).map(|i| i + 1)
-        }
-    }
-
-    #[inline]
-    fn take_text(&mut self, len: usize) -> io::Result<&str> {
+    fn line(&mut self) -> io::Result<Option<std::ops::Range<usize>>> {
         let start = self.pos;
-        self.pos += len;
-        let line = &self.bytes[start..self.pos];
-        if *self.ascii.get_or_insert_with(|| ascii(&self.bytes)) {
-            // SAFETY: the entire window is ASCII and immutable until
-            // take resets the flag before refill.
-            return Ok(unsafe { str::from_utf8_unchecked(line) });
+        if start == self.bytes.len() {
+            return Ok(Some(start..start));
         }
-        utf8(line)
+        let Some((n, text)) = first_line(&self.bytes[start..]) else {
+            return Ok(None);
+        };
+        self.pos += n;
+        text?;
+        Ok(Some(start..self.pos))
     }
 
     async fn finish_line<R: AsyncRead>(
@@ -132,9 +122,9 @@ impl Window {
         loop {
             self.ensure_data(inner, capacity).await?;
             let bytes = self.unread();
-            if let Some(i) = memchr(delimiter, bytes) {
-                dst.extend_from_slice(&bytes[..=i]);
-                self.pos += i + 1;
+            if let Some((n, _)) = scan(bytes, delimiter) {
+                dst.extend_from_slice(&bytes[..n]);
+                self.pos += n;
                 return Ok(());
             }
             if bytes.is_empty() {
@@ -264,8 +254,10 @@ impl<R: AsyncRead> BufReader<R> {
     pub async fn read_line_ref(&mut self) -> io::Result<&str> {
         let window = self.window.get_mut();
         window.ensure_data(&self.inner, self.capacity).await?;
-        if let Some(n) = window.line_len() {
-            return window.take_text(n);
+        if let Some(range) = window.line()? {
+            // SAFETY: line validated this exact range and the window
+            // cannot change between returning the offsets and this borrow.
+            return Ok(unsafe { str::from_utf8_unchecked(&window.bytes[range]) });
         }
         self.spill.clear();
         window
@@ -281,9 +273,13 @@ impl<R: AsyncRead> BufReader<R> {
     pub async fn read_line(&mut self, dst: &mut String) -> io::Result<usize> {
         let window = self.window.get_mut();
         window.ensure_data(&self.inner, self.capacity).await?;
-        if let Some(n) = window.line_len() {
-            dst.push_str(window.take_text(n)?);
+        if let Some((n, text)) = first_line(&window.bytes[window.pos..]) {
+            window.pos += n;
+            dst.push_str(text?);
             return Ok(n);
+        }
+        if window.unread().is_empty() {
+            return Ok(0);
         }
 
         // The window ends inside the record, possibly in the middle of
@@ -384,7 +380,7 @@ impl<'a> Iterator for LineBatch<'a> {
 ))]
 #[inline]
 #[target_feature(enable = "neon")]
-fn scan_short(bytes: &[u8]) -> Option<(usize, bool)> {
+fn scan_short(bytes: &[u8], delimiter: u8) -> Option<(usize, bool)> {
     use std::arch::aarch64::*;
     // Fuse the scans for short lines. For long lines memchr's
     // unrolled search and a separate reduction win.
@@ -394,7 +390,7 @@ fn scan_short(bytes: &[u8]) -> Option<(usize, bool)> {
         // unaligned input and NEON is enabled at compile time.
         let v = unsafe { vld1q_u8(block.as_ptr()) };
         high = vorrq_u8(high, v);
-        let eq = vceqq_u8(v, vdupq_n_u8(b'\n'));
+        let eq = vceqq_u8(v, vdupq_n_u8(delimiter));
         // Pack adjacent comparison bytes into a pair of nibbles.
         // On little endian, byte zero occupies the lowest nibble.
         let pairs = vshrn_n_u16::<4>(vreinterpretq_u16_u8(eq));
@@ -407,27 +403,26 @@ fn scan_short(bytes: &[u8]) -> Option<(usize, bool)> {
     None
 }
 
-// Find the first LF and prove whether its entire prefix is ASCII.
-// A false negative (a high byte after LF in the same block) merely
-// sends the line through the ordinary UTF-8 check.
+// Search only as far as the record in use. A high byte after the
+// delimiter in the same block just causes an extra UTF-8 check.
 #[inline]
-fn scan(bytes: &[u8]) -> Option<(usize, bool)> {
+fn scan(bytes: &[u8], delimiter: u8) -> Option<(usize, bool)> {
     #[cfg(all(
         target_arch = "aarch64",
         target_feature = "neon",
         target_endian = "little"
     ))]
     // SAFETY: NEON is enabled at compile time.
-    if let Some(found) = unsafe { scan_short(bytes) } {
+    if let Some(found) = unsafe { scan_short(bytes, delimiter) } {
         return Some(found);
     }
-    let n = memchr(b'\n', bytes)? + 1;
+    let n = memchr(delimiter, bytes)? + 1;
     Some((n, ascii(&bytes[..n])))
 }
 
 #[inline]
 fn first_line(bytes: &[u8]) -> Option<(usize, io::Result<&str>)> {
-    let (n, is_ascii) = scan(bytes)?;
+    let (n, is_ascii) = scan(bytes, b'\n')?;
     let line = &bytes[..n];
     let text = if is_ascii {
         // SAFETY: scan checked every byte of the prefix, including LF.
