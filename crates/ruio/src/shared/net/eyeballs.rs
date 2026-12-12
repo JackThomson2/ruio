@@ -7,10 +7,10 @@ use std::io;
 use std::net::SocketAddr;
 use std::pin::{Pin, pin};
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::addr::{self, Addrs, ToSocketAddrs};
-use crate::time::{Sleep, sleep};
+use crate::time::{self, Sleep, sleep};
 
 /// How long an attempt may go unanswered before the next address is tried
 /// beside it: RFC 8305's recommendation.
@@ -85,7 +85,7 @@ pub(super) async fn connect_tcp<T, F: Future<Output = io::Result<T>>>(
             if !attempts.is_empty() && !elapsed(&mut next, cx) {
                 return Poll::Pending;
             }
-            next.reset(Instant::now() + CONNECTION_ATTEMPT_DELAY);
+            next.reset(time::now() + CONNECTION_ATTEMPT_DELAY);
             attempts.extend(candidates.next().map(|addr| Box::pin(connect(addr))));
         }
     })
@@ -147,6 +147,7 @@ mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
+    use std::time::Instant;
 
     use super::*;
     use crate::time::timeout;
@@ -246,6 +247,35 @@ mod tests {
         let starts = starts.into_inner().unwrap();
         assert_eq!(starts.len(), 2);
         assert!(starts[1] - starts[0] < CONNECTION_ATTEMPT_DELAY);
+    }
+
+    /// The delay is counted on the runtime's clock: on one that a test has
+    /// paused and moved an hour on, the attempts are still the delay apart.
+    #[test]
+    fn attempts_are_spaced_on_the_runtimes_clock() {
+        let starts = Mutex::new(Vec::new());
+        let runtime = crate::Runtime::builder()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        let addrs = [v6(1), v4(1), v6(2)];
+        let connected = runtime.block_on(async {
+            time::advance(Duration::from_secs(3600)).await;
+            connect_tcp(&addrs[..], |addr| {
+                starts.lock().unwrap().push(time::now());
+                async move {
+                    if addr != v6(2) {
+                        pending::<()>().await;
+                    }
+                    Ok(addr)
+                }
+            })
+            .await
+        });
+        assert_eq!(connected.unwrap(), v6(2));
+        let starts = starts.into_inner().unwrap();
+        assert_eq!(starts[1] - starts[0], CONNECTION_ATTEMPT_DELAY);
+        assert_eq!(starts[2] - starts[1], CONNECTION_ATTEMPT_DELAY);
     }
 
     /// Outside a runtime there is no timer, and an attempt follows a failure.

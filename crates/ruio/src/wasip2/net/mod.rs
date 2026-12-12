@@ -8,7 +8,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ruio_buf::pool::Claim;
 use ruio_wasip2::wasip2::io::streams::{InputStream, OutputStream, StreamError};
@@ -27,7 +27,7 @@ use ruio_wasip2::{Handle, Ready};
 
 use crate::buf::{BufBundle, BufPool, BufResult, IoBuf, IoBufMut};
 use crate::io::{AsyncRead, AsyncWrite, current, map_net_error, map_stream_error};
-use crate::time::sleep;
+use crate::time::{self, sleep};
 
 /// Happy Eyeballs (RFC 8305) staggered attempt delay.
 const CONNECTION_ATTEMPT_DELAY: Duration = Duration::from_millis(250);
@@ -550,7 +550,7 @@ impl TcpStream {
                 if !attempts.is_empty() && Pin::new(&mut next).poll(cx).is_pending() {
                     return Poll::Pending;
                 }
-                next.reset(Instant::now() + CONNECTION_ATTEMPT_DELAY);
+                next.reset(time::now() + CONNECTION_ATTEMPT_DELAY);
                 if let Some(addr) = candidates.pop_front() {
                     attempts.push(Box::pin(connect_one(addr, handle.clone())));
                 }
