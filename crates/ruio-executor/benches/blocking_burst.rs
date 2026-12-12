@@ -11,7 +11,7 @@ use ruio_executor::{JoinError, Runtime, blocking::Pool, spawn};
 const WARMUP: usize = 32;
 const SAMPLES: usize = 1024;
 const QUIET: Duration = Duration::from_micros(250);
-const BATCH: usize = 128;
+const JOBS: usize = 128 * SAMPLES;
 
 async fn burst(pool: &Pool, width: usize, gate: &Arc<Barrier>) -> Result<[Duration; 2], JoinError> {
     let before = Instant::now();
@@ -57,9 +57,9 @@ async fn measure(pool: &Pool, workers: usize, width: usize) -> Result<(), JoinEr
 }
 
 /// No quiet interval or barrier: any worker can run as many jobs as it takes.
-async fn batches(pool: &Pool, count: usize) -> Result<(), JoinError> {
+async fn batches(pool: &Pool, count: usize, size: usize) -> Result<(), JoinError> {
     for _ in 0..count {
-        for job in pool.spawn_batch(std::iter::repeat_n(|| (), BATCH)) {
+        for job in pool.spawn_batch(std::iter::repeat_n(|| (), size)) {
             job.await?;
         }
     }
@@ -74,11 +74,16 @@ async fn run() -> Result<(), JoinError> {
         for width in [1, workers / 2, workers] {
             measure(&pool, workers, width).await?;
         }
-        batches(&pool, WARMUP).await?;
-        let start = Instant::now();
-        batches(&pool, SAMPLES).await?;
-        let rate = (BATCH * SAMPLES) as f64 / start.elapsed().as_secs_f64();
-        println!("{workers} workers, back-to-back batches of {BATCH}: {rate:.0} jobs/s");
+        // Join after one submission chunk or after many, keeping the
+        // total number of timed jobs the same.
+        for size in [128, 4096] {
+            let count = JOBS / size;
+            batches(&pool, WARMUP, size).await?;
+            let start = Instant::now();
+            batches(&pool, count, size).await?;
+            let rate = (count * size) as f64 / start.elapsed().as_secs_f64();
+            println!("{workers} workers, back-to-back batches of {size}: {rate:.0} jobs/s");
+        }
     }
     Ok(())
 }
