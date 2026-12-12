@@ -329,7 +329,7 @@ pub mod uring {
 pub mod __private {
     use std::future::Future;
 
-    use crate::{Core, Cores};
+    use crate::{Builder, Core, Cores};
 
     /// Runs `future` on a new runtime.
     ///
@@ -337,7 +337,22 @@ pub mod __private {
     ///
     /// If the runtime cannot start, or `future` panics.
     pub fn block_on<F: Future>(future: F) -> F::Output {
-        crate::Runtime::new()
+        run(&Builder::new(), future)
+    }
+
+    /// Runs `future` on a new runtime whose clock starts paused; see
+    /// [`Builder::start_paused`].
+    ///
+    /// # Panics
+    ///
+    /// If the runtime cannot start, or `future` panics.
+    pub fn block_on_paused<F: Future>(future: F) -> F::Output {
+        run(&Builder::new().start_paused(true), future)
+    }
+
+    fn run<F: Future>(builder: &Builder, future: F) -> F::Output {
+        builder
+            .build()
             .unwrap_or_else(|err| panic!("cannot start the ruio runtime: {err}"))
             .block_on(future)
     }
@@ -406,6 +421,18 @@ pub mod __private {
 ///
 /// ```compile_fail
 /// #[ruio::main(cores = "most")]
+/// async fn main() {}
+/// ```
+///
+/// ```compile_fail
+/// #[ruio::test(start_paused = 1)]
+/// async fn paused() {}
+/// ```
+///
+/// A clock is paused for one runtime, not for those of several cores:
+///
+/// ```compile_fail
+/// #[ruio::main(cores = 2, start_paused = true)]
 /// async fn main() {}
 /// ```
 ///

@@ -24,6 +24,13 @@
 //! }
 //! ```
 //!
+//! With `start_paused = true`, the runtime is one whose clock starts paused,
+//! as a test's is whose waits are to take no time:
+//!
+//! ```text
+//! fn main() -> io::Result<()> { ::ruio::__private::block_on_paused(async move { body }) }
+//! ```
+//!
 //! The tokens of the body are passed through untouched, so errors in it point
 //! at the right place.
 
@@ -42,8 +49,14 @@ use proc_macro::{Delimiter, Group, Ident, Literal, Punct, Spacing, Span, TokenSt
 /// core order. As every core runs the body, it can use the function's
 /// arguments only by reference or by copy.
 ///
+/// `#[ruio::main(start_paused = true)]` builds the runtime with its clock
+/// paused, so that the body's waits take no time; see [`ruio::time::pause`].
+/// A paused clock is one runtime's, so `start_paused` does not go with
+/// `cores`.
+///
 /// [`ruio::Runtime`]: https://docs.rs/ruio/latest/ruio/struct.Runtime.html
 /// [`ruio::Cores::run`]: https://docs.rs/ruio/latest/ruio/struct.Cores.html#method.run
+/// [`ruio::time::pause`]: https://docs.rs/ruio/latest/ruio/time/fn.pause.html
 #[proc_macro_attribute]
 pub fn main(args: TokenStream, item: TokenStream) -> TokenStream {
     expand("main", args, item, TokenStream::new())
@@ -52,7 +65,10 @@ pub fn main(args: TokenStream, item: TokenStream) -> TokenStream {
 /// Runs an `async fn` test on a ruio runtime of its own.
 ///
 /// Like [`macro@main`], and adds `#[test]`; other attributes, such as
-/// `#[should_panic]`, still apply.
+/// `#[should_panic]`, still apply. `#[ruio::test(start_paused = true)]` runs
+/// the test with its clock paused: its timers fire as the runtime runs out
+/// of other work, in the order of their deadlines and with no time taken,
+/// so that a test of a timeout need not wait it out.
 #[proc_macro_attribute]
 pub fn test(args: TokenStream, item: TokenStream) -> TokenStream {
     let test = "#[::core::prelude::v1::test]"
@@ -64,9 +80,9 @@ pub fn test(args: TokenStream, item: TokenStream) -> TokenStream {
 fn expand(name: &str, args: TokenStream, item: TokenStream, prefix: TokenStream) -> TokenStream {
     // Bad arguments are reported, and the function still expanded, onto one
     // runtime, so the error stands alone.
-    let (cores, mut output) = match cores(name, args) {
-        Ok(cores) => (cores, TokenStream::new()),
-        Err(error) => (None, error),
+    let (runtimes, mut output) = match runtimes(name, args) {
+        Ok(runtimes) => (runtimes, TokenStream::new()),
+        Err(error) => (Runtimes::One, error),
     };
     let mut tokens: Vec<TokenTree> = item.clone().into_iter().collect();
     // What cannot be expanded is reported and passed through as it is, so
@@ -99,9 +115,10 @@ fn expand(name: &str, args: TokenStream, item: TokenStream, prefix: TokenStream)
         TokenTree::Ident(Ident::new("move", body.span())),
         TokenTree::Group(body.clone()),
     ]);
-    let (run, arguments) = match cores {
-        None => ("::ruio::__private::block_on", future),
-        Some(mut arguments) => {
+    let (run, arguments) = match runtimes {
+        Runtimes::One => ("::ruio::__private::block_on", future),
+        Runtimes::Paused => ("::ruio::__private::block_on_paused", future),
+        Runtimes::Cores(mut arguments) => {
             arguments.extend([TokenTree::Punct(Punct::new(',', Spacing::Alone))]);
             // Every core runs the body, in a future of its own.
             arguments.extend(
@@ -127,45 +144,66 @@ fn expand(name: &str, args: TokenStream, item: TokenStream, prefix: TokenStream)
     output
 }
 
-/// The cores to run on, from the attribute's arguments: `None` for one
-/// runtime on the thread, or the count that `block_on_cores` takes, which is
-/// `None` for every CPU.
-fn cores(name: &str, args: TokenStream) -> Result<Option<TokenStream>, TokenStream> {
+/// What the attribute's arguments have the body run on.
+enum Runtimes {
+    /// One runtime, on the calling thread.
+    One,
+    /// One runtime whose clock starts paused.
+    Paused,
+    /// A runtime on each of several cores: the count that `block_on_cores`
+    /// takes, which is `None` for every CPU.
+    Cores(TokenStream),
+}
+
+/// The runtimes to run on, from the attribute's arguments, of which it
+/// takes one at most: a clock is paused for one runtime, not for several.
+fn runtimes(name: &str, args: TokenStream) -> Result<Runtimes, TokenStream> {
     let args: Vec<TokenTree> = args.into_iter().collect();
-    let usage =
-        format!("`#[ruio::{name}]` takes no arguments, or `cores = \"all\"` or `cores = N`");
-    let [
-        TokenTree::Ident(key),
-        TokenTree::Punct(eq),
-        TokenTree::Literal(value),
-    ] = args.as_slice()
-    else {
+    let usage = format!(
+        "`#[ruio::{name}]` takes no arguments, or one of `cores = \"all\"`, `cores = N` and \
+         `start_paused = true`"
+    );
+    let [TokenTree::Ident(key), TokenTree::Punct(eq), value] = args.as_slice() else {
         return match args.first() {
-            None => Ok(None),
+            None => Ok(Runtimes::One),
             Some(arg) => Err(error(arg.span(), &usage)),
         };
     };
-    if key.to_string() != "cores" || eq.as_char() != '=' {
+    if eq.as_char() != '=' {
         return Err(error(key.span(), &usage));
     }
-    let count = match value.to_string().as_str() {
-        "\"all\"" => "::core::option::Option::None"
+    match (key.to_string().as_str(), value) {
+        ("cores", TokenTree::Literal(count)) => cores(count, &usage).map(Runtimes::Cores),
+        ("start_paused", TokenTree::Ident(paused)) => match paused.to_string().as_str() {
+            "true" => Ok(Runtimes::Paused),
+            "false" => Ok(Runtimes::One),
+            _ => Err(error(paused.span(), &usage)),
+        },
+        ("cores" | "start_paused", value) => Err(error(value.span(), &usage)),
+        _ => Err(error(key.span(), &usage)),
+    }
+}
+
+/// The count that `block_on_cores` takes, from the value of `cores`: `None`
+/// for every CPU.
+fn cores(value: &Literal, usage: &str) -> Result<TokenStream, TokenStream> {
+    match value.to_string().as_str() {
+        "\"all\"" => Ok("::core::option::Option::None"
             .parse()
-            .expect("valid tokens"),
+            .expect("valid tokens")),
         count => match count.parse::<usize>() {
-            Ok(0) => return Err(error(value.span(), "`cores` must be at least 1")),
+            Ok(0) => Err(error(value.span(), "`cores` must be at least 1")),
             Ok(_) => {
                 let mut some: TokenStream = "::core::option::Option::Some"
                     .parse()
                     .expect("valid tokens");
                 let count = TokenStream::from(TokenTree::Literal(value.clone()));
                 some.extend([TokenTree::Group(Group::new(Delimiter::Parenthesis, count))]);
-                some
+                Ok(some)
             }
-            Err(_) => return Err(error(value.span(), &usage)),
+            Err(_) => Err(error(value.span(), usage)),
         },
-    };
-    Ok(Some(count))
+    }
 }
 
 fn is_ident(token: &TokenTree, name: &str) -> bool {

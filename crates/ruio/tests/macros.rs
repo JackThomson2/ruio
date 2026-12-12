@@ -25,6 +25,18 @@ async fn other_attributes_still_apply() {
     panic!("from the test body");
 }
 
+/// With `start_paused` the test's clock is paused, and moves as the test
+/// has it move: an hour by hand, and another as the runtime runs out of
+/// work but the sleep's timer.
+#[ruio::test(start_paused = true)]
+async fn a_test_can_start_with_its_clock_paused() {
+    let hour = Duration::from_secs(3600);
+    let start = ruio::time::now();
+    ruio::time::advance(hour).await;
+    ruio::time::sleep(hour).await;
+    assert_eq!(ruio::time::now() - start, hour * 2);
+}
+
 /// `#[ruio::main]` works on any function, and keeps its other qualifiers,
 /// its arguments and its return type.
 ///

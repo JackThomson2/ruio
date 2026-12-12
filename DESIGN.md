@@ -1084,7 +1084,9 @@ baseline are used only when probed.
   when an otherwise idle worker postpones an already armed sleep.
 - A runtime's timers measure its clock, which `time::now` reads: the
   system's, until a test pauses it, with `time::pause` or from the start
-  with `Builder::start_paused`. A paused clock stands still, and moves in
+  with `Builder::start_paused`, as `#[ruio::test(start_paused = true)]`
+  builds the test's runtime; a clock is one runtime's, so the attribute
+  takes it without `cores`. A paused clock stands still, and moves in
   two ways: by hand, with `time::advance`, and, where the runtime would
   otherwise park until a timer is due, on to the wheel's next deadline,
   whose timers then fire. So an hour's sleep ends at once with the clock

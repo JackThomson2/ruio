@@ -409,6 +409,39 @@ the sleep. Dropping it cancels the pending timer. If the owner shuts down
 before delivering an armed timer, the waiter wakes with `BrokenPipe`.
 This works on io_uring, IOCP, kqueue and the no-I/O park engine.
 
+## Tests with a paused clock
+
+A test of a timeout, a backoff or a keep-alive need not wait the time out.
+`#[ruio::test(start_paused = true)]` runs a test on a runtime whose clock is
+paused: whenever the runtime has nothing else to do, the clock moves on to
+the next timer, which fires, so an hour's wait is over at once, and ends at
+an instant the test can name.
+
+```rust
+use std::time::Duration;
+
+use ruio::time::{self, sleep, timeout};
+
+#[ruio::test(start_paused = true)]
+async fn a_slow_reply_times_out() {
+    let start = time::now();
+    let slow = sleep(Duration::from_secs(60));
+    assert!(timeout(Duration::from_secs(30), slow).await.is_err());
+    assert_eq!(time::now() - start, Duration::from_secs(30));
+}
+```
+
+`time::now()` reads the runtime's clock, which `Instant::now()`, the
+system's, does not follow. `time::pause()` pauses the clock of a runtime as
+it runs, `time::advance(duration)` moves a paused clock on by hand, and
+`time::resume()` has it run again; `Builder::start_paused` builds a runtime
+with its clock paused, and `#[ruio::main(start_paused = true)]` runs a
+`main` on one. The clock does not wait for what only real time brings: a
+reply from another thread, or a file operation on io_uring, is still on its
+way when the runtime runs out of work. Hold the clock across such a wait
+with `let _held = time::hold();`, as the blocking pool does for the jobs it
+is given.
+
 ## Energy on iOS and watchOS
 
 A phone or a watch pays for each time its CPU wakes and for each core kept busy.
