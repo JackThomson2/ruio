@@ -348,6 +348,30 @@ fn main() {
         },
     );
 
+    // A caller with an owned allocation can submit the whole payload
+    // directly, as opposed to copying through an 8 KiB staging buffer.
+    let payload = vec![b'x'; 1 << 20];
+    let input = Cell::new(payload.clone());
+    compare(
+        "1 MiB owned write",
+        1,
+        payload.clone(),
+        || {
+            run(async {
+                let mut writer = BufWriter::with_capacity(
+                    CAP,
+                    Sink(RefCell::new(Vec::with_capacity(payload.len()))),
+                );
+                let (result, buf) = writer.write_all(input.take()).await;
+                input.set(buf);
+                result?;
+                writer.flush().await?;
+                Ok(writer.into_inner().0.into_inner())
+            })
+        },
+        || tokio_write(&payload, payload.len()),
+    );
+
     let record = b"0123456789abcdef".as_slice();
     let calls = 1 << 19;
     let repeated = record.repeat(calls);

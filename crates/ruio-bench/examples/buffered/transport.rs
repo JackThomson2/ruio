@@ -18,6 +18,57 @@ fn loopback<T>(
     })
 }
 
+// One peer sends and receives concurrently so flow control cannot
+// deadlock a payload larger than the socket queues.
+fn echo(
+    rt: &ruio::Runtime,
+    listener: &ruio::net::TcpListener,
+    data: &[u8],
+    pooled: bool,
+) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut peer = std::net::TcpStream::connect(listener.local_addr()?)?;
+    let mut rx = peer.try_clone()?;
+    std::thread::scope(|scope| {
+        let send = scope.spawn(move || {
+            peer.write_all(data)?;
+            peer.shutdown(std::net::Shutdown::Write)
+        });
+        let receive = scope.spawn(move || {
+            let mut out = Vec::with_capacity(data.len());
+            rx.read_to_end(&mut out)?;
+            Ok(out)
+        });
+        rt.block_on(async {
+            let (socket, _) = listener.accept().await?;
+            if pooled {
+                let pool = ruio::buf::BufPool::new(2, super::CAP as u32)?;
+                let mut input = socket.recv_stream(&pool);
+                while let Some(chunk) = input.next().await {
+                    socket.write_behind(chunk?).await?;
+                }
+                socket.flush().await?;
+            } else {
+                let mut reader = ruio::io::BufReader::new(&socket);
+                let mut writer = ruio::io::BufWriter::new(&socket);
+                loop {
+                    let bytes = reader.fill_buf().await?;
+                    let n = bytes.len();
+                    if n == 0 {
+                        break;
+                    }
+                    writer.write_bytes(bytes).await?;
+                    reader.consume(n);
+                }
+                writer.flush().await?;
+            }
+            Ok::<_, io::Error>(())
+        })?;
+        send.join().unwrap()?;
+        receive.join().unwrap()
+    })
+}
+
 pub(super) fn measure() -> io::Result<()> {
     let ruio = ruio::Runtime::new()?;
     let tokio = tokio::runtime::Builder::new_current_thread()
@@ -71,6 +122,34 @@ pub(super) fn measure() -> io::Result<()> {
             })
             .unwrap()
         },
+    );
+    println!("Reference: ruio single-line reader, then ruio buffered echo");
+    let read = |batch| {
+        loopback(addr, &data, || {
+            ruio.block_on(async {
+                let (rx, _) = listener.accept().await?;
+                if batch {
+                    super::batches(rx).await
+                } else {
+                    read_ruio::<false>(rx).await
+                }
+            })
+        })
+        .unwrap()
+    };
+    compare(
+        "TCP batch vs read_line",
+        records,
+        expected,
+        || read(true),
+        || read(false),
+    );
+    compare(
+        "TCP pooled vs buffered echo",
+        records,
+        data.clone(),
+        || echo(&ruio, &listener, &data, true).unwrap(),
+        || echo(&ruio, &listener, &data, false).unwrap(),
     );
     Ok(())
 }

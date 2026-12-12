@@ -374,6 +374,28 @@ async fn reply<S: AsyncRead + AsyncWrite>(stream: S) -> std::io::Result<()> {
 }
 ```
 
+For a stream of records, `read_lines()` borrows complete lines in batches.
+One `await` supplies a synchronous iterator. Each item is a UTF-8 result
+with its terminator intact. The entire batch is consumed even if you stop
+iterating early; use `read_line_ref` when you need to stop at a delimiter.
+
+```rust
+async fn count<R: ruio::io::AsyncRead>(source: R) -> std::io::Result<usize> {
+    let mut reader = ruio::io::BufReader::new(source);
+    let mut bytes = 0;
+    while let Some(lines) = reader.read_lines().await? {
+        for line in lines {
+            bytes += line?.len();
+        }
+    }
+    Ok(bytes)
+}
+```
+
+To encode a fixed-size record, `writer.write_record(len, |dst| { ... })`
+provides a zeroed slice inside the output buffer. An encoder error leaves
+the record uncommitted. `len` cannot exceed the write buffer's capacity.
+
 Use `write_bytes` for short borrowed slices and `AsyncWrite::write_all`
 for large owned buffers that can go straight to the sink. Flush explicitly
 before waiting for a response, dropping a writer or calling `into_inner`.
@@ -383,7 +405,17 @@ Neither reads nor drop flush output.
 line reading and buffered writes with Tokio using identical buffer sizes
 and records. It reports medians from 11 alternating samples. The borrowed
 line comparison avoids the copy into a caller's string; `read_line` on
-both sides includes it.
+both sides includes it. Batch results also borrow lines; compare them
+with ruio's borrowed row to isolate the cost of per-line async calls.
+The owned large-write case reuses an existing buffer, not an allocation
+per record.
+
+Append `-- --io` for cached file reads and TCP. The last two comparisons
+use ruio on both sides: batched versus individual TCP lines, then a
+two-buffer receive pool with `write_behind` versus buffered echo. Echo
+checks the exact returned bytes, not just throughput. The pool uses the
+native backend (multishot on io_uring, readiness on kqueue); it does not
+change the semantics of a generic buffered writer.
 
 ## Optional Linux I/O paths
 
