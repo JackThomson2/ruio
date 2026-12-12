@@ -54,7 +54,7 @@ mod interval;
 mod remote;
 
 pub(crate) use clock::Clock;
-pub use clock::{advance, now, pause, resume};
+pub use clock::{Hold, advance, hold, now, pause, resume};
 pub use interval::{Interval, MissedTickBehavior, interval, interval_at};
 pub(crate) use remote::RemoteClock;
 pub use remote::RemoteSleep;

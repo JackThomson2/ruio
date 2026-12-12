@@ -57,6 +57,7 @@ use crate::facade::atomic::{AtomicBool, AtomicUsize, Ordering};
 use crate::facade::{Condvar, Mutex, MutexGuard, UnsafeCell};
 use crate::qos::Class;
 use crate::task::JoinError;
+use crate::time::Hold;
 
 #[inline]
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -343,6 +344,10 @@ struct Runnable {
     job: Arc<dyn Run>,
     /// The class of the thread that submitted the job.
     class: Class,
+    /// Keeps the paused clock of the runtime whose task submitted the job
+    /// from moving until the job is over: the task's wait for it takes no
+    /// time on that clock.
+    hold: Option<Hold>,
 }
 
 trait Run: Send + Sync {
@@ -452,7 +457,7 @@ impl Inner {
                 let _ = own.enter();
             }
         }
-        while let Some(Runnable { job, class }) = self.next_job() {
+        while let Some(Runnable { job, class, hold }) = self.next_job() {
             // The worker's class as it is, which the job before may have
             // changed. One the system refuses leaves the worker in its own,
             // and the job runs there.
@@ -460,6 +465,9 @@ impl Inner {
                 let _ = class.enter();
             }
             job.run();
+            // Only now that the job has woken whoever awaits it: a clock
+            // let go of sooner could move on before the wake is taken.
+            drop(hold);
         }
     }
 
@@ -719,6 +727,7 @@ where
     let runnable = Runnable {
         job: job.clone(),
         class,
+        hold: Hold::for_job(),
     };
     (runnable, BlockingHandle { job })
 }

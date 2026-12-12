@@ -4,10 +4,13 @@ use std::cell::{Cell, RefCell};
 use std::future::{Future, poll_fn};
 use std::pin::{Pin, pin};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use ruio_executor::blocking::Pool;
 use ruio_executor::sync::oneshot;
 use ruio_executor::time::{self, MissedTickBehavior, interval, sleep, timeout};
 use ruio_executor::{Runtime, spawn, yield_now};
@@ -20,6 +23,12 @@ const SLACK: Duration = Duration::from_millis(250);
 /// A runtime whose clock starts paused.
 fn paused() -> Runtime {
     Runtime::builder().start_paused(true).build().unwrap()
+}
+
+/// A blocking pool whose thread goes as soon as it has nothing to do, so
+/// that none outlives the tests.
+fn pool() -> Pool {
+    Pool::builder().keep_alive(Duration::ZERO).build()
 }
 
 /// Polls `future` once, with the waker of the task that awaits this.
@@ -225,6 +234,64 @@ fn a_handles_sleep_is_on_its_runtimes_paused_clock() {
         assert_eq!(deadline.await, Ok(start + nap));
         assert_eq!(time::now(), start + nap);
         sleeper.join().unwrap();
+    });
+}
+
+/// A job that a task gave the blocking pool holds the clock: the wait for
+/// it takes no time on the clock, however long the job takes, and a timeout
+/// around it does not run out.
+#[test]
+fn a_blocking_job_holds_the_paused_clock() {
+    paused().block_on(async {
+        let start = time::now();
+        let job = pool().spawn(|| thread::sleep(Duration::from_millis(30)));
+        assert!(matches!(
+            timeout(Duration::from_millis(1), job).await,
+            Ok(Ok(()))
+        ));
+        assert_eq!(time::now(), start);
+    });
+}
+
+/// The clock moves on once the last hold goes, though nothing else wakes
+/// the runtime: here that of a job nobody awaits.
+#[test]
+fn the_clock_moves_on_once_a_job_nobody_awaits_is_over() {
+    paused().block_on(async {
+        let start = time::now();
+        let over = Arc::new(AtomicBool::new(false));
+        let done = over.clone();
+        drop(pool().spawn(move || {
+            thread::sleep(Duration::from_millis(30));
+            done.store(true, Ordering::Release);
+        }));
+        sleep(HOUR).await;
+        assert!(over.load(Ordering::Acquire));
+        assert_eq!(time::now() - start, HOUR);
+    });
+}
+
+/// A clock held by hand waits for what only real time brings, here a
+/// reply from another thread, moves when it is advanced, and on to the
+/// next timer again once it is let go of.
+#[test]
+fn a_held_clock_moves_only_by_hand() {
+    paused().block_on(async {
+        let start = time::now();
+        let (reply, replied) = oneshot::channel();
+        let peer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(30));
+            let _ = reply.send(7);
+        });
+        let held = time::hold();
+        assert_eq!(timeout(Duration::from_millis(1), replied).await, Ok(Ok(7)));
+        assert_eq!(time::now(), start);
+        time::advance(HOUR).await;
+        assert_eq!(time::now() - start, HOUR);
+        drop(held);
+        sleep(HOUR).await;
+        assert_eq!(time::now() - start, HOUR * 2);
+        peer.join().unwrap();
     });
 }
 

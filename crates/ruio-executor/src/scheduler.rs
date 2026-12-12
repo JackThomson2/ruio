@@ -197,8 +197,10 @@ impl Shared {
         self.notify();
     }
 
+    /// Has the scheduler look at what other threads have left it, and wakes
+    /// it if it is parked.
     #[inline]
-    fn notify(&self) {
+    pub(crate) fn notify(&self) {
         self.pending.store(true, Ordering::Release);
         self.engine.unpark();
     }
@@ -993,8 +995,9 @@ impl Scheduler {
     /// instants that such a clock reaches only by being moved, so the
     /// engine has no timer for them, and if nothing else would end a park
     /// at once, the clock moves on to the next of them in place of the wait
-    /// for it. With no deadline to move on to, the thread parks until an
-    /// event or another thread ends the wait.
+    /// for it. With no deadline to move on to, or with work under way that
+    /// holds the clock, the thread parks until an event or another thread
+    /// ends the wait.
     #[cold]
     fn wait_paused(&self, main: &Main) -> io::Result<()> {
         // As before a spin: what the pass queued goes to the kernel, and a
@@ -1017,7 +1020,8 @@ impl Scheduler {
 
     /// Moves a paused clock on to the wheel's next deadline and fires the
     /// timers due then, in place of the wait for them. Returns whether it
-    /// did, which it does not with no timer in the wheel.
+    /// did, which it does not with no timer in the wheel, or while
+    /// something holds the clock.
     fn auto_advance(&self) -> bool {
         let moved = self
             .timers

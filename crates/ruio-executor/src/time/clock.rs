@@ -8,17 +8,19 @@
 //!
 //! A paused clock stands still. It moves when it is told to
 //! ([`Clock::advance`]) and, where its runtime would otherwise sleep until
-//! a timer is due, on to that timer ([`Clock::advance_to`]); see [`pause`].
-//! Resumed, it runs again from where it stood, and so stays as far ahead of
-//! the system's clock as it was moved, less the time it stood still.
+//! a timer is due, on to that timer ([`Clock::advance_to`]), unless work
+//! under way holds it ([`Hold`]); see [`pause`]. Resumed, it runs again
+//! from where it stood, and so stays as far ahead of the system's clock as
+//! it was moved, less the time it stood still.
 //!
 //! The wheel counts its ticks on this clock, whatever the clock has been
 //! through, and knows nothing of pauses. Only the engine, which wakes the
 //! runtime for the wheel at a time of the system's, is told that time by
 //! the clock ([`Clock::on_engine`]).
 
+use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{PoisonError, Weak};
+use std::sync::{Arc, PoisonError, Weak};
 use std::time::Duration;
 
 use ruio_engine::Window;
@@ -55,6 +57,9 @@ struct State {
     /// `base`, which it has run on from since; `None` while it is paused,
     /// and reads `base`.
     since: Option<Instant>,
+    /// How many [`Hold`]s keep the clock, while it is paused, from moving
+    /// on to a timer.
+    held: usize,
 }
 
 impl State {
@@ -78,6 +83,7 @@ impl Clock {
             state: Mutex::new(State {
                 base: origin,
                 since: (!paused).then_some(origin),
+                held: 0,
             }),
         }
     }
@@ -150,11 +156,12 @@ impl Clock {
         true
     }
 
-    /// Moves a paused clock on to `deadline`, unless it has passed it.
-    /// Returns whether the clock was paused.
+    /// Moves a paused clock that nothing holds on to `deadline`, unless it
+    /// has passed it. Returns whether the clock was paused, and free to
+    /// move.
     pub(crate) fn advance_to(&self, deadline: Instant) -> bool {
         let mut state = self.lock();
-        if state.since.is_some() {
+        if state.since.is_some() || state.held != 0 {
             return false;
         }
         state.base = state.base.max(deadline);
@@ -247,6 +254,109 @@ fn read_on(owner: &Weak<Shared>) -> Instant {
         .map_or_else(Instant::now, |shared| shared.time.read())
 }
 
+/// Keeps the clock of a runtime from moving on to a timer while it is
+/// paused; see [`hold`], which makes one.
+#[must_use = "the clock is held only until the hold is dropped"]
+pub struct Hold {
+    shared: Arc<Shared>,
+}
+
+impl Hold {
+    /// A hold on the clock of the thread's runtime, if the thread is inside
+    /// one.
+    pub(crate) fn new() -> Option<Self> {
+        context::with_current(|scheduler| {
+            let shared = Arc::clone(scheduler.shared());
+            shared.time.lock().held += 1;
+            Self { shared }
+        })
+    }
+
+    /// A hold for a job that a task gives another thread, as [`Hold::new`]
+    /// makes one, once a clock of the process has been paused: jobs are
+    /// spawned too often to count for clocks that never are.
+    #[cfg(not(ruio_single_threaded))]
+    pub(crate) fn for_job() -> Option<Self> {
+        if paused_once() { Self::new() } else { None }
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        let free = {
+            let mut state = self.shared.time.lock();
+            state.held -= 1;
+            state.held == 0 && state.since.is_none()
+        };
+        // The runtime may be parked with timers in its wheel, which the
+        // clock was not free to move on to.
+        if free {
+            self.shared.notify();
+        }
+    }
+}
+
+impl fmt::Debug for Hold {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Hold").finish_non_exhaustive()
+    }
+}
+
+/// Holds the clock of the thread's runtime while the returned [`Hold`]
+/// lives: paused, the clock then moves only as [`advance`] moves it, and
+/// not on to a timer as the runtime runs out of work, which sleeps until
+/// something else gives it some.
+///
+/// A test holds the clock across a wait that only real time ends, so that
+/// no time passes on the clock meanwhile: a reply from another thread or
+/// process, or an operation that the kernel takes its time over, as it
+/// does over a file's on io_uring. Without the hold the clock moves on to
+/// the next timer while the reply is on its way, and a timeout around the
+/// wait runs out. It also serves a test that is to move the clock by hand
+/// alone.
+///
+/// The blocking pool holds the clock so for every job that a task of the
+/// runtime gives it, `spawn_blocking`'s and those that ruio's own I/O runs
+/// there, until the job is over, once any clock of the process has been
+/// paused: a job spawned before that holds none.
+///
+/// A hold is `Send`, and may be dropped on another thread. While one
+/// lives, a task that waits for a timer of the paused clock waits until
+/// the clock is advanced, or the hold dropped.
+///
+/// ```
+/// use std::thread;
+/// use std::time::Duration;
+///
+/// use ruio_executor::sync::oneshot;
+/// use ruio_executor::time::{self, timeout};
+///
+/// # let runtime = ruio_executor::Runtime::builder().start_paused(true).build()?;
+/// # runtime.block_on(async {
+/// let (reply, replied) = oneshot::channel();
+/// thread::spawn(move || {
+///     thread::sleep(Duration::from_millis(10));
+///     let _ = reply.send("pong");
+/// });
+/// let start = time::now();
+/// let held = time::hold();
+/// // The reply takes ten milliseconds to come, and none of the clock's.
+/// let reply = timeout(Duration::from_millis(1), replied).await;
+/// assert_eq!(reply, Ok(Ok("pong")));
+/// assert_eq!(time::now(), start);
+/// drop(held);
+/// # });
+/// # Ok::<(), std::io::Error>(())
+/// ```
+///
+/// # Panics
+///
+/// If the thread is not inside a runtime.
+#[track_caller]
+pub fn hold() -> Hold {
+    Hold::new().expect(OUTSIDE)
+}
+
 /// Pauses the clock of the thread's runtime, for a test whose waits are to
 /// take no time: from then on [`now`] reads the instant the clock was paused
 /// at, until the clock is moved.
@@ -273,7 +383,8 @@ fn read_on(owner: &Weak<Shared>) -> Instant {
 /// has a clock of its own. Nor does the clock wait for what only real time
 /// brings: a reply from another thread or process is still on its way when
 /// the runtime runs out of work, so a timeout around the wait for it runs
-/// out first, however soon the reply would have come.
+/// out first, however soon the reply would have come, unless the test
+/// [holds](hold) the clock for it, as the blocking pool does for its jobs.
 ///
 /// [`Builder::start_paused`](crate::Builder::start_paused) builds a runtime
 /// whose clock is paused from the start, and [`resume`] has a paused clock

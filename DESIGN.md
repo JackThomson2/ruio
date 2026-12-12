@@ -1154,6 +1154,24 @@ baseline are used only when probed.
   200 ns, from the poll that arms it to the one that finds it over, on a
   Xeon 8488C with Rust 1.97.1, on io_uring, the park engine and epoll
   alike: two million sleeps of an hour each, 228 years, take 0.4 s.
+
+  Work under way can hold the clock (`time::hold`): while a hold lives,
+  the clock moves only by hand, and a runtime that runs out of work parks
+  until something else gives it some. The blocking pool takes one for each
+  job that a task of a runtime gives it, which goes with the job and is
+  let go of once the job has woken whoever awaits it, as tokio counts its
+  blocking tasks against its clock: a wait for a job takes no time on the
+  clock, however long the job takes, and nor does a wait for what ruio's
+  I/O runs on the pool, a file's operations on kqueue and the completion
+  port and those io_uring has none for. A job counts once a clock of the
+  process has been paused, the flag again: counted always, every job would
+  take a reference to its runtime's shared part and write to it from the
+  pool's thread. For what only real time brings and nothing counts, a test
+  takes the hold itself: of 200 `mkdir`s on io_uring, each under a
+  timeout, all ran out with the clock free and none with it held. tokio's
+  advice there is to wrap the wait in `spawn_blocking`, which an operation
+  bound to its thread's ring cannot be. And a held clock is one that moves
+  by hand alone, which tokio's has no way to be.
 - A task's memory comes from its scheduler's cache of the tasks freed on
   its thread, kept by layout, the first four layouts and up to 64 blocks
   of each, and goes back there; a task's layout is its future's, so a
