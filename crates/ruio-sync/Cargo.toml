@@ -27,7 +27,12 @@ futures-util = { version = "0.3.34", default-features = false }
 loom = { workspace = true, features = ["futures"] }
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+parking_lot = "0.12.5"
 tokio = { version = "1.53.1", default-features = false, features = ["rt", "rt-multi-thread", "time"] }
+
+[[bench]]
+name = "unfair_mutex"
+harness = false
 
 [lints]
 workspace = true
