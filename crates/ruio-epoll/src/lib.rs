@@ -34,10 +34,30 @@
 //! system call, and a direction one in the descriptor's life.
 //! [`Registration::readable`] and [`Registration::writable`] ask the
 //! kernel anew instead, with one call.
+//!
+//! [`PortableSource`], [`PortableWait`] and [`PortableReadiness`] are the
+//! waits that follow a task to whichever engine polls it, on any thread:
+//! the source that `ruio-kqueue` compiles too, here over the instance.
+//! [`set_foreign_epoll`] names the engine that waits for the threads that
+//! have none entered.
 
 mod engine;
+// The waits that follow a task between engines are `ruio-readiness`'s
+// source, compiled here over this engine's instance.
+#[path = "../../ruio-readiness/src/portable.rs"]
+mod portable;
 mod readiness;
 mod sys;
 
+/// What `portable` asks of this engine, by the names it asks under.
+mod queue {
+    pub(crate) use crate::engine::Shared as Queue;
+    pub(crate) use crate::readiness::{Report as Event, eof, error, interest, ticket};
+}
+
 pub use engine::{Builder, Entered, Epoll, Handle, Unparker};
-pub use readiness::{Interest, Readiness, Registration};
+pub use portable::{
+    Interest, PortableReadiness, PortableSource, PortableWait, ReadinessEvent,
+    clear_foreign as clear_foreign_epoll, set_foreign as set_foreign_epoll,
+};
+pub use readiness::{Readiness, Registration};

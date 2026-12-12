@@ -14,7 +14,9 @@ use std::task::{Context, Poll, Waker};
 
 use ruio_engine::LocalWaker;
 
+use crate::Interest;
 use crate::engine::{Handle, Inner};
+use crate::portable::PORTABLE;
 use crate::sys::{self, Event};
 
 /// The key the unparkers' eventfd is watched with, which is no
@@ -22,36 +24,43 @@ use crate::sys::{self, Event};
 pub(crate) const WAKE: u64 = 0;
 
 /// The generations a slot goes through, one for each registration it
-/// holds, which a key tells apart.
-const GENERATIONS: u32 = u32::MAX;
+/// holds, which a key tells apart: as many as leave a key's high bit
+/// clear, which is set in the tickets of the waits that follow a task.
+const GENERATIONS: u32 = (PORTABLE >> 32) as u32 - 1;
 
-/// The direction of a descriptor readiness wait.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Interest {
-    /// Data, the end of the stream or an error may be there to read.
-    Readable,
-    /// A write or a nonblocking connect may now complete.
-    Writable,
-}
-
-impl Interest {
-    #[inline]
-    fn index(self) -> usize {
-        match self {
-            Self::Readable => 0,
-            Self::Writable => 1,
-        }
-    }
-}
-
-/// What an instance reports of a registration in one direction: that a
-/// call in it is worth making again.
+/// What an instance reports of a descriptor in one direction: that a call
+/// in it is worth making again. The descriptor is a registration's, or
+/// one of a wait that follows its task, by the key it was watched with.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Report {
     key: u64,
     interest: Interest,
     /// Whether the stream has ended.
     ended: bool,
+}
+
+/// The key `report`'s descriptor is watched with.
+#[inline]
+pub(crate) fn ticket(report: &Report) -> u64 {
+    report.key
+}
+
+#[inline]
+pub(crate) fn interest(report: &Report) -> Option<Interest> {
+    Some(report.interest)
+}
+
+/// Whether `report` is of the end of the stream.
+#[inline]
+pub(crate) fn eof(report: &Report) -> bool {
+    report.ended
+}
+
+/// None: an instance refuses a descriptor as it is asked to watch it, and
+/// reports no failure after.
+#[inline]
+pub(crate) fn error(_report: &Report) -> Option<i32> {
+    None
 }
 
 impl Report {
@@ -76,7 +85,7 @@ impl Report {
             })
     }
 
-    /// The key of the registration reported.
+    /// The key of the descriptor reported.
     pub(crate) fn key(self) -> u64 {
         self.key
     }
@@ -609,13 +618,7 @@ impl Readiness {
             }
             engine.forget(watch.key);
         }
-        sys::watch(
-            engine.instance(),
-            source.fd.as_fd(),
-            watch.key,
-            directions,
-            watched,
-        )?;
+        sys::watch(engine.instance(), watch.fd, watch.key, directions, watched)?;
         watch.watched[self.interest.index()].set(true);
         if !watched {
             let sources = &engine.sources;

@@ -1660,6 +1660,20 @@ TCP, UDP, descriptor and file I/O described below. Park runs no I/O, and
   but with the holding moved to source the two could share, kqueue's
   poll compiled to 790 instructions where it has 813, and what cannot be
   run here is left as it is.
+  The waits that follow a task to the engine polling it,
+  `PortableSource`, `PortableWait` and `PortableReadiness`, are the
+  source `ruio-kqueue` compiles too, compiled over the instance (see
+  "What two engines have in common" below). What the instance does
+  for them is its own. A source's duplicate has one entry for both
+  directions, added by the first to wait and changed by the second,
+  and a write stays watched from then on, where kqueue's filter is
+  armed for each wait. A wait that asks anew is an entry that fires
+  once, and the instance still holds it once it has fired, by the
+  file and the number of the duplicate: it is taken out before the
+  duplicate closes, or the next wait's duplicate, which is as likely
+  as not given the same number, would be refused.
+  `ruio_epoll::set_foreign_epoll()` names the engine that waits for
+  the threads that have none, as `set_foreign_kqueue()` does there.
   A look for work is a system call, as on kqueue, yet a runtime may spin
   on it (`Engine::SPINS`), as it may not there: with a server on one
   core echoing 64 bytes over loopback TCP to a blocking client on

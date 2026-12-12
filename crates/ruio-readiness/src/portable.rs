@@ -150,8 +150,10 @@ pub enum Interest {
 }
 
 impl Interest {
+    /// The direction's place in a pair of what is kept for each: reads
+    /// first.
     #[inline]
-    fn index(self) -> usize {
+    pub(crate) fn index(self) -> usize {
         match self {
             Self::Readable => 0,
             Self::Writable => 1,

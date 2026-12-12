@@ -9,6 +9,8 @@ use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::ptr;
 use std::time::Duration;
 
+use crate::Interest;
+
 /// What an instance reports of one of its descriptors.
 pub(crate) type Event = libc::epoll_event;
 
@@ -112,9 +114,17 @@ pub(crate) fn eventfd() -> io::Result<File> {
     unsafe { owned(fd) }.map(File::from)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many changes the calling thread has made to what instances watch.
+    pub(crate) static CONTROLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Changes what `instance` watches of `fd` as `op` says, an
 /// `EPOLL_CTL_*`, to `events`, reported with `key`.
 fn control(instance: &OwnedFd, op: c_int, fd: RawFd, events: u32, key: u64) -> io::Result<()> {
+    #[cfg(test)]
+    CONTROLS.set(CONTROLS.get() + 1);
     let mut event = Event { events, u64: key };
     // SAFETY: the kernel copies `event` during the call, and takes the
     // descriptors as numbers: one that names no open file fails the call.
@@ -132,18 +142,19 @@ pub(crate) fn watch_readable(instance: &OwnedFd, fd: BorrowedFd<'_>, key: u64) -
     control(instance, libc::EPOLL_CTL_ADD, fd.as_raw_fd(), events, key)
 }
 
-/// Has `instance` report, with `key`, each time a call on `fd` becomes
-/// worth making in one of `directions`, reads first, and first what is
-/// worth making now: all it is to report of the descriptor from now on,
-/// which it watches already or does not, as `watched` says. Asked again
-/// what it was asked before, it reports anew what holds now.
+/// Has `instance` report, with `key`, each time a call on `fd`, a
+/// descriptor the caller keeps open, becomes worth making in one of
+/// `directions`, reads first, and first what is worth making now: all it
+/// is to report of the descriptor from now on, which it watches already or
+/// does not, as `watched` says. Asked again what it was asked before, it
+/// reports anew what holds now.
 ///
 /// # Errors
 ///
 /// With `EPERM` for a file that is always ready, as one on a disk is.
 pub(crate) fn watch(
     instance: &OwnedFd,
-    fd: BorrowedFd<'_>,
+    fd: RawFd,
     key: u64,
     directions: [bool; 2],
     watched: bool,
@@ -153,7 +164,29 @@ pub(crate) fn watch(
     } else {
         libc::EPOLL_CTL_ADD
     };
-    control(instance, op, fd.as_raw_fd(), asked(directions), key)
+    control(instance, op, fd, asked(directions), key)
+}
+
+/// Has `instance`, which does not watch `fd`, report once, with `key`,
+/// that a call on it is worth making in `interest`, as soon as one is. It
+/// holds the descriptor past that report, reporting no more of it, until
+/// [`unwatch`] takes it out.
+///
+/// # Errors
+///
+/// With `EPERM` for a file that is always ready, as one on a disk is.
+pub(crate) fn watch_once(
+    instance: &OwnedFd,
+    fd: BorrowedFd<'_>,
+    key: u64,
+    interest: Interest,
+) -> io::Result<()> {
+    let ready = match interest {
+        Interest::Readable => READABLE,
+        Interest::Writable => WRITABLE,
+    };
+    let events = ready | libc::EPOLLONESHOT as u32;
+    control(instance, libc::EPOLL_CTL_ADD, fd.as_raw_fd(), events, key)
 }
 
 /// Has `instance` report no more of `fd`, which it watches. Closing the

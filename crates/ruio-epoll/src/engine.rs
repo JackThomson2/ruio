@@ -8,7 +8,8 @@ use std::fmt;
 use std::fs::File;
 use std::io::{self, Write as _};
 use std::mem::MaybeUninit;
-use std::os::fd::{AsFd, OwnedFd};
+use std::ops::Deref;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,6 +17,8 @@ use std::time::Duration;
 
 use ruio_engine::{Build, Engine, LocalWaker, ParkPermit, Unpark, WakeTimers, Window};
 
+use crate::Interest;
+use crate::portable::{PORTABLE, PortableWaits};
 use crate::readiness::{Report, Sources, WAKE};
 use crate::sys::{self, Resolution};
 
@@ -68,16 +71,25 @@ pub struct Epoll {
 
 pub(crate) struct Inner {
     id: u64,
-    instance: OwnedFd,
+    pub(crate) shared: Arc<Shared>,
     /// The unit of the timeouts that the running kernel takes.
     resolution: Resolution,
     wake: Arc<Wake>,
     timers: WakeTimers,
     pub(crate) sources: Sources,
-    /// What looks at the instance have taken of its registrations and no
+    /// What looks at the instance have taken of its descriptors and no
     /// turn has delivered yet, a direction of one at a time. Nested turns
     /// share it.
     ready: RefCell<VecDeque<Report>>,
+}
+
+/// The half of an engine that threads other than its own may use, for the
+/// waits that follow a task to the engine polling it.
+#[derive(Debug)]
+pub(crate) struct Shared {
+    /// The instance the engine waits on, which watches its descriptors.
+    instance: OwnedFd,
+    pub(crate) portable: PortableWaits,
 }
 
 /// What an engine shares with its unparkers.
@@ -108,9 +120,15 @@ impl fmt::Debug for Epoll {
 }
 
 impl Inner {
-    /// The instance the engine waits on, which watches its descriptors.
     pub(crate) fn instance(&self) -> &OwnedFd {
-        &self.instance
+        &self.shared.instance
+    }
+
+    /// Whether the instance watches a descriptor that a look at it may
+    /// find something of: a registration's, or one that a wait which
+    /// follows its task is pending on.
+    fn watches(&self) -> bool {
+        self.sources.watched() || self.shared.portable.has_pending()
     }
 
     /// When the timers next end a park: at once if their window has begun,
@@ -139,7 +157,7 @@ impl Inner {
     /// delivered. A look that fails has taken nothing.
     fn look(&self, timeout: Option<Duration>) -> io::Result<bool> {
         let mut events = [MaybeUninit::uninit(); EVENT_BATCH];
-        let taken = match sys::wait(&self.instance, &mut events, timeout, self.resolution) {
+        let taken = match sys::wait(self.instance(), &mut events, timeout, self.resolution) {
             Ok(taken) => taken,
             // A signal's handler ran instead: a caller with time left looks
             // again.
@@ -170,7 +188,9 @@ impl Inner {
             let Some(report) = self.ready.borrow_mut().pop_front() else {
                 return;
             };
-            if let Some(waker) = self.sources.deliver(report) {
+            if report.key() & PORTABLE != 0 {
+                self.shared.portable.deliver(report);
+            } else if let Some(waker) = self.sources.deliver(report) {
                 waker.wake();
             }
         }
@@ -195,7 +215,7 @@ impl Inner {
             };
             // A look that does not wait finds nothing in an instance that
             // watches no descriptor.
-            let looked = if left != Some(Duration::ZERO) || self.sources.watched() {
+            let looked = if left != Some(Duration::ZERO) || self.watches() {
                 self.look(left)
             } else {
                 Ok(false)
@@ -221,6 +241,7 @@ impl Inner {
 
 impl Drop for Inner {
     fn drop(&mut self) {
+        self.shared.portable.close();
         if CURRENT.try_with(Cell::get) == Ok(self.id) {
             refresh_current();
         }
@@ -251,7 +272,7 @@ impl Engine for Epoll {
         let inner = &*self.inner;
         // With no task waiting for a descriptor, what the instance has to
         // report can wait for one that is, and costs no call meanwhile.
-        if inner.sources.waiting() {
+        if inner.sources.waiting() || inner.shared.portable.has_pending() {
             return inner.turn(false, None);
         }
         inner.timers.fire_due(sys::now);
@@ -263,8 +284,7 @@ impl Engine for Epoll {
         let inner = &*self.inner;
         // A look that fails leaves its error to the turn that follows,
         // which looks again.
-        inner.has_work()
-            || inner.sources.watched() && inner.look(Some(Duration::ZERO)).unwrap_or(false)
+        inner.has_work() || inner.watches() && inner.look(Some(Duration::ZERO)).unwrap_or(false)
     }
 
     fn park(&self, timeout: Option<Duration>) -> io::Result<()> {
@@ -350,7 +370,10 @@ impl Build for Builder {
         Ok(Epoll {
             inner: Rc::new(Inner {
                 id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
-                instance,
+                shared: Arc::new(Shared {
+                    instance,
+                    portable: PortableWaits::default(),
+                }),
                 resolution,
                 wake: Arc::new(Wake {
                     permit: ParkPermit::new(),
@@ -391,6 +414,20 @@ impl Handle {
         CURRENT
             .try_with(Cell::get)
             .is_ok_and(|current| current != 0)
+    }
+
+    /// The engine most recently entered on this thread that is still
+    /// there.
+    #[inline]
+    pub(crate) fn current_engine() -> Option<Rc<Inner>> {
+        if !Self::has_current() {
+            return None;
+        }
+        let entered = ENTERED.try_with(|entered| {
+            let entered = entered.borrow();
+            entered.iter().rev().find_map(|entry| entry.0.upgrade())
+        });
+        entered.ok().flatten()
     }
 
     /// Whether the handle's engine is the thread's current one.
@@ -445,11 +482,99 @@ impl Drop for Entered {
     }
 }
 
+/// The engine entered on a thread, lending the half of it that other
+/// threads may use.
+pub(crate) struct Current(Rc<Inner>);
+
+impl Deref for Current {
+    type Target = Arc<Shared>;
+
+    #[inline]
+    fn deref(&self) -> &Arc<Shared> {
+        &self.0.shared
+    }
+}
+
+/// What the waits that follow a task between engines ask of a queue: see
+/// `portable`, whose source is `ruio-readiness`'s.
+impl Shared {
+    /// The instance goes on reporting a direction it watches, a write as
+    /// a read.
+    pub(crate) const WRITE_ONCE: bool = false;
+
+    #[inline]
+    pub(crate) fn current() -> Option<Current> {
+        Handle::current_engine().map(Current)
+    }
+
+    #[inline]
+    pub(crate) fn arm_once(
+        &self,
+        fd: BorrowedFd<'_>,
+        interest: Interest,
+        ticket: u64,
+    ) -> io::Result<()> {
+        sys::watch_once(&self.instance, fd, ticket, interest)
+    }
+
+    /// Whether it has fired or not: the instance holds a descriptor that
+    /// it has reported once, and would refuse the next wait's, which may
+    /// well be given the number this one's had.
+    #[inline]
+    pub(crate) fn disarm_once(
+        &self,
+        fd: BorrowedFd<'_>,
+        _interest: Interest,
+        _ticket: u64,
+        _fired: bool,
+    ) {
+        sys::unwatch(&self.instance, fd.as_raw_fd());
+    }
+
+    /// One entry of the instance for both directions, which is added for
+    /// the first and changed for the second.
+    #[inline]
+    pub(crate) fn watch(
+        &self,
+        fd: RawFd,
+        interest: Interest,
+        ticket: u64,
+        other: bool,
+    ) -> io::Result<()> {
+        let mut directions = [other; 2];
+        directions[interest.index()] = true;
+        sys::watch(&self.instance, fd, ticket, directions, other)
+    }
+
+    /// A write stays watched, so this is given all that is watched of the
+    /// descriptor, which leaves the instance.
+    #[inline]
+    pub(crate) fn unwatch(&self, fd: RawFd, _ticket: u64, read: bool, write: bool) {
+        if read || write {
+            sys::unwatch(&self.instance, fd);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::io::Read as _;
+    use std::os::unix::net::UnixStream;
+    use std::sync::atomic::AtomicBool;
+    use std::task::{Context, Poll, Wake, Waker};
     use std::time::Instant;
 
     use super::*;
+    use crate::portable::{clear_foreign, set_foreign};
+    use crate::{PortableReadiness, PortableSource, PortableWait};
+
+    struct Woken(Arc<AtomicBool>);
+
+    impl Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
 
     #[test]
     fn a_write_that_comes_after_its_park_has_ended_ends_no_other() {
@@ -479,5 +604,98 @@ mod tests {
         engine.park(Some(timeout)).unwrap();
         assert!(started.elapsed() < timeout);
         assert!(engine.timer_fired());
+    }
+
+    /// The instance is asked to watch a source once for each direction, by
+    /// the first wait in it, and no more until the source is dropped.
+    #[test]
+    fn a_source_costs_the_instance_one_change_for_each_direction() -> io::Result<()> {
+        let engine = Builder::new().build()?;
+        let _entered = engine.enter();
+        let (mut socket, mut peer) = UnixStream::pair()?;
+        socket.set_nonblocking(true)?;
+        peer.set_nonblocking(true)?;
+        let source = PortableSource::new();
+        let mut wait = PortableWait::new();
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut changes = Vec::new();
+        for interest in [Interest::Readable, Interest::Writable] {
+            for _ in 0..3 {
+                // Until the call in the direction would block.
+                let mut buf = [0; 4096];
+                match interest {
+                    Interest::Readable => while socket.read(&mut buf).is_ok() {},
+                    Interest::Writable => while socket.write(&buf).is_ok() {},
+                }
+                let snapshot = source.snapshot(interest);
+                let before = sys::CONTROLS.get();
+                let fd = socket.as_fd();
+                let polled = wait.poll_after_would_block(&mut cx, &source, fd, interest, snapshot);
+                assert!(polled.is_pending());
+                changes.push(sys::CONTROLS.get() - before);
+                // The peer makes room, or sends.
+                match interest {
+                    Interest::Readable => peer.write_all(b"x")?,
+                    Interest::Writable => while peer.read(&mut buf).is_ok() {},
+                }
+                engine.park(Some(Duration::from_secs(5)))?;
+                assert!(matches!(
+                    wait.resume(&mut cx, fd, interest),
+                    Poll::Ready(Ok(()))
+                ));
+            }
+        }
+        assert_eq!(changes, [1, 0, 0, 1, 0, 0]);
+        let before = sys::CONTROLS.get();
+        drop(wait);
+        drop(source);
+        assert_eq!(sys::CONTROLS.get() - before, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_wait_off_any_engine_is_on_the_engine_set_for_them_until_it_goes() -> io::Result<()> {
+        let engine = Builder::new().build()?;
+        let pinned = engine.handle().engine()?.shared.clone();
+        {
+            let _entered = engine.enter();
+            set_foreign()?;
+        }
+        let (reader, mut writer) = io::pipe()?;
+        let woken = Arc::new(AtomicBool::new(false));
+        let waker = Waker::from(Arc::new(Woken(woken.clone())));
+        let mut cx = Context::from_waker(&waker);
+        let mut wait = PortableReadiness::new();
+        let fd = reader.as_fd();
+        assert!(
+            wait.poll_ready(&mut cx, fd, Interest::Readable)
+                .is_pending()
+        );
+        assert!(wait.is_foreign());
+        writer.write_all(b"x")?;
+        engine.park(Some(Duration::from_secs(5)))?;
+        assert!(woken.swap(false, Ordering::Relaxed));
+        assert!(matches!(
+            wait.poll_ready(&mut cx, fd, Interest::Readable),
+            Poll::Ready(Ok(()))
+        ));
+
+        // A poll on another thread may still hold the instance as the
+        // engine goes: its waits are woken, and it admits no more.
+        assert!(
+            wait.poll_ready(&mut cx, fd, Interest::Readable)
+                .is_pending()
+        );
+        drop(engine);
+        assert!(woken.load(Ordering::Relaxed));
+        for wait in [&mut wait, &mut PortableReadiness::new()] {
+            let polled = wait.poll_ready(&mut cx, fd, Interest::Readable);
+            assert!(
+                matches!(polled, Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Unsupported)
+            );
+        }
+        drop(pinned);
+        clear_foreign();
+        Ok(())
     }
 }
