@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use ruio::buf::{BufResult, IoBuf, IoBufMut};
 use ruio::fs::{File, OpenOptions};
-use ruio::io::{AsyncRead, AsyncWrite, BufReader, copy};
+use ruio::io::{AsyncRead, AsyncWrite, BufReader, BufStream, BufWriter, copy};
 #[cfg(unix)]
 use ruio::net::UnixStream;
 use ruio::net::{TcpListener, TcpStream};
@@ -233,6 +233,112 @@ fn cancelled_refill_releases_the_window_and_preserves_a_line_prefix() {
         let mut lines = reader.lines();
         assert!(std::pin::pin!(lines.next_line()).poll(&mut cx).is_pending());
         assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("prefix"));
+    });
+}
+
+#[test]
+fn buffered_writes_coalesce_and_large_owned_writes_bypass_the_buffer() {
+    futures_executor::block_on(async {
+        let mut writer = BufWriter::with_capacity(8, Sink::new(32));
+        drain(&writer, "one").await.0.unwrap();
+        writer.write_bytes(b"two").await.unwrap();
+        assert_eq!(writer.get_ref().writes.get(), 0);
+        let (write, original) = writer.write("12345678").await;
+        assert_eq!(write.unwrap(), 8);
+        assert_eq!(original, "12345678");
+        assert_eq!(writer.get_ref().writes.get(), 2);
+        assert!(writer.buffer().is_empty());
+        writer.write_bytes(b"abcdefghi").await.unwrap();
+        assert_eq!(writer.buffer(), b"i");
+        writer.flush().await.unwrap();
+        writer.flush().await.unwrap();
+        let sink = writer.into_inner();
+        assert_eq!(sink.writes.get(), 4);
+        assert_eq!(sink.data.into_inner(), b"onetwo12345678abcdefghi");
+    });
+}
+
+#[test]
+fn failed_drain_preserves_only_unwritten_bytes_and_returns_the_new_input() {
+    struct FailOnce(Sink, Cell<bool>);
+
+    impl AsyncWrite for FailOnce {
+        type Write<'a, B: IoBuf> = std::future::Ready<BufResult<usize, B>>;
+
+        fn write<B: IoBuf>(&self, buf: B) -> Self::Write<'_, B> {
+            if self.0.writes.get() == 1 && !self.1.replace(true) {
+                return ready((Err(ErrorKind::BrokenPipe.into()), buf));
+            }
+            self.0.write(buf)
+        }
+    }
+
+    futures_executor::block_on(async {
+        let mut writer = BufWriter::with_capacity(6, FailOnce(Sink::new(2), Cell::new(false)));
+        writer.write_bytes(b"first").await.unwrap();
+        let (write, buf) = writer.write("next").await;
+        assert_eq!(write.unwrap_err().kind(), ErrorKind::BrokenPipe);
+        assert_eq!(buf, "next");
+        assert_eq!(writer.buffer(), b"rst");
+        writer.write(buf).await.0.unwrap();
+        writer.flush().await.unwrap();
+        assert_eq!(writer.into_inner().0.data.into_inner(), b"firstnext");
+
+        let mut writer = BufWriter::new(Sink::new(0));
+        writer.write_bytes(b"unsent").await.unwrap();
+        assert_eq!(
+            writer.flush().await.unwrap_err().kind(),
+            ErrorKind::WriteZero
+        );
+        assert_eq!(writer.buffer(), b"unsent");
+    });
+}
+
+#[test]
+fn cancelled_flush_can_resume_after_a_short_write() {
+    struct Pause(Sink, Cell<bool>);
+
+    impl AsyncWrite for Pause {
+        type Write<'a, B: IoBuf> = Pin<Box<dyn Future<Output = BufResult<usize, B>> + 'a>>;
+
+        fn write<B: IoBuf>(&self, buf: B) -> Self::Write<'_, B> {
+            if self.0.writes.get() == 1 && !self.1.replace(true) {
+                return Box::pin(async move {
+                    std::future::pending::<()>().await;
+                    (Ok(0), buf)
+                });
+            }
+            Box::pin(self.0.write(buf))
+        }
+    }
+
+    futures_executor::block_on(async {
+        let mut writer = BufWriter::new(Pause(Sink::new(2), Cell::new(false)));
+        writer.write_bytes(b"hello").await.unwrap();
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(std::pin::pin!(writer.flush()).poll(&mut cx).is_pending());
+        assert_eq!(writer.buffer(), b"llo");
+        writer.flush().await.unwrap();
+        assert_eq!(writer.into_inner().0.data.into_inner(), b"hello");
+    });
+}
+
+#[test]
+fn buffered_stream_keeps_input_and_output_independent() {
+    ruio::Runtime::new().unwrap().block_on(async {
+        let (client, server) = tcp_pair().await.unwrap();
+        let mut client = BufStream::new(client);
+        let mut server = BufStream::with_capacity(16, 16, server);
+        server.write_bytes(b"ready\n").await.unwrap();
+        drain(&client, "one\ntwo\n").await.0.unwrap();
+        client.flush().await.unwrap();
+        assert_eq!(within(server.read_line_ref()).await.unwrap(), "one\n");
+        assert_eq!(server.write_buffer(), b"ready\n");
+        server.flush().await.unwrap();
+        assert_eq!(within(client.read_line_ref()).await.unwrap(), "ready\n");
+        let (read, buf) = within(fill(&server, Vec::with_capacity(4))).await;
+        read.unwrap();
+        assert_eq!(buf, b"two\n");
     });
 }
 
