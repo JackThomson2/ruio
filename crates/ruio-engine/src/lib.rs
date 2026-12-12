@@ -66,8 +66,10 @@ pub trait Engine: Sized + 'static {
 
     /// Whether a thread may poll [`has_work`](Engine::has_work) in a loop
     /// before it parks, as an executor that spins does: true for an engine
-    /// that finds its work in memory the system writes, false for one whose
-    /// every look is a system call, which costs more than spinning saves.
+    /// whose look costs less than the wake it saves, as one that finds its
+    /// work in memory the system writes, false for one on which spinning
+    /// was measured a loss, as kqueue, each of whose looks is a system
+    /// call. epoll's is one too, and spinning on it pays.
     const SPINS: bool = true;
 
     /// A number that identifies the engine among every one of its kind the
