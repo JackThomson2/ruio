@@ -1,5 +1,8 @@
 //! CPU cost of buffering, independent of the scheduler and OS.
-//! cargo run --release -p ruio-bench --example buffered
+//! cargo run --release -p ruio-bench --example buffered [-- --io]
+
+#[path = "buffered/transport.rs"]
+mod transport;
 
 use std::cell::{Cell, RefCell};
 use std::future::{Ready, ready};
@@ -64,44 +67,46 @@ fn run<T>(future: impl Future<Output = io::Result<T>>) -> T {
     result.unwrap()
 }
 
-fn ruio_lines<const BORROWED: bool>(data: &[u8]) -> (usize, usize) {
-    run(async {
-        let mut reader = BufReader::with_capacity(CAP, Source(Cell::new(data)));
-        let mut line = String::new();
-        let mut total = 0;
-        let mut records = 0;
-        loop {
-            let s = if BORROWED {
-                reader.read_line_ref().await?
-            } else {
-                line.clear();
-                reader.read_line(&mut line).await?;
-                line.as_str()
-            };
-            if s.is_empty() {
-                return Ok((records, total));
-            }
-            records += 1;
-            total += black_box(s).len();
+async fn read_ruio<const BORROWED: bool>(source: impl AsyncRead) -> io::Result<(usize, usize)> {
+    let mut reader = BufReader::with_capacity(CAP, source);
+    let mut line = String::new();
+    let mut total = 0;
+    let mut records = 0;
+    loop {
+        let s = if BORROWED {
+            reader.read_line_ref().await?
+        } else {
+            line.clear();
+            reader.read_line(&mut line).await?;
+            line.as_str()
+        };
+        if s.is_empty() {
+            return Ok((records, total));
         }
-    })
+        records += 1;
+        total += black_box(s).len();
+    }
+}
+
+async fn read_tokio(reader: impl tokio::io::AsyncRead + Unpin) -> io::Result<(usize, usize)> {
+    let mut input = tokio::io::BufReader::with_capacity(CAP, reader);
+    let mut line = String::new();
+    let mut records = 0;
+    let mut bytes = 0;
+    while input.read_line(&mut line).await? != 0 {
+        bytes += black_box(line.as_str()).len();
+        records += 1;
+        line.clear();
+    }
+    Ok((records, bytes))
+}
+
+fn ruio_lines<const BORROWED: bool>(data: &[u8]) -> (usize, usize) {
+    run(read_ruio::<BORROWED>(Source(Cell::new(data))))
 }
 
 fn tokio_lines(data: &[u8]) -> (usize, usize) {
-    run(async {
-        let mut reader = tokio_io::BufReader::with_capacity(CAP, data);
-        let mut line = String::new();
-        let mut total = 0;
-        let mut records = 0;
-        loop {
-            line.clear();
-            if reader.read_line(&mut line).await? == 0 {
-                return Ok((records, total));
-            }
-            records += 1;
-            total += black_box(line.as_str()).len();
-        }
-    })
+    run(read_tokio(data))
 }
 
 fn ruio_write(data: &[u8], size: usize) -> Vec<u8> {
@@ -157,12 +162,110 @@ fn compare<T: PartialEq>(
     r.sort_unstable_by(f64::total_cmp);
     t.sort_unstable_by(f64::total_cmp);
     let (r, t) = (r[SAMPLES / 2], t[SAMPLES / 2]);
-    println!("{name:32} {r:8.2} {t:8.2}   {:5.2}x", t / r);
+    println!("{name:32} {r:10.2} {t:12.2}   {:5.2}x", t / r);
+}
+
+fn std_lines(data: &[u8]) -> (usize, usize) {
+    use std::io::BufRead;
+    let mut reader = io::BufReader::with_capacity(CAP, data);
+    let mut line = String::new();
+    let mut total = 0;
+    let mut records = 0;
+    loop {
+        line.clear();
+        if reader.read_line(&mut line).unwrap() == 0 {
+            return (records, total);
+        }
+        records += 1;
+        total += black_box(line.as_str()).len();
+    }
+}
+
+fn std_write(data: &[u8], size: usize) -> Vec<u8> {
+    use std::io::Write;
+    let mut writer = io::BufWriter::with_capacity(CAP, Vec::with_capacity(data.len()));
+    for record in data.chunks(size) {
+        writer.write_all(record).unwrap();
+    }
+    writer.into_inner().unwrap()
+}
+
+fn ruio_binary(data: &[u8]) -> (usize, usize) {
+    run(async {
+        let mut reader = BufReader::with_capacity(CAP, Source(Cell::new(data)));
+        let mut record = Vec::new();
+        let mut records = 0;
+        let mut total = 0;
+        while reader.read_until(b'\n', &mut record).await? != 0 {
+            total += black_box(&record).len();
+            records += 1;
+            record.clear();
+        }
+        Ok((records, total))
+    })
+}
+
+fn tokio_binary(data: &[u8]) -> (usize, usize) {
+    run(async {
+        let mut reader = tokio_io::BufReader::with_capacity(CAP, data);
+        let mut record = Vec::new();
+        let mut records = 0;
+        let mut total = 0;
+        while reader.read_until(b'\n', &mut record).await? != 0 {
+            total += black_box(&record).len();
+            records += 1;
+            record.clear();
+        }
+        Ok((records, total))
+    })
+}
+
+fn lines(name: &str, data: &[u8], records: usize) {
+    let expected = (records, data.len());
+    compare(
+        &format!("{name} read_line"),
+        records,
+        expected,
+        || ruio_lines::<false>(data),
+        || tokio_lines(data),
+    );
+    compare(
+        &format!("{name} borrowed"),
+        records,
+        expected,
+        || ruio_lines::<true>(data),
+        || tokio_lines(data),
+    );
+}
+
+// Reproducible, uneven spacing, with empty lines and UTF-8 characters
+// that sometimes straddle two reads.
+fn irregular(utf8: bool) -> (Vec<u8>, usize) {
+    let mut data = Vec::with_capacity(8 << 20);
+    let mut state = 1u32;
+    let mut records: usize = 0;
+    while data.len() < (8 << 20) - 256 {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        let len = (state >> 24) as usize;
+        let end = data.len() + len;
+        if utf8 && len >= 4 && records.is_multiple_of(4) {
+            data.extend_from_slice("🍐".as_bytes());
+        }
+        data.resize(end, b'x');
+        data.push(b'\n');
+        records += 1;
+    }
+    (data, records)
 }
 
 fn main() {
-    println!("median ns/record, {CAP} B buffers   ruio    tokio  speedup");
-    for size in [16, 81, 1024] {
+    println!("median ns/record, {CAP} B buffers       ruio      reference  speedup");
+    if std::env::args().any(|s| s == "--io") {
+        transport::measure().unwrap();
+        return;
+    }
+    println!("Reference: Tokio read_line for all text reads; otherwise matching operation");
+    for size in [16, 81, 1024, CAP + 1, 1 << 20] {
         let calls = (8 << 20) / size;
         let mut data = vec![b'x'; calls * size];
         for (i, record) in data.chunks_mut(size).enumerate() {
@@ -170,26 +273,63 @@ fn main() {
             record[size - 1] = b'\n';
         }
         let data = black_box(data.as_slice());
+        lines(&format!("{size} B"), data, calls);
         compare(
-            &format!("{size} B read_line"),
-            calls,
-            (calls, data.len()),
-            || ruio_lines::<false>(data),
-            || tokio_lines(data),
-        );
-        compare(
-            &format!("{size} B borrowed vs read_line"),
-            calls,
-            (calls, data.len()),
-            || ruio_lines::<true>(data),
-            || tokio_lines(data),
-        );
-        compare(
-            &format!("{size} B write + final flush"),
+            &format!("{size} B write"),
             calls,
             data.to_vec(),
             || ruio_write(data, size),
             || tokio_write(data, size),
         );
     }
+
+    let record = b"0123456789abcdef".as_slice();
+    let calls = 1 << 19;
+    let repeated = record.repeat(calls);
+    compare(
+        "16 B owned write",
+        calls,
+        repeated.clone(),
+        || {
+            run(async {
+                let mut writer = BufWriter::with_capacity(
+                    CAP,
+                    Sink(RefCell::new(Vec::with_capacity(repeated.len()))),
+                );
+                for _ in 0..calls {
+                    writer.write_all(black_box(record)).await.0?;
+                }
+                writer.flush().await?;
+                Ok(writer.into_inner().0.into_inner())
+            })
+        },
+        || tokio_write(&repeated, record.len()),
+    );
+
+    let (data, records) = irregular(false);
+    lines("1-256 B", &data, records);
+    lines("1-256 B mixed UTF-8", &irregular(true).0, records);
+    compare(
+        "1-256 B read_until",
+        records,
+        (records, data.len()),
+        || ruio_binary(&data),
+        || tokio_binary(&data),
+    );
+
+    println!("Reference: std::io");
+    compare(
+        "1-256 B read_line",
+        records,
+        (records, data.len()),
+        || ruio_lines::<false>(&data),
+        || std_lines(&data),
+    );
+    compare(
+        "16 B write",
+        data.len().div_ceil(16),
+        data.clone(),
+        || ruio_write(&data, 16),
+        || std_write(&data, 16),
+    );
 }
