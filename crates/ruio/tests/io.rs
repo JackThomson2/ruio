@@ -205,6 +205,22 @@ fn buffered_lines_validate_whole_records_and_recover_after_invalid_utf8() {
 }
 
 #[test]
+fn ascii_fast_path_rechecks_each_window_including_the_tail() {
+    futures_executor::block_on(async {
+        for offset in 0..34 {
+            let mut data = vec![b'a'; 70];
+            data[34] = b'\n';
+            data[35 + offset] = 0xff;
+            data[69] = b'\n';
+            let mut reader = BufReader::with_capacity(35, Pieces::new(data, 35));
+            assert_eq!(reader.read_line_ref().await.unwrap().len(), 35);
+            let err = reader.read_line_ref().await.unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidData);
+        }
+    });
+}
+
+#[test]
 fn cancelled_refill_releases_the_window_and_preserves_a_line_prefix() {
     struct Pause(Pieces, Cell<bool>);
 

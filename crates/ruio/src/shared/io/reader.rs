@@ -33,6 +33,7 @@ pub struct BufReader<R> {
 struct Window {
     bytes: Vec<u8>,
     pos: usize,
+    ascii: Option<bool>,
 }
 
 impl Window {
@@ -45,6 +46,7 @@ impl Window {
     // refill is dropped, the next one allocates a replacement.
     fn take(&mut self, capacity: usize) -> Vec<u8> {
         self.pos = 0;
+        self.ascii = None;
         let mut bytes = mem::take(&mut self.bytes);
         bytes.clear();
         bytes.reserve_exact(capacity);
@@ -201,7 +203,13 @@ impl<R: AsyncRead> BufReader<R> {
         let start = window.pos;
         if let Some(i) = memchr(b'\n', window.unread()) {
             window.pos += i + 1;
-            return utf8(&window.bytes[start..window.pos]);
+            let line = &window.bytes[start..window.pos];
+            if *window.ascii.get_or_insert_with(|| ascii(&window.bytes)) {
+                // SAFETY: the entire window was ASCII at the first line.
+                // It is immutable until take resets the flag before refill.
+                return Ok(unsafe { str::from_utf8_unchecked(line) });
+            }
+            return utf8(line);
         }
         if window.unread().is_empty() {
             return Ok("");
@@ -224,6 +232,16 @@ impl<R: AsyncRead> BufReader<R> {
         dst.push_str(line);
         Ok(line.len())
     }
+}
+
+// Fold blocks without a branch per word, then check the high bits once.
+#[inline]
+fn ascii(bytes: &[u8]) -> bool {
+    let (blocks, tail) = bytes.as_chunks::<16>();
+    let bits = blocks
+        .iter()
+        .fold(0u128, |bits, block| bits | u128::from_ne_bytes(*block));
+    bits & u128::from_ne_bytes([0x80; 16]) == 0 && tail.is_ascii()
 }
 
 #[inline]
