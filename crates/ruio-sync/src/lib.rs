@@ -8,6 +8,7 @@
 //!   [`watch`], plus single-thread zero-atomic [`local`] channels.
 //! - Synchronization: [`Mutex`], [`RwLock`], [`Semaphore`], [`Notify`],
 //!   [`OnceCell`], [`Barrier`], [`CancellationToken`], and [`TaskTracker`].
+//! - Blocking synchronization for threads: [`UnfairMutex`].
 //! - Cooperative scheduling: [`coop`].
 
 use std::fmt;
@@ -33,6 +34,7 @@ pub mod rwlock;
 pub mod semaphore;
 mod sync;
 pub mod task_tracker;
+pub mod unfair_mutex;
 pub mod watch;
 
 pub use barrier::{Barrier, BarrierWait, BarrierWaitResult};
@@ -60,6 +62,7 @@ pub use semaphore::{
     TryAcquireError,
 };
 pub use task_tracker::{TaskTracker, TaskTrackerToken, TaskTrackerWaitFuture, TrackedFuture};
+pub use unfair_mutex::{UnfairMutex, UnfairMutexGuard};
 
 /// Error returned from `try_lock`, `try_read`, and `try_write` when a lock is
 /// currently held.
