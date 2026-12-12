@@ -49,6 +49,7 @@ pub struct Builder {
     spin: Duration,
     qos: Option<crate::Qos>,
     on_thread_start: Option<Arc<dyn Fn(ThreadInfo) + Send + Sync>>,
+    start_paused: bool,
 }
 
 impl fmt::Debug for Builder {
@@ -58,6 +59,7 @@ impl fmt::Debug for Builder {
             .field("spin", &self.spin)
             .field("qos", &self.qos)
             .field("on_thread_start", &self.on_thread_start.is_some())
+            .field("start_paused", &self.start_paused)
             .finish()
     }
 }
@@ -162,6 +164,23 @@ impl Builder {
         self
     }
 
+    /// Builds the runtime with its clock paused, for a test whose waits are
+    /// to take no time: timers then fire as the clock is moved on to them,
+    /// by hand or as the runtime runs out of work, as
+    /// [`time::pause`](crate::time::pause) describes, which pauses the
+    /// clock of a runtime as it runs.
+    ///
+    /// The clock is the runtime's own. Through
+    /// [`Cores::builder`](crate::Cores::builder) every core's runtime starts
+    /// with its clock paused, and each clock then moves as its own
+    /// runtime's timers take it, so the cores come to read different times.
+    ///
+    /// Off unless set.
+    pub fn start_paused(mut self, start_paused: bool) -> Self {
+        self.start_paused = start_paused;
+        self
+    }
+
     /// Creates the runtime, and its engine on the calling thread.
     ///
     /// # Errors
@@ -188,7 +207,7 @@ impl Builder {
         let engine = Build::build(&self.engine)?;
         Ok(Runtime {
             idle_main: Cell::new(None),
-            scheduler: Rc::new(Scheduler::new(engine, self.spin)),
+            scheduler: Rc::new(Scheduler::new(engine, self.spin, self.start_paused)),
         })
     }
 }

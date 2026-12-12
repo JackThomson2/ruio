@@ -20,6 +20,10 @@
 //! stays on the designated runtime's wheel wherever it is polled.
 //!
 //! An [`Interval`] ticks at a period, for work that recurs.
+//!
+//! Timers measure the clock of their runtime, which [`now`] reads: the
+//! system's, unless a test has [paused](pause) it, to have its waits take
+//! no time and end at instants it can name.
 
 use std::cell::{Cell, RefCell};
 use std::error::Error;
@@ -45,9 +49,12 @@ use crate::scheduler::{Scheduler, Shared};
 use crate::task::HeldWaker;
 use crate::wheel::{Alarm, Key, Wheel};
 
+mod clock;
 mod interval;
 mod remote;
 
+pub(crate) use clock::Clock;
+pub use clock::{advance, now, pause, resume};
 pub use interval::{Interval, MissedTickBehavior, interval, interval_at};
 pub(crate) use remote::RemoteClock;
 pub use remote::RemoteSleep;
@@ -60,7 +67,8 @@ const TICK_NANOS: u64 = 62_500;
 /// The coarsest grain a timer fires on, in ticks: a millisecond.
 const GRAIN_MAX: u64 = 16;
 
-/// A runtime's timers: its wheel, whose ticks count from `start`.
+/// A runtime's timers: its wheel, whose ticks count from `start` on the
+/// runtime's clock.
 pub(crate) struct Timers {
     start: Instant,
     wheel: RefCell<Wheel>,
@@ -107,9 +115,17 @@ impl Timers {
         }
     }
 
+    /// The instant the wheel's ticks count from, which is the first that
+    /// the runtime's clock reads.
+    pub(crate) fn start(&self) -> Instant {
+        self.start
+    }
+
     /// When the wheel next has work, on the engine's clock: the deadline to
     /// wake the engine at, and the latest the timers due then let the wake
-    /// be put off to.
+    /// be put off to. These are the engine's times for a runtime whose
+    /// clock is the system's, which the clock moves for one that is not
+    /// ([`Clock::on_engine`]).
     #[inline]
     pub(crate) fn next_wake(&self) -> Option<(Duration, Duration)> {
         match self.next.get()? {
@@ -131,6 +147,14 @@ impl Timers {
         self.next
             .set(next.map(|(earliest, latest)| Next::At(earliest, latest)));
         next
+    }
+
+    /// The instant on the runtime's clock at which the wheel next has work,
+    /// which a paused clock moves on to.
+    pub(crate) fn next_deadline(&self) -> Option<Instant> {
+        let (earliest, _) = self.next_wake()?;
+        self.start
+            .checked_add(earliest.saturating_sub(self.start_monotonic))
     }
 
     /// The first tick that begins at or after `deadline`, so a timer never
@@ -295,7 +319,7 @@ impl Sleep {
     /// Whether the deadline has passed.
     #[inline]
     pub fn is_elapsed(&self) -> bool {
-        Instant::now() >= self.deadline
+        now() >= self.deadline
     }
 
     /// Moves the deadline, without making a new `Sleep`.
@@ -531,7 +555,7 @@ impl From<Elapsed> for io::Error {
 /// The instant `duration` from now, or a century from now if that is later
 /// than an `Instant` can hold.
 fn deadline_after(duration: Duration) -> Instant {
-    later(Instant::now(), duration)
+    later(now(), duration)
 }
 
 /// The instant `duration` after `instant`, or a century after it if that

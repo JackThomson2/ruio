@@ -21,7 +21,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
-use super::{Instant, Sleep, deadline_after, later, sleep_until};
+use super::{Instant, Sleep, deadline_after, later, now, sleep_until};
 
 /// Ticks every `period`, the first tick at once.
 ///
@@ -29,7 +29,7 @@ use super::{Instant, Sleep, deadline_after, later, sleep_until};
 ///
 /// If `period` is zero.
 pub fn interval(period: Duration) -> Interval {
-    interval_at(Instant::now(), period)
+    interval_at(now(), period)
 }
 
 /// Ticks every `period`, the first tick at `start`.
@@ -100,10 +100,9 @@ impl Interval {
         ready!(Pin::new(&mut self.sleep).poll(cx));
         let deadline = self.sleep.deadline();
         // The one read of the clock a tick takes: none while it is pending.
-        let now = Instant::now();
         let next = self
             .missed_tick_behavior
-            .next_tick(deadline, now, self.period);
+            .next_tick(deadline, now(), self.period);
         self.sleep.reset(next);
         Poll::Ready(deadline)
     }
@@ -117,7 +116,7 @@ impl Interval {
 
     /// Puts the next tick now, and the ones after at the period from it.
     pub fn reset_immediately(&mut self) {
-        self.sleep.reset(Instant::now());
+        self.sleep.reset(now());
     }
 
     /// Puts the next tick `after` from now, and the ones after at the period

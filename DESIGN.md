@@ -1082,6 +1082,78 @@ baseline are used only when probed.
   on the same machine. These are management costs, not wakeup latency or
   the wheel's resolution. On io_uring the benchmark also counts ring waits
   when an otherwise idle worker postpones an already armed sleep.
+- A runtime's timers measure its clock, which `time::now` reads: the
+  system's, until a test pauses it, with `time::pause` or from the start
+  with `Builder::start_paused`. A paused clock stands still, and moves in
+  two ways: by hand, with `time::advance`, and, where the runtime would
+  otherwise park until a timer is due, on to the wheel's next deadline,
+  whose timers then fire. So an hour's sleep ends at once with the clock
+  an hour on, timers fire in the order of their deadlines, each with the
+  clock at its own, and no time passes while a task has something to do;
+  `time::resume` has the clock run again from where it stands. It is
+  tokio's paused clock, which tests written for tokio use, with these
+  differences. tokio's `Instant` is a type of its own, which reads the
+  paused clock, where ruio's is the standard library's, which hyper's timer
+  and the rest of a program hand it: so `Instant::now()` stays the
+  system's, and code that is to run under a paused clock reads
+  `time::now()`. tokio's timers count in milliseconds, so on a clock
+  paused part of the way through one a wait of 250 ms takes 251, and one
+  of 250 µs a millisecond; the wheel's coarsest grain is a millisecond,
+  and pausing rounds the clock up to a whole one of the wheel's, so that a
+  wait of whole milliseconds ends on the instant it names whenever the
+  clock was paused, and any other on the tick its timer fires at, as that
+  of 250 µs does. `advance` fires the timers it makes due before it
+  yields, so that the tasks it wakes run before it returns, where the body
+  of a tokio test is polled again ahead of the tasks that its driver's
+  next turn wakes; and it moves the clock a century where an `Instant`
+  cannot hold the sum, as a sleep that long waits, rather than panic. And
+  tokio compiles its clock in with a feature (`test-util`), where ruio's
+  is always there.
+
+  The clock is the instant it read as it last started, stopped or was
+  moved, and the system's reading as it started running from there, behind
+  a lock in the runtime's shared part, where the sleep a handle makes on
+  another thread reads it: `Handle::sleep` counts from its runtime's clock.
+  A static flag says whether any clock of the process has ever been
+  paused. Until one has, reading a clock is a load of that flag and
+  `Instant::now()`, with no lock taken and no runtime looked for, and that
+  load is what a program that pauses no clock pays: as it makes a sleep or
+  a timeout, at a pass's first reading of the time, and before a park. The
+  wheel counts its ticks on the runtime's clock throughout, and knows
+  nothing of pauses. It keeps its next deadline as a time of the engine's
+  clock, as if the runtime's were the system's, which the scheduler
+  compares on every pass with what it last published, as before; only when
+  the two differ is the engine told (`Engine::set_wheel_wake`), and the
+  window then moved by as much as the runtime's clock is off the system's,
+  or withdrawn while the clock is paused, and changing the clock marks the
+  published window stale. So a pass does what it did, or less. Telling the
+  engine is a function of its own, out of line: with the clock's part in
+  it inline, a pass took two more instructions, and with it out of line
+  the comparison that is left is small enough for the compiler to inline,
+  and a pass takes 13 fewer than it did, 178 against 191 where the main
+  future does nothing but yield. A sleep armed and dropped takes five
+  more, 734 against 729, and a timeout around a ready future four more,
+  178 against 174, for the look at the flag, in as many cycles as before.
+  The counts are `perf stat`'s, of work done a fixed number of times: the
+  rates `ruio-bench micro` measures moved by more than that, either way,
+  with where the linker put the code: by 11% for the yield, with one
+  unrelated function added to the crate.
+
+  Where it would park, the scheduler of a paused clock first submits what
+  the pass queued and takes what the engine has ready, as it does before
+  it spins. If that wakes a task, or the engine has events, or another
+  thread has left work, the pass goes on as ever; otherwise the clock moves
+  on to the wheel's next deadline, or the thread parks if the wheel is
+  empty. So what completes without a wait comes before the next timer: of
+  2,000 replies over a loopback TCP connection between two tasks of a
+  runtime on io_uring, each awaited under a timeout, none came after it.
+  What only real time brings does not, and the clock does not wait for it:
+  a reply from another thread, or an operation that the kernel runs in an
+  io-wq worker, as it does every `mkdir`, during one of which a clock with
+  a timer an hour away moved on the hour. A sleep on a paused clock takes
+  200 ns, from the poll that arms it to the one that finds it over, on a
+  Xeon 8488C with Rust 1.97.1, on io_uring, the park engine and epoll
+  alike: two million sleeps of an hour each, 228 years, take 0.4 s.
 - A task's memory comes from its scheduler's cache of the tasks freed on
   its thread, kept by layout, the first four layouts and up to 64 blocks
   of each, and goes back there; a task's layout is its future's, so a
@@ -3158,11 +3230,11 @@ sketch's `send_all(chunk).timeout(d)` is `write_all(chunk).timeout(d)`;
 - **Miri.** `bash ci/miri.sh` interprets the whole `ruio-sync` unit suite
   with all features, including cancellation, intrusive waiter unlinking,
   contended locks, payload drops, pool reuse and cooperative yielding.
-  The park engine runs the local channel, stream, task, join-set and
-  timer tests without native I/O; the portable buffer suite includes the
-  local pool. The interpreter keeps isolation, borrow and leak checks
-  and uses strict provenance. Stress tests run fewer iterations than in
-  native CI, not a mock implementation.
+  The park engine runs the local channel, stream, task, join-set, timer
+  and paused-clock tests without native I/O; the portable buffer suite
+  includes the local pool. The interpreter keeps isolation, borrow and
+  leak checks and uses strict provenance. Stress tests run fewer
+  iterations than in native CI, not a mock implementation.
   Install `rustup toolchain install nightly --component miri --component rust-src`;
   `RUIO_NIGHTLY` selects a different nightly.
 - **Loom.** `bash ci/loom.sh` exercises the real handoff protocols with

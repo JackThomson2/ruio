@@ -40,6 +40,8 @@ thread pool (`blocking`, `spawn_blocking`) is omitted."
 //!
 //! Timers ([`time`]), sleeps, timeouts and intervals, live in a timing wheel
 //! in user space; the engine sees a single timer, for the next deadline.
+//! They measure the runtime's clock, which a test can pause
+//! ([`time::pause`]), so that its waits take no time.
 //!
 //! Each poll of a task has a budget: the channels of [`sync`] and
 //! [`JoinHandle`]s, which can be ready every time they are polled, spend a

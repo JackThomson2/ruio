@@ -16,7 +16,7 @@ use crate::engine::{self, Engine, Native};
 use crate::facade::atomic::{AtomicBool, Ordering};
 use crate::facade::{Mutex, MutexGuard, OnceLock, UnsafeCell};
 use crate::task::{self, Header, JoinHandle, LocalRef, Main, RemoteRef, Task};
-use crate::time::{Instant, RemoteClock, Timers};
+use crate::time::{Clock, Instant, RemoteClock, Timers};
 use crate::wheel::Key;
 
 /// How many tasks may run between turns of the engine, so that a flood of
@@ -103,6 +103,9 @@ pub(crate) struct Shared {
     pub(crate) engine: engine::Remote,
     /// What holds the part from the runtime's thread; see [`Holds`].
     holds: Holds,
+    /// The runtime's clock, which the sleeps its handles make read from
+    /// other threads.
+    pub(crate) time: Clock,
 }
 
 /// How many hold a runtime's shared part by a count of the runtime's thread
@@ -518,7 +521,9 @@ pub(crate) struct Scheduler {
     tasks: RefCell<Tasks>,
     timers: Timers,
     /// The snapshot the engine has, including an empty wheel. After a
-    /// notification even an unchanged window needs to be published again.
+    /// notification even an unchanged window needs to be published again,
+    /// and so does one whose clock has been changed by hand, which changes
+    /// when the engine is to wake for it.
     published: Cell<WheelWake>,
     /// How long a wait for work polls the ring before it parks; see
     /// [`Builder::spin`](crate::Builder::spin). Zero parks at once, as on an
@@ -548,8 +553,9 @@ enum WheelWake {
 }
 
 impl Scheduler {
-    pub(crate) fn new(engine: Native, spin: Duration) -> Self {
+    pub(crate) fn new(engine: Native, spin: Duration, paused: bool) -> Self {
         let id = Engine::id(&engine);
+        let timers = Timers::new();
         let shared = Arc::new(Shared {
             id,
             clock: OnceLock::new(),
@@ -563,6 +569,7 @@ impl Scheduler {
             pending: AtomicBool::new(false),
             engine: engine::Remote::new(&engine),
             holds: Holds(UnsafeCell::new(0)),
+            time: Clock::new(timers.start(), paused),
         });
         // SAFETY: this is the runtime's thread. The scheduler lets go of its
         // hold as it is dropped.
@@ -584,7 +591,7 @@ impl Scheduler {
             budget: Cell::new(BUDGET),
             running: Cell::new(ptr::null()),
             tasks: RefCell::new(Tasks::default()),
-            timers: Timers::new(),
+            timers,
             published: Cell::new(WheelWake::Published(None)),
             spin: if <Native as Engine>::SPINS {
                 spin
@@ -647,11 +654,24 @@ impl Scheduler {
         match self.now.get() {
             Some(now) => now,
             None => {
-                let now = Instant::now();
+                let now = self.shared.time.now();
                 self.now.set(Some(now));
                 now
             }
         }
+    }
+
+    /// Changes the clock by hand, as `change` does if the clock is in a
+    /// state to be changed so, which is what it returns. The engine has the
+    /// wheel's wake as the clock was, so the wake is published anew, and
+    /// the timers that the change has made due fire.
+    pub(crate) fn set_clock(&self, change: impl FnOnce(&Clock) -> bool) -> bool {
+        let changed = change(&self.shared.time);
+        if changed {
+            self.published.set(WheelWake::Consumed);
+            self.fire_due();
+        }
+        changed
     }
 
     #[inline]
@@ -746,9 +766,13 @@ impl Scheduler {
         if self.now.get().is_some() {
             self.now.set(None);
         }
-        let has_ready = self.has_ready_tasks() || self.shared.pending.load(Ordering::Acquire);
+        let has_ready = self.has_ready_tasks()
+            || self.shared.pending.load(Ordering::Acquire)
+            // No host waits for the timers of a paused clock, which moves
+            // on to them instead.
+            || (self.shared.time.is_paused() && self.auto_advance());
         let next_wake = self.timers.next_wake().map(|(a, b)| Window::new(a, b));
-        Ok((has_ready, next_wake))
+        Ok((has_ready, self.shared.time.on_engine(next_wake)))
     }
 
     /// Runs up to [`BUDGET`] ready polls across `main` and spawned tasks,
@@ -888,11 +912,19 @@ impl Scheduler {
     #[inline]
     fn publish_wake(&self) -> io::Result<()> {
         let window = self.timers.next_wake().map(|(a, b)| Window::new(a, b));
-        let snapshot = WheelWake::Published(window);
-        if self.published.get() != snapshot {
-            Engine::set_wheel_wake(&self.engine, window)?;
-            self.published.set(snapshot);
+        if self.published.get() == WheelWake::Published(window) {
+            return Ok(());
         }
+        self.tell_engine(window)
+    }
+
+    /// Has the engine wake for the wheel's `window`, at the times the
+    /// runtime's clock makes of it. Out of line, so that a pass with nothing
+    /// new to publish pays for none of it.
+    #[inline(never)]
+    fn tell_engine(&self, window: Option<Window>) -> io::Result<()> {
+        Engine::set_wheel_wake(&self.engine, self.shared.time.on_engine(window))?;
+        self.published.set(WheelWake::Published(window));
         Ok(())
     }
 
@@ -900,13 +932,18 @@ impl Scheduler {
     /// spawned on another thread. Parks the thread, unless the scheduler
     /// spins and its last wait was short enough for spinning to have caught
     /// what ended it: then it polls for the work first, with the thread
-    /// awake, for up to the spin budget.
+    /// awake, for up to the spin budget. No timer of the engine's ends the
+    /// wait of a runtime whose clock is paused; see
+    /// [`Scheduler::wait_paused`].
     #[inline(never)]
     fn wait(&self, main: &Main) -> io::Result<()> {
         // A callback can enqueue remote work and turn the engine itself,
         // consuming its unpark. Only an idle turn needs this final check.
         if self.shared.pending.load(Ordering::Acquire) {
             return Engine::turn_while_busy(&self.engine);
+        }
+        if self.shared.time.is_paused() {
+            return self.wait_paused(main);
         }
         if self.spin.is_zero() {
             return Engine::park(&self.engine, None);
@@ -952,23 +989,67 @@ impl Scheduler {
         }
     }
 
+    /// Waits for work with the clock paused. The wheel's deadlines are
+    /// instants that such a clock reaches only by being moved, so the
+    /// engine has no timer for them, and if nothing else would end a park
+    /// at once, the clock moves on to the next of them in place of the wait
+    /// for it. With no deadline to move on to, the thread parks until an
+    /// event or another thread ends the wait.
+    #[cold]
+    fn wait_paused(&self, main: &Main) -> io::Result<()> {
+        // As before a spin: what the pass queued goes to the kernel, and a
+        // completion that this delivers is work that no time need pass for.
+        Engine::submit(&self.engine)?;
+        if self.has_ready_tasks() || main.is_woken() {
+            return Ok(());
+        }
+        if Engine::has_work(&self.engine) {
+            // Events, or an unpark, either of which the park takes at once.
+            return Engine::park(&self.engine, None);
+        }
+        // Work from another thread, or the timers the clock has moved on
+        // to: the pass takes either next.
+        if self.shared.pending.load(Ordering::Acquire) || self.auto_advance() {
+            return Ok(());
+        }
+        Engine::park(&self.engine, None)
+    }
+
+    /// Moves a paused clock on to the wheel's next deadline and fires the
+    /// timers due then, in place of the wait for them. Returns whether it
+    /// did, which it does not with no timer in the wheel.
+    fn auto_advance(&self) -> bool {
+        let moved = self
+            .timers
+            .next_deadline()
+            .is_some_and(|deadline| self.shared.time.advance_to(deadline));
+        if moved {
+            self.fire_due();
+        }
+        moved
+    }
+
     /// Fires the timers due, once the engine's timer has said some may be.
     #[inline]
     fn fire_timers(&self) {
         if self.published.get() != WheelWake::Published(None) && Engine::wheel_fired(&self.engine) {
             self.published.set(WheelWake::Consumed);
-            // Read anew, however stale the pass's reading, and kept for the
-            // timers armed as the woken tasks run.
-            let now = Instant::now();
-            self.now.set(Some(now));
-            self.timers.fire(now, |id| {
-                self.shared
-                    .clock
-                    .get()
-                    .expect("installed remote timer")
-                    .fire(id, &self.timers, now);
-            });
+            self.fire_due();
         }
+    }
+
+    /// Fires the timers due by the clock: read anew, however stale the
+    /// pass's reading, and kept for the timers armed as the woken tasks run.
+    fn fire_due(&self) {
+        let now = self.shared.time.now();
+        self.now.set(Some(now));
+        self.timers.fire(now, |id| {
+            self.shared
+                .clock
+                .get()
+                .expect("installed remote timer")
+                .fire(id, &self.timers, now);
+        });
     }
 
     /// Moves the tasks woken on other threads into the run queue, takes in

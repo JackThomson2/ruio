@@ -9,7 +9,7 @@ use std::sync::{Arc, PoisonError, Weak};
 use std::task::{Context, Poll, Waker, ready};
 use std::time::Duration;
 
-use super::{Instant, Timers, deadline_after, foreign_callback};
+use super::{Instant, Timers, clock, foreign_callback, later};
 use crate::facade::{Mutex, MutexGuard};
 use crate::scheduler::Shared;
 use crate::wheel::{Alarm, Key};
@@ -19,7 +19,7 @@ impl Handle {
     /// Waits for `duration`, measured from this call, on this runtime's
     /// clock. See [`sleep_until`](Self::sleep_until).
     pub fn sleep(&self, duration: Duration) -> RemoteSleep {
-        self.sleep_until(deadline_after(duration))
+        self.sleep_until(later(self.shared.time.now(), duration))
     }
 
     /// Waits for an absolute deadline on this runtime. The returned future
@@ -252,7 +252,7 @@ impl RemoteClock {
     /// Take one snapshot per turn. Bound the work done while excluding
     /// producers; a changed slot not yet processed still absorbs resets.
     pub(crate) fn apply(&self, timers: &Timers) {
-        self.apply_with(timers, Instant::now);
+        self.apply_with(timers, || clock::now_on(&self.owner));
     }
 
     fn apply_with(&self, timers: &Timers, clock: impl Fn() -> Instant) {
@@ -353,9 +353,9 @@ impl RemoteSleep {
         self.deadline
     }
 
-    /// Whether the monotonic clock has reached the deadline.
+    /// Whether the runtime's clock has reached the deadline.
     pub fn is_elapsed(&self) -> bool {
-        Instant::now() >= self.deadline
+        clock::now_on(&self.owner) >= self.deadline
     }
 
     /// Moves the deadline, including after the sleep completed. If armed,
