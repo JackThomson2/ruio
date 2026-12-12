@@ -56,6 +56,7 @@ crates/
   ruio-iocp/      the I/O completion port engine of Windows; files, named pipes, TCP and UDP sockets, a pool of buffers; a proof of concept
   ruio-kqueue/    the kqueue engine of macOS, iOS and watchOS and descriptor readiness waits
   ruio-epoll/     the epoll engine of Linux, for where io_uring cannot run; no I/O yet
+  ruio-readiness/ source the readiness engines compile in common: the waits that follow a task between them
   ruio-uring/     one ring: setup, SQ/CQ, operation table, Op<T> futures, pools,
                   registered buffers and files, capability probe; the io_uring engine
   ruio-executor/  per-thread scheduler, tasks, timer wheel, thread-per-core builder
@@ -1537,6 +1538,38 @@ epoll none yet.
   which covers where the compiler's source map has each piece of the
   unit's inline assembly, `black_box`'s here, and so changes with the
   length of any source file of the crate, a comment's included.
+- **What two engines have in common is compiled into each.** The waits
+  that follow a task to whichever engine polls it (`PortableSource`,
+  `PortableWait`, `PortableReadiness`) are no kernel's own: their tables,
+  their waiters and their moves from one engine to another are the same
+  on a kqueue and on an epoll instance, over the few things they ask of
+  either. Their source is `crates/ruio-readiness/src/portable.rs`, which
+  each readiness engine's crate names as a module of its own, by its
+  path, as `ruio` does what its backends share, and compiles over what
+  its `queue` module names: the type of the queue, which has the handful
+  of functions that change what the kernel reports, and what reads the
+  kernel's events. The head of the source lists them.
+  A library generic over the queue would ask no more of an engine, but
+  generic code is compiled by the crate that uses it, not the one that
+  has it: tried so, with kqueue's names forwarding to the generic waits,
+  every crate that drops a wait compiled their cancellation again, and
+  89 of `ruio`'s functions came out as other instructions, the crate's
+  codegen units being partitioned anew around the additions. Compiled as
+  the engine's own module the waits are where they were. Of the 357
+  functions of `ruio-kqueue`'s release library for `aarch64-apple-darwin`,
+  349 have the instructions they had. The other eight are the waits': two
+  have the same instructions in another order, four differ in the stack
+  slots they use, in one test of a flag, in where a lock is let go, or in
+  the length of an error's text, which no longer names kqueue, and two,
+  `PortableReadiness::poll_event` and `set_foreign_kqueue`, are shorter,
+  finding the entered engine without a clone of its handle. The
+  libraries built on it, `ruio`, `ruio-executor` and `ruio-compat`, have
+  the instructions and the relocations they had.
+  `ruio-readiness`'s own library is empty, and no crate depends on it.
+  Its tests compile the source over a queue with no kernel behind it,
+  which keeps what it is asked as kqueue would and reports what a test
+  tells it to, so that what the engines share is tested wherever the
+  tests run.
 - **What only one engine has stays its own.** io_uring's queue sizes,
   registered files and direct descriptors, and the rings other threads
   send them to, are no part of the contract. The executor offers them

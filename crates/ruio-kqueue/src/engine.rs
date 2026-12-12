@@ -3,7 +3,8 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::io;
 use std::mem::MaybeUninit;
-use std::os::fd::OwnedFd;
+use std::ops::Deref;
+use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
 #[cfg(target_pointer_width = "64")]
 use std::ptr;
 use std::rc::{Rc, Weak};
@@ -17,6 +18,7 @@ use std::time::{Duration, Instant};
 use ruio_engine::{Backing, FastPtr};
 use ruio_engine::{Build, Engine, LocalWaker, ParkPermit, Unpark, WakeTimers, Window};
 
+use crate::Interest;
 use crate::portable::{PORTABLE, PortableWaits};
 use crate::readiness::{ADD_BATCH, Waits};
 use crate::sys::{self, Event};
@@ -747,6 +749,88 @@ impl Unpark for Unparker {
                 sys::trigger(&shared.queue)
                     .expect("failed to trigger an installed kqueue user event");
             });
+        }
+    }
+}
+
+/// The engine entered on a thread, lending the half of it that other
+/// threads may use.
+pub(crate) struct Current(Rc<Inner>);
+
+impl Deref for Current {
+    type Target = Arc<Shared>;
+
+    #[inline]
+    fn deref(&self) -> &Arc<Shared> {
+        &self.0.shared
+    }
+}
+
+/// What the waits that follow a task between engines ask of a queue: see
+/// `portable`, whose source is `ruio-readiness`'s.
+impl Shared {
+    /// A write filter left installed would report every acknowledgement of
+    /// a send, so a write's fires once.
+    pub(crate) const WRITE_ONCE: bool = true;
+
+    #[inline]
+    pub(crate) fn current() -> Option<Current> {
+        Handle::current_engine().map(Current)
+    }
+
+    #[inline]
+    pub(crate) fn arm_once(
+        &self,
+        fd: BorrowedFd<'_>,
+        interest: Interest,
+        ticket: u64,
+    ) -> io::Result<()> {
+        let flags = libc::EV_ADD | libc::EV_ONESHOT;
+        let add = sys::descriptor(fd.as_raw_fd(), interest, flags, ticket);
+        sys::change(&self.queue, add)
+    }
+
+    #[inline]
+    pub(crate) fn disarm_once(
+        &self,
+        fd: BorrowedFd<'_>,
+        interest: Interest,
+        ticket: u64,
+        fired: bool,
+    ) {
+        // A one-shot filter that has fired is in the queue no more.
+        if !fired {
+            let delete = sys::descriptor(fd.as_raw_fd(), interest, libc::EV_DELETE, ticket);
+            let _ = sys::change(&self.queue, delete);
+        }
+    }
+
+    /// A filter to each direction, whatever the other has: a read's stays,
+    /// edge-triggered, and a write's fires once.
+    #[inline]
+    pub(crate) fn watch(
+        &self,
+        fd: RawFd,
+        interest: Interest,
+        ticket: u64,
+        _other: bool,
+    ) -> io::Result<()> {
+        let flags = match interest {
+            Interest::Readable => libc::EV_ADD | libc::EV_CLEAR,
+            Interest::Writable => libc::EV_ADD | libc::EV_ONESHOT,
+        };
+        sys::change(&self.queue, sys::descriptor(fd, interest, flags, ticket))
+    }
+
+    #[inline]
+    pub(crate) fn unwatch(&self, fd: RawFd, ticket: u64, read: bool, write: bool) {
+        if read {
+            let delete = sys::descriptor(fd, Interest::Readable, libc::EV_DELETE, ticket);
+            let _ = sys::change(&self.queue, delete);
+        }
+        if write {
+            let delete = sys::descriptor(fd, Interest::Writable, libc::EV_DELETE, ticket);
+            let _ = sys::change(&self.queue, delete);
         }
     }
 }

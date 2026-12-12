@@ -3,9 +3,11 @@
 
 use std::io;
 use std::mem::MaybeUninit;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::ptr;
 use std::time::Duration;
+
+use crate::Interest;
 
 pub(crate) type Event = libc::kevent64_s;
 
@@ -55,6 +57,51 @@ pub(crate) const fn timer_stop_event() -> Event {
         flags: libc::EV_DELETE,
         ..TIMER
     }
+}
+
+/// The change to what a queue reports of `fd` in `interest` that `flags`
+/// ask for, reported with `ticket`.
+#[inline]
+pub(crate) fn descriptor(fd: RawFd, interest: Interest, flags: u16, ticket: u64) -> Event {
+    Event {
+        ident: fd as u64,
+        filter: match interest {
+            Interest::Readable => libc::EVFILT_READ,
+            Interest::Writable => libc::EVFILT_WRITE,
+        },
+        flags,
+        udata: ticket,
+        ..EMPTY
+    }
+}
+
+/// The ticket `event` was asked for with.
+#[inline]
+pub(crate) fn ticket(event: &Event) -> u64 {
+    event.udata
+}
+
+/// The direction `event` reports, if it is a descriptor's.
+#[inline]
+pub(crate) fn interest(event: &Event) -> Option<Interest> {
+    match event.filter {
+        libc::EVFILT_READ => Some(Interest::Readable),
+        libc::EVFILT_WRITE => Some(Interest::Writable),
+        _ => None,
+    }
+}
+
+/// Whether `event` reports the end of the stream.
+#[inline]
+pub(crate) fn eof(event: &Event) -> bool {
+    event.flags & libc::EV_EOF != 0
+}
+
+/// The `errno` the kernel failed with in place of what `event` was asked
+/// for, if it failed.
+#[inline]
+pub(crate) fn error(event: &Event) -> Option<i32> {
+    (event.flags & libc::EV_ERROR != 0).then_some(event.data as i32)
 }
 
 pub(crate) fn trigger(queue: &OwnedFd) -> io::Result<()> {

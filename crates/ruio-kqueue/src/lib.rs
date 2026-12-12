@@ -13,16 +13,27 @@
 
 mod engine;
 pub mod msgx;
+// The waits that follow a task between engines are `ruio-readiness`'s
+// source, compiled here over this engine's queue.
+#[path = "../../ruio-readiness/src/portable.rs"]
 mod portable;
 mod process;
 mod readiness;
 mod sys;
+#[cfg(test)]
+mod tests;
 mod udp;
+
+/// What `portable` asks of this engine, by the names it asks under.
+mod queue {
+    pub(crate) use crate::engine::Shared as Queue;
+    pub(crate) use crate::sys::{Event, eof, error, interest, ticket};
+}
 
 pub use engine::{Builder, Entered, Handle, Kqueue, Unparker};
 pub use portable::{
     Interest, PortableReadiness, PortableSource, PortableWait, ReadinessEvent,
-    clear_foreign_kqueue, set_foreign_kqueue,
+    clear_foreign as clear_foreign_kqueue, set_foreign as set_foreign_kqueue,
 };
 pub use process::ProcessQueue;
 pub use readiness::{Readiness, Registration};

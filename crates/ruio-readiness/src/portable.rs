@@ -1,17 +1,47 @@
-//! Descriptor readiness waits that follow a task to the kqueue polling it.
+//! Descriptor readiness waits that follow a task to the engine polling it.
+//!
+//! Each readiness engine's crate compiles this source as a module of its
+//! own, over its own queue, which the crate's `queue` module names:
+//!
+//! - `Queue`, the half of the engine that threads other than its own may
+//!   use. It keeps this module's [`PortableWaits`] in its `portable`
+//!   field, which its engine closes as it shuts down, and has:
+//!   - `Queue::current()`, the queue of the engine entered on the calling
+//!     thread, lent by what dereferences to its `Arc`;
+//!   - `arm_once` and `disarm_once`, which have the kernel report once
+//!     that a descriptor is ready in a direction, and take that back
+//!     before the descriptor closes, told whether it had fired;
+//!   - `watch` and `unwatch`, which have the kernel report each time a
+//!     descriptor becomes ready in a direction, and first if it is ready
+//!     already, told whether the other direction is watched, and report
+//!     no more: of every direction it watches, or of the write alone
+//!     where that is watched once;
+//!   - `Queue::WRITE_ONCE`, whether a write that is watched is reported
+//!     once and watched no more, for the wait after it to have watched
+//!     again;
+//! - `Event`, what the kernel reports of a descriptor in one direction,
+//!   which the engine hands to [`PortableWaits::deliver`] if it has a
+//!   ticket of this module's, and `ticket`, `interest`, `eof` and `error`,
+//!   which read one: the ticket it was asked for with, its direction if
+//!   it is a descriptor's, whether the stream has ended, and the `errno`
+//!   the kernel failed with instead, if it failed.
+//!
+//! So the waits are no generic code, which every crate that waits would
+//! compile again: each engine has them once, as if they were written for
+//! its queue alone.
 
 use std::io;
 use std::mem;
-use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::task::{Context, Poll, Waker};
 
-use crate::Handle;
-use crate::engine::Shared;
-use crate::sys::{self, Event};
+use crate::queue::{self, Event, Queue};
 
-/// The high bit of `udata` distinguishes portable from thread-local tickets.
+/// The high bit of a ticket tells one of this module's, whose events the
+/// engine hands to [`PortableWaits::deliver`], from one of the engine's
+/// own, for the waits that stay on its thread.
 pub(crate) const PORTABLE: u64 = 1 << 63;
 
 /// Within portable tickets, bit 62 distinguishes persistent [`PortableSource`]
@@ -21,14 +51,14 @@ const PERSISTENT: u64 = 1 << 62;
 /// Sentinel for the end of a slab's free-slot list.
 const NO_FREE: u32 = u32::MAX;
 
-/// Low 32 bits of a portable `udata` ticket hold the slab slot index.
+/// Low 32 bits of a portable ticket hold the slab slot index.
 const SLOT_MASK: u64 = u32::MAX as u64;
 
 /// Maximum 30-bit generation in bits 32..61, keeping bits 62 and 63 for tags.
 const MAX_GEN: u32 = (1 << 30) - 1;
 
-/// Low bit of `Counters::seq[0]` (`Readable`) indicates that an installed
-/// edge-triggered read filter was drained by a short stream read.
+/// Low bit of `Counters::seq[0]` (`Readable`) indicates that a read the
+/// queue watches was drained by a short stream read.
 const READ_DRAINED: u64 = 1;
 
 /// Generation increment for `Counters::seq` so bit 0 remains free for
@@ -62,13 +92,13 @@ impl Counters {
     }
 }
 
-static FOREIGN: Mutex<Weak<Shared>> = Mutex::new(Weak::new());
+static FOREIGN: Mutex<Weak<Queue>> = Mutex::new(Weak::new());
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn foreign() -> MutexGuard<'static, Weak<Shared>> {
+fn foreign() -> MutexGuard<'static, Weak<Queue>> {
     lock(&FOREIGN)
 }
 
@@ -87,25 +117,26 @@ fn ticket_gen(ticket: u64) -> u32 {
     ((ticket >> 32) & u64::from(MAX_GEN)) as u32
 }
 
-/// Designates the current kqueue to drive portable descriptor waits on threads
-/// without an entered engine. The caller must keep driving it. This setting
-/// neither starts a thread nor keeps the engine alive.
+/// Designates the queue of the engine entered on this thread to drive
+/// portable descriptor waits on threads without an entered engine. The
+/// caller must keep driving it. This setting neither starts a thread nor
+/// keeps the engine alive.
 ///
 /// Replacing or clearing the setting affects new waits. An off-runtime wait
-/// already armed on a foreign kqueue stays there until completion, cancellation
+/// already armed on a foreign queue stays there until completion, cancellation
 /// or a poll on an entered engine. Engine shutdown wakes outstanding waits.
 ///
 /// # Errors
 ///
 /// Returns `Unsupported` without changing the setting if no engine is entered.
-pub fn set_foreign_kqueue() -> io::Result<()> {
-    let handle = Handle::current().ok_or(io::ErrorKind::Unsupported)?;
-    *foreign() = Arc::downgrade(&handle.engine()?.shared);
+pub fn set_foreign() -> io::Result<()> {
+    let current = Queue::current().ok_or(io::ErrorKind::Unsupported)?;
+    *foreign() = Arc::downgrade(&current);
     Ok(())
 }
 
-/// Removes the process fallback for new waits. See [`set_foreign_kqueue`].
-pub fn clear_foreign_kqueue() {
+/// Removes the process fallback for new waits. See [`set_foreign`].
+pub fn clear_foreign() {
     *foreign() = Weak::new();
 }
 
@@ -120,14 +151,6 @@ pub enum Interest {
 
 impl Interest {
     #[inline]
-    fn filter(self) -> i16 {
-        match self {
-            Self::Readable => libc::EVFILT_READ,
-            Self::Writable => libc::EVFILT_WRITE,
-        }
-    }
-
-    #[inline]
     fn index(self) -> usize {
         match self {
             Self::Readable => 0,
@@ -136,15 +159,15 @@ impl Interest {
     }
 }
 
-/// A one-shot notification for the requested direction. EOF on the read
-/// filter can accompany unread bytes and says nothing about the write side.
+/// A one-shot notification for the requested direction. EOF on a read can
+/// accompany unread bytes and says nothing about the write side.
 #[derive(Clone, Copy, Debug)]
 pub struct ReadinessEvent {
     eof: bool,
 }
 
 impl ReadinessEvent {
-    /// Whether the filter reported `EV_EOF`.
+    /// Whether the queue reported the end of the stream.
     pub fn is_eof(self) -> bool {
         self.eof
     }
@@ -198,7 +221,7 @@ impl OneshotTable {
         let index = u32::try_from(self.slots.len())
             .ok()
             .filter(|&n| n != NO_FREE)
-            .ok_or_else(|| io::Error::other("kqueue readiness tickets exhausted"))?;
+            .ok_or_else(|| io::Error::other("readiness tickets exhausted"))?;
         self.slots.push(OneshotSlot {
             generation: 1,
             entry: OneshotEntry::Waiting(waker),
@@ -286,7 +309,7 @@ impl PersistentTable {
         let index = u32::try_from(self.slots.len())
             .ok()
             .filter(|&n| n != NO_FREE)
-            .ok_or_else(|| io::Error::other("kqueue readiness tickets exhausted"))?;
+            .ok_or_else(|| io::Error::other("readiness tickets exhausted"))?;
         self.slots.push(SourceSlot {
             generation: 1,
             entry: SourceSlotEntry::Occupied(Weak::new()),
@@ -362,8 +385,11 @@ impl PortableWaits {
         entry
     }
 
+    /// Wakes the waits that `event` is for, one with a ticket that has
+    /// [`PORTABLE`] set, which the engine took from its queue. For the
+    /// engine's thread.
     pub(crate) fn deliver(&self, event: Event) {
-        if event.udata & PERSISTENT != 0 {
+        if queue::ticket(&event) & PERSISTENT != 0 {
             self.deliver_persistent(event);
         } else {
             self.deliver_oneshot(event);
@@ -373,18 +399,17 @@ impl PortableWaits {
     fn deliver_oneshot(&self, event: Event) {
         let waker = {
             let mut table = lock(&self.oneshot);
-            let Some(slot) = table.slot_mut(event.udata) else {
-                return; // Cancelled after kevent took the event.
+            let Some(slot) = table.slot_mut(queue::ticket(&event)) else {
+                return; // Cancelled after the engine took the event.
             };
             if !matches!(slot.entry, OneshotEntry::Waiting(_)) {
                 return;
             }
-            let result = if event.flags & libc::EV_ERROR != 0 {
-                Err(event.data as i32)
-            } else {
-                Ok(ReadinessEvent {
-                    eof: event.flags & libc::EV_EOF != 0,
-                })
+            let result = match queue::error(&event) {
+                Some(errno) => Err(errno),
+                None => Ok(ReadinessEvent {
+                    eof: queue::eof(&event),
+                }),
             };
             let old = mem::replace(&mut slot.entry, OneshotEntry::Delivered(result));
             self.waiting.fetch_sub(1, Ordering::Release);
@@ -397,19 +422,17 @@ impl PortableWaits {
     }
 
     fn deliver_persistent(&self, event: Event) {
-        let source = { lock(&self.sources).get(event.udata) };
+        let source = { lock(&self.sources).get(queue::ticket(&event)) };
         let Some(source) = source else {
             return;
         };
-        let interest = match event.filter {
-            libc::EVFILT_READ => Interest::Readable,
-            libc::EVFILT_WRITE => Interest::Writable,
-            _ => return,
+        let Some(interest) = queue::interest(&event) else {
+            return;
         };
         source.deliver(
             interest,
-            event.flags & libc::EV_ERROR != 0,
-            event.flags & libc::EV_EOF != 0,
+            queue::error(&event).is_some(),
+            queue::eof(&event),
             &self.waiting,
         );
     }
@@ -458,7 +481,7 @@ impl PortableWaits {
 
 #[derive(Debug)]
 struct Armed {
-    owner: Weak<Shared>,
+    owner: Weak<Queue>,
     foreign: bool,
     original: RawFd,
     fd: OwnedFd,
@@ -471,14 +494,11 @@ impl Armed {
         self.original == fd.as_raw_fd() && self.interest == interest
     }
 
-    fn event(&self, flags: u16) -> Event {
-        Event {
-            ident: self.fd.as_raw_fd() as u64,
-            filter: self.interest.filter(),
-            flags,
-            udata: self.ticket,
-            ..sys::EMPTY
-        }
+    /// Takes the wait out of the queue it was armed on, where it has
+    /// `fired` or has not.
+    #[inline]
+    fn disarm(&self, shared: &Queue, fired: bool) {
+        shared.disarm_once(self.fd.as_fd(), self.interest, self.ticket, fired);
     }
 }
 
@@ -486,11 +506,9 @@ impl Drop for Armed {
     fn drop(&mut self) {
         if let Some(shared) = self.owner.upgrade() {
             let entry = shared.portable.remove_oneshot(self.ticket);
-            if matches!(entry, Some(OneshotEntry::Waiting(_))) {
-                // Only this wait uses the duplicate fd. A one-shot may have
-                // been dequeued already; its stale ticket cannot wake a new wait.
-                let _ = sys::change(&shared.queue, self.event(libc::EV_DELETE));
-            }
+            // Only this wait uses the duplicate fd. A one-shot may have
+            // been dequeued already; its stale ticket cannot wake a new wait.
+            self.disarm(&shared, !matches!(entry, Some(OneshotEntry::Waiting(_))));
         }
     }
 }
@@ -518,7 +536,7 @@ impl PortableReadiness {
     }
 
     /// Polls a one-shot wait on the current engine, or the configured
-    /// [foreign kqueue](set_foreign_kqueue) off-runtime. Readiness is a hint to
+    /// [foreign queue](set_foreign) off-runtime. Readiness is a hint to
     /// retry the syscall, not the syscall's result. While pending, supply the
     /// same open descriptor and direction, or drop the state to cancel it.
     /// With no live target the wait is cancelled and returns `Unsupported`.
@@ -531,7 +549,7 @@ impl PortableReadiness {
         self.poll_event(cx, fd, interest).map_ok(|_| ())
     }
 
-    /// Like [`poll_ready`](Self::poll_ready), retaining the filter's EOF
+    /// Like [`poll_ready`](Self::poll_ready), retaining the queue's EOF
     /// indication until the polling task takes the event.
     pub fn poll_event(
         &mut self,
@@ -539,8 +557,8 @@ impl PortableReadiness {
         fd: BorrowedFd<'_>,
         interest: Interest,
     ) -> Poll<io::Result<ReadinessEvent>> {
-        let polled = if let Some(engine) = Handle::current().and_then(|h| h.engine().ok()) {
-            self.poll_on(cx, fd, interest, &engine.shared, false)
+        let polled = if let Some(engine) = Queue::current() {
+            self.poll_on(cx, fd, interest, &engine, false)
         } else {
             let shared = match &self.0 {
                 Some(armed) if armed.foreign && armed.matches(fd, interest) => {
@@ -564,7 +582,7 @@ impl PortableReadiness {
         cx: &mut Context<'_>,
         fd: BorrowedFd<'_>,
         interest: Interest,
-        shared: &Arc<Shared>,
+        shared: &Arc<Queue>,
         foreign: bool,
     ) -> Poll<io::Result<ReadinessEvent>> {
         if let Some(armed) = &mut self.0
@@ -575,7 +593,7 @@ impl PortableReadiness {
             let update_needed = {
                 let mut table = shared.portable.live_oneshot()?;
                 let Some(slot) = table.slot_mut(armed.ticket) else {
-                    return Poll::Ready(Err(io::Error::other("missing portable kqueue ticket")));
+                    return Poll::Ready(Err(io::Error::other("missing portable readiness ticket")));
                 };
                 match &slot.entry {
                     OneshotEntry::Waiting(old) => {
@@ -590,11 +608,13 @@ impl PortableReadiness {
                         // The one-shot fired and its ticket is gone. Drop only
                         // the private fd, without locking the table again.
                         armed.owner = Weak::new();
+                        drop(table);
+                        armed.disarm(shared, true);
                         return Poll::Ready(result.map_err(io::Error::from_raw_os_error));
                     }
                     OneshotEntry::Free { .. } => {
                         return Poll::Ready(Err(io::Error::other(
-                            "missing portable kqueue ticket",
+                            "missing portable readiness ticket",
                         )));
                     }
                 }
@@ -606,7 +626,7 @@ impl PortableReadiness {
                     let mut table = shared.portable.live_oneshot()?;
                     let Some(slot) = table.slot_mut(armed.ticket) else {
                         return Poll::Ready(Err(io::Error::other(
-                            "missing portable kqueue ticket",
+                            "missing portable readiness ticket",
                         )));
                     };
                     match &mut slot.entry {
@@ -616,6 +636,7 @@ impl PortableReadiness {
                             table.remove(armed.ticket);
                             armed.owner = Weak::new();
                             drop(table);
+                            armed.disarm(shared, true);
                             drop(waker);
                             return Poll::Ready(result.map_err(io::Error::from_raw_os_error));
                         }
@@ -623,7 +644,7 @@ impl PortableReadiness {
                             drop(table);
                             drop(waker);
                             return Poll::Ready(Err(io::Error::other(
-                                "missing portable kqueue ticket",
+                                "missing portable readiness ticket",
                             )));
                         }
                     }
@@ -634,8 +655,8 @@ impl PortableReadiness {
         }
         self.0 = None;
 
-        // A kqueue admits one filter per (fd, direction). A private fd
-        // keeps independent operations from replacing one another's wait,
+        // A queue admits one wait per (fd, direction) at the most. A private
+        // fd keeps independent operations from replacing one another's wait,
         // and pins the registered descriptor through cancellation.
         let dup = fd.try_clone_to_owned()?;
         let waker = cx.waker().clone();
@@ -653,7 +674,7 @@ impl PortableReadiness {
             interest,
             ticket,
         };
-        if let Err(err) = sys::change(&shared.queue, armed.event(libc::EV_ADD | libc::EV_ONESHOT)) {
+        if let Err(err) = shared.arm_once(armed.fd.as_fd(), interest, ticket) {
             let _ = shared.portable.remove_oneshot(ticket);
             // Avoid a second lock/delete in `Armed::drop`.
             let mut armed = armed;
@@ -807,7 +828,7 @@ impl AttachedState {
 
 #[derive(Debug)]
 struct Attached {
-    owner: Weak<Shared>,
+    owner: Weak<Queue>,
     ticket: u64,
     /// Shared monotonic counters `[Readable, Writable]`, bumped on every
     /// delivery or close so waiters can observe completion without locking.
@@ -819,7 +840,7 @@ struct Attached {
 
 impl Attached {
     fn new(
-        shared: &Arc<Shared>,
+        shared: &Arc<Queue>,
         fd: BorrowedFd<'_>,
         counters: Arc<Counters>,
     ) -> io::Result<Arc<Self>> {
@@ -850,7 +871,7 @@ impl Attached {
     }
 
     #[inline]
-    fn is_on(&self, shared: &Arc<Shared>) -> bool {
+    fn is_on(&self, shared: &Arc<Queue>) -> bool {
         self.owner.as_ptr() == Arc::as_ptr(shared)
     }
 
@@ -867,16 +888,6 @@ impl Attached {
     #[inline]
     fn seq(&self, interest: Interest) -> u64 {
         self.counters.seq[interest.index()].load(Ordering::Acquire)
-    }
-
-    fn event(fd: RawFd, interest: Interest, flags: u16, ticket: u64) -> Event {
-        Event {
-            ident: fd as u64,
-            filter: interest.filter(),
-            flags,
-            udata: ticket,
-            ..sys::EMPTY
-        }
     }
 
     fn deliver(&self, interest: Interest, is_error: bool, is_eof: bool, waiting: &AtomicUsize) {
@@ -898,7 +909,9 @@ impl Attached {
                     state.read_waiters.take_all()
                 }
                 Interest::Writable => {
-                    state.write_armed = false;
+                    if Queue::WRITE_ONCE {
+                        state.write_armed = false;
+                    }
                     self.counters.bump_write();
                     state.write_waiters.take_all()
                 }
@@ -935,8 +948,8 @@ impl Attached {
         write_drained.wake_all();
     }
 
-    /// Removes filters from the owning kqueue and synchronously closes the
-    /// duplicate descriptor.
+    /// Has the owning queue watch the duplicate descriptor no more, and
+    /// synchronously closes it.
     fn detach(&self) {
         let (dup, read_installed, write_armed, read_drained, write_drained) = {
             let mut state = lock(&self.state);
@@ -962,19 +975,7 @@ impl Attached {
         };
         if let Some(shared) = self.owner.upgrade() {
             if let Some(fd) = &dup {
-                let raw = fd.as_raw_fd();
-                if read_installed {
-                    let _ = sys::change(
-                        &shared.queue,
-                        Self::event(raw, Interest::Readable, libc::EV_DELETE, self.ticket),
-                    );
-                }
-                if write_armed {
-                    let _ = sys::change(
-                        &shared.queue,
-                        Self::event(raw, Interest::Writable, libc::EV_DELETE, self.ticket),
-                    );
-                }
+                shared.unwatch(fd.as_raw_fd(), self.ticket, read_installed, write_armed);
             }
             lock(&shared.portable.sources).remove(self.ticket);
             let count = read_drained.len() + write_drained.len();
@@ -993,7 +994,7 @@ impl Attached {
     /// once parked in the waiter list.
     fn arm(
         &self,
-        shared: &Arc<Shared>,
+        shared: &Arc<Queue>,
         interest: Interest,
         snapshot: u64,
         cx: &mut Context<'_>,
@@ -1018,15 +1019,7 @@ impl Attached {
                 match interest {
                     Interest::Readable => {
                         if !state.read_installed {
-                            sys::change(
-                                &shared.queue,
-                                Self::event(
-                                    raw,
-                                    Interest::Readable,
-                                    libc::EV_ADD | libc::EV_CLEAR,
-                                    self.ticket,
-                                ),
-                            )?;
+                            shared.watch(raw, interest, self.ticket, state.write_armed)?;
                             state.read_installed = true;
                             self.counters.read_installed.store(true, Ordering::Release);
                         }
@@ -1040,15 +1033,7 @@ impl Attached {
                     }
                     Interest::Writable => {
                         if !state.write_armed {
-                            sys::change(
-                                &shared.queue,
-                                Self::event(
-                                    raw,
-                                    Interest::Writable,
-                                    libc::EV_ADD | libc::EV_ONESHOT,
-                                    self.ticket,
-                                ),
-                            )?;
+                            shared.watch(raw, interest, self.ticket, state.read_installed)?;
                             state.write_armed = true;
                         }
                         let id = state.alloc_id();
@@ -1118,7 +1103,8 @@ impl Attached {
                 Interest::Writable => &mut state.write_waiters,
             };
             let removed = waiters.remove(id);
-            let delete_write = if interest == Interest::Writable
+            let delete_write = if Queue::WRITE_ONCE
+                && interest == Interest::Writable
                 && state.write_armed
                 && state.write_waiters.is_empty()
             {
@@ -1134,10 +1120,7 @@ impl Attached {
                 shared.portable.waiting.fetch_sub(1, Ordering::Release);
             }
             if let Some(raw) = delete_write {
-                let _ = sys::change(
-                    &shared.queue,
-                    Self::event(raw, Interest::Writable, libc::EV_DELETE, self.ticket),
-                );
+                shared.unwatch(raw, self.ticket, false, true);
             }
         }
         drop(removed);
@@ -1156,13 +1139,14 @@ struct SourceInner {
     attached: Mutex<Option<Arc<Attached>>>,
 }
 
-/// Persistent native kqueue registration owned alongside a portable descriptor.
+/// Persistent registration with an engine's queue, owned alongside a
+/// portable descriptor.
 ///
-/// Allocates nothing and installs no kernel filter until an operation first
-/// blocks on a ruio kqueue. Once attached, reads keep an edge-triggered
-/// (`EV_CLEAR`) filter on a single duplicate descriptor so subsequent waits
+/// Allocates nothing and has the queue watch nothing until an operation
+/// first blocks on a ruio engine. Once attached, the queue watches reads
+/// edge-triggered on a single duplicate descriptor so subsequent waits
 /// avoid duplicating, adding and closing a descriptor on every `WouldBlock`.
-/// Dropping the source deletes its filters and closes the duplicate descriptor
+/// Dropping the source ends the watch and closes the duplicate descriptor
 /// synchronously.
 #[derive(Debug, Default)]
 pub struct PortableSource {
@@ -1188,19 +1172,19 @@ impl PortableSource {
         }
     }
 
-    /// Whether a `Readable` [`snapshot`](Self::snapshot) recorded that an
-    /// installed edge-triggered read filter was drained by a prior short
-    /// stream read and no subsequent readiness event has arrived.
+    /// Whether a `Readable` [`snapshot`](Self::snapshot) recorded that a
+    /// read the queue watches was drained by a prior short stream read and
+    /// no subsequent readiness event has arrived.
     #[inline]
     pub const fn is_read_drained(snapshot: u64) -> bool {
         snapshot & READ_DRAINED != 0
     }
 
     /// Records a stream read of `read` of `requested` bytes taken after
-    /// `snapshot`. When `0 < read < requested`, an edge-triggered read filter
-    /// is installed, EOF has not been reported, and no readiness event raced
-    /// the read, sets the drained hint so the next stream read can park
-    /// without issuing a redundant `WouldBlock` syscall.
+    /// `snapshot`. When `0 < read < requested`, the queue watches reads,
+    /// EOF has not been reported, and no readiness event raced the read,
+    /// sets the drained hint so the next stream read can park without
+    /// issuing a redundant `WouldBlock` syscall.
     #[inline]
     pub fn stream_read(&self, snapshot: u64, read: usize, requested: usize) {
         if read == 0 || read >= requested {
@@ -1236,7 +1220,7 @@ impl PortableSource {
     fn attach_for(
         &self,
         fd: BorrowedFd<'_>,
-        shared: &Arc<Shared>,
+        shared: &Arc<Queue>,
     ) -> io::Result<Option<Arc<Attached>>> {
         let inner = self.inner();
         let retired = {
@@ -1337,7 +1321,7 @@ impl PortableWait {
         }
     }
 
-    /// Whether this wait is currently armed on the off-runtime fallback kqueue.
+    /// Whether this wait is currently armed on the off-runtime fallback queue.
     #[inline]
     pub fn is_foreign(&self) -> bool {
         match &self.0 {
@@ -1379,9 +1363,9 @@ impl PortableWait {
         }
     }
 
-    fn resolve_target(&self) -> Option<(Arc<Shared>, bool)> {
-        if let Some(engine) = Handle::current_engine() {
-            return Some((Arc::clone(&engine.shared), false));
+    fn resolve_target(&self) -> Option<(Arc<Queue>, bool)> {
+        if let Some(engine) = Queue::current() {
+            return Some((Arc::clone(&engine), false));
         }
         if let WaitState::Attached(wait) = &self.0
             && wait.foreign
@@ -1398,12 +1382,12 @@ impl PortableWait {
         interest: Interest,
     ) -> Poll<io::Result<()>> {
         // Fast path on an entered engine: check pointer identity without cloning
-        // `Arc<Shared>`, avoiding two atomic refcount operations per wake.
-        if let Some(engine) = Handle::current_engine() {
+        // the queue's `Arc`, avoiding two atomic refcount operations per wake.
+        if let Some(engine) = Queue::current() {
             let WaitState::Attached(wait) = &mut self.0 else {
                 unreachable!();
             };
-            if wait.interest == interest && wait.attached().is_on(&engine.shared) {
+            if wait.interest == interest && wait.attached().is_on(&engine) {
                 wait.foreign = false;
                 let attached = wait.attached();
                 if attached.is_closed() {
@@ -1465,7 +1449,7 @@ impl PortableWait {
         fd: BorrowedFd<'_>,
         interest: Interest,
         snapshot: u64,
-        (shared, is_foreign): (&Arc<Shared>, bool),
+        (shared, is_foreign): (&Arc<Queue>, bool),
     ) -> Poll<io::Result<()>> {
         let attached = match mem::replace(&mut self.0, WaitState::Idle) {
             WaitState::Cached(attached)
@@ -1515,10 +1499,10 @@ impl PortableWait {
                 return Poll::Ready(Err(err));
             }
         }
-        // Fast path on an entered engine: borrow `&engine.shared` directly to
+        // Fast path on an entered engine: borrow its queue directly to
         // avoid two atomic refcount updates per `WouldBlock`.
-        if let Some(engine) = Handle::current_engine() {
-            return self.arm_on(cx, source, fd, interest, snapshot, (&engine.shared, false));
+        if let Some(engine) = Queue::current() {
+            return self.arm_on(cx, source, fd, interest, snapshot, (&engine, false));
         }
         let Some((shared, is_foreign)) = self.resolve_target() else {
             return Poll::Ready(Err(io::ErrorKind::Unsupported.into()));
@@ -1545,181 +1529,5 @@ impl PortableWait {
             self.0 = WaitState::Idle;
         }
         polled
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::os::fd::AsFd;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::task::Wake;
-
-    use ruio_engine::{Build, Engine};
-
-    use super::*;
-
-    #[derive(Default)]
-    struct Woken(AtomicBool);
-
-    impl Wake for Woken {
-        fn wake(self: Arc<Self>) {
-            self.0.store(true, Ordering::Relaxed);
-        }
-    }
-
-    #[test]
-    fn engine_shutdown_closes_admission_while_a_foreign_poll_pins_the_fd() -> io::Result<()> {
-        let engine = crate::Builder::new().build()?;
-        let pinned = engine.handle().engine()?.shared.clone();
-        {
-            let _entered = engine.enter();
-            set_foreign_kqueue()?;
-        }
-        let (reader, _writer) = io::pipe()?;
-        let woken = Arc::<Woken>::default();
-        let waker = Waker::from(woken.clone());
-        let mut cx = Context::from_waker(&waker);
-        let mut wait = PortableReadiness::new();
-        assert!(
-            wait.poll_ready(&mut cx, reader.as_fd(), Interest::Readable)
-                .is_pending()
-        );
-        drop(engine);
-        assert!(woken.0.load(Ordering::Relaxed));
-        for wait in [&mut wait, &mut PortableReadiness::new()] {
-            assert!(
-                matches!(wait.poll_ready(&mut cx, reader.as_fd(), Interest::Readable),
-                Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Unsupported)
-            );
-        }
-        drop(pinned);
-        clear_foreign_kqueue();
-        Ok(())
-    }
-
-    #[test]
-    fn persistent_source_reuses_its_read_filter_across_waits() -> io::Result<()> {
-        use std::io::{Read as _, Write as _};
-
-        let engine = crate::Builder::new().build()?;
-        let _entered = engine.enter();
-        let (mut reader, mut writer) = io::pipe()?;
-        let source = PortableSource::new();
-        let mut wait = PortableWait::new();
-        let woken = Arc::<Woken>::default();
-        let waker = Waker::from(woken.clone());
-        let mut cx = Context::from_waker(&waker);
-
-        for round in 0..4 {
-            woken.0.store(false, Ordering::Relaxed);
-            let snapshot = source.snapshot(Interest::Readable);
-            let before = sys::CHANGE_CALLS.get();
-            assert!(
-                wait.poll_after_would_block(
-                    &mut cx,
-                    &source,
-                    reader.as_fd(),
-                    Interest::Readable,
-                    snapshot,
-                )
-                .is_pending()
-            );
-            assert_eq!(
-                sys::CHANGE_CALLS.get() - before,
-                usize::from(round == 0),
-                "only the first read wait installs the persistent filter"
-            );
-            writer.write_all(b"x")?;
-            engine.park(Some(std::time::Duration::from_secs(5)))?;
-            assert!(woken.0.load(Ordering::Relaxed));
-            assert!(matches!(
-                wait.resume(&mut cx, reader.as_fd(), Interest::Readable),
-                Poll::Ready(Ok(()))
-            ));
-            let mut byte = [0];
-            reader.read_exact(&mut byte)?;
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn portable_stream_read_marks_drained_until_next_event_or_eof() -> io::Result<()> {
-        use std::io::{Read as _, Write as _};
-
-        let engine = crate::Builder::new().build()?;
-        let _entered = engine.enter();
-        let (mut reader, mut writer) = io::pipe()?;
-        let source = PortableSource::new();
-        let mut wait = PortableWait::new();
-        let woken = Arc::<Woken>::default();
-        let waker = Waker::from(woken.clone());
-        let mut cx = Context::from_waker(&waker);
-
-        // Before the read filter is installed, stream_read does not mark drained.
-        let before_install = source.snapshot(Interest::Readable);
-        source.stream_read(before_install, 1, 8);
-        assert!(!PortableSource::is_read_drained(
-            source.snapshot(Interest::Readable)
-        ));
-
-        // Arm once to install the persistent EV_CLEAR read filter.
-        assert!(
-            wait.poll_after_would_block(
-                &mut cx,
-                &source,
-                reader.as_fd(),
-                Interest::Readable,
-                before_install,
-            )
-            .is_pending()
-        );
-        writer.write_all(b"hi")?;
-        engine.park(Some(std::time::Duration::from_secs(5)))?;
-        assert!(matches!(
-            wait.resume(&mut cx, reader.as_fd(), Interest::Readable),
-            Poll::Ready(Ok(()))
-        ));
-
-        let snap = source.snapshot(Interest::Readable);
-        assert!(!PortableSource::is_read_drained(snap));
-        let mut buf = [0u8; 8];
-        let n = reader.read(&mut buf)?;
-        assert_eq!(n, 2);
-        source.stream_read(snap, n, buf.len());
-        let drained = source.snapshot(Interest::Readable);
-        assert!(PortableSource::is_read_drained(drained));
-
-        // Parking with the drained snapshot reuses the cached attachment and
-        // wakes when the next event arrives, clearing the drained hint.
-        woken.0.store(false, Ordering::Relaxed);
-        assert!(
-            wait.poll_after_would_block(
-                &mut cx,
-                &source,
-                reader.as_fd(),
-                Interest::Readable,
-                drained,
-            )
-            .is_pending()
-        );
-        writer.write_all(b"!")?;
-        drop(writer);
-        engine.park(Some(std::time::Duration::from_secs(5)))?;
-        assert!(woken.0.load(Ordering::Relaxed));
-        assert!(matches!(
-            wait.resume(&mut cx, reader.as_fd(), Interest::Readable),
-            Poll::Ready(Ok(()))
-        ));
-
-        // Once EOF has been delivered, a short read must not mark drained.
-        let eof_snap = source.snapshot(Interest::Readable);
-        assert!(!PortableSource::is_read_drained(eof_snap));
-        let n = reader.read(&mut buf)?;
-        assert_eq!(n, 1);
-        source.stream_read(eof_snap, n, buf.len());
-        assert!(!PortableSource::is_read_drained(
-            source.snapshot(Interest::Readable)
-        ));
-        Ok(())
     }
 }
