@@ -361,3 +361,60 @@ fn blocking_lock_multi_thread_contention_and_tls_teardown() {
     t.join().unwrap();
     assert_eq!(*m2.try_lock().unwrap(), 1);
 }
+
+#[test]
+fn panicking_waker_clone_restores_state_and_unlocks_queue() {
+    use std::task::{RawWaker, RawWakerVTable};
+
+    unsafe fn panic_clone(_: *const ()) -> RawWaker {
+        panic!("waker clone panicked");
+    }
+    unsafe fn noop(_: *const ()) {}
+
+    static PANIC_VTABLE: RawWakerVTable = RawWakerVTable::new(panic_clone, noop, noop, noop);
+    // SAFETY: `PANIC_VTABLE` functions are valid for a null data pointer; `clone`
+    // panics intentionally and the other hooks are no-ops.
+    let bad_waker = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &PANIC_VTABLE)) };
+
+    // Case 1: first waiter (`old == LOCKED`, queue empty) panics in `waker.clone()`.
+    let m = Mutex::new(1u32);
+    let held = m.try_lock().unwrap();
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut fut = std::pin::pin!(m.lock());
+        let mut cx = Context::from_waker(&bad_waker);
+        let _ = fut.as_mut().poll(&mut cx);
+    }));
+    assert!(res.is_err());
+    assert_eq!(m.core.state.load(Ordering::Acquire), LOCKED);
+    drop(held);
+    assert_eq!(m.core.state.load(Ordering::Acquire), UNLOCKED);
+    assert_eq!(*m.try_lock().unwrap(), 1);
+
+    // Case 2: second waiter (`may_have_waiters() == true`) panics in `waker.clone()`.
+    let held = m.try_lock().unwrap();
+    let mut first = std::pin::pin!(m.lock());
+    let mut noop_cx = Context::from_waker(Waker::noop());
+    assert!(first.as_mut().poll(&mut noop_cx).is_pending());
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut second = std::pin::pin!(m.lock());
+        let mut cx = Context::from_waker(&bad_waker);
+        let _ = second.as_mut().poll(&mut cx);
+    }));
+    assert!(res.is_err());
+    assert_eq!(m.core.state.load(Ordering::Acquire), CONTENDED);
+    drop(held);
+    let Poll::Ready(guard) = first.as_mut().poll(&mut noop_cx) else {
+        panic!("first waiter should still receive handoff");
+    };
+    assert_eq!(*guard, 1);
+    drop(guard);
+    assert_eq!(m.core.state.load(Ordering::Acquire), UNLOCKED);
+}
+
+#[test]
+fn header_size_stays_three_words() {
+    assert_eq!(
+        std::mem::size_of::<Mutex<()>>(),
+        3 * std::mem::size_of::<usize>()
+    );
+}

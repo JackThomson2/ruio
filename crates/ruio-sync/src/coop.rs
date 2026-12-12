@@ -115,6 +115,47 @@ pub fn poll_proceed(cx: &mut Context<'_>) -> Poll<Proceed> {
     }
 }
 
+/// Fast single-read cooperative check for primitives whose work between
+/// checking and spending the step cannot alter the thread-local budget.
+#[inline(always)]
+pub(crate) fn poll_step(cx: &mut Context<'_>) -> Poll<Step> {
+    let left = LEFT.get();
+    if left == SPENT {
+        std::hint::cold_path();
+        cx.waker().wake_by_ref();
+        return Poll::Pending;
+    }
+    #[cfg(feature = "tokio-coop")]
+    {
+        let tokio = ready!(tokio::task::coop::poll_proceed(cx));
+        Poll::Ready(Step { left, tokio })
+    }
+    #[cfg(not(feature = "tokio-coop"))]
+    {
+        Poll::Ready(Step { left })
+    }
+}
+
+/// A step checked with [`poll_step`], carrying the cached budget byte so
+/// [`Step::made_progress`] does not reload `LEFT` across an atomic barrier.
+#[must_use = "a step is spent with `made_progress`, or dropped unspent"]
+pub(crate) struct Step {
+    left: u8,
+    #[cfg(feature = "tokio-coop")]
+    tokio: tokio::task::coop::RestoreOnPending,
+}
+
+impl Step {
+    #[inline(always)]
+    pub(crate) fn made_progress(self) {
+        if self.left > SPENT {
+            LEFT.set(self.left - 1);
+        }
+        #[cfg(feature = "tokio-coop")]
+        self.tokio.made_progress();
+    }
+}
+
 /// Whether the poll may still take a step. Once it may not, every primitive
 /// asked is `Pending` whatever it holds, so a combinator that finds its
 /// futures pending cannot tell from them which are ready; it can tell from

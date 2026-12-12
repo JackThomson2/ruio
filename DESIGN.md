@@ -3359,7 +3359,7 @@ sketch's `send_all(chunk).timeout(d)` is `write_all(chunk).timeout(d)`;
   observing a completed generation. These assume the acquire/release
   contract of the internal wait-list lock; separate models run the real
   adaptive lock and its reader-to-writer handoff. `Mutex` locks its
-  queue with a bit of its own state word, which its models run as it
+  queue in its own state word, which its models run as it
   is, but with an exchange where the native build publishes the
   state with a plain store. The executor's models
   run a real runtime on a modelled park engine, with another thread on
