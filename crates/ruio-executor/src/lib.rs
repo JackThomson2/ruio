@@ -60,6 +60,7 @@ thread pool (`blocking`, `spawn_blocking`) is omitted."
 //! can read without being handed it, which each task finds its own of.
 //! [`pin!`] pins a future in the place it is made in, for a `select!` that
 //! polls it by reference from one turn of a loop to the next.
+//! [`poll!`] polls a future once without waiting for it to finish.
 //!
 //! ```
 //! use std::time::Duration;
@@ -99,6 +100,7 @@ mod join_set;
 #[cfg(all(test, ruio_loom))]
 mod loom_support;
 mod pin;
+mod poll;
 mod qos;
 mod runtime;
 mod scheduler;

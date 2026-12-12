@@ -1,10 +1,6 @@
 //! `pin!`: values pinned in the place they are made in.
 
-use std::future::{Future, poll_fn};
-use std::pin::Pin;
-use std::task::Poll;
-
-use ruio_executor::{Runtime, pin, yield_now};
+use ruio_executor::{Runtime, pin, poll, yield_now};
 
 /// `value`, a turn of the scheduler later.
 async fn after_a_yield(value: u32) -> u32 {
@@ -16,10 +12,6 @@ async fn after_a_yield(value: u32) -> u32 {
 /// through `&mut` leaves the future there for the next to go on from.
 #[test]
 fn each_name_is_a_pinned_reference() {
-    async fn poll_once<F: Future + Unpin>(future: &mut F) -> Poll<F::Output> {
-        poll_fn(|cx| Poll::Ready(Pin::new(&mut *future).poll(cx))).await
-    }
-
     Runtime::new().unwrap().block_on(async {
         pin! {
             let first = after_a_yield(1);
@@ -29,8 +21,8 @@ fn each_name_is_a_pinned_reference() {
         let fourth = after_a_yield(4);
         pin!(third, fourth,);
 
-        assert!(poll_once(&mut first).await.is_pending());
-        assert!(poll_once(&mut third).await.is_pending());
+        assert!(poll!(&mut first).is_pending());
+        assert!(poll!(&mut third).is_pending());
         assert_eq!(first.await, 1);
         assert_eq!(second.await, 2);
         assert_eq!(third.await, 3);
