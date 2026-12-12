@@ -303,6 +303,51 @@ fn main() {
         );
     }
 
+    // Encode two fields per record with no heap allocation on either side.
+    let count = 1 << 19;
+    let encoded = (0..count as u64)
+        .flat_map(|i| [i, !i])
+        .flat_map(u64::to_le_bytes)
+        .collect::<Vec<_>>();
+    compare(
+        "16 B encode",
+        count,
+        encoded,
+        || {
+            run(async {
+                let mut writer = BufWriter::with_capacity(
+                    CAP,
+                    Sink(RefCell::new(Vec::with_capacity(count * 16))),
+                );
+                for i in 0..count as u64 {
+                    writer
+                        .write_record(16, |dst| {
+                            dst[..8].copy_from_slice(&i.to_le_bytes());
+                            dst[8..].copy_from_slice(&(!i).to_le_bytes());
+                            Ok(())
+                        })
+                        .await?;
+                }
+                writer.flush().await?;
+                Ok(writer.into_inner().0.into_inner())
+            })
+        },
+        || {
+            run(async {
+                let mut writer =
+                    tokio_io::BufWriter::with_capacity(CAP, Vec::with_capacity(count * 16));
+                for i in 0..count as u64 {
+                    let mut record = [0; 16];
+                    record[..8].copy_from_slice(&i.to_le_bytes());
+                    record[8..].copy_from_slice(&(!i).to_le_bytes());
+                    writer.write_all(&record).await?;
+                }
+                writer.flush().await?;
+                Ok(writer.into_inner())
+            })
+        },
+    );
+
     let record = b"0123456789abcdef".as_slice();
     let calls = 1 << 19;
     let repeated = record.repeat(calls);

@@ -373,6 +373,36 @@ fn failed_drain_preserves_only_unwritten_bytes_and_returns_the_new_input() {
 }
 
 #[test]
+fn direct_records_commit_only_on_success() {
+    futures_executor::block_on(async {
+        let mut writer = BufWriter::with_capacity(6, Sink::new(2));
+        writer.write_bytes(b"abc").await.unwrap();
+        let err = writer.write_record(7, |_| Ok(())).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let err = writer
+            .write_record(3, |dst| {
+                dst[0] = 1;
+                Err(ErrorKind::InvalidData.into())
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert_eq!(writer.get_ref().writes.get(), 0);
+        assert_eq!(writer.buffer(), b"abc");
+        writer
+            .write_record(4, |dst| {
+                assert_eq!(dst, &[0; 4]);
+                dst.copy_from_slice(b"1234");
+                Ok(())
+            })
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+        assert_eq!(writer.into_inner().data.into_inner(), b"abc1234");
+    });
+}
+
+#[test]
 fn cancelled_flush_can_resume_after_a_short_write() {
     struct Pause(Sink, Cell<bool>);
 

@@ -29,29 +29,28 @@ pub struct BufWriter<W> {
 // free memory the kernel still holds, or lose the writer's pending bytes.
 #[derive(Clone, Debug)]
 struct Batch {
-    bytes: Rc<Vec<u8>>,
+    // Bytes before `sent` were acknowledged. Only [sent, end) belongs
+    // to the next submission. Publishing a record means advancing end.
+    bytes: Rc<[u8]>,
     sent: usize,
+    end: usize,
 }
 
 impl Batch {
     fn pending(&self) -> &[u8] {
-        &self.bytes[self.sent..]
+        &self.bytes[self.sent..self.end]
     }
 
     #[inline]
     fn room(&self) -> usize {
-        self.bytes.capacity() - self.bytes.len()
+        self.bytes.len() - self.end
     }
 
     #[inline]
     fn append(&mut self, bytes: &[u8]) {
-        let capacity = self.bytes.capacity();
-        let dst = Rc::make_mut(&mut self.bytes);
-        // A cancelled submission may still own the old allocation.
-        if dst.capacity() < capacity {
-            dst.reserve_exact(capacity - dst.len());
-        }
-        dst.extend_from_slice(bytes);
+        let end = self.end + bytes.len();
+        Rc::make_mut(&mut self.bytes)[self.end..end].copy_from_slice(bytes);
+        self.end = end;
     }
 }
 
@@ -83,7 +82,8 @@ impl<W> BufWriter<W> {
         Self {
             inner,
             batch: RefCell::new(Batch {
-                bytes: Rc::new(Vec::with_capacity(capacity.max(1))),
+                bytes: vec![0; capacity.max(1)].into(),
+                end: 0,
                 sent: 0,
             }),
         }
@@ -111,11 +111,36 @@ impl<W> BufWriter<W> {
 
     /// Size of the write buffer in bytes.
     pub fn capacity(&mut self) -> usize {
-        self.batch.get_mut().bytes.capacity()
+        self.batch.get_mut().bytes.len()
     }
 }
 
 impl<W: AsyncWrite> BufWriter<W> {
+    /// Encodes exactly `len` bytes directly into a zeroed slice of the
+    /// buffer. If necessary, flushes older bytes before invoking `encode`.
+    /// An encoder error or panic discards just the new record. Records
+    /// larger than the capacity return `InvalidInput` without flushing.
+    #[inline]
+    pub async fn write_record(
+        &mut self,
+        len: usize,
+        encode: impl FnOnce(&mut [u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let batch = self.batch.get_mut();
+        if len > batch.bytes.len() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        if len > batch.room() {
+            Flush::new(&self.inner, &mut *batch).await?;
+        }
+        let end = batch.end + len;
+        let dst = &mut Rc::make_mut(&mut batch.bytes)[batch.end..end];
+        dst.fill(0);
+        encode(dst)?;
+        batch.end = end;
+        Ok(())
+    }
+
     /// Copies all of a borrowed slice into the writer. On error or
     /// cancellation, a prefix may have been buffered or sent. For large writes
     /// prefer [`AsyncWrite::write_all`] to avoid the copy.
@@ -180,11 +205,7 @@ impl<W: AsyncWrite, G: std::ops::DerefMut<Target = Batch>> Future for Flush<'_, 
             }
             batch.sent += n;
         }
-        if let Some(bytes) = Rc::get_mut(&mut batch.bytes) {
-            bytes.clear();
-        } else {
-            batch.bytes = Rc::new(Vec::with_capacity(batch.bytes.capacity()));
-        }
+        batch.end = 0;
         batch.sent = 0;
         Poll::Ready(Ok(()))
     }
@@ -246,7 +267,7 @@ impl<W: AsyncWrite, B: IoBuf> Future for BufferedWrite<'_, W, B> {
             let Ok(mut batch) = writer.batch.try_borrow_mut() else {
                 return Poll::Ready((Err(io::ErrorKind::AlreadyExists.into()), buf));
             };
-            if buf.bytes_init() < batch.bytes.capacity() && buf.bytes_init() <= batch.room() {
+            if buf.bytes_init() < batch.bytes.len() && buf.bytes_init() <= batch.room() {
                 return Poll::Ready(copy_into(&mut batch, buf));
             }
             *state = Write::Drain(Flush::new(&writer.inner, batch), Some(buf));
@@ -260,7 +281,7 @@ impl<W: AsyncWrite, B: IoBuf> Future for BufferedWrite<'_, W, B> {
                 return Poll::Ready((Err(err), buf));
             }
             let mut guard = flush.batch.take().expect("writer held while flushing");
-            if buf.bytes_init() < guard.bytes.capacity() {
+            if buf.bytes_init() < guard.bytes.len() {
                 let output = copy_into(&mut guard, buf);
                 *state = Write::Done;
                 return Poll::Ready(output);
@@ -382,6 +403,16 @@ impl<S: AsyncRead> BufStream<S> {
 }
 
 impl<S: AsyncWrite> BufStream<S> {
+    /// Encodes one fixed-size record. See [`BufWriter::write_record`].
+    #[inline]
+    pub fn write_record(
+        &mut self,
+        len: usize,
+        encode: impl FnOnce(&mut [u8]) -> io::Result<()>,
+    ) -> impl Future<Output = io::Result<()>> {
+        self.0.get_mut().write_record(len, encode)
+    }
+
     /// Buffers all of a borrowed slice.
     #[inline]
     pub fn write_bytes(&mut self, bytes: &[u8]) -> impl Future<Output = io::Result<()>> {
