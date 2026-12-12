@@ -249,6 +249,18 @@ fn cancelled_refill_releases_the_window_and_preserves_a_line_prefix() {
         let mut lines = reader.lines();
         assert!(std::pin::pin!(lines.next_line()).poll(&mut cx).is_pending());
         assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("prefix"));
+
+        let source = Pause(Pieces::new(b"more\n".to_vec(), 3), Cell::new(false));
+        let mut reader = BufReader::new(source);
+        let mut dst = String::from("preserved:");
+        assert!(
+            std::pin::pin!(reader.read_line(&mut dst))
+                .poll(&mut cx)
+                .is_pending()
+        );
+        assert_eq!(dst, "preserved:");
+        assert_eq!(reader.read_line(&mut dst).await.unwrap(), 2);
+        assert_eq!(dst, "preserved:e\n");
     });
 }
 

@@ -77,6 +77,41 @@ impl Window {
         (Ok(n), dst)
     }
 
+    // None means we must save the prefix before refilling. An empty
+    // window just after a refill is EOF, represented by the empty line.
+    #[inline]
+    fn line_len(&self) -> Option<usize> {
+        if self.unread().is_empty() {
+            Some(0)
+        } else {
+            memchr(b'\n', self.unread()).map(|i| i + 1)
+        }
+    }
+
+    #[inline]
+    fn take_text(&mut self, len: usize) -> io::Result<&str> {
+        let start = self.pos;
+        self.pos += len;
+        let line = &self.bytes[start..self.pos];
+        if *self.ascii.get_or_insert_with(|| ascii(&self.bytes)) {
+            // SAFETY: the entire window is ASCII and immutable until
+            // take resets the flag before refill.
+            return Ok(unsafe { str::from_utf8_unchecked(line) });
+        }
+        utf8(line)
+    }
+
+    async fn finish_line<R: AsyncRead>(
+        &mut self,
+        inner: &R,
+        capacity: usize,
+        dst: &mut Vec<u8>,
+    ) -> io::Result<()> {
+        dst.extend_from_slice(self.unread());
+        self.pos = self.bytes.len();
+        self.append_until(inner, capacity, b'\n', dst).await
+    }
+
     #[inline]
     async fn ensure_data<R: AsyncRead>(&mut self, inner: &R, capacity: usize) -> io::Result<()> {
         if self.unread().is_empty() {
@@ -200,25 +235,12 @@ impl<R: AsyncRead> BufReader<R> {
     pub async fn read_line_ref(&mut self) -> io::Result<&str> {
         let window = self.window.get_mut();
         window.ensure_data(&self.inner, self.capacity).await?;
-        let start = window.pos;
-        if let Some(i) = memchr(b'\n', window.unread()) {
-            window.pos += i + 1;
-            let line = &window.bytes[start..window.pos];
-            if *window.ascii.get_or_insert_with(|| ascii(&window.bytes)) {
-                // SAFETY: the entire window was ASCII at the first line.
-                // It is immutable until take resets the flag before refill.
-                return Ok(unsafe { str::from_utf8_unchecked(line) });
-            }
-            return utf8(line);
-        }
-        if window.unread().is_empty() {
-            return Ok("");
+        if let Some(n) = window.line_len() {
+            return window.take_text(n);
         }
         self.spill.clear();
-        self.spill.extend_from_slice(window.unread());
-        window.pos = window.bytes.len();
         window
-            .append_until(&self.inner, self.capacity, b'\n', &mut self.spill)
+            .finish_line(&self.inner, self.capacity, &mut self.spill)
             .await?;
         utf8(&self.spill)
     }
@@ -228,9 +250,55 @@ impl<R: AsyncRead> BufReader<R> {
     /// Cancellation has the same effect as for [`read_line_ref`](Self::read_line_ref).
     #[inline]
     pub async fn read_line(&mut self, dst: &mut String) -> io::Result<usize> {
-        let line = self.read_line_ref().await?;
-        dst.push_str(line);
-        Ok(line.len())
+        let window = self.window.get_mut();
+        window.ensure_data(&self.inner, self.capacity).await?;
+        if let Some(n) = window.line_len() {
+            dst.push_str(window.take_text(n)?);
+            return Ok(n);
+        }
+
+        // The window ends inside the record, possibly in the middle of
+        // a code point. Accumulate directly in the caller's allocation.
+        let mut append = Append::new(dst);
+        window
+            .finish_line(&self.inner, self.capacity, &mut append.bytes)
+            .await?;
+        append.commit()
+    }
+}
+
+// Keep an incomplete suffix out of the String even if the future is
+// forgotten. Drop rolls back to the last valid prefix on cancellation,
+// a read error, or invalid UTF-8.
+struct Append<'a> {
+    dst: &'a mut String,
+    bytes: Vec<u8>,
+    valid: usize,
+}
+
+impl<'a> Append<'a> {
+    fn new(dst: &'a mut String) -> Self {
+        let bytes = mem::take(dst).into_bytes();
+        Self {
+            dst,
+            valid: bytes.len(),
+            bytes,
+        }
+    }
+
+    fn commit(mut self) -> io::Result<usize> {
+        let n = utf8(&self.bytes[self.valid..])?.len();
+        self.valid += n;
+        Ok(n)
+    }
+}
+
+impl Drop for Append<'_> {
+    fn drop(&mut self) {
+        self.bytes.truncate(self.valid);
+        // SAFETY: only appended bytes can be invalid and commit advances
+        // valid only after checking the entire suffix.
+        *self.dst = unsafe { String::from_utf8_unchecked(mem::take(&mut self.bytes)) };
     }
 }
 
