@@ -52,13 +52,15 @@ impl RawMutex {
 
     #[inline(never)]
     fn lock_slow(&self) {
-        // Space the reads far enough apart for a short critical section
-        // and a reacquisition, then park rather than spin indefinitely.
+        // Space out reads even if yielding is a no-op. Give a descheduled
+        // owner a chance to run before competing for its cache line again.
+        // Bound both the spins and yields before registering a sleeper.
         #[cfg(not(any(miri, all(test, ruio_loom))))]
-        for pauses in [32, 64, 128, 256] {
+        for pauses in [16, 32, 64, 128, 256] {
             for _ in 0..pauses {
                 std::hint::spin_loop();
             }
+            std::thread::yield_now();
             if self.state.load(Ordering::Relaxed) == UNLOCKED && self.try_lock() {
                 return;
             }
