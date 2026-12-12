@@ -459,6 +459,56 @@ fn cancelled_flush_can_resume_after_a_short_write() {
 }
 
 #[test]
+fn borrowed_writes_drain_the_prefix_and_retry_only_the_suffix() {
+    struct Short(Sink, Cell<usize>);
+    impl AsyncWrite for Short {
+        type Write<'a, B: IoBuf> = std::future::Ready<BufResult<usize, B>>;
+
+        fn write<B: IoBuf>(&self, buf: B) -> Self::Write<'_, B> {
+            self.0.write(buf)
+        }
+
+        async fn write_borrowed(&self, bytes: &[u8]) -> Option<io::Result<usize>> {
+            self.1.set(self.1.get() + 1);
+            let n = self.0.chunk.min(bytes.len());
+            self.0.data.borrow_mut().extend_from_slice(&bytes[..n]);
+            Some(Ok(n))
+        }
+    }
+
+    futures_executor::block_on(async {
+        let sink = Short(Sink::new(2), Cell::new(0));
+        let mut writer = BufWriter::with_capacity(4, &sink);
+        writer.write_bytes(b"ab").await.unwrap();
+        writer.write_bytes(b"cdefghi").await.unwrap();
+        assert_eq!(sink.1.get(), 2);
+        assert_eq!(writer.buffer(), b"ghi");
+        writer.flush().await.unwrap();
+        assert_eq!(*sink.0.data.borrow(), b"abcdefghi");
+
+        let mut writer = BufWriter::with_capacity(2, Short(Sink::new(0), Cell::new(0)));
+        assert_eq!(
+            writer.write_bytes(b"xy").await.unwrap_err().kind(),
+            ErrorKind::WriteZero
+        );
+    });
+}
+
+#[test]
+fn borrowed_tcp_write_follows_pending_output() {
+    ruio::Runtime::new().unwrap().block_on(async {
+        let (client, server) = tcp_pair().await.unwrap();
+        let mut writer = BufWriter::with_capacity(8, client);
+        writer.write_bytes(b"head").await.unwrap();
+        writer.write_bytes(b"123456789").await.unwrap();
+        writer.flush().await.unwrap();
+        let (result, bytes) = within(fill(&server, Vec::with_capacity(13))).await;
+        result.unwrap();
+        assert_eq!(bytes, b"head123456789");
+    });
+}
+
+#[test]
 fn buffered_stream_keeps_input_and_output_independent() {
     ruio::Runtime::new().unwrap().block_on(async {
         let (client, server) = tcp_pair().await.unwrap();

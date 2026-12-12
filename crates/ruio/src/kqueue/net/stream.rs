@@ -341,6 +341,19 @@ macro_rules! stream_io {
             fn write<B: IoBuf>(&self, buf: B) -> Write<'_, B> {
                 self.write(buf)
             }
+
+            async fn write_borrowed(&self, bytes: &[u8]) -> Option<io::Result<usize>> {
+                // Use the owned path's write-behind ordering, readiness
+                // wait and cooperative budget. Only send borrows the data.
+                let mut op = Operation::new(&self.registration, ()).after(&self.behind);
+                let (result, ()) = std::future::poll_fn(|cx| {
+                    op.poll_with(cx, Interest::Writable, |socket, ()| {
+                        send_from(socket, bytes, 0)
+                    })
+                })
+                .await;
+                Some(result)
+            }
         }
     };
 }

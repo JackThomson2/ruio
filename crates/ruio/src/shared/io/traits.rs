@@ -87,6 +87,15 @@ pub trait AsyncWrite {
     /// and hands it back with how many it wrote.
     fn write<B: IoBuf>(&self, buf: B) -> Self::Write<'_, B>;
 
+    /// Optional direct path for a large borrowed slice. A writer which
+    /// can send without retaining the memory returns `Some` with the same
+    /// progress rules as `write`. `None` means no bytes were consumed:
+    /// the caller should stage the input in an owned buffer instead.
+    #[inline]
+    fn write_borrowed(&self, _bytes: &[u8]) -> impl Future<Output = Option<io::Result<usize>>> {
+        std::future::ready(None)
+    }
+
     /// Writes all of `buf`'s initialized bytes, one write after another;
     /// see [`WriteAll`].
     #[inline]
@@ -120,6 +129,11 @@ impl<T: AsyncWrite + ?Sized> AsyncWrite for &T {
     fn write<B: IoBuf>(&self, buf: B) -> Self::Write<'_, B> {
         T::write(self, buf)
     }
+
+    #[inline]
+    fn write_borrowed(&self, bytes: &[u8]) -> impl Future<Output = Option<io::Result<usize>>> {
+        T::write_borrowed(self, bytes)
+    }
 }
 
 impl<T: AsyncRead + ?Sized> AsyncRead for Rc<T> {
@@ -144,6 +158,11 @@ impl<T: AsyncWrite + ?Sized> AsyncWrite for Rc<T> {
     fn write<B: IoBuf>(&self, buf: B) -> Self::Write<'_, B> {
         T::write(self, buf)
     }
+
+    #[inline]
+    fn write_borrowed(&self, bytes: &[u8]) -> impl Future<Output = Option<io::Result<usize>>> {
+        T::write_borrowed(self, bytes)
+    }
 }
 
 impl<T: AsyncRead + ?Sized> AsyncRead for Box<T> {
@@ -167,6 +186,11 @@ impl<T: AsyncWrite + ?Sized> AsyncWrite for Box<T> {
     #[inline]
     fn write<B: IoBuf>(&self, buf: B) -> Self::Write<'_, B> {
         T::write(self, buf)
+    }
+
+    #[inline]
+    fn write_borrowed(&self, bytes: &[u8]) -> impl Future<Output = Option<io::Result<usize>>> {
+        T::write_borrowed(self, bytes)
     }
 }
 

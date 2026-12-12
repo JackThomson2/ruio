@@ -141,12 +141,38 @@ impl<W: AsyncWrite> BufWriter<W> {
         Ok(())
     }
 
-    /// Copies all of a borrowed slice into the writer. On error or
+    /// Writes a borrowed slice, bypassing the buffer for large inputs
+    /// when the sink supports direct borrowed writes. On error or
     /// cancellation, a prefix may have been buffered or sent. For large writes
     /// prefer [`AsyncWrite::write_all`] to avoid the copy.
     #[inline]
-    pub async fn write_bytes(&mut self, mut bytes: &[u8]) -> io::Result<()> {
+    pub async fn write_bytes(&mut self, bytes: &[u8]) -> io::Result<()> {
         let batch = self.batch.get_mut();
+        if bytes.len() < batch.room() {
+            batch.append(bytes);
+            return Ok(());
+        }
+        self.write_overflow(bytes).await
+    }
+
+    #[inline(never)]
+    async fn write_overflow(&mut self, mut bytes: &[u8]) -> io::Result<()> {
+        let batch = self.batch.get_mut();
+        if bytes.len() >= batch.bytes.len() {
+            if !batch.pending().is_empty() {
+                Flush::new(&self.inner, &mut *batch).await?;
+            }
+            while bytes.len() >= batch.bytes.len() {
+                let Some(result) = self.inner.write_borrowed(bytes).await else {
+                    break;
+                };
+                let n = result?;
+                if n == 0 {
+                    return Err(io::ErrorKind::WriteZero.into());
+                }
+                bytes = bytes.get(n..).ok_or(io::ErrorKind::InvalidData)?;
+            }
+        }
         while bytes.len() > batch.room() {
             let (head, tail) = bytes.split_at(batch.room());
             batch.append(head);

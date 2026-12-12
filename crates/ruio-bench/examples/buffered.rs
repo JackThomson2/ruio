@@ -48,6 +48,11 @@ struct Sink(RefCell<Vec<u8>>);
 impl AsyncWrite for Sink {
     type Write<'a, B: IoBuf> = Ready<BufResult<usize, B>>;
 
+    async fn write_borrowed(&self, bytes: &[u8]) -> Option<io::Result<usize>> {
+        self.0.borrow_mut().extend_from_slice(bytes);
+        Some(Ok(bytes.len()))
+    }
+
     fn write<B: IoBuf>(&self, buf: B) -> Self::Write<'_, B> {
         let n = buf.bytes_init();
         // SAFETY: a drain holds the initialized bytes throughout the copy.
