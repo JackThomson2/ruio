@@ -1,4 +1,4 @@
-//! Portable descriptor waits use the current kqueue or the configured fallback.
+//! One portable wait per direction, on the current engine or its fallback.
 
 use std::io;
 pub(super) use std::os::fd::AsFd as Descriptor;
@@ -6,20 +6,18 @@ use std::os::fd::BorrowedFd;
 use std::sync::OnceLock;
 use std::task::{Context, Poll};
 
-use ruio_kqueue::{Interest as Filter, PortableReadiness};
-
 use super::{Interest, POLLIN, POLLOUT};
 use crate::io::descriptor::{DescriptorKind, nonblocking};
+use crate::io::engine::{Interest as Filter, PortableReadiness};
 
-// Private cache bits, never passed to poll(2). Darwin's POLLHUP does not
-// distinguish the direction that reported EOF; the two kqueue filters do.
+// Private cache bits, never passed to poll(2). Each direction reports its
+// own end of stream, unlike POLLHUP.
 pub(super) const POLLRDHUP: u32 = 1 << 16;
 pub(super) const POLLWRHUP: u32 = 1 << 17;
 pub(super) type Fd<'a> = BorrowedFd<'a>;
 
-/// Whether lending the owner mutably, when it may be replaced, discards
-/// the waits and hints kept for its descriptor: on kqueue it does, and the
-/// next wait checks the replacement's descriptor and interests again.
+/// Lending the owner mutably discards its waits and hints. The next
+/// wait checks the replacement's descriptor and interests again.
 pub(super) const RESETS_WHEN_LENT: bool = true;
 
 /// The interests the descriptor supports, found as it first waits.
@@ -37,7 +35,7 @@ pub(super) fn check_interest(
     if interest.is_priority() || interest.is_error() {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "kqueue descriptor waits support read and write interests",
+            "descriptor waits support read and write interests",
         ));
     }
     let supported = match supported.get() {
@@ -62,6 +60,7 @@ fn supported_interests(fd: Fd<'_>) -> io::Result<Interest> {
             nonblocking(fd)?;
             Ok(Interest::READABLE | Interest::WRITABLE)
         }
+        #[cfg(ruio_kqueue)]
         DescriptorKind::Kqueue => Ok(Interest::READABLE),
         DescriptorKind::Other => Err(io::Error::new(
             io::ErrorKind::Unsupported,

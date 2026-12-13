@@ -8,21 +8,21 @@ use socket2::SockRef;
 
 use super::{Flush, behind::Behind, poll_retry};
 use crate::buf::BufResult;
-use crate::io::kqueue_op;
+use crate::io::readiness_op;
 
-pub(super) use kqueue_op::Deadline;
+pub(super) use readiness_op::Deadline;
 
 /// A socket operation that can also wait for a preceding detached write.
 #[derive(Debug)]
 pub(super) struct Operation<'a, B> {
-    op: kqueue_op::Operation<'a, B>,
+    op: readiness_op::Operation<'a, B>,
     gate: Option<Flush<'a>>,
 }
 
 impl<'a, B> Operation<'a, B> {
     pub(super) fn new(registration: &'a Registration, buf: B) -> Self {
         Self {
-            op: kqueue_op::Operation::new(registration, buf),
+            op: readiness_op::Operation::new(registration, buf),
             gate: None,
         }
     }

@@ -1,36 +1,9 @@
 use std::ffi::CStr;
 use std::io;
-use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::sync::OnceLock;
 
-fn flags(fd: BorrowedFd<'_>) -> io::Result<libc::c_int> {
-    // SAFETY: F_GETFL only reads the flags of the borrowed descriptor.
-    let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
-    if flags == -1 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(flags)
-    }
-}
-
-pub(in crate::io) fn nonblocking(fd: BorrowedFd<'_>) -> io::Result<()> {
-    if flags(fd)? & libc::O_NONBLOCK == 0 {
-        Err(io::Error::new(io::ErrorKind::InvalidInput, "blocking fd"))
-    } else {
-        Ok(())
-    }
-}
-
-fn stat(fd: BorrowedFd<'_>) -> io::Result<libc::stat> {
-    let mut stat = MaybeUninit::uninit();
-    // SAFETY: fstat initializes the supplied stat on success.
-    if unsafe { libc::fstat(fd.as_raw_fd(), stat.as_mut_ptr()) } == -1 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: fstat succeeded.
-    Ok(unsafe { stat.assume_init() })
-}
+use super::{flags, stat};
 
 fn pipe_device() -> io::Result<libc::dev_t> {
     static DEVICE: OnceLock<libc::dev_t> = OnceLock::new();
@@ -57,35 +30,18 @@ fn epoll_backed_queue(fd: BorrowedFd<'_>) -> bool {
             .is_ok_and(|path| path.to_bytes().ends_with(b"anon_inode:[eventpoll]"))
 }
 
-pub(in crate::io) enum DescriptorKind {
-    Socket,
-    CharacterDevice,
-    Pipe,
-    Kqueue,
-    Other,
-}
-
-impl DescriptorKind {
-    pub(in crate::io) fn of(fd: BorrowedFd<'_>) -> io::Result<Self> {
-        let stat = stat(fd)?;
-        Ok(match stat.st_mode & libc::S_IFMT {
-            libc::S_IFSOCK => Self::Socket,
-            libc::S_IFCHR => Self::CharacterDevice,
-            // A filesystem FIFO, even after unlink, lacks pipe EOF semantics.
-            libc::S_IFIFO if stat.st_dev != pipe_device()? => {
-                return Err(io::Error::new(io::ErrorKind::Unsupported, "named FIFO"));
-            }
-            // XNU reports just S_IFIFO for a kqueue on the anonymous device.
-            // Unlike either end of pipe(2), the queue is open for O_RDWR.
-            libc::S_IFIFO
-                if stat.st_mode == libc::S_IFIFO
-                    && flags(fd)? & libc::O_ACCMODE == libc::O_RDWR =>
-            {
-                Self::Kqueue
-            }
-            libc::S_IFIFO => Self::Pipe,
-            0 if epoll_backed_queue(fd) => Self::Kqueue,
-            _ => Self::Other,
-        })
+pub(super) fn is_kqueue(fd: BorrowedFd<'_>, info: &libc::stat) -> io::Result<bool> {
+    match info.st_mode & libc::S_IFMT {
+        // A filesystem FIFO, even after unlink, lacks pipe EOF semantics.
+        libc::S_IFIFO if info.st_dev != pipe_device()? => {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "named FIFO"))
+        }
+        // XNU reports just S_IFIFO for a kqueue on the anonymous device.
+        // Unlike either end of pipe(2), the queue is open for O_RDWR.
+        libc::S_IFIFO => {
+            Ok(info.st_mode == libc::S_IFIFO && flags(fd)? & libc::O_ACCMODE == libc::O_RDWR)
+        }
+        0 => Ok(epoll_backed_queue(fd)),
+        _ => Ok(false),
     }
 }

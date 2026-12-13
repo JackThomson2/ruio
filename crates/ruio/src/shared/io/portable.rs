@@ -66,7 +66,7 @@ use std::task::{Context, Poll, ready};
 use crate::coop;
 
 #[cfg_attr(ruio_uring, path = "../../uring/io/portable/backend.rs")]
-#[cfg_attr(ruio_kqueue, path = "../../kqueue/io/portable/backend.rs")]
+#[cfg_attr(ruio_kqueue, path = "portable_readiness.rs")]
 mod backend;
 use backend::{
     Descriptor, DescriptorState, Fd, POLLRDHUP, POLLWRHUP, RESETS_WHEN_LENT, Wait, descriptor,

@@ -28,8 +28,8 @@ use ruio_kqueue::{Interest, Readiness, Registration};
 use socket2::{Domain, SockAddr, SockRef, Socket, Type};
 
 use crate::io::current;
-use crate::io::kqueue_op::{MAX_BYTES, poll_retry};
 use crate::io::kqueue_portable::{initialized, interrupted, iov_batch, writable};
+use crate::io::readiness_op::{MAX_BYTES, poll_retry};
 
 #[path = "../../shared/net/addr.rs"]
 mod addr;
