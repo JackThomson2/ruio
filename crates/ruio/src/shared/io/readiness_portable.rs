@@ -8,7 +8,7 @@ use std::os::fd::{AsFd, BorrowedFd};
 use std::slice;
 use std::task::{Context, Poll, ready};
 
-use ruio_kqueue::{Handle, Interest, PortableSource, PortableWait};
+use super::engine::{Handle, Interest, PortableSource, PortableWait};
 
 use crate::buf::{IoBuf, IoBufMut};
 use crate::io::foreign::{Foreign, Subscription};
@@ -29,7 +29,7 @@ pub(crate) struct Wait {
 
 impl Wait {
     // A new off-runtime wait tries the socket reactor first. One already
-    // accepted by a foreign kqueue keeps that ticket across spurious polls.
+    // accepted by a foreign engine keeps that ticket across spurious polls.
     fn use_native(&self) -> bool {
         self.native.is_foreign() || Handle::has_current()
     }
@@ -44,7 +44,7 @@ impl Wait {
             if self.use_native() {
                 return self.native.resume(cx, fd, interest);
             }
-            // Disarm the old kqueue even if its runtime is not turning.
+            // Disarm the old engine even if its runtime is not turning.
             self.native = PortableWait::new();
         }
         Poll::Ready(Ok(()))

@@ -1,16 +1,17 @@
 use std::io;
-use std::os::fd::{AsFd, AsRawFd, OwnedFd};
-use std::os::unix::net::UnixDatagram as StdUnixDatagram;
+use std::os::fd::{AsFd, AsRawFd};
 use std::path::Path;
 
-use ruio_kqueue::{Handle, Registration};
-use socket2::{Domain, SockRef, Socket, Type};
+use super::engine::Registration;
+use socket2::{Domain, SockRef, Type};
 
 use super::datagram::{Input, read_addr};
-use super::{Read, RecvFrom, RecvStream, SendTo, UnixAddr, Write, current, pathname, unix_addr};
+use super::{
+    Read, RecvFrom, RecvStream, SendTo, UnixAddr, Write, backend, current, pathname, unix_addr,
+};
 use crate::buf::{BufPool, IoBuf, IoBufMut};
 
-/// A nonblocking Unix datagram socket bound to the local kqueue.
+/// A nonblocking Unix datagram socket bound to the current runtime.
 #[derive(Debug)]
 pub struct UnixDatagram(Registration);
 
@@ -27,23 +28,18 @@ impl UnixDatagram {
     /// Creates a socket without a pathname on the current runtime.
     pub fn unbound() -> io::Result<Self> {
         let handle = current()?;
-        let socket = Socket::new(Domain::UNIX, Type::DGRAM, None)?;
-        Self::register(&handle, socket.into())
+        let socket = backend::socket(Domain::UNIX, Type::DGRAM)?;
+        handle.register_owned(socket.into()).map(Self)
     }
 
     /// Makes two connected, unnamed datagram sockets on the current runtime.
     pub fn pair() -> io::Result<(Self, Self)> {
         let handle = current()?;
-        let (a, b) = StdUnixDatagram::pair()?;
+        let (a, b) = backend::pair(Type::DGRAM)?;
         Ok((
-            Self::register(&handle, a.into())?,
-            Self::register(&handle, b.into())?,
+            Self(handle.register_owned(a.into())?),
+            Self(handle.register_owned(b.into())?),
         ))
-    }
-
-    fn register(handle: &Handle, fd: OwnedFd) -> io::Result<Self> {
-        SockRef::from(&fd).set_nonblocking(true)?;
-        handle.register_owned(fd).map(Self)
     }
 
     /// Sets the peer for [`send`](Self::send) to the socket bound to `path`.

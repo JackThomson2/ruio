@@ -6,7 +6,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use ruio_kqueue::{Interest, Registration, SharedUdp};
+use super::engine::{Interest, Registration, SharedUdp};
 use socket2::{MaybeUninitSlice, SockAddr, SockAddrStorage, SockRef};
 
 use super::{UdpRecvMeta, initialized, op::Operation, stream::recv_stream, udp_message, writable};

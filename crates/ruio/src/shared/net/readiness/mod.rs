@@ -17,32 +17,36 @@ use std::mem::offset_of;
 use std::net::{self, SocketAddr};
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::net::{SocketAddr as UnixAddr, UnixStream as StdUnixStream};
+use std::os::unix::net::SocketAddr as UnixAddr;
 use std::path::Path;
 use std::pin::Pin;
 use std::slice;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
-use ruio_kqueue::{Interest, Readiness, Registration};
+use engine::{Interest, Readiness, Registration};
+use ruio_kqueue as engine;
 use socket2::{Domain, SockAddr, SockRef, Socket, Type};
 
 use crate::io::current;
-use crate::io::kqueue_portable::{initialized, interrupted, iov_batch, writable};
 use crate::io::readiness_op::{MAX_BYTES, poll_retry};
+use crate::io::readiness_portable::{initialized, interrupted, iov_batch, writable};
 
-#[path = "../../shared/net/addr.rs"]
+#[path = "../addr.rs"]
 mod addr;
 pub use addr::{ToSocketAddrs, lookup_host};
+#[path = "../../../kqueue/net/backend.rs"]
+mod backend;
 mod behind;
 pub use behind::{Flush, WriteBehind};
 mod datagram;
 pub use datagram::{RecvFrom, SendTo};
+#[path = "../../../kqueue/net/dns.rs"]
 mod dns;
-#[path = "../../shared/net/eyeballs.rs"]
+#[path = "../eyeballs.rs"]
 mod eyeballs;
 use eyeballs::connect_tcp;
-#[path = "../../shared/net/message.rs"]
+#[path = "../message.rs"]
 mod message;
 pub use message::*;
 mod op;
@@ -51,13 +55,17 @@ pub use poll::{PollStream, StreamSocket};
 pub mod portable;
 mod recv;
 pub use recv::{Datagram, RecvFromStream, RecvMsgStream, RecvStream};
+#[path = "../../../kqueue/net/shared.rs"]
 mod shared;
 mod stream;
 pub use stream::*;
+#[path = "../../../kqueue/net/udp.rs"]
 mod udp;
 pub use udp::UdpSocket;
+#[path = "../../../kqueue/net/udp_batch.rs"]
 mod udp_batch;
 pub use udp_batch::{SendBatch, SendMsgBatch, SendToBatch};
+#[path = "../../../kqueue/net/udp_message.rs"]
 mod udp_message;
 pub use udp_message::SendMsg;
 mod unix_datagram;
@@ -65,9 +73,7 @@ pub use unix_datagram::UnixDatagram;
 mod vectored;
 
 fn socket(domain: Domain) -> io::Result<Socket> {
-    let socket = Socket::new(domain, Type::STREAM, None)?;
-    socket.set_nonblocking(true)?;
-    Ok(socket)
+    backend::socket(domain, Type::STREAM)
 }
 
 fn inet(addr: SockAddr) -> io::Result<SocketAddr> {
@@ -143,10 +149,9 @@ fn poll_accept(
     cx: &mut Context<'_>,
 ) -> Poll<io::Result<(Registration, SockAddr)>> {
     let accepted = poll_retry(cx, wait, listener, Interest::Readable, || {
-        SockRef::from(listener).accept()
+        backend::accept(&SockRef::from(listener))
     });
     let (socket, peer) = ready!(accepted)?;
-    socket.set_nonblocking(true)?;
     Poll::Ready(Ok((current()?.register_owned(socket.into())?, peer)))
 }
 
@@ -201,7 +206,7 @@ impl<S, A> Future for Accept<'_, S, A> {
     }
 }
 
-/// A nonblocking TCP listener bound to the local kqueue.
+/// A nonblocking TCP listener bound to the current runtime.
 #[derive(Debug)]
 pub struct TcpListener {
     // Close the registered descriptor before releasing the share, which
@@ -261,7 +266,7 @@ impl TcpListener {
     }
 }
 
-/// A pathname Unix listener bound to the local kqueue.
+/// A pathname Unix listener bound to the current runtime.
 #[derive(Debug)]
 pub struct UnixListener(Registration);
 
@@ -360,7 +365,7 @@ async fn connect(addr: SockAddr, pending: impl Fn(&io::Error) -> bool) -> io::Re
     finish_connect(&SockRef::from(&reg), &addr, pending, reg.writable()).await?;
     Ok(reg)
 }
-/// A nonblocking TCP stream bound to the local kqueue.
+/// A nonblocking TCP stream bound to the current runtime.
 #[derive(Debug)]
 pub struct TcpStream {
     registration: Registration,
@@ -413,7 +418,7 @@ impl TcpStream {
         SockRef::from(&self.registration).linger()
     }
 
-    /// Takes the stream off its kqueue for a task on `core` to
+    /// Takes the stream off its runtime for a task on `core` to
     /// [`receive`](SentTcpStream::receive). An admitted `write_behind` must
     /// finish first, so writes after the handoff cannot overtake it. The
     /// returned token owns the original socket; it does not schedule a task.
@@ -458,30 +463,30 @@ impl TcpStream {
 }
 
 /// A local TCP stream in transit between runtimes. This token is `Send`:
-/// it owns the socket, not a kqueue handle or a pending operation. Dropping
+/// it owns the socket, not an engine handle or a pending operation. Dropping
 /// it instead of receiving it closes the connection.
 #[derive(Debug)]
 #[must_use = "dropping the token closes the connection"]
 pub struct SentTcpStream(OwnedFd);
 
 impl SentTcpStream {
-    /// Makes the socket a local stream of the current kqueue runtime. The
+    /// Makes the socket a local stream of the current runtime. The
     /// socket is a plain descriptor, so this need not be the named core.
     /// Its addresses, options and unread data are unchanged.
     ///
     /// # Panics
     ///
-    /// If there is no current kqueue runtime.
+    /// If there is no current runtime.
     #[track_caller]
     pub fn receive(self) -> TcpStream {
         let registration = current()
             .and_then(|handle| handle.register_owned(self.0))
-            .expect("receiving a TCP stream requires a current kqueue runtime");
+            .expect("receiving a TCP stream requires a current runtime");
         TcpStream::new(registration)
     }
 }
 
-/// A nonblocking Unix stream bound to the local kqueue.
+/// A nonblocking Unix stream bound to the current runtime.
 #[derive(Debug)]
 pub struct UnixStream {
     registration: Registration,
@@ -499,9 +504,7 @@ impl UnixStream {
     /// Makes two connected, unnamed streams on the current runtime.
     pub fn pair() -> io::Result<(Self, Self)> {
         let handle = current()?;
-        let (a, b) = StdUnixStream::pair()?;
-        a.set_nonblocking(true)?;
-        b.set_nonblocking(true)?;
+        let (a, b) = backend::pair(Type::STREAM)?;
         Ok((
             Self::new(handle.register_owned(a.into())?),
             Self::new(handle.register_owned(b.into())?),

@@ -4,7 +4,7 @@ use std::net::Shutdown;
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker, ready};
 
-use ruio_kqueue::{Interest, Readiness, Registration};
+use super::engine::{Interest, Readiness, Registration};
 use socket2::SockRef;
 
 use super::{TcpStream, UnixStream, poll_retry, stream::recv_stream};

@@ -6,8 +6,8 @@ use std::net::UdpSocket as StdUdp;
 use std::task::{Context, Poll};
 
 use super::{Direction, UdpSocket};
-use crate::io::kqueue_portable::Portable;
-pub(super) use crate::io::kqueue_portable::Wait;
+use crate::io::readiness_portable::Portable;
+pub(super) use crate::io::readiness_portable::Wait;
 
 /// The socket as a portable descriptor.
 pub(super) type Socket = Portable<StdUdp>;

@@ -12,7 +12,7 @@ use std::rc::{Rc, Weak};
 use std::task::{Context, Poll, Waker, ready};
 use std::time::Duration;
 
-use ruio_kqueue::Registration;
+use super::engine::Registration;
 use socket2::SockRef;
 
 use super::{op::Deadline, stream::poll_write_all_vectored, vectored::Cursor};

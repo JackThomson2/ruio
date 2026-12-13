@@ -18,15 +18,16 @@ use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
-use ruio_kqueue::Interest;
-use socket2::{SockAddr, Socket};
+use super::engine::Interest;
+use socket2::{SockAddr, Socket, Type};
 
 use super::{
-    ToSocketAddrs, connect_tcp, finish_connect, inet, initialized, interrupted, listening_socket,
-    pathname, socket, tcp_pending, unix_addr, unix_pending, vectored::Cursor, writable,
+    ToSocketAddrs, backend, connect_tcp, finish_connect, inet, initialized, interrupted,
+    listening_socket, pathname, socket, tcp_pending, unix_addr, unix_pending, vectored::Cursor,
+    writable,
 };
 use crate::buf::{BufResult, IoBuf, IoBufMut, IoBufs};
-use crate::io::kqueue_portable::{Portable, Wait};
+use crate::io::readiness_portable::{Portable, Wait};
 use crate::io::{AsyncRead, AsyncWrite};
 
 pub use crate::portable_udp::UdpSocket;
@@ -81,7 +82,7 @@ fn send_vectored(stream: &Socket, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
 impl TcpStream {
     /// Connects to the first of `addr`'s addresses to accept, trying them
     /// as Happy Eyeballs does (RFC 8305), as
-    /// [`ruio::net::TcpStream::connect`](super::super::TcpStream::connect) does.
+    /// [`ruio::net::TcpStream::connect`](crate::net::TcpStream::connect) does.
     /// Host names resolve as [`ToSocketAddrs`] describes.
     pub async fn connect(addr: impl ToSocketAddrs) -> io::Result<Self> {
         connect_tcp(addr, |addr| connect_socket(addr.into(), tcp_pending))
@@ -150,8 +151,11 @@ impl UnixStream {
 
     /// Creates two connected, unnamed streams without entering a runtime.
     pub fn pair() -> io::Result<(Self, Self)> {
-        let (a, b) = unix::UnixStream::pair()?;
-        Ok((Self::from_std(a)?, Self::from_std(b)?))
+        let (a, b) = backend::pair(Type::STREAM)?;
+        Ok((
+            Self::new(PortableSocket::new(a)),
+            Self::new(PortableSocket::new(b)),
+        ))
     }
 }
 
@@ -380,14 +384,13 @@ fn poll_accept(
         Interest::Readable,
         || 0,
         || loop {
-            match listener.accept() {
+            match backend::accept(listener) {
                 Err(e) if e.kind() == io::ErrorKind::ConnectionAborted => continue,
                 result => return result,
             }
         },
         |_| 0,
     ))?;
-    stream.set_nonblocking(true)?;
     Poll::Ready(Ok((stream, peer)))
 }
 
@@ -612,7 +615,7 @@ impl<V: IoBufs> Future for PortableWriteAllVectored<'_, V> {
         let this = self.get_mut();
         let bufs = this.op.buf.as_ref().expect("polled after completion");
         let socket = this.op.socket;
-        // A spurious poll of an armed kqueue wait needs no iovecs.
+        // A spurious poll of an armed wait needs no iovecs.
         if let Err(e) = ready!(
             this.op
                 .wait

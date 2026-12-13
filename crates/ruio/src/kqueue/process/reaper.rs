@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use ruio_kqueue::ProcessQueue;
 
-use crate::io::kqueue_portable::interrupted;
+use crate::io::readiness_portable::interrupted;
 
 /// Bound the delay if the process filter is unavailable, an exit event is
 /// lost, or NOTE_EXIT arrives before waitpid can see a zombie on XNU.

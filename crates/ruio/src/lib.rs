@@ -280,7 +280,7 @@ pub mod io;
 #[cfg(any(ruio_io, ruio_wasip1, ruio_wasip2))]
 #[cfg_attr(ruio_uring, path = "uring/net/mod.rs")]
 #[cfg_attr(ruio_iocp, path = "iocp/net/mod.rs")]
-#[cfg_attr(ruio_kqueue, path = "kqueue/net/mod.rs")]
+#[cfg_attr(ruio_kqueue, path = "shared/net/readiness/mod.rs")]
 #[cfg_attr(ruio_wasip1, path = "wasip1/net/mod.rs")]
 #[cfg_attr(ruio_wasip2, path = "wasip2/net/mod.rs")]
 pub mod net;

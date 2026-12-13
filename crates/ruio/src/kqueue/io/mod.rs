@@ -13,13 +13,14 @@ mod async_fd;
 mod descriptor;
 #[path = "../../shared/io/foreign.rs"]
 pub(crate) mod foreign;
-pub(crate) mod kqueue_portable;
 #[path = "../../shared/io/pipe.rs"]
 pub(crate) mod pipe;
 #[path = "../../shared/io/portable.rs"]
 pub mod portable;
 #[path = "../../shared/io/readiness_op.rs"]
 pub(crate) mod readiness_op;
+#[path = "../../shared/io/readiness_portable.rs"]
+pub(crate) mod readiness_portable;
 #[path = "../../shared/io/traits.rs"]
 mod traits;
 

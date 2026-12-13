@@ -7,9 +7,11 @@ use std::task::{Context, Poll, ready};
 use ruio_kqueue::Interest;
 
 use crate::buf::{BufResult, IoBuf, IoBufMut};
-use crate::io::kqueue_portable::{Portable, Wait, initialized, interrupted, iov_batch, writable};
 use crate::io::pipe::PipeWrites;
 use crate::io::readiness_op::MAX_BYTES;
+use crate::io::readiness_portable::{
+    Portable, Wait, initialized, interrupted, iov_batch, writable,
+};
 use crate::io::{AsyncRead, AsyncWrite};
 
 #[derive(Debug)]

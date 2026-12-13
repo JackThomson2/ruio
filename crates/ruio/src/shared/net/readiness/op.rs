@@ -3,7 +3,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
-use ruio_kqueue::{Interest, Readiness, Registration};
+use super::engine::{Interest, Readiness, Registration};
 use socket2::SockRef;
 
 use super::{Flush, behind::Behind, poll_retry};
