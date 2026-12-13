@@ -2,7 +2,7 @@
 //! blocking pool or, on macOS, iOS and watchOS, on the runtime's kqueue.
 //! Shared by the io_uring, kqueue and I/O completion port builds.
 
-#![cfg(ruio_io)]
+#![cfg(any(ruio_io, ruio_epoll))]
 
 mod support;
 

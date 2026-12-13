@@ -91,7 +91,7 @@ impl UnixDatagram {
     /// Sends a datagram to `addr`, such as the address from
     /// [`recv_from`](Self::recv_from). An unnamed address returns `InvalidInput`.
     pub fn send_to_addr<B: IoBuf>(&self, buf: B, addr: &UnixAddr) -> SendTo<'_, B> {
-        self.send_to(buf, addr.as_pathname().unwrap_or_else(|| Path::new("")))
+        SendTo::new(&self.0, buf, super::unix_destination(addr))
     }
 
     /// Receives one datagram and its sender, which may be unnamed. The result

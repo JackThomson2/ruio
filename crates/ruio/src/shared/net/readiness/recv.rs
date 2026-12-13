@@ -1,3 +1,4 @@
+#[cfg(ruio_kqueue)]
 use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::io;
@@ -13,20 +14,22 @@ use super::engine::{Interest, Readiness, Registration};
 use super::{MAX_BYTES, writable};
 use crate::buf::{BufBundle, BufLease, BufPool, IoBufMut};
 
+#[cfg(ruio_kqueue)]
 #[path = "../../../kqueue/net/packets.rs"]
 mod packets;
+#[cfg(ruio_kqueue)]
 pub use packets::{Datagram, RecvFromStream, RecvMsgStream};
 
 /// Maximum number of pool buffers filled in a single `readv` call by a
-/// byte-stream [`RecvStream`] when `kevent64_s.data` reports a burst.
+/// byte-stream [`RecvStream`] during a burst.
 const STREAM_READV_MAX: usize = 16;
 
 /// Data arriving on a TCP or Unix stream, or datagrams arriving on a UDP
 /// or Unix datagram socket, received into a [`BufPool`].
 ///
 /// For byte streams, a receive may fill multiple pool buffers in one
-/// [`BufBundle`] when the kernel reports more bytes queued than fit in a
-/// single buffer. For datagrams, each item is one message (possibly empty),
+/// [`BufBundle`]. Kqueue reports how much data is queued; epoll starts
+/// with one buffer and grows the batch after full reads. For datagrams, each item is one message (possibly empty),
 /// and a tail that does not fit is discarded. A byte stream ends at EOF;
 /// either kind ends after yielding an error.
 ///
@@ -70,6 +73,7 @@ trait Receive {
     type Item;
 
     /// Upper bound on datagrams received in one `recvmsg_x` call for this mode.
+    #[cfg(ruio_kqueue)]
     const MAX_BATCH: usize = packets::RECV_BATCH;
 
     /// Receives into a lease without waiting. Only byte-stream EOF is `None`.
@@ -78,6 +82,7 @@ trait Receive {
     /// Receives up to `leases.len()` datagrams in one `recvmsg_x` call on a
     /// native packet socket, returning the first item and pushing the rest into
     /// `buffered`. Unused leases are dropped before returning.
+    #[cfg(ruio_kqueue)]
     fn recv_batch(
         &self,
         socket: &Registration,
@@ -182,6 +187,7 @@ impl Receive for Payload {
         Ok(bundle)
     }
 
+    #[cfg(ruio_kqueue)]
     fn recv_batch(
         &self,
         socket: &Registration,
@@ -201,14 +207,14 @@ struct Receiver<'a, R: Receive> {
     claim: Claim,
     wait: Option<Readiness>,
     receive: R,
+    #[cfg(ruio_kqueue)]
     buffered: VecDeque<io::Result<R::Item>>,
-    /// Adaptive `recvmsg_x` batch size for native packet sockets. Starts at 1
-    /// so cold pools and single-packet exchanges never over-lease buffers, and
-    /// ramps up to `R::MAX_BATCH` when bursts arrive.
+    /// Start with one lease. Grow the batch only when reads fill it.
     batch_limit: u8,
     /// Upper bound on pool buffers combined into a single byte-stream `readv`
     /// bundle (at most half the pool, capped at [`STREAM_READV_MAX`]).
     max_stream_bufs: u8,
+    #[cfg(ruio_kqueue)]
     consecutive_ready: bool,
     ended: bool,
 }
@@ -221,9 +227,11 @@ impl<'a, R: Receive> Receiver<'a, R> {
             claim: Claim::new(pool),
             wait: None,
             receive,
+            #[cfg(ruio_kqueue)]
             buffered: VecDeque::new(),
             batch_limit: 1,
             max_stream_bufs,
+            #[cfg(ruio_kqueue)]
             consecutive_ready: false,
             ended: false,
         }
@@ -253,10 +261,14 @@ impl<'a, R: Receive> Receiver<'a, R> {
         match self.input {
             Input::Stream(registration) => {
                 let max_bufs = usize::from(self.max_stream_bufs);
-                let cap = first.capacity();
-                let avail = registration.read_available();
-                if max_bufs > 1 && cap > 0 && avail > cap {
-                    let want = avail.div_ceil(cap).min(max_bufs);
+                #[cfg(ruio_kqueue)]
+                let want = registration
+                    .read_available()
+                    .div_ceil(first.capacity())
+                    .min(max_bufs);
+                #[cfg(ruio_epoll)]
+                let want = usize::from(self.batch_limit).min(max_bufs);
+                if want > 1 {
                     let mut leases: [Option<BufLease>; STREAM_READV_MAX] =
                         [const { None }; STREAM_READV_MAX];
                     leases[0] = Some(first);
@@ -278,7 +290,11 @@ impl<'a, R: Receive> Receiver<'a, R> {
                 }
                 self.receive.recv(self.input, first)
             }
+            #[cfg(ruio_kqueue)]
             Input::Packet(registration) => self.recv_packets(registration, first),
+            #[cfg(ruio_epoll)]
+            Input::Packet(_) => self.receive.recv(self.input, first),
+            #[cfg(ruio_kqueue)]
             Input::Shared(_) => self.receive.recv(self.input, first),
         }
     }
@@ -288,6 +304,7 @@ impl<'a, R: Receive> Receiver<'a, R> {
             return Poll::Ready(None);
         }
         let mut noop = Context::from_waker(Waker::noop());
+        #[cfg(ruio_kqueue)]
         if !self.buffered.is_empty() {
             let budget = ready!(crate::coop::poll_proceed(
                 cx.as_deref_mut().unwrap_or(&mut noop)
@@ -335,7 +352,14 @@ impl<'a, R: Receive> Receiver<'a, R> {
             match result {
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                    self.consecutive_ready = false;
+                    #[cfg(ruio_kqueue)]
+                    {
+                        self.consecutive_ready = false;
+                    }
+                    #[cfg(ruio_epoll)]
+                    {
+                        self.batch_limit = 1;
+                    }
                     let registration = self.input.registration();
                     registration.clear_ready(Interest::Readable);
                     if cx.is_none() {
@@ -344,7 +368,20 @@ impl<'a, R: Receive> Receiver<'a, R> {
                     self.wait = Some(registration.ready(Interest::Readable));
                 }
                 Ok(Some(item)) => {
-                    self.consecutive_ready = true;
+                    // epoll gives no queued byte count. Grow after full reads
+                    // and go back to a single recv as soon as we drain it.
+                    #[cfg(ruio_epoll)]
+                    if let Input::Stream(registration) = self.input {
+                        self.batch_limit = if registration.is_ready(Interest::Readable) {
+                            (self.batch_limit * 2).min(self.max_stream_bufs)
+                        } else {
+                            1
+                        };
+                    }
+                    #[cfg(ruio_kqueue)]
+                    {
+                        self.consecutive_ready = true;
+                    }
                     self.wait = None;
                     budget.made_progress();
                     return Poll::Ready(Some(Ok(item)));
@@ -360,6 +397,7 @@ impl<'a, R: Receive> Receiver<'a, R> {
     fn finish(&mut self, result: io::Result<Option<R::Item>>) -> Poll<Option<io::Result<R::Item>>> {
         self.ended = true;
         self.wait = None;
+        #[cfg(ruio_kqueue)]
         self.buffered.clear();
         self.claim.cancel();
         Poll::Ready(result.transpose())

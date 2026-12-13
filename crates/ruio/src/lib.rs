@@ -201,8 +201,11 @@ nonblocking descriptors and reads and writes owned buffers. Its operations
 run on the registering thread. [`io::portable::AsyncFd`] instead lets a
 task wait on any runtime thread and make its own nonblocking calls.
 [`io`] also has the buffered readers and writers and [`io::copy`], and
-[`buf::BufPool`] holds local buffers. This build does not use io_uring
-and has no `net`, `fs`, `process` or `signal` modules.
+[`buf::BufPool`] holds local buffers. [`net`] offers TCP and Unix sockets,
+including portable streams and listeners in [`net::portable`]. On threads
+without a runtime their waits use a [foreign reactor](io::set_foreign_reactor)
+or the engine set with [`io::set_foreign_epoll`]. This build does not use
+io_uring and has no UDP, `fs`, `process` or `signal` modules.
 
 ```
 # #[ruio::main]
@@ -247,7 +250,7 @@ pub use ruio_executor::{coop, sync, task_local, time};
 pub use ruio_macros::{main, test};
 
 pub mod buf;
-#[cfg(ruio_io)]
+#[cfg(any(ruio_io, ruio_epoll))]
 mod facade;
 
 // The io_uring driver's own API.
@@ -265,7 +268,7 @@ pub use ruio_executor::driver;
 #[cfg_attr(ruio_wasip1, path = "wasip1/fs/mod.rs")]
 #[cfg_attr(ruio_wasip2, path = "wasip2/fs/mod.rs")]
 pub mod fs;
-#[cfg(all(feature = "futures", any(ruio_uring, ruio_kqueue)))]
+#[cfg(all(feature = "futures", any(ruio_uring, ruio_epoll, ruio_kqueue)))]
 #[path = "shared/futures_impls.rs"]
 mod futures_impls;
 #[cfg(any(ruio_io, ruio_epoll, ruio_wasip1, ruio_wasip2, ruio_wasm_js))]
@@ -277,10 +280,10 @@ mod futures_impls;
 #[cfg_attr(ruio_wasip2, path = "wasip2/io/mod.rs")]
 #[cfg_attr(ruio_wasm_js, path = "wasm_js/io/mod.rs")]
 pub mod io;
-#[cfg(any(ruio_io, ruio_wasip1, ruio_wasip2))]
+#[cfg(any(ruio_io, ruio_epoll, ruio_wasip1, ruio_wasip2))]
 #[cfg_attr(ruio_uring, path = "uring/net/mod.rs")]
 #[cfg_attr(ruio_iocp, path = "iocp/net/mod.rs")]
-#[cfg_attr(ruio_kqueue, path = "shared/net/readiness/mod.rs")]
+#[cfg_attr(any(ruio_epoll, ruio_kqueue), path = "shared/net/readiness/mod.rs")]
 #[cfg_attr(ruio_wasip1, path = "wasip1/net/mod.rs")]
 #[cfg_attr(ruio_wasip2, path = "wasip2/net/mod.rs")]
 pub mod net;

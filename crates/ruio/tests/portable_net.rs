@@ -1,7 +1,7 @@
 //! The portable sockets: `Send` and `Sync` streams and listeners, read and
 //! written with system calls made at once on whichever thread polls them.
 
-#![cfg(ruio_io)]
+#![cfg(any(ruio_io, ruio_epoll))]
 
 mod support;
 
@@ -436,7 +436,7 @@ async fn unix_streams_connect_by_path() -> io::Result<()> {
         .await
         .unwrap_err();
     assert_eq!(missing.kind(), ErrorKind::NotFound);
-    #[cfg(ruio_kqueue)]
+    #[cfg(any(ruio_epoll, ruio_kqueue))]
     {
         let mut invalid = path.into_os_string();
         invalid.push("\0tail");
@@ -473,7 +473,7 @@ async fn unix_streams_connect_by_abstract_name() -> io::Result<()> {
 
 /// Keep the original runtime alive but completely idle. Only the destination
 /// can deliver the wake after the peer writes and shuts down its writing half.
-#[cfg(ruio_kqueue)]
+#[cfg(any(ruio_epoll, ruio_kqueue))]
 #[test]
 fn a_pending_unix_read_drains_through_eof_on_another_runtime() -> io::Result<()> {
     let origin = ruio::Runtime::new()?;

@@ -254,5 +254,9 @@ pub(crate) fn iov_batch<'a, 'b>(bufs: &'a [IoSlice<'b>]) -> &'a [IoSlice<'b>] {
         .iter()
         .position(|buf| !buf.is_empty())
         .unwrap_or(bufs.len());
-    &bufs[first..][..(bufs.len() - first).min(libc::IOV_MAX as usize)]
+    #[cfg(ruio_epoll)]
+    const MAX: usize = libc::UIO_MAXIOV as usize;
+    #[cfg(ruio_kqueue)]
+    const MAX: usize = libc::IOV_MAX as usize;
+    &bufs[first..][..(bufs.len() - first).min(MAX)]
 }

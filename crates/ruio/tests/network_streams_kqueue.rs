@@ -1,19 +1,16 @@
-//! Incoming connections and pooled socket receives on the macOS engine.
-#![cfg(ruio_kqueue)]
+//! Incoming connections and pooled socket receives on the readiness engines.
+#![cfg(any(ruio_epoll, ruio_kqueue))]
 
 mod support;
 
-use std::future::poll_fn;
 use std::io;
-use std::net::{Shutdown, UdpSocket as StdUdpSocket};
+use std::net::Shutdown;
 use std::pin::pin;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::task::{Context, Poll, Wake, Waker};
+use std::task::{Context, Waker};
 
 use futures_util::FutureExt;
 use ruio::buf::BufPool;
-use ruio::net::{TcpListener, TcpStream, UdpSocket, UnixDatagram, UnixStream};
+use ruio::net::{TcpListener, TcpStream, UnixDatagram, UnixStream};
 use ruio_buf::pool::Claim;
 use support::within;
 
@@ -87,8 +84,16 @@ async fn idle_and_cancelled_readers_do_not_starve_ready_readers() -> io::Result<
     Ok(())
 }
 
+#[cfg(ruio_kqueue)]
 #[ruio::test]
 async fn a_nonblocking_probe_leaves_the_readiness_waker_in_place() -> io::Result<()> {
+    use ruio::net::UdpSocket;
+    use std::future::poll_fn;
+    use std::net::UdpSocket as StdUdpSocket;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Poll, Wake};
+
     struct Notified {
         fired: AtomicBool,
         task: Waker,
@@ -169,6 +174,30 @@ async fn unix_datagram_stream_keeps_empty_messages_and_packet_boundaries() -> io
     Ok(())
 }
 
+#[cfg(ruio_epoll)]
+#[ruio::test]
+async fn full_stream_reads_grow_bundles_without_reserving_idle_leases() -> io::Result<()> {
+    let (writer, reader) = UnixStream::pair()?;
+    let pool = BufPool::new(16, 64)?;
+    let mut stream = reader.recv_stream(&pool);
+    let data: Vec<_> = (0..300).map(|i| i as u8).collect();
+    writer.write_all(data.clone()).await.0?;
+    writer.shutdown(Shutdown::Write).await?;
+
+    let mut received = Vec::new();
+    let mut bundled = false;
+    while let Some(item) = within(stream.next()).await {
+        let bundle = item?;
+        bundled |= bundle.buffers() > 1;
+        received.extend(bundle.to_vec());
+    }
+    assert!(bundled);
+    assert_eq!(received, data);
+    assert_eq!(pool.available(), 16);
+    Ok(())
+}
+
+#[cfg(ruio_kqueue)]
 #[ruio::test]
 async fn stream_recv_bundles_burst_bytes_into_one_readv_bundle() -> io::Result<()> {
     let (writer, reader) = UnixStream::pair()?;

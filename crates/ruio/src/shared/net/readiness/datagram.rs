@@ -6,10 +6,14 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use super::engine::{Interest, Registration, SharedUdp};
-use socket2::{MaybeUninitSlice, SockAddr, SockAddrStorage, SockRef};
+use super::engine::{Interest, Registration};
+#[cfg(ruio_kqueue)]
+use socket2::MaybeUninitSlice;
+use socket2::{SockAddr, SockAddrStorage, SockRef};
 
-use super::{UdpRecvMeta, initialized, op::Operation, stream::recv_stream, udp_message, writable};
+#[cfg(ruio_kqueue)]
+use super::{UdpRecvMeta, engine::SharedUdp, udp_message};
+use super::{initialized, op::Operation, stream::recv_stream, writable};
 use crate::buf::{BufResult, IoBuf, IoBufMut};
 
 /// Darwin can report the full, untruncated length of a Unix address that
@@ -91,6 +95,7 @@ unsafe fn receive<B: IoBufMut, A>(
 pub(super) enum Input<'a> {
     Stream(&'a Registration),
     Packet(&'a Registration),
+    #[cfg(ruio_kqueue)]
     Shared(&'a SharedUdp),
 }
 
@@ -98,6 +103,7 @@ impl<'a> Input<'a> {
     pub(super) fn registration(self) -> &'a Registration {
         match self {
             Self::Stream(reg) | Self::Packet(reg) => reg,
+            #[cfg(ruio_kqueue)]
             Self::Shared(member) => member.readable(),
         }
     }
@@ -111,6 +117,7 @@ impl<'a> Input<'a> {
             Self::Stream(reg) | Self::Packet(reg) => SockRef::from(reg)
                 .peek(&mut [MaybeUninit::uninit()])
                 .map(drop),
+            #[cfg(ruio_kqueue)]
             Self::Shared(member) => member.peek(),
         }
     }
@@ -127,6 +134,7 @@ impl<'a> Input<'a> {
                 unsafe { receive(buf, |dst| Ok((SockRef::from(reg).recv(dst)?, ()))) }
                     .map(|(n, ())| n)
             }
+            #[cfg(ruio_kqueue)]
             Self::Shared(member) => shared_packet(member, buf).map(|(n, _, _)| n),
         }
     }
@@ -137,10 +145,12 @@ impl<'a> Input<'a> {
                 // SAFETY: recv_from reports the number of bytes copied.
                 unsafe { receive(buf, |dst| recv_from(&SockRef::from(reg), dst)) }
             }
+            #[cfg(ruio_kqueue)]
             Self::Shared(member) => shared_packet(member, buf).map(|(n, from, _)| (n, from.into())),
         }
     }
 
+    #[cfg(ruio_kqueue)]
     pub(super) fn addressed<B: IoBufMut>(self, buf: &mut B) -> io::Result<(SocketAddr, bool)> {
         let reg = match self {
             Self::Stream(reg) | Self::Packet(reg) => reg,
@@ -160,6 +170,7 @@ impl<'a> Input<'a> {
         Ok((super::inet(addr)?, truncated))
     }
 
+    #[cfg(ruio_kqueue)]
     pub(super) fn message<B: IoBufMut>(self, buf: &mut B) -> io::Result<UdpRecvMeta> {
         match self {
             Self::Packet(reg) => udp_message::recv(reg, buf),
@@ -174,6 +185,7 @@ impl<'a> Input<'a> {
     }
 }
 
+#[cfg(ruio_kqueue)]
 fn shared_packet<B: IoBufMut>(
     member: &SharedUdp,
     buf: &mut B,

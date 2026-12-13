@@ -38,6 +38,7 @@ ruio-uring.workspace = true
 [target.'cfg(all(target_os = "linux", ruio_engine = "epoll", not(ruio_engine = "park")))'.dependencies]
 ruio-buf = { workspace = true, features = ["local-pool"] }
 ruio-epoll.workspace = true
+socket2 = { version = "0.6.5", features = ["all"] }
 
 # The I/O completion port engine's files and sockets, which the I/O runs on
 # on Windows, unless built with `--cfg ruio_engine="park"`. build.rs tells

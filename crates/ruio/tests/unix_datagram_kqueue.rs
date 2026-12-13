@@ -1,5 +1,5 @@
-//! Local datagrams on the macOS engine.
-#![cfg(ruio_kqueue)]
+//! Local datagrams on the readiness engines.
+#![cfg(any(ruio_epoll, ruio_kqueue))]
 
 mod support;
 

@@ -65,7 +65,7 @@ fn wake_races_operation_subscription() {
     race_wake(Subscription::subscribe);
 }
 
-#[cfg(not(ruio_kqueue))]
+#[cfg(not(any(ruio_epoll, ruio_kqueue)))]
 #[test]
 fn wake_races_transfer_subscription() {
     race_wake(|_, waker| Task::Transfer(waker.clone()));

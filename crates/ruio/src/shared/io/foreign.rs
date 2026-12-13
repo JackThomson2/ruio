@@ -4,7 +4,7 @@
 //! can register with a [`Reactor`] such as `ruio_compat::TokioReactor`.
 //! The call is retried under that reactor's readiness. Where there is no
 //! applicable reactor, the wait can fall back to a configured foreign
-//! ring, kqueue or Windows completion port.
+//! ring, epoll instance, kqueue or Windows completion port.
 //!
 //! A registration is the reactor's to make, as is what waits on it:
 //! [`Registration::poll_io`] keeps one task each way, as a poll-based
@@ -328,7 +328,7 @@ impl Subscription {
         self.0 = None;
     }
 
-    #[cfg(ruio_kqueue)]
+    #[cfg(any(ruio_epoll, ruio_kqueue))]
     pub(crate) fn is_pending(&self) -> bool {
         self.0.is_some()
     }
@@ -336,7 +336,7 @@ impl Subscription {
 
 pub(crate) enum Task {
     Operation(Weak<Waker>),
-    #[cfg(not(ruio_kqueue))]
+    #[cfg(not(any(ruio_epoll, ruio_kqueue)))]
     Transfer(Waker),
 }
 
@@ -344,9 +344,9 @@ impl Task {
     fn same(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Operation(a), Self::Operation(b)) => a.ptr_eq(b),
-            #[cfg(not(ruio_kqueue))]
+            #[cfg(not(any(ruio_epoll, ruio_kqueue)))]
             (Self::Transfer(a), Self::Transfer(b)) => a.will_wake(b),
-            #[cfg(not(ruio_kqueue))]
+            #[cfg(not(any(ruio_epoll, ruio_kqueue)))]
             _ => false,
         }
     }
@@ -362,7 +362,7 @@ impl Task {
                     waker.wake_by_ref();
                 }
             }
-            #[cfg(not(ruio_kqueue))]
+            #[cfg(not(any(ruio_epoll, ruio_kqueue)))]
             Self::Transfer(waker) => waker.wake(),
         }
     }

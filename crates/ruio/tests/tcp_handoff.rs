@@ -1,5 +1,5 @@
 //! TCP streams handed from one runtime to another.
-#![cfg(ruio_io)]
+#![cfg(any(ruio_io, ruio_epoll))]
 
 mod support;
 
@@ -140,7 +140,7 @@ fn dropping_an_unreceived_stream_closes_its_socket() -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(ruio_kqueue)]
+#[cfg(any(ruio_epoll, ruio_kqueue))]
 #[test]
 fn failed_handoff_returns_a_readable_stream_with_its_failed_write_gate() -> io::Result<()> {
     on_source(|| async {

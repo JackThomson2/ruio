@@ -1,5 +1,5 @@
-//! Whole-buffer transfers on the local kqueue streams.
-#![cfg(ruio_kqueue)]
+//! Whole-buffer transfers on the local readiness streams.
+#![cfg(any(ruio_epoll, ruio_kqueue))]
 
 mod support;
 

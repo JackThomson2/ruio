@@ -1,5 +1,5 @@
-//! Local stream sockets and descriptor readiness on the macOS engine.
-#![cfg(ruio_kqueue)]
+//! Local stream sockets and descriptor readiness on the readiness engines.
+#![cfg(any(ruio_epoll, ruio_kqueue))]
 
 mod support;
 

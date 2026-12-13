@@ -1,7 +1,7 @@
 //! TCP and Unix stream sockets that can move between threads. A transfer tries
 //! its syscall on the polling thread; on `WouldBlock` it waits on that thread's
-//! kqueue or, outside ruio, on an applicable [foreign reactor](crate::io::Reactor)
-//! or the configured [foreign kqueue](crate::io::set_foreign_kqueue).
+//! readiness engine or, outside ruio, on an applicable [foreign reactor](crate::io::Reactor)
+//! or the configured fallback engine.
 //! Native waits follow the polling ruio runtime. A foreign registration stays
 //! with the reactor that accepted the socket. No buffer is left with the kernel.
 //! With no live wait target, immediate I/O works, but waiting returns
@@ -23,13 +23,14 @@ use socket2::{SockAddr, Socket, Type};
 
 use super::{
     ToSocketAddrs, backend, connect_tcp, finish_connect, inet, initialized, interrupted,
-    listening_socket, pathname, socket, tcp_pending, unix_addr, unix_pending, vectored::Cursor,
-    writable,
+    listening_socket, pathname, socket, tcp_pending, unix_addr, unix_destination, unix_pending,
+    vectored::Cursor, writable,
 };
 use crate::buf::{BufResult, IoBuf, IoBufMut, IoBufs};
 use crate::io::readiness_portable::{Portable, Wait};
 use crate::io::{AsyncRead, AsyncWrite};
 
+#[cfg(ruio_kqueue)]
 pub use crate::portable_udp::UdpSocket;
 
 type PortableSocket = Portable<Socket>;
@@ -131,11 +132,6 @@ async fn connect_socket(
     Ok(stream)
 }
 
-fn named(addr: &unix::SocketAddr) -> io::Result<&Path> {
-    addr.as_pathname()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unnamed Unix socket address"))
-}
-
 impl UnixStream {
     /// Connects a nonblocking stream to the socket bound at `path`.
     pub async fn connect(path: impl AsRef<Path>) -> io::Result<Self> {
@@ -144,9 +140,11 @@ impl UnixStream {
             .map(Self::new)
     }
 
-    /// Connects to a pathname address. An unnamed address is not a destination.
+    /// Connects to a named Unix address. An unnamed address is not a destination.
     pub async fn connect_addr(addr: &unix::SocketAddr) -> io::Result<Self> {
-        Self::connect(named(addr)?).await
+        connect_socket(unix_destination(addr)?, unix_pending)
+            .await
+            .map(Self::new)
     }
 
     /// Creates two connected, unnamed streams without entering a runtime.
@@ -310,7 +308,19 @@ macro_rules! stream {
 impl TcpListener {
     /// Binds a standard TCP address. Host names resolve on the calling thread.
     pub fn bind(addr: impl net::ToSocketAddrs) -> io::Result<Self> {
-        Self::from_std(net::TcpListener::bind(addr)?)
+        #[cfg(ruio_kqueue)]
+        return Self::from_std(net::TcpListener::bind(addr)?);
+        #[cfg(ruio_epoll)]
+        super::first_bound(addr, |addr| {
+            listening_socket(&addr.into()).map(|socket| Self::new(PortableSocket::new(socket)))
+        })
+    }
+
+    /// Binds a separate Linux accept queue with `SO_REUSEPORT`; see
+    /// [`TcpListener::bind_reuseport`](super::TcpListener::bind_reuseport).
+    #[cfg(ruio_epoll)]
+    pub fn bind_reuseport(addr: impl net::ToSocketAddrs) -> io::Result<Self> {
+        Ok(Self::new(PortableSocket::new(backend::reuseport(addr)?)))
     }
 }
 
@@ -322,9 +332,10 @@ impl UnixListener {
         Ok(Self::new(PortableSocket::new(socket)))
     }
 
-    /// Binds a pathname address. Unnamed addresses cannot be bound.
+    /// Binds a named Unix address. Unnamed addresses cannot be bound.
     pub fn bind_addr(addr: &unix::SocketAddr) -> io::Result<Self> {
-        Self::bind(named(addr)?)
+        let socket = listening_socket(&unix_destination(addr)?)?;
+        Ok(Self::new(PortableSocket::new(socket)))
     }
 }
 

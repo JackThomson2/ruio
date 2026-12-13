@@ -1,14 +1,17 @@
-//! Thread-local TCP, UDP and Unix sockets on macOS, iOS and watchOS. TCP takes
-//! IP addresses or host names; Unix sockets use pathnames or connected pairs.
+//! Nonblocking TCP and Unix sockets on the readiness engines. TCP takes IP
+//! addresses or host names; Unix sockets use pathnames or connected pairs.
 //! Operations use nonblocking system calls and wait on the socket's runtime.
 //! One read-side and one write-side wait may be pending per socket;
 //! competing waits in the same direction fail with `AlreadyExists`.
 //! Receive streams can share a buffer pool without reserving buffers for
 //! idle sockets.
-//!
-//! On a watch, watchOS keeps BSD sockets, these among them, off the
-//! network, which its simulator does not; see
-//! [TN3135](https://developer.apple.com/documentation/technotes/tn3135-low-level-networking-on-watchos).
+#![cfg_attr(
+    ruio_kqueue,
+    doc = "
+UDP sockets are available on kqueue. On a watch, watchOS keeps BSD sockets
+off the network, which its simulator does not; see
+[TN3135](https://developer.apple.com/documentation/technotes/tn3135-low-level-networking-on-watchos)."
+)]
 
 use std::ffi::{CStr, OsStr};
 use std::future::poll_fn;
@@ -25,6 +28,9 @@ use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use engine::{Interest, Readiness, Registration};
+#[cfg(ruio_epoll)]
+use ruio_epoll as engine;
+#[cfg(ruio_kqueue)]
 use ruio_kqueue as engine;
 use socket2::{Domain, SockAddr, SockRef, Socket, Type};
 
@@ -35,38 +41,51 @@ use crate::io::readiness_portable::{initialized, interrupted, iov_batch, writabl
 #[path = "../addr.rs"]
 mod addr;
 pub use addr::{ToSocketAddrs, lookup_host};
-#[path = "../../../kqueue/net/backend.rs"]
+#[cfg_attr(ruio_epoll, path = "../../../epoll/net/backend.rs")]
+#[cfg_attr(ruio_kqueue, path = "../../../kqueue/net/backend.rs")]
 mod backend;
 mod behind;
 pub use behind::{Flush, WriteBehind};
 mod datagram;
 pub use datagram::{RecvFrom, SendTo};
+#[cfg(ruio_kqueue)]
 #[path = "../../../kqueue/net/dns.rs"]
 mod dns;
 #[path = "../eyeballs.rs"]
 mod eyeballs;
 use eyeballs::connect_tcp;
+#[cfg(ruio_kqueue)]
 #[path = "../message.rs"]
 mod message;
+#[cfg(ruio_kqueue)]
 pub use message::*;
 mod op;
 mod poll;
 pub use poll::{PollStream, StreamSocket};
 pub mod portable;
 mod recv;
-pub use recv::{Datagram, RecvFromStream, RecvMsgStream, RecvStream};
+pub use recv::RecvStream;
+#[cfg(ruio_kqueue)]
+pub use recv::{Datagram, RecvFromStream, RecvMsgStream};
+#[cfg(ruio_kqueue)]
 #[path = "../../../kqueue/net/shared.rs"]
 mod shared;
 mod stream;
 pub use stream::*;
+#[cfg(ruio_kqueue)]
 #[path = "../../../kqueue/net/udp.rs"]
 mod udp;
+#[cfg(ruio_kqueue)]
 pub use udp::UdpSocket;
+#[cfg(ruio_kqueue)]
 #[path = "../../../kqueue/net/udp_batch.rs"]
 mod udp_batch;
+#[cfg(ruio_kqueue)]
 pub use udp_batch::{SendBatch, SendMsgBatch, SendToBatch};
+#[cfg(ruio_kqueue)]
 #[path = "../../../kqueue/net/udp_message.rs"]
 mod udp_message;
+#[cfg(ruio_kqueue)]
 pub use udp_message::SendMsg;
 mod unix_datagram;
 pub use unix_datagram::UnixDatagram;
@@ -92,6 +111,25 @@ fn pathname(path: &Path) -> io::Result<SockAddr> {
     SockAddr::unix(path)
 }
 
+fn unix_destination(addr: &UnixAddr) -> io::Result<SockAddr> {
+    #[cfg(ruio_epoll)]
+    {
+        use std::os::linux::net::SocketAddrExt;
+
+        if let Some(name) = addr.as_abstract_name() {
+            // Abstract names include a leading NUL on the wire and may
+            // contain further NULs. The standard address already fits.
+            let mut bytes = [0; size_of::<libc::sockaddr_un>()];
+            bytes[1..=name.len()].copy_from_slice(name);
+            return SockAddr::unix(Path::new(OsStr::from_bytes(&bytes[..=name.len()])));
+        }
+    }
+    let path = addr.as_pathname().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "unnamed Unix socket address")
+    })?;
+    pathname(path)
+}
+
 fn unix_addr(addr: SockAddr) -> io::Result<UnixAddr> {
     let len = addr.len() as usize;
     if len == 0 {
@@ -110,13 +148,21 @@ fn unix_addr(addr: SockAddr) -> io::Result<UnixAddr> {
     // Darwin's unnamed address has a zeroed path, while a caller using
     // SUN_LEN can bind without including the trailing NUL.
     let bytes = &bytes[offset..];
+    #[cfg(ruio_epoll)]
+    if let Some(name) = bytes.strip_prefix(&[0]) {
+        use std::os::linux::net::SocketAddrExt;
+        return UnixAddr::from_abstract_name(name);
+    }
     let path = CStr::from_bytes_until_nul(bytes).map_or(bytes, CStr::to_bytes);
     UnixAddr::from_pathname(OsStr::from_bytes(path))
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
 fn listening_socket(addr: &SockAddr) -> io::Result<Socket> {
-    let socket = socket(addr.domain())?;
+    bind_socket(socket(addr.domain())?, addr)
+}
+
+fn bind_socket(socket: Socket, addr: &SockAddr) -> io::Result<Socket> {
     if !addr.is_unix() {
         socket.set_reuse_address(true)?;
     }
@@ -212,6 +258,7 @@ pub struct TcpListener {
     // Close the registered descriptor before releasing the share, which
     // may close the last descriptor and remove the registry entry.
     registration: Registration,
+    #[cfg(ruio_kqueue)]
     _share: Option<shared::Share>,
 }
 
@@ -225,11 +272,13 @@ impl TcpListener {
         first_bound(addr, |addr| {
             Ok(Self {
                 registration: listen(addr.into())?,
+                #[cfg(ruio_kqueue)]
                 _share: None,
             })
         })
     }
 
+    #[cfg(ruio_kqueue)]
     /// Binds as [`bind`](Self::bind) does, but lets local listeners on
     /// several runtimes share one address and one accept queue. Each
     /// listener waits on its own kqueue and can take the next connection;

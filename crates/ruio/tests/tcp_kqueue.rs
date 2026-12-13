@@ -1,17 +1,15 @@
 //! Local TCP address resolution and shared listeners on macOS.
-#![cfg(ruio_kqueue)]
+#![cfg(any(ruio_epoll, ruio_kqueue))]
 
 mod support;
 
 use std::io::{self, ErrorKind};
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::mpsc;
-use std::thread;
 
 use futures_util::future::try_join;
 use ruio::net::{TcpListener, TcpStream, ToSocketAddrs};
 use socket2::{Domain, Socket, Type};
-use support::{PATIENCE, within};
+use support::within;
 
 async fn accepts(listener: &TcpListener, addr: impl ToSocketAddrs) -> io::Result<()> {
     let ((server, peer), client) =
@@ -21,8 +19,12 @@ async fn accepts(listener: &TcpListener, addr: impl ToSocketAddrs) -> io::Result
     Ok(())
 }
 
+#[cfg(ruio_kqueue)]
 #[ruio::test]
 async fn either_kqueue_accepts_while_the_other_listener_is_idle() -> io::Result<()> {
+    use std::sync::mpsc;
+    use std::thread;
+    use support::PATIENCE;
     let a = TcpListener::bind_reuseport("127.0.0.1:0")?;
     let addr = a.local_addr()?;
     let (ready, bound) = mpsc::channel();

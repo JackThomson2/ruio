@@ -1,5 +1,5 @@
 //! Admission, cancellation and ordering of detached local socket writes.
-#![cfg(ruio_kqueue)]
+#![cfg(any(ruio_epoll, ruio_kqueue))]
 
 mod support;
 
