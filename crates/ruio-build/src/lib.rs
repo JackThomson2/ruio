@@ -7,7 +7,7 @@ use std::env;
 pub enum Engine {
     /// Linux io_uring.
     Uring,
-    /// Linux epoll (`--cfg ruio_engine="epoll"`), which runs no I/O yet.
+    /// Linux epoll (`--cfg ruio_engine="epoll"`), with descriptor I/O.
     Epoll,
     /// Windows I/O completion port.
     Iocp,

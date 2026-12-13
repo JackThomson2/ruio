@@ -56,17 +56,20 @@ pub(super) fn check_interest(
 
 fn supported_interests(fd: Fd<'_>) -> io::Result<Interest> {
     match DescriptorKind::of(fd)? {
-        DescriptorKind::Socket | DescriptorKind::CharacterDevice | DescriptorKind::Pipe => {
-            nonblocking(fd)?;
-            Ok(Interest::READABLE | Interest::WRITABLE)
-        }
+        DescriptorKind::Socket | DescriptorKind::CharacterDevice | DescriptorKind::Pipe => {}
+        #[cfg(ruio_epoll)]
+        DescriptorKind::Anonymous => {}
         #[cfg(ruio_kqueue)]
-        DescriptorKind::Kqueue => Ok(Interest::READABLE),
-        DescriptorKind::Other => Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "descriptor is not a socket, anonymous pipe, character device, or kqueue",
-        )),
+        DescriptorKind::Kqueue => return Ok(Interest::READABLE),
+        DescriptorKind::Other => {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "unsupported descriptor for readiness waits",
+            ));
+        }
     }
+    nonblocking(fd)?;
+    Ok(Interest::READABLE | Interest::WRITABLE)
 }
 
 #[derive(Default)]

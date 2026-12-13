@@ -27,7 +27,7 @@ case $runtime in
                -p ruio --test fs_kqueue --test network_streams_kqueue
                --test tcp_handoff --test udp --test portable_udp --test udp_shared_kqueue
                --test udp_messages_kqueue --test udp_admission
-               --test async_fd_kqueue --test async_fd_portable --test fifo_kqueue --test foreign_kqueue
+               --test async_fd_readiness --test async_fd_portable --test fifo_kqueue --test foreign_kqueue
                --test process --test signal
                -p ruio-compat --test pipes --test tokio_reactor)
         ;;

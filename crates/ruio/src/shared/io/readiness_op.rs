@@ -7,7 +7,8 @@ use super::engine::{Interest, Readiness, Registration};
 use crate::buf::BufResult;
 use crate::time::{Sleep, sleep};
 
-/// Darwin rejects socket syscall lengths of INT_MAX or greater.
+/// Darwin rejects socket syscall lengths of INT_MAX or greater. Linux
+/// limits a transfer further itself, returning a short count.
 pub(crate) const MAX_BYTES: usize = libc::c_int::MAX as usize - 1;
 
 /// Makes `op`, a nonblocking syscall in `interest`, until it does not

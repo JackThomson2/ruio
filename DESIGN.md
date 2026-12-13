@@ -1483,8 +1483,8 @@ on Windows a part of `net`, `fs` and `io`, with their portable sockets
 and file, and `process` and `signal` run on the completion port, a
 proof of concept, and `ruio-compat` adapts its streams and files, so
 that hyper and rustls run there. On macOS, iOS and watchOS it offers the local
-TCP, UDP, descriptor and file I/O described below. Park runs no I/O, and
-`ruio` has none on epoll yet.
+TCP, UDP, descriptor and file I/O described below. On epoll it offers
+descriptor I/O. Park runs no I/O.
 
 - **One engine per build.** The engine is chosen when a binary is built,
   never at run time: io_uring on Linux, or epoll there with
@@ -1497,11 +1497,11 @@ TCP, UDP, descriptor and file I/O described below. Park runs no I/O, and
   every binary using it off io_uring. The build scripts of `ruio-executor`,
   `ruio` and `ruio-compat` use `ruio-build` to emit `cfg(ruio_uring)`,
   `cfg(ruio_iocp)` or `cfg(ruio_kqueue)`, and with any of them
-  `cfg(ruio_io)`: what every engine with I/O offers is gated on that,
+  `cfg(ruio_io)`: what every full OS I/O engine offers is gated on that,
   and an engine is named only where it differs from the others, so that
   a new one is a row of `ruio-build`'s. `cfg(ruio_epoll)` comes without
-  `cfg(ruio_io)` until the engine has I/O to offer. The Cargo manifests select the
-  matching engine dependency, so a build for one engine does not compile
+  `cfg(ruio_io)` while it offers descriptor I/O alone. The Cargo manifests
+  select the matching engine dependency, so a build for one engine does not compile
   the others at all. Cargo evaluates a `--cfg` of `RUSTFLAGS` in
   target-specific dependency tables, and a build with another gets a
   build-script output of its own, so switching never reuses a stale
@@ -1692,9 +1692,19 @@ TCP, UDP, descriptor and file I/O described below. Park runs no I/O, and
   8.9, and with both on one core cost one in a hundred of them. Between
   tasks the engine looks at the instance only while a task waits for a
   descriptor.
-  `ruio` on it still has what it has on park, the executor's API and the
-  shared buffers: its I/O modules are to be kqueue's, compiled for both,
-  the first column of the table below.
+  `ruio::io::AsyncFd` and `ruio::io::portable::AsyncFd` compile from
+  `shared/io` over the engine's registration and waits, as on kqueue.
+  The local descriptor tries nonblocking calls, waiting on `WouldBlock`;
+  a timeout or cancellation releases the wait without leaving a buffer
+  with the kernel. The portable descriptor waits afresh for each hint
+  it does not have cached, on the polling thread's engine or the one
+  named with `ruio::io::set_foreign_epoll`. Each direction can report
+  EOF. As on kqueue, priority and error interests are unsupported.
+  Sockets, pipes and nonblocking character devices take owned buffers.
+  Linux includes named FIFOs; pipe writes require `SIGPIPE` ignored,
+  as it is by default in Rust. Other pollable descriptors, such as an
+  eventfd, leave the call to the owner. `io` also offers the buffered
+  readers and writers and `copy`, and `buf` the local pool and leases.
   `ci/check.sh` lints, tests and documents the executor and `ruio` with
   the cfg, as with park's, and fails if a build for io_uring has
   `ruio-epoll` among its dependencies, or one for epoll `ruio-uring` or
@@ -5438,9 +5448,8 @@ Since M7:
   seen again or explained. `ReadStream` and `AcceptStream` take the same
   path from submission to poll, and single-shot receives have no cap; none
   has shown a stall.
-- The epoll engine's I/O. `ruio-epoll` waits for descriptors as
-  `ruio-kqueue` does, under the same names, and `ruio` has no I/O on it
-  yet. What is to come is kqueue's modules compiled for both from
+- The rest of the epoll engine's I/O. `net`, `fs`, `process` and `signal`
+  are to follow descriptor I/O: compile kqueue's modules for both from
   `src/shared/`, with a backend for what Darwin alone has: its resolver,
   `recvmsg_x`, its shared UDP sockets, `EVFILT_PROC` and its file
   controls. Its timers are another question: a wait for descriptors ends

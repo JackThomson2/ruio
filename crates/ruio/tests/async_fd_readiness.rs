@@ -1,5 +1,5 @@
-//! Owned-buffer transfers on a local kqueue descriptor.
-#![cfg(ruio_kqueue)]
+//! Owned-buffer transfers on the local readiness engines.
+#![cfg(any(ruio_epoll, ruio_kqueue))]
 
 mod support;
 
@@ -132,6 +132,7 @@ async fn pipe_short_write_and_backpressure_preserve_unsent_bytes() -> io::Result
     .await
 }
 
+#[cfg(ruio_kqueue)]
 #[ruio::test]
 async fn broken_pipe_keeps_its_buffer_and_suppresses_sigpipe() -> io::Result<()> {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -171,6 +172,57 @@ async fn broken_pipe_keeps_its_buffer_and_suppresses_sigpipe() -> io::Result<()>
     assert_eq!(buf, [42]);
 
     assert!(!DELIVERED.load(Ordering::Relaxed), "write raised SIGPIPE");
+    Ok(())
+}
+
+#[cfg(ruio_epoll)]
+#[ruio::test]
+async fn broken_pipe_returns_the_buffer_on_linux() -> io::Result<()> {
+    // Rust ignores SIGPIPE. Linux has no per-pipe suppression flag.
+    let (reader, writer) = pipe()?;
+    drop(reader);
+    let (result, buf) = within(writer.write(String::from("closed"))).await;
+    assert_eq!(result.unwrap_err().kind(), ErrorKind::BrokenPipe);
+    assert_eq!(buf, "closed");
+    Ok(())
+}
+
+#[cfg(ruio_epoll)]
+#[ruio::test]
+async fn eventfd_waits_leave_the_counter_to_the_owner() -> io::Result<()> {
+    use std::fs::File;
+    use std::io::{Read, Write};
+    use std::os::fd::FromRawFd;
+
+    use ruio::io::portable;
+
+    // SAFETY: eventfd takes an initial count and flags, no pointers.
+    let raw = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+    if raw == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: eventfd returned a fresh descriptor, now owned by the file.
+    let file = unsafe { File::from_raw_fd(raw) };
+    let local = AsyncFd::new(file)?;
+    let mut wait = Box::pin(local.async_io(portable::Interest::READABLE, |mut fd| {
+        let mut bytes = [0; 8];
+        fd.read_exact(&mut bytes)?;
+        Ok(u64::from_ne_bytes(bytes))
+    }));
+    assert!(wait.as_mut().now_or_never().is_none());
+    local.get_ref().write_all(&7u64.to_ne_bytes())?;
+    assert_eq!(within(wait).await?, 7);
+
+    let portable = portable::AsyncFd::new(local.into_inner())?;
+    let mut wait = Box::pin(portable.readable());
+    assert!(wait.as_mut().now_or_never().is_none());
+    portable.get_ref().write_all(&3u64.to_ne_bytes())?;
+    let mut guard = within(wait).await?;
+    let mut bytes = [0; 8];
+    guard
+        .try_io(|fd| fd.get_ref().read_exact(&mut bytes))
+        .unwrap()?;
+    assert_eq!(u64::from_ne_bytes(bytes), 3);
     Ok(())
 }
 

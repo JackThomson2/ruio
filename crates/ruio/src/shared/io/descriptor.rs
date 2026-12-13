@@ -40,6 +40,8 @@ pub(in crate::io) enum DescriptorKind {
     Pipe,
     #[cfg(ruio_kqueue)]
     Kqueue,
+    #[cfg(ruio_epoll)]
+    Anonymous,
     Other,
 }
 
@@ -54,6 +56,10 @@ impl DescriptorKind {
             libc::S_IFSOCK => Self::Socket,
             libc::S_IFCHR => Self::CharacterDevice,
             libc::S_IFIFO => Self::Pipe,
+            // eventfd, timerfd and other anonymous inodes have no file type.
+            // They can be watched, but the caller must supply the right I/O.
+            #[cfg(ruio_epoll)]
+            0 => Self::Anonymous,
             _ => Self::Other,
         })
     }

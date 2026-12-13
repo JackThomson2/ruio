@@ -23,11 +23,11 @@ use crate::buf::{BufResult, IoBuf, IoBufMut};
 /// fails with `AlreadyExists`. Dropping a pending wait cancels it.
 ///
 /// [`AsyncRead`] and [`AsyncWrite`] transfer owned buffers on sockets,
-/// anonymous pipes and character devices that honor nonblocking I/O.
-/// They wait for readiness only when the syscall would
-/// block; the buffer is never lent to the kernel across a wait. Other
-/// descriptor types return `Unsupported` for nonempty transfers; use
-/// [`crate::fs::File`] for regular files.
+/// pipes and character devices that honor nonblocking I/O. Named FIFOs are
+/// supported only on Linux. Transfers wait for readiness only when the
+/// syscall would block; the kernel never borrows the buffer across a wait.
+/// Other descriptor types return `Unsupported` for nonempty transfers.
+///
 /// Pipe I/O enables `F_SETNOSIGPIPE` when supported. This flag also
 /// applies to duplicates, including the descriptor returned by
 /// [`into_inner`](Self::into_inner); do not clear it while registered.
@@ -131,6 +131,8 @@ impl Kind {
             DescriptorKind::Pipe => Some(Self::Pipe(PipeWrites::new(fd)?)),
             #[cfg(ruio_kqueue)]
             DescriptorKind::Kqueue => None,
+            #[cfg(ruio_epoll)]
+            DescriptorKind::Anonymous => None,
             DescriptorKind::Other => None,
         })
     }
@@ -182,7 +184,7 @@ impl Descriptor {
         kind.as_ref().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::Unsupported,
-                "owned I/O requires a socket, anonymous pipe, or nonblocking character device",
+                "owned I/O requires a socket, pipe, or nonblocking character device",
             )
         })
     }

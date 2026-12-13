@@ -1,7 +1,7 @@
 //! The portable `AsyncFd`: readiness waits with tokio's API, `Send` and
-//! `Sync`, on io_uring or kqueue.
+//! `Sync`, on io_uring, epoll or kqueue.
 
-#![cfg(all(ruio_io, unix))]
+#![cfg(any(ruio_uring, ruio_epoll, ruio_kqueue))]
 
 #[cfg(ruio_kqueue)]
 #[path = "async_fd_portable/event_queue.rs"]
@@ -483,7 +483,7 @@ async fn combined_wait_takes_either_direction_without_consuming_data() -> io::Re
     Ok(())
 }
 
-#[cfg(ruio_kqueue)]
+#[cfg(any(ruio_epoll, ruio_kqueue))]
 #[ruio::test]
 async fn replacing_the_owner_invalidates_old_readiness() -> io::Result<()> {
     let (first, mut a) = pair();
@@ -506,7 +506,7 @@ async fn replacing_the_owner_invalidates_old_readiness() -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(ruio_kqueue)]
+#[cfg(any(ruio_epoll, ruio_kqueue))]
 #[ruio::test]
 async fn unsupported_interests_do_not_fall_through_to_cached_readiness() -> io::Result<()> {
     let (socket, _peer) = pair();

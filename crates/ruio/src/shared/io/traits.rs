@@ -440,18 +440,21 @@ impl<W: AsyncWrite + ?Sized, B: IoBuf> fmt::Debug for WriteAll<'_, W, B> {
 
 /// Copies everything `reader` has to `writer`, until the reader ends; see
 /// [`struct@Copy`].
-///
-/// ```no_run
-/// use ruio::net::portable::TcpStream;
-///
-/// # ruio::Runtime::new().unwrap().block_on(async {
-/// let source = TcpStream::connect("127.0.0.1:7070").await?;
-/// let sink = TcpStream::connect("127.0.0.1:8080").await?;
-/// let sent = ruio::io::copy(&source, &sink).await?;
-/// println!("{sent} bytes");
-/// # Ok::<(), std::io::Error>(())
-/// # }).unwrap();
-/// ```
+#[cfg_attr(
+    ruio_io,
+    doc = r#"
+```no_run
+use ruio::net::portable::TcpStream;
+
+# ruio::Runtime::new().unwrap().block_on(async {
+let source = TcpStream::connect("127.0.0.1:7070").await?;
+let sink = TcpStream::connect("127.0.0.1:8080").await?;
+let sent = ruio::io::copy(&source, &sink).await?;
+println!("{sent} bytes");
+# Ok::<(), std::io::Error>(())
+# }).unwrap();
+```"#
+)]
 pub fn copy<'a, R: AsyncRead + ?Sized, W: AsyncWrite + ?Sized>(
     reader: &'a R,
     writer: &'a W,

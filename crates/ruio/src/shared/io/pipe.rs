@@ -1,6 +1,8 @@
 use std::io;
 use std::mem::MaybeUninit;
-use std::os::fd::{AsRawFd, BorrowedFd};
+#[cfg(ruio_kqueue)]
+use std::os::fd::AsRawFd;
+use std::os::fd::BorrowedFd;
 
 /// Suppress SIGPIPE on the pipe itself when possible, never by changing a
 /// process-wide signal disposition. If the flag is unavailable the caller
@@ -11,6 +13,13 @@ pub(crate) struct PipeWrites {
 }
 
 impl PipeWrites {
+    // Linux has MSG_NOSIGNAL for sockets, but no equivalent pipe flag.
+    #[cfg(ruio_epoll)]
+    pub(crate) fn new(_: BorrowedFd<'_>) -> io::Result<Self> {
+        Ok(Self { protected: false })
+    }
+
+    #[cfg(ruio_kqueue)]
     pub(crate) fn new(fd: BorrowedFd<'_>) -> io::Result<Self> {
         const F_SETNOSIGPIPE: libc::c_int = 73; // Darwin <sys/fcntl.h>.
         // SAFETY: set the open file's no-SIGPIPE flag with an integer argument.
@@ -39,7 +48,7 @@ impl PipeWrites {
             if unsafe { action.assume_init() }.sa_sigaction != libc::SIG_IGN {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
-                    "pipe writes require F_SETNOSIGPIPE or an ignored SIGPIPE",
+                    "unprotected pipe writes require an ignored SIGPIPE",
                 ));
             }
         }

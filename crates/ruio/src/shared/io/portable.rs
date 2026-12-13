@@ -11,19 +11,20 @@
 //! `AsyncFd` moves over by changing the import.
 //!
 //! The wrapper keeps readiness until cleared. A cache hit needs no system
-//! call or allocation. On Linux a fresh local wait can check the level
+//! call or allocation. On io_uring a fresh local wait can check the level
 //! with a zero-timeout poll. If ready, it needs no ring operation. After
 //! a miss the next few waits go straight to the ring instead. A pending
 //! wait keeps its single-shot ring poll even if its future moves threads.
 //! Readiness is level-triggered: after a guard clears a hint, the next
 //! wait can observe the level again.
-//! On macOS, iOS and watchOS a cache miss arms one-shot filters on the
-//! current ruio kqueue or the off-runtime fallback set by
-//! `ruio::io::set_foreign_kqueue`, not the socket foreign reactor.
-//! `READABLE | WRITABLE` waits for either; each filter reports its own EOF,
-//! which can accompany queued data. A caller-owned kqueue supports only
-//! `READABLE`: the guard signals that there may be events to take, without
-//! consuming any of them. Priority and error interests return `Unsupported`.
+//!
+//! On epoll and kqueue a cache miss arms one-shot waits on the current
+//! engine or the off-runtime fallback set by `ruio::io::set_foreign_epoll`
+//! or `ruio::io::set_foreign_kqueue`. `READABLE | WRITABLE` waits for
+//! either; each direction reports its own EOF, which can accompany queued
+//! data. Priority and error interests return `Unsupported`. A caller-owned
+//! kqueue supports only `READABLE`: the guard signals that there may be
+//! events to take, without consuming any of them.
 //!
 //! [`ruio::io::AsyncFd`](super::AsyncFd) belongs to one runtime thread
 //! and offers owned-buffer I/O. This wrapper leaves I/O to the owner's
@@ -66,7 +67,7 @@ use std::task::{Context, Poll, ready};
 use crate::coop;
 
 #[cfg_attr(ruio_uring, path = "../../uring/io/portable/backend.rs")]
-#[cfg_attr(ruio_kqueue, path = "portable_readiness.rs")]
+#[cfg_attr(any(ruio_epoll, ruio_kqueue), path = "portable_readiness.rs")]
 mod backend;
 use backend::{
     Descriptor, DescriptorState, Fd, POLLRDHUP, POLLWRHUP, RESETS_WHEN_LENT, Wait, descriptor,
@@ -82,6 +83,7 @@ const fn event(event: libc::c_short) -> u32 {
 
 /// Checks one descriptor's level without waiting, returning its actual
 /// events (possibly none). The caller decides whether to retry on EINTR.
+#[cfg(not(ruio_epoll))]
 pub(crate) fn poll_level_once(fd: RawFd, events: u32) -> io::Result<u32> {
     let mut poll = libc::pollfd {
         fd,
@@ -402,9 +404,9 @@ impl<T: Descriptor> AsyncFd<T> {
     ///
     /// # Errors
     ///
-    /// On macOS, iOS and watchOS the descriptor must be nonblocking and
-    /// pollable (for example a socket, anonymous pipe or terminal). Regular
-    /// files belong in [`crate::fs`], not a kqueue readiness loop.
+    /// On epoll and kqueue the descriptor must be nonblocking and pollable
+    /// (for example a socket, pipe or terminal). Regular files are not
+    /// supported. The kernel may reject a descriptor on the first wait.
     #[inline]
     pub fn new(inner: T) -> io::Result<Self> {
         Self::with_interest(inner, Interest::READABLE | Interest::WRITABLE)
@@ -412,8 +414,8 @@ impl<T: Descriptor> AsyncFd<T> {
 
     /// Wraps `inner`, whose descriptor the waits poll, for `interest`.
     ///
-    /// Each wait polls for the interest it is given. On macOS, iOS and
-    /// watchOS only readable, writable or both are supported. Priority and
+    /// Each wait polls for the interest it is given. On epoll and kqueue
+    /// only readable, writable or both are supported. Priority and
     /// error interests are rejected, even in combinations, rather than
     /// waiting indefinitely.
     ///
@@ -424,7 +426,7 @@ impl<T: Descriptor> AsyncFd<T> {
     ///
     /// # Errors
     ///
-    /// As for [`new`](AsyncFd::new); `Unsupported` on macOS, iOS and watchOS
+    /// As for [`new`](AsyncFd::new); `Unsupported` on epoll and kqueue
     /// for an unsupported interest.
     #[inline]
     pub fn with_interest(inner: T, interest: Interest) -> io::Result<Self> {
@@ -444,7 +446,7 @@ impl<T: Descriptor> AsyncFd<T> {
         &self.inner
     }
 
-    /// The descriptor's owner, to change. On macOS, iOS and watchOS this
+    /// The descriptor's owner, to change. On epoll and kqueue this
     /// disarms retained waits and invalidates hints. The next wait checks the
     /// replacement against the descriptor and interest requirements of
     /// [`with_interest`](Self::with_interest).
@@ -555,7 +557,7 @@ impl<T: Descriptor> AsyncFd<T> {
     /// guard of the readiness it has.
     ///
     /// Readiness seen before and not cleared answers at once; otherwise the
-    /// wait polls the descriptor with a wait of the future's own. A Linux
+    /// wait polls the descriptor with a wait of the future's own. A ring
     /// poll reports an error or a hang-up whatever it asks for, so the guard
     /// can hold readiness the interest did not ask for, an error, or none at
     /// all: an interest of [`ERROR`](Interest::ERROR) only, answered by a
@@ -564,9 +566,9 @@ impl<T: Descriptor> AsyncFd<T> {
     ///
     /// # Errors
     ///
-    /// What the kernel reports for the poll. On macOS, iOS and watchOS
+    /// What the kernel reports for the poll. On epoll and kqueue,
     /// `Unsupported` is returned for priority or error interests, for writable
-    /// interest on a kqueue, or when a wait has no live kqueue to drive it.
+    /// interest on a kqueue, or when a wait has no live engine to drive it.
     pub async fn ready(&self, interest: Interest) -> io::Result<AsyncFdReadyGuard<'_, T>> {
         let events = self.wait(interest).await?;
         Ok(AsyncFdReadyGuard {

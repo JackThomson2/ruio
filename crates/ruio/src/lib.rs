@@ -194,12 +194,40 @@ Building with `--cfg ruio_engine="park"` disables
 the kqueue I/O modules."#
 )]
 #![cfg_attr(
-    not(ruio_io),
+    ruio_epoll,
     doc = r#"
-Built for an engine ruio offers no I/O on yet, ruio has the executor's API
-alone: for the epoll engine, which `--cfg ruio_engine="epoll"` chooses on
-Linux, and for the park engine of `ruio-engine`, which runs none, where a
-system has no other or `--cfg ruio_engine="park"` chooses it. That is
+With `--cfg ruio_engine="epoll"` on Linux, [`io::AsyncFd`] waits for
+nonblocking descriptors and reads and writes owned buffers. Its operations
+run on the registering thread. [`io::portable::AsyncFd`] instead lets a
+task wait on any runtime thread and make its own nonblocking calls.
+[`io`] also has the buffered readers and writers and [`io::copy`], and
+[`buf::BufPool`] holds local buffers. This build does not use io_uring
+and has no `net`, `fs`, `process` or `signal` modules.
+
+```
+# #[ruio::main]
+# async fn main() -> std::io::Result<()> {
+use std::os::unix::net::UnixStream;
+use ruio::io::{AsyncFd, AsyncRead, AsyncWrite};
+
+let (a, b) = UnixStream::pair()?;
+a.set_nonblocking(true)?;
+b.set_nonblocking(true)?;
+let reader = AsyncFd::new(a)?;
+let writer = AsyncFd::new(b)?;
+writer.write_all("hello").await.0?;
+let (result, buf) = reader.read_exact(vec![0; 5]).await;
+result?;
+assert_eq!(buf, b"hello");
+# Ok(())
+# }
+```"#
+)]
+#![cfg_attr(
+    ruio_park,
+    doc = r#"
+Built for the park engine of `ruio-engine`, where a system has no other
+or `--cfg ruio_engine="park"` chooses it, ruio has the executor's API alone:
 runtimes, tasks, timers, the channels and locks of [`sync`], the blocking
 pool, [`Cores`] with the same platform-specific placement as on the I/O
 engines, and the shared buffer traits of [`buf`]. This build has no `net`,
@@ -240,8 +268,9 @@ pub mod fs;
 #[cfg(all(feature = "futures", any(ruio_uring, ruio_kqueue)))]
 #[path = "shared/futures_impls.rs"]
 mod futures_impls;
-#[cfg(any(ruio_io, ruio_wasip1, ruio_wasip2, ruio_wasm_js))]
+#[cfg(any(ruio_io, ruio_epoll, ruio_wasip1, ruio_wasip2, ruio_wasm_js))]
 #[cfg_attr(ruio_uring, path = "uring/io/mod.rs")]
+#[cfg_attr(ruio_epoll, path = "epoll/io/mod.rs")]
 #[cfg_attr(ruio_iocp, path = "iocp/io/mod.rs")]
 #[cfg_attr(ruio_kqueue, path = "kqueue/io/mod.rs")]
 #[cfg_attr(ruio_wasip1, path = "wasip1/io/mod.rs")]
