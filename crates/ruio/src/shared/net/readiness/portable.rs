@@ -307,9 +307,6 @@ macro_rules! stream {
 impl TcpListener {
     /// Binds a standard TCP address. Host names resolve on the calling thread.
     pub fn bind(addr: impl net::ToSocketAddrs) -> io::Result<Self> {
-        #[cfg(ruio_kqueue)]
-        return Self::from_std(net::TcpListener::bind(addr)?);
-        #[cfg(ruio_epoll)]
         super::first_bound(addr, |addr| {
             listening_socket(&addr.into()).map(|socket| Self::new(PortableSocket::new(socket)))
         })

@@ -287,6 +287,28 @@ async fn standard_sockets_come_in_and_go_out() -> io::Result<()> {
     Ok(())
 }
 
+/// A listener binds the first of its addresses that it can, fails as the
+/// last of them did if it can bind none, and has nothing to bind in an
+/// empty list.
+#[test]
+fn a_listener_binds_the_first_address_that_it_can() -> io::Result<()> {
+    let occupied = TcpListener::bind("127.0.0.1:0")?;
+    let taken = occupied.local_addr()?;
+    let free = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+    let listener = TcpListener::bind(&[taken, free][..])?;
+    assert_ne!(listener.local_addr()?, taken);
+    assert_eq!(
+        TcpListener::bind(&[taken, taken][..]).unwrap_err().kind(),
+        ErrorKind::AddrInUse
+    );
+    let none: &[SocketAddr] = &[];
+    assert_eq!(
+        TcpListener::bind(none).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+    Ok(())
+}
+
 /// Bind zero once and join the assigned address. Keep this test free of
 /// connections so that teardown is independent of TCP's TIME_WAIT.
 #[cfg(not(ruio_kqueue))]
