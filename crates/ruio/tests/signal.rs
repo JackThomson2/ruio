@@ -4,7 +4,7 @@
 //! that counts arrivals listens for a kind of its own, and the kinds the
 //! tests share are only ever asked "has it arrived at all".
 
-#![cfg(all(ruio_io, unix))]
+#![cfg(all(any(ruio_io, ruio_epoll), unix))]
 
 mod support;
 
@@ -210,9 +210,26 @@ fn a_listener_is_send_and_sync_and_the_kind_converts() {
     assert!(format!("{:?}", SignalKind::interrupt()).contains("SignalKind"));
 }
 
-#[cfg(ruio_kqueue)]
+/// What Linux's rule allows on either of its builds, and Darwin's does
+/// not: a stop from the terminal, which a program may tidy up before, and
+/// the highest of its signals, 64, whose bit is the last of the word a
+/// handler notes its kind in.
+#[cfg(any(ruio_uring, ruio_epoll))]
 #[test]
-fn macos_bursts_coalesce_but_are_not_replayed() {
+fn linux_listens_for_a_stop_and_for_its_highest_signal() {
+    ruio::Runtime::new().unwrap().block_on(async {
+        let _stop = signal(SignalKind::from_raw(libc::SIGTSTP)).unwrap();
+        let highest = SignalKind::from_raw(libc::SIGRTMAX());
+        assert_eq!(highest.as_raw_value(), 64);
+        let mut listener = signal(highest).unwrap();
+        send(highest);
+        receives(&mut listener).await;
+    });
+}
+
+#[cfg(any(ruio_epoll, ruio_kqueue))]
+#[test]
+fn bursts_coalesce_but_are_not_replayed() {
     use std::task::{Context, Waker};
 
     let kind = SignalKind::window_change();
@@ -252,32 +269,41 @@ fn macos_bursts_coalesce_but_are_not_replayed() {
     });
 }
 
-#[cfg(ruio_kqueue)]
+#[cfg(any(ruio_epoll, ruio_kqueue))]
 #[test]
-fn macos_forwards_siginfo_with_the_previous_mask() {
+fn siginfo_is_forwarded_with_the_previous_mask() {
     static CALLED: AtomicBool = AtomicBool::new(false);
     extern "C" fn handler(signum: c_int, info: *mut libc::siginfo_t, _: *mut libc::c_void) {
         if signum == libc::SIGPROF && !info.is_null() {
             CALLED.store(true, Ordering::Release);
         }
     }
+    /// Which of the signals every Unix has `mask` holds.
+    fn members(mask: &libc::sigset_t) -> Vec<c_int> {
+        // SAFETY: the mask is an initialized set, and each number a signal's.
+        let holds = |signum: &c_int| unsafe { libc::sigismember(mask, *signum) } == 1;
+        (1..32).filter(holds).collect()
+    }
 
     let kind = SignalKind::from_raw(libc::SIGPROF);
-    let mut custom = libc::sigaction {
-        sa_sigaction: handler as extern "C" fn(c_int, *mut libc::siginfo_t, *mut libc::c_void)
-            as usize,
-        sa_mask: 0,
-        sa_flags: libc::SA_SIGINFO | libc::SA_RESTART,
-    };
+    // SAFETY: a zeroed `sigaction` is a valid one, filled in below.
+    let mut custom: libc::sigaction = unsafe { std::mem::zeroed() };
+    custom.sa_sigaction =
+        handler as extern "C" fn(c_int, *mut libc::siginfo_t, *mut libc::c_void) as usize;
+    custom.sa_flags = libc::SA_SIGINFO | libc::SA_RESTART;
+    // SAFETY: sa_mask is valid storage for a set.
+    let emptied = unsafe { libc::sigemptyset(&mut custom.sa_mask) };
+    assert_eq!(emptied, 0);
     // SAFETY: sa_mask is valid storage and SIGTERM is a valid signal.
     let added = unsafe { libc::sigaddset(&mut custom.sa_mask, libc::SIGTERM) };
     assert_eq!(added, 0);
     let previous = action(kind, Some(&custom));
     let installed = action(kind, None);
+    assert_eq!(members(&installed.sa_mask), [libc::SIGTERM]);
     let mut listener = signal(kind).unwrap();
     let current = action(kind, None);
     assert_eq!(current.sa_flags & libc::SA_SIGINFO, libc::SA_SIGINFO);
-    assert_eq!(current.sa_mask, installed.sa_mask);
+    assert_eq!(members(&current.sa_mask), members(&installed.sa_mask));
 
     send(kind);
     ruio::Runtime::new().unwrap().block_on(async {
@@ -293,7 +319,7 @@ fn macos_forwards_siginfo_with_the_previous_mask() {
     action(kind, Some(&previous));
 }
 
-#[cfg(ruio_kqueue)]
+#[cfg(any(ruio_epoll, ruio_kqueue))]
 fn action(kind: SignalKind, new: Option<&libc::sigaction>) -> libc::sigaction {
     use std::{mem, ptr};
 

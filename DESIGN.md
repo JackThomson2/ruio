@@ -1500,8 +1500,10 @@ pool. Park runs no I/O.
   `cfg(ruio_iocp)` or `cfg(ruio_kqueue)`, and with any of them
   `cfg(ruio_io)`: what every full OS I/O engine offers is gated on that,
   and an engine is named only where it differs from the others, so that
-  a new one is a row of `ruio-build`'s. `cfg(ruio_epoll)` comes without
-  `cfg(ruio_io)` while it lacks the full set of modules. The Cargo manifests
+  a new one is a row of `ruio-build`'s. `cfg(ruio_epoll)` still comes
+  without `cfg(ruio_io)`: its build has the modules, and what else is
+  gated on that, `ruio-compat`'s adapters and the suites that name no
+  engine, has yet to be built and run on it. The Cargo manifests
   select the matching engine dependency, so a build for one engine does not compile
   the others at all. Cargo evaluates a `--cfg` of `RUSTFLAGS` in
   target-specific dependency tables, and a build with another gets a
@@ -1836,6 +1838,29 @@ pool. Park runs no I/O.
   drop, and the sessions, terminals, parent-death signals and classes
   that `Command` spawns a child into itself, all of which go through a
   pidfd that the `Child` holds from its spawn on.
+  Signals compile from `shared/signal/thread.rs` on both engines, as
+  described with kqueue's below: a handler notes the kind and writes to
+  a pipe, a thread of the process wakes the listeners, and a listener
+  needs no runtime. The thread is started by the first listener whose
+  signal can be given a handler, and by none that is refused, which
+  `tests/signal_epoll.rs` holds it to, where a process's threads can be
+  read by name. What a system's signals are is said once, with the
+  kinds, in `shared/signal/unix.rs`, which io_uring's module reads too:
+  Linux has 64, and refuses `SIGKILL` and `SIGSTOP`, which cannot be
+  caught, and the faults, so that a program listens for the same kinds
+  on either Linux build, the terminal's stops and the real-time signals
+  among them, which Darwin's rule refuses or the system lacks. What
+  stands behind a listener differs between the two on the one system.
+  io_uring's handler writes to an eventfd that a task of each runtime
+  reads on its ring, and its action has an empty mask; this one keeps
+  the previous action's mask and flags, leaves a one-shot handler and an
+  explicitly ignored `SIGCHLD` as they are (`Unsupported`), and wakes
+  through its thread. A signal that a thread raises for itself is
+  received in 1.9 µs where the ring's takes 2.0, as the listener reads
+  the count the handler keeps, and one that another thread sends while
+  the listener's task waits reaches it in 13 µs where the ring's takes
+  6.6: the thread's wake, and the runtime's after it. Held to one core
+  they take 3.1 and 7.7 µs against 2.0 and 5.0.
   `ci/check.sh` lints, tests and documents the executor and `ruio` with
   the cfg, as with park's, and fails if a build for io_uring has
   `ruio-epoll` among its dependencies, or one for epoll `ruio-uring` or
@@ -5579,19 +5604,20 @@ Since M7:
   seen again or explained. `ReadStream` and `AcceptStream` take the same
   path from submission to poll, and single-shot receives have no cap; none
   has shown a stall.
-- The rest of the epoll engine's I/O. `signal` is to follow: kqueue's module
-  compiled for both from `src/shared/`, as the processes' now is. Its
-  children are waited for by a thread of the process's and kept by their IDs,
-  as Darwin's are, where Linux from 5.3 on could keep each by a pidfd, as the
-  io_uring build does: a wait would then be woken by its own engine, and
-  `signal`, `signal_group` and the sessions ruio spawns itself would come to
-  this build on the kernels that have them, for a second way of holding a
-  child. Its files still open, write and report a status through the blocking
-  pool: `openat2` with `RESOLVE_CACHED` opens a file whose path is cached, or
-  says that it is not, as the ring asks before it hands an open to a worker.
-  Its timers are another question: a wait for descriptors ends a thousandth
-  of its length late, a second's by a millisecond, where io_uring's timeout
-  and the park engine's wait end within the thread's slack. A timerfd in the
+- The rest of the epoll engine's I/O. Its build has every module the others
+  have, and what is left is to say so: `cfg(ruio_io)` for it, which brings
+  `ruio-compat` and the suites that name no engine. Its children are waited
+  for by a thread of the process's and kept by their IDs, as Darwin's are,
+  where Linux from 5.3 on could keep each by a pidfd, as the io_uring build
+  does: a wait would then be woken by its own engine, and `Child::signal`,
+  `signal_group` and the sessions ruio spawns itself would come to this build
+  on the kernels that have them, for a second way of holding a child. Its
+  files still open, write and report a status through the blocking pool:
+  `openat2` with `RESOLVE_CACHED` opens a file whose path is cached, or says
+  that it is not, as the ring asks before it hands an open to a worker. Its
+  timers are another question: a wait for descriptors ends a thousandth of
+  its length late, a second's by a millisecond, where io_uring's timeout and
+  the park engine's wait end within the thread's slack. A timerfd in the
   instance, or a wait cut short by that thousandth and then finished, would
   end them on time, for a system call or a wake more. And a write that has
   waited once stays watched, which on a datagram socket reports every

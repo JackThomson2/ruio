@@ -221,8 +221,10 @@ methods; [`fs::File::read_stream`] yields pooled data at the file's
 position, and [`fs::File::allocate`] is `fallocate(2)`. [`process`] spawns
 children as the standard library does, with nonblocking pipes to their
 standard streams, and a thread of the process reaps them as they exit,
-whether or not a runtime is running. This build does not use io_uring and
-has no `signal` module.
+whether or not a runtime is running. [`signal`] delivers Unix signals to
+tasks, with [`signal::ctrl_c`] for an interrupt, through a thread of the
+process too, so that a listener needs no runtime either. This build does
+not use io_uring.
 
 ```
 # #[ruio::main]
@@ -312,10 +314,10 @@ mod portable_udp;
 #[cfg_attr(ruio_iocp, path = "iocp/process/mod.rs")]
 #[cfg_attr(any(ruio_epoll, ruio_kqueue), path = "shared/process/readiness.rs")]
 pub mod process;
-#[cfg(ruio_io)]
+#[cfg(any(ruio_io, ruio_epoll))]
 #[cfg_attr(ruio_uring, path = "uring/signal/mod.rs")]
 #[cfg_attr(ruio_iocp, path = "iocp/signal/mod.rs")]
-#[cfg_attr(ruio_kqueue, path = "shared/signal/thread.rs")]
+#[cfg_attr(any(ruio_epoll, ruio_kqueue), path = "shared/signal/thread.rs")]
 pub mod signal;
 #[cfg(ruio_wasm_js)]
 #[path = "wasm_js/mod.rs"]

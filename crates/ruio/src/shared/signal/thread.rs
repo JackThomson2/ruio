@@ -1,4 +1,11 @@
-//! Unix signals delivered to tasks on macOS, iOS and watchOS.
+#![cfg_attr(
+    ruio_kqueue,
+    doc = "Unix signals delivered to tasks on macOS, iOS and watchOS."
+)]
+#![cfg_attr(
+    ruio_epoll,
+    doc = "Unix signals delivered to tasks on Linux with the epoll engine."
+)]
 //!
 //! A process-wide handler records the arrival and nudges one dispatcher
 //! through a nonblocking pipe. The dispatcher, not the handler, wakes tasks.
@@ -176,7 +183,16 @@ extern "C" fn handler(n: c_int, info: *mut libc::siginfo_t, ctx: *mut libc::c_vo
 }
 
 /// Listens for arrivals of `kind` from now on. Requires no ruio runtime.
-/// Fault, uncatchable and job-control stop signals are not supported.
+#[cfg_attr(
+    ruio_kqueue,
+    doc = "Fault, uncatchable and job-control stop signals are not supported."
+)]
+#[cfg_attr(
+    ruio_epoll,
+    doc = "The signals that cannot be caught, `SIGKILL` and `SIGSTOP`, and those of a
+fault, `SIGSEGV`, `SIGBUS`, `SIGILL` and `SIGFPE`, are not supported, as on
+the io_uring build."
+)]
 /// A one-shot previous handler, or explicit SIGCHLD ignore, is not replaced.
 pub fn signal(kind: SignalKind) -> io::Result<Signal> {
     let index = kind.index()?;

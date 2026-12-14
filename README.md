@@ -349,8 +349,10 @@ library, with nonblocking pipes, and a thread of the process reaps them:
 it is told of each exit through a pidfd where the kernel has them (Linux
 5.3), and looks for it on a timer where it has none. Signalling a child
 or its group through a pidfd of its own, and the sessions that ruio
-spawns a child into itself, stay with io_uring. `signal` is not available
-yet. Neither build compiles the other's engine.
+spawns a child into itself, stay with io_uring. `ruio::signal` delivers
+Unix signals to tasks through a thread of the process, as on macOS, and
+listens for the kinds the io_uring build does. Neither build compiles the
+other's engine.
 
 On macOS, iOS and watchOS, to echo one TCP connection until EOF, reusing the
 received buffers:
