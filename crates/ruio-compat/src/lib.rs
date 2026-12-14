@@ -212,11 +212,6 @@ mod reader;
 #[cfg(ruio_compat_ring)]
 mod ring;
 #[cfg(all(
-    ruio_kqueue,
-    any(feature = "futures-io", feature = "hyper", feature = "tokio")
-))]
-mod single_buffer;
-#[cfg(all(
     feature = "hyper",
     not(all(target_arch = "wasm32", target_os = "unknown"))
 ))]
