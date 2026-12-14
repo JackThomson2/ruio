@@ -1844,7 +1844,7 @@ pool. Park runs no I/O.
   needs no runtime. The thread is started by the first listener whose
   signal can be given a handler, and by none that is refused, which
   `tests/signal_epoll.rs` holds it to, where a process's threads can be
-  read by name. What a system's signals are is said once, with the
+  counted. What a system's signals are is said once, with the
   kinds, in `shared/signal/unix.rs`, which io_uring's module reads too:
   Linux has 64, and refuses `SIGKILL` and `SIGSTOP`, which cannot be
   caught, and the faults, so that a program listens for the same kinds
