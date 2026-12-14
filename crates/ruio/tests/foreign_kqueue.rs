@@ -1,20 +1,21 @@
-//! Portable waits polled outside ruio, with an explicitly driven kqueue.
-#![cfg(ruio_kqueue)]
+//! Portable waits polled outside ruio, with an explicitly driven engine of
+//! the build's: a kqueue, or an epoll instance.
+#![cfg(any(ruio_epoll, ruio_kqueue))]
 
 mod support;
 
 use std::future::poll_fn;
 use std::io::{self, Write};
 use std::net::{TcpStream as StdTcp, UdpSocket as StdUdp};
-use std::os::fd::AsRawFd;
 use std::pin::pin;
 use std::sync::{Mutex, PoisonError};
 
-use futures_util::FutureExt;
-use ruio::io::portable::{AsyncFd, Interest, Ready};
-use ruio::io::{clear_foreign_kqueue, set_foreign_kqueue};
+use ruio::io::portable::Interest;
+#[cfg(ruio_epoll)]
+use ruio::io::{clear_foreign_epoll as clear_foreign, set_foreign_epoll as set_foreign};
+#[cfg(ruio_kqueue)]
+use ruio::io::{clear_foreign_kqueue as clear_foreign, set_foreign_kqueue as set_foreign};
 use ruio::net::portable::{TcpListener, UdpSocket};
-use support::kqueue::{kevent, queue};
 
 // Only this binary's tests share the setting. The caller drives its engine
 // until the off-runtime task finishes. Bound the notification, not the I/O:
@@ -23,7 +24,7 @@ fn drive_for(test: impl FnOnce() -> io::Result<()> + Send + 'static) -> io::Resu
     static SETTING: Mutex<()> = Mutex::new(());
     let _exclusive = SETTING.lock().unwrap_or_else(PoisonError::into_inner);
     ruio::Runtime::new()?.block_on(async {
-        set_foreign_kqueue()?;
+        set_foreign()?;
         let (done, finished) = ruio::sync::oneshot::channel();
         let worker = std::thread::spawn(move || {
             let result = test();
@@ -31,7 +32,7 @@ fn drive_for(test: impl FnOnce() -> io::Result<()> + Send + 'static) -> io::Resu
             result
         });
         let _ = support::within(finished).await;
-        clear_foreign_kqueue();
+        clear_foreign();
         worker.join().unwrap()
     })
 }
@@ -83,7 +84,7 @@ fn clearing_the_fallback_keeps_an_armed_datagram_wait() -> io::Result<()> {
             let addr = udp.local_addr()?;
             let sender = StdUdp::bind("127.0.0.1:0")?;
             after_pending(poll_fn(|cx| udp.poll_recv_ready(cx)), || {
-                clear_foreign_kqueue();
+                clear_foreign();
                 sender.send_to(b"x", addr).unwrap();
             })
             .await?;
@@ -99,8 +100,17 @@ fn clearing_the_fallback_keeps_an_armed_datagram_wait() -> io::Result<()> {
     })
 }
 
+/// The descriptor waited for is a kqueue of the test's own, which Darwin's
+/// calls make and read.
+#[cfg(ruio_kqueue)]
 #[test]
 fn a_tokio_task_waits_for_a_read_only_queue_after_leaving_its_origin() -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    use futures_util::FutureExt;
+    use ruio::io::portable::{AsyncFd, Ready};
+    use support::kqueue::{kevent, queue};
+
     drive_for(|| {
         let (pipe, mut writer) = io::pipe()?;
         let ident = pipe.as_raw_fd() as usize;
