@@ -104,6 +104,8 @@
 
 #[path = "../../shared/net/addr.rs"]
 mod addr;
+#[path = "../../shared/net/backlog.rs"]
+mod backlog;
 mod behind;
 #[path = "../../shared/net/eyeballs.rs"]
 mod eyeballs;

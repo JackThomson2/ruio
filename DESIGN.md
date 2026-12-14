@@ -1710,12 +1710,19 @@ pool. Park runs no I/O.
   readers and writers and `copy`, and `buf` the local pool and leases.
   TCP and Unix sockets compile from `shared/net/readiness` on both
   engines. On Linux `socket`, `socketpair` and `accept4` set nonblocking
-  and close-on-exec in the call creating the descriptor. `bind_reuseport`
-  gives each listener its own accept queue; unlike the single listener
-  shared on Darwin, every one must keep accepting. Host names resolve on
-  the blocking pool. The portable streams and listeners, and the waits
-  of the portable UDP socket, use the polling thread's engine, a foreign
-  reactor or the configured fallback.
+  and close-on-exec in the call creating the descriptor. A listener asks
+  for the backlog that io_uring's asks for, 1024 connections, which the
+  engines' `net` modules read from one constant in
+  `shared/net/backlog.rs`, where it asked for the 128 that Darwin holds
+  one to: of a burst of 160 connections made before the first accept, as
+  `tests/tcp.rs` makes one, Linux dropped the SYNs of those its queue
+  had no room for, each of which then waits a second or more to send
+  another. `bind_reuseport` gives each listener its own accept queue;
+  unlike the single listener shared on Darwin, every one must keep
+  accepting. Host names resolve on the blocking pool. The portable
+  streams and listeners, and the waits of the portable UDP socket, use
+  the polling thread's engine, a foreign reactor or the configured
+  fallback.
   Kqueue tells a pooled stream read how many bytes are queued. Epoll
   does not. Rather than ask the kernel before every read, a stream starts
   with one lease and doubles the next `readv` batch after a full read,

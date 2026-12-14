@@ -15,16 +15,13 @@ use ruio_uring::ops::{self, AcceptMulti, AcceptStream, Connect, Socket};
 use ruio_uring::{Descriptor, Driver, Fd, RecvZcStream, SockAddr};
 
 use super::addr::ToSocketAddrs;
+use super::backlog::BACKLOG;
 use super::behind::{Flush, StreamSock, WriteBehind};
 use super::eyeballs::connect_tcp;
 use super::socket::{
     Accept, Desc, Plain, Read, ReadExact, RecvStream, SendZc, Sent, Sock, SocketOp, ThreadBound,
     Write, WriteAll, WriteAllVectored, bind_reuseport,
 };
-
-/// How many connections a listener's backlog holds, as in tokio. The
-/// standard library's 128 overflows with a burst of clients.
-const BACKLOG: i32 = 1024;
 
 /// Makes a listening socket's backlog [`BACKLOG`] long. Listening again
 /// only changes the backlog.

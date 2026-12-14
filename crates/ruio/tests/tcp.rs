@@ -1,6 +1,6 @@
 //! TCP sockets inside the runtime.
 
-#![cfg(ruio_io)]
+#![cfg(any(ruio_io, ruio_epoll))]
 
 mod support;
 
@@ -665,7 +665,7 @@ async fn a_listener_queues_a_burst_before_the_first_accept() -> io::Result<()> {
 
 /// Sockets of the standard library's, taken with `from_std` and `From`,
 /// accept and carry data as the runtime's own do.
-#[cfg(not(ruio_kqueue))]
+#[cfg(not(any(ruio_epoll, ruio_kqueue)))]
 #[ruio::test]
 async fn sockets_from_the_standard_library_carry_data() -> io::Result<()> {
     let listener = TcpListener::from_std(std::net::TcpListener::bind("127.0.0.1:0")?);

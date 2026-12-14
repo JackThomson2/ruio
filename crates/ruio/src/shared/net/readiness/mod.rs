@@ -44,6 +44,8 @@ pub use addr::{ToSocketAddrs, lookup_host};
 #[cfg_attr(ruio_epoll, path = "../../../epoll/net/backend.rs")]
 #[cfg_attr(ruio_kqueue, path = "../../../kqueue/net/backend.rs")]
 mod backend;
+#[path = "../backlog.rs"]
+mod backlog;
 mod behind;
 pub use behind::{Flush, WriteBehind};
 mod datagram;
@@ -154,7 +156,7 @@ fn bind_socket(socket: Socket, addr: &SockAddr) -> io::Result<Socket> {
         socket.set_reuse_address(true)?;
     }
     socket.bind(addr)?;
-    socket.listen(128)?;
+    socket.listen(backlog::BACKLOG)?;
     Ok(socket)
 }
 
@@ -253,6 +255,8 @@ impl TcpListener {
     /// Binds the first address that works in the current runtime. As with
     /// [`std::net::TcpListener::bind`], host names resolve on the calling
     /// thread. To resolve without blocking it, use [`lookup_host`] first.
+    /// The listener asks for a backlog of 1024 connections, which the
+    /// system may cap.
     ///
     /// Returns the last bind error, or `InvalidInput` for an empty list.
     pub fn bind(addr: impl net::ToSocketAddrs) -> io::Result<Self> {
