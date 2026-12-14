@@ -334,9 +334,10 @@ TCP and Unix streams and listeners, their `net::portable` counterparts,
 UDP sockets and Unix datagrams. A UDP socket sends and receives datagrams
 one at a time or several in a call (`sendmmsg`, `recvmmsg`), with the
 packet metadata, segmentation and coalescing that the io_uring build
-has. The I/O traits, buffered readers and writers, `copy` and local
-buffer pools are available; `fs`, `process` and `signal` are not.
-Neither build compiles the other's engine.
+has. `net::portable::UdpSocket` waits for an adopted socket's readiness
+around its owner's own calls. The I/O traits, buffered readers and
+writers, `copy` and local buffer pools are available; `fs`, `process` and
+`signal` are not. Neither build compiles the other's engine.
 
 On macOS, iOS and watchOS, to echo one TCP connection until EOF, reusing the
 received buffers:

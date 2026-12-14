@@ -1710,8 +1710,9 @@ descriptor I/O and TCP, UDP and Unix sockets. Park runs no I/O.
   and close-on-exec in the call creating the descriptor. `bind_reuseport`
   gives each listener its own accept queue; unlike the single listener
   shared on Darwin, every one must keep accepting. Host names resolve on
-  the blocking pool. The portable streams and listeners use the polling
-  thread's engine, a foreign reactor or the configured fallback.
+  the blocking pool. The portable streams and listeners, and the waits
+  of the portable UDP socket, use the polling thread's engine, a foreign
+  reactor or the configured fallback.
   Kqueue tells a pooled stream read how many bytes are queued. Epoll
   does not. Rather than ask the kernel before every read, a stream starts
   with one lease and doubles the next `readv` batch after a full read,

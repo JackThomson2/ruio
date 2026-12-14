@@ -30,7 +30,6 @@ use crate::buf::{BufResult, IoBuf, IoBufMut, IoBufs};
 use crate::io::readiness_portable::{Portable, Wait};
 use crate::io::{AsyncRead, AsyncWrite};
 
-#[cfg(ruio_kqueue)]
 pub use crate::portable_udp::UdpSocket;
 
 type PortableSocket = Portable<Socket>;

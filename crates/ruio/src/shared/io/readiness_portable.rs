@@ -8,7 +8,10 @@ use std::os::fd::{AsFd, BorrowedFd};
 use std::slice;
 use std::task::{Context, Poll, ready};
 
-use super::engine::{Handle, Interest, PortableSource, PortableWait};
+// The direction of a wait, as the engine names it: what `poll_readiness`
+// and the calls take, for those outside `io` that make them.
+pub(crate) use super::engine::Interest;
+use super::engine::{Handle, PortableSource, PortableWait};
 
 use crate::buf::{IoBuf, IoBufMut};
 use crate::io::foreign::{Foreign, Subscription};

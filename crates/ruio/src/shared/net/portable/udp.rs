@@ -20,7 +20,7 @@ use crate::io::portable::Interest;
 // waits with one.
 #[cfg_attr(ruio_uring, path = "../../../uring/portable_udp/backend.rs")]
 #[cfg_attr(ruio_iocp, path = "../../../iocp/portable_udp/backend.rs")]
-#[cfg_attr(ruio_kqueue, path = "../../../kqueue/portable_udp/backend.rs")]
+#[cfg_attr(any(ruio_epoll, ruio_kqueue), path = "udp_readiness.rs")]
 mod backend;
 use backend::{Socket, Wait};
 
@@ -102,12 +102,12 @@ enum Direction {
 ///
 /// The socket is `Send + Sync`. Waits use a ruio runtime or its configured
 /// [foreign socket reactor](crate::io::set_foreign_reactor), or fall back to
-/// a configured foreign ring, kqueue or completion port. A wait with no
-/// target returns `Unsupported`. Immediate calls through [`try_io`](Self::try_io)
-/// need no runtime. A pending Linux or Windows native wait stays on the engine
-/// that armed it; keep that engine running. On macOS, iOS and watchOS the
-/// wait follows the polling runtime. On Windows the socket itself is not
-/// attached to a port.
+/// a configured foreign ring, epoll instance, kqueue or completion port. A
+/// wait with no target returns `Unsupported`. Immediate calls through
+/// [`try_io`](Self::try_io) need no runtime. A pending native wait on
+/// io_uring or Windows stays on the engine that armed it; keep that engine
+/// running. On epoll and kqueue the wait follows the polling runtime. On
+/// Windows the socket itself is not attached to a port.
 ///
 /// ```
 /// use std::future::poll_fn;

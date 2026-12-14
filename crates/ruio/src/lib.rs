@@ -202,12 +202,13 @@ run on the registering thread. [`io::portable::AsyncFd`] instead lets a
 task wait on any runtime thread and make its own nonblocking calls.
 [`io`] also has the buffered readers and writers and [`io::copy`], and
 [`buf::BufPool`] holds local buffers. [`net`] offers TCP, UDP and Unix
-sockets, including portable streams and listeners in [`net::portable`]. On
-threads without a runtime their waits use a
-[foreign reactor](io::set_foreign_reactor) or the engine set with
-[`io::set_foreign_epoll`]. [`net::UdpSocket`] sends and receives datagrams
-one at a time or several in a call, with the metadata of their packets
-where it is asked for, and receives them into a pool;
+sockets. [`net::portable`] has the streams and listeners that move between
+threads, and [`net::portable::UdpSocket`], which waits for a socket's
+readiness around its owner's own calls. On threads without a runtime
+their waits use a [foreign reactor](io::set_foreign_reactor) or the engine
+set with [`io::set_foreign_epoll`]. [`net::UdpSocket`] sends and receives
+datagrams one at a time or several in a call, with the metadata of their
+packets where it is asked for, and receives them into a pool;
 [`net::UdpSocket::bind_reuseport`] has the kernel spread senders among the
 sockets of a port. This build does not use io_uring and has no `fs`,
 `process` or `signal` modules.
@@ -292,7 +293,7 @@ pub mod io;
 #[cfg_attr(ruio_wasip1, path = "wasip1/net/mod.rs")]
 #[cfg_attr(ruio_wasip2, path = "wasip2/net/mod.rs")]
 pub mod net;
-#[cfg(ruio_io)]
+#[cfg(any(ruio_io, ruio_epoll))]
 #[path = "shared/net/portable/udp.rs"]
 mod portable_udp;
 #[cfg(ruio_io)]

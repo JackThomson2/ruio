@@ -1,5 +1,5 @@
 //! Readiness for caller-supplied UDP operations, without posting a receive.
-#![cfg(ruio_io)]
+#![cfg(any(ruio_io, ruio_epoll))]
 
 mod support;
 
