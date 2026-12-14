@@ -11,6 +11,7 @@ use std::ptr;
 use std::task::{Context, Poll, ready};
 
 use ruio_sys as sys;
+use ruio_udp::linux;
 
 use super::{Install, Rearming, complete_read};
 use crate::buf::{BufLease, BufPool, BufResult, IoBuf, IoBufMut, IoBufs};
@@ -1045,7 +1046,9 @@ impl RecvFromMulti {
     fn with_room(fd: Fd, pool: &BufPool, family: i32, control_room: usize) -> io::Result<Self> {
         let room = address_room(family);
         let control = RECVMSG_OUT + room;
-        let payload = control + control_room;
+        // The room for the controls is rounded up as the address's is, which
+        // keeps the payload 16-byte aligned in a buffer that is.
+        let payload = (control + control_room).next_multiple_of(16);
         if pool.buffer_size() <= payload {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1058,7 +1061,7 @@ impl RecvFromMulti {
         // null `msg_name`, and with no `msg_iov` a datagram may fill the rest
         // of its buffer.
         header.msg_namelen = room as libc::socklen_t;
-        header.msg_controllen = control_room as _;
+        header.msg_controllen = (payload - control) as _;
         Ok(Self {
             fd,
             pool: pool.clone(),
@@ -1179,15 +1182,20 @@ impl Datagram {
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "not an internet address"))?;
         let controls = self.lease[self.layout.control..self.layout.payload]
             .get(..header.controllen as usize)
-            .ok_or_else(super::udp::malformed)?;
-        let meta = super::udp::decode(peer, header.flags, controls)?;
+            .ok_or_else(linux::malformed)?;
+        let cut = header.flags & libc::MSG_CTRUNC.cast_unsigned() != 0;
+        let meta = linux::decode(
+            peer,
+            header.flags & libc::MSG_TRUNC.cast_unsigned() != 0,
+            (!cut).then_some(controls),
+        )?;
         if !meta.payload_truncated
             && (header.payloadlen as usize != self.len()
                 || meta
                     .gro_segment_size
                     .is_some_and(|n| usize::from(n.get()) > self.len()))
         {
-            return Err(super::udp::malformed());
+            return Err(linux::malformed());
         }
         Ok(ruio_udp::UdpMessage {
             data: self.into_data(),
@@ -1286,7 +1294,7 @@ impl RecvFromStream {
             socket.as_raw_fd().into(),
             pool,
             family,
-            super::udp::control_room(family),
+            linux::control_room(family),
         )?;
         request._socket = Some(socket);
         Self::start(driver, pool, request)

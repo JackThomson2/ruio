@@ -5,6 +5,10 @@ use std::num::{NonZeroU16, NonZeroUsize};
 use std::ops::Deref;
 use std::time::Duration;
 
+// How Linux carries the metadata, for the engines that run there.
+#[cfg(target_os = "linux")]
+pub mod linux;
+
 /// The low two bits of the IP traffic class. `Some(NotEct)` on receive is
 /// different from `None`: the class was observed and the bits were clear.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

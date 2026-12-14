@@ -842,6 +842,9 @@ dependencies = [
 [[package]]
 name = "ruio-udp"
 version = "0.0.0"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "ruio-uring"

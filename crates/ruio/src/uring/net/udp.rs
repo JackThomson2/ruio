@@ -6,6 +6,7 @@ use std::io;
 use std::marker::PhantomData;
 use std::net::{self, SocketAddr};
 use std::ops::{Deref, DerefMut};
+use std::os::fd::AsFd;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
@@ -17,8 +18,6 @@ use super::socket::{
     Desc, Read, RecvFrom, RecvStream, SendTo, SendZc, Sock, ThreadBound, Write, bind_reuseport,
 };
 use super::{SocketOp, UdpCapabilities, UdpMessage, UdpRecvOptions, UdpSendMeta};
-
-mod options;
 
 /// A UDP socket.
 ///
@@ -87,7 +86,7 @@ impl UdpSocket {
     /// Only use [`recv_msg_stream`](Self::recv_msg_stream) to receive if
     /// coalescing is enabled; ordinary receives cannot report a stride.
     pub fn configure_messages(&mut self, options: UdpRecvOptions) -> io::Result<UdpCapabilities> {
-        options::configure(self.socket(), options)
+        ruio_udp::linux::configure(self.socket().as_fd(), options)
     }
 
     fn socket(&self) -> &net::UdpSocket {
