@@ -72,23 +72,24 @@ impl<'a> RecvStream<'a> {
 trait Receive {
     type Item;
 
-    /// Upper bound on datagrams received in one `recvmsg_x` call for this mode.
+    /// Upper bound on datagrams received in one call for this mode.
     #[cfg(ruio_kqueue)]
     const MAX_BATCH: usize = packets::RECV_BATCH;
 
     /// Receives into a lease without waiting. Only byte-stream EOF is `None`.
     fn recv(&self, input: Input<'_>, lease: BufLease) -> io::Result<Option<Self::Item>>;
 
-    /// Receives up to `leases.len()` datagrams in one `recvmsg_x` call on a
-    /// native packet socket, returning the first item and pushing the rest into
-    /// `buffered`. Unused leases are dropped before returning.
+    /// Receives up to `leases.len()` datagrams in one call on a native
+    /// packet socket, returning the first item, which a call that succeeds
+    /// always has, and pushing the rest into `buffered`. Unused leases are
+    /// dropped before returning.
     #[cfg(ruio_kqueue)]
     fn recv_batch(
         &self,
         socket: &Registration,
         leases: &mut [Option<BufLease>],
         buffered: &mut VecDeque<io::Result<Self::Item>>,
-    ) -> io::Result<Option<Self::Item>>;
+    ) -> io::Result<Self::Item>;
 
     /// Receives a burst of bytes from a byte stream into multiple leases in
     /// one `readv` call, returning `None` at EOF. Only implemented for
@@ -193,14 +194,14 @@ impl Receive for Payload {
         socket: &Registration,
         leases: &mut [Option<BufLease>],
         buffered: &mut VecDeque<io::Result<BufBundle>>,
-    ) -> io::Result<Option<BufBundle>> {
+    ) -> io::Result<BufBundle> {
         packets::recv_batch(socket, leases, buffered)
     }
 }
 
 /// A reader either waits for socket readiness or queues a pool claim,
 /// never both. It only holds a checked-out lease during a synchronous read
-/// (plus any datagrams already drained by a batched `recvmsg_x` call).
+/// (plus any datagrams already drained by a batched receive).
 #[derive(Debug)]
 struct Receiver<'a, R: Receive> {
     input: Input<'a>,

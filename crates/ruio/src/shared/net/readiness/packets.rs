@@ -1,4 +1,4 @@
-//! Datagram receive streams and Darwin's batched packet reader.
+//! Datagram receive streams and their batched packet reader.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -11,19 +11,19 @@ use std::pin::Pin;
 use std::ptr;
 use std::task::{Context, Poll};
 
-use ruio_kqueue::msgx::{self, MsgHdrX};
-
 use super::{Input, Receive, Receiver, Registration};
 use crate::buf::{BufBundle, BufLease, BufPool, IoBufMut};
+use crate::net::udp::backend;
 use crate::net::udp_batch::decode_inet_storage;
-use crate::net::{MAX_BYTES, UdpMessage, udp_message, writable};
+use crate::net::udp_message::{self, taken, unbatched};
+use crate::net::{MAX_BYTES, UdpMessage, writable};
 
-/// Maximum number of datagrams drained in a single `recvmsg_x` call by
+/// Maximum number of datagrams drained in a single call by
 /// [`crate::net::RecvStream`] and [`RecvFromStream`].
 pub(super) const RECV_BATCH: usize = 32;
 
 /// `kevent64_s.data` (`sb_cc`) threshold above which a cold UDP receive stream
-/// starts directly in batched `recvmsg_x` mode instead of probing singly.
+/// starts directly in batched mode instead of probing singly.
 const UDP_COLD_BURST_BYTES: usize = 2048;
 
 /// The datagrams and their sender addresses arriving on a UDP socket,
@@ -188,12 +188,12 @@ pub(super) fn recv_batch(
     socket: &Registration,
     leases: &mut [Option<BufLease>],
     buffered: &mut VecDeque<io::Result<BufBundle>>,
-) -> io::Result<Option<BufBundle>> {
+) -> io::Result<BufBundle> {
     let count = leases.len().min(RECV_BATCH);
     let mut caps = [0usize; RECV_BATCH];
     let mut overflow = [MaybeUninit::<u8>::uninit(); RECV_BATCH];
     let mut iovs = [MaybeUninit::<libc::iovec>::uninit(); RECV_BATCH];
-    let mut msgs = [MaybeUninit::<MsgHdrX>::uninit(); RECV_BATCH];
+    let mut msgs = [MaybeUninit::<backend::Message>::uninit(); RECV_BATCH];
 
     for i in 0..count {
         let lease = leases[i].as_mut().expect("caller supplied count leases");
@@ -211,31 +211,23 @@ pub(super) fn recv_batch(
                 iov_len: cap,
             }
         });
-        msgs[i].write(MsgHdrX {
-            msg_iov: ptr::from_mut(iov_ptr),
-            msg_iovlen: 1,
-            ..MsgHdrX::EMPTY
-        });
+        msgs[i].write(backend::Message::new(ptr::from_mut(iov_ptr), 1));
     }
 
     // SAFETY: `msgs[..count]` was initialized in the loop above.
     let msgs = unsafe { msgs[..count].assume_init_mut() };
     // SAFETY: `socket` is live and each entry points to distinct writable
     // lease or stack storage valid for this nonblocking call.
-    let received =
-        unsafe { msgx::recvmsg_x(socket.as_fd().as_raw_fd(), msgs, libc::MSG_DONTWAIT) }?;
+    let received = unsafe { backend::recv(socket.as_fd().as_raw_fd(), msgs) }?.get();
     for slot in &mut leases[received..count] {
         drop(slot.take());
-    }
-    if received == 0 {
-        return Err(io::ErrorKind::WouldBlock.into());
     }
 
     let mut first = None;
     for i in 0..received {
         let mut lease = leases[i].take().expect("lease present for received packet");
-        let copied = msgs[i].msg_datalen.min(caps[i]);
-        // SAFETY: `recvmsg_x` initialized the first `copied` bytes of `lease`.
+        let copied = msgs[i].data_len().min(caps[i]);
+        // SAFETY: the receive initialized the first `copied` bytes of `lease`.
         unsafe { lease.set_init(copied) };
         let item = BufBundle::of(lease);
         if i == 0 {
@@ -244,7 +236,7 @@ pub(super) fn recv_batch(
             buffered.push_back(Ok(item));
         }
     }
-    Ok(first)
+    Ok(first.expect("a receive fills at least one"))
 }
 
 #[derive(Debug)]
@@ -270,13 +262,13 @@ impl Receive for Addressed {
         socket: &Registration,
         leases: &mut [Option<BufLease>],
         buffered: &mut VecDeque<io::Result<Datagram>>,
-    ) -> io::Result<Option<Datagram>> {
+    ) -> io::Result<Datagram> {
         let count = leases.len().min(RECV_BATCH);
         let mut froms = [MaybeUninit::<libc::sockaddr_storage>::uninit(); RECV_BATCH];
         let mut caps = [0usize; RECV_BATCH];
         let mut overflow = [MaybeUninit::<u8>::uninit(); RECV_BATCH];
         let mut iovs = [[MaybeUninit::<libc::iovec>::uninit(); 2]; RECV_BATCH];
-        let mut msgs = [MaybeUninit::<MsgHdrX>::uninit(); RECV_BATCH];
+        let mut msgs = [MaybeUninit::<backend::Message>::uninit(); RECV_BATCH];
         let addr_cap = size_of::<libc::sockaddr_storage>();
 
         for i in 0..count {
@@ -302,40 +294,30 @@ impl Receive for Addressed {
                 });
                 2
             };
-            msgs[i].write(MsgHdrX {
-                msg_name: froms[i].as_mut_ptr().cast(),
-                msg_namelen: addr_cap as _,
-                msg_iov: iovs[i].as_mut_ptr().cast(),
-                msg_iovlen: iovlen,
-                ..MsgHdrX::EMPTY
-            });
+            msgs[i].write(
+                backend::Message::new(iovs[i].as_mut_ptr().cast(), iovlen)
+                    .name(froms[i].as_mut_ptr().cast(), addr_cap as _),
+            );
         }
 
         // SAFETY: `msgs[..count]` was initialized in the loop above.
         let msgs = unsafe { msgs[..count].assume_init_mut() };
         // SAFETY: `socket` is live and each entry points to distinct writable
         // lease or stack storage valid for this nonblocking call.
-        let received =
-            unsafe { msgx::recvmsg_x(socket.as_fd().as_raw_fd(), msgs, libc::MSG_DONTWAIT) }?;
+        let received = unsafe { backend::recv(socket.as_fd().as_raw_fd(), msgs) }?.get();
         for slot in &mut leases[received..count] {
             drop(slot.take());
-        }
-        if received == 0 {
-            return Err(io::ErrorKind::WouldBlock.into());
         }
 
         let mut first = None;
         for i in 0..received {
             let mut lease = leases[i].take().expect("lease present for received packet");
             let msg = &msgs[i];
-            // SAFETY: `recvmsg_x` wrote `msg.msg_namelen` bytes of peer address into `froms[i]`.
-            let item = unsafe { decode_inet_storage(&froms[i], msg.msg_namelen) }.map(|from| {
-                let datalen = msg.msg_datalen;
-                let copied = datalen.min(caps[i]);
-                // SAFETY: `recvmsg_x` initialized `copied` bytes of `lease`.
+            // SAFETY: the receive wrote `msg.name_len()` bytes of peer address into `froms[i]`.
+            let item = unsafe { decode_inet_storage(&froms[i], msg.name_len()) }.map(|from| {
+                let (copied, truncated) = taken(msg.data_len(), caps[i], msg.flags());
+                // SAFETY: the receive initialized `copied` bytes of `lease`.
                 unsafe { lease.set_init(copied) };
-                let truncated =
-                    datalen > caps[i] || msg.msg_flags & (libc::MSG_TRUNC | libc::MSG_RCVMORE) != 0;
                 Datagram {
                     data: lease,
                     from,
@@ -348,7 +330,7 @@ impl Receive for Addressed {
                 buffered.push_back(item);
             }
         }
-        first.expect("received > 0").map(Some)
+        first.expect("a receive fills at least one")
     }
 }
 
@@ -370,8 +352,8 @@ impl Receive for Message {
         socket: &Registration,
         leases: &mut [Option<BufLease>],
         buffered: &mut VecDeque<io::Result<UdpMessage>>,
-    ) -> io::Result<Option<UdpMessage>> {
-        udp_message::recv_batch(socket, leases, buffered).map(Some)
+    ) -> io::Result<UdpMessage> {
+        udp_message::recv_batch(socket, leases, buffered)
     }
 }
 
@@ -381,7 +363,7 @@ impl<R: Receive> Receiver<'_, R> {
         registration: &Registration,
         first: BufLease,
     ) -> io::Result<Option<R::Item>> {
-        if !msgx::recv_available() {
+        if !backend::recv_available() {
             return self.receive.recv(self.input, first);
         }
         if self.batch_limit == 1 {
@@ -414,7 +396,7 @@ impl<R: Receive> Receiver<'_, R> {
             .receive
             .recv_batch(registration, &mut leases[..count], &mut self.buffered)
         {
-            Ok(Some(item)) => {
+            Ok(item) => {
                 let got = 1 + (self.buffered.len() - before);
                 if got == count {
                     self.batch_limit = self.batch_limit.saturating_mul(2).min(R::MAX_BATCH as u8);
@@ -428,12 +410,7 @@ impl<R: Receive> Receiver<'_, R> {
                 }
                 Ok(Some(item))
             }
-            Err(err)
-                if matches!(
-                    err.raw_os_error(),
-                    Some(libc::ENOSYS | libc::EOPNOTSUPP | libc::ENOTSUP)
-                ) =>
-            {
+            Err(err) if unbatched(&err) => {
                 let lease = leases[0].take().expect("first lease present");
                 for slot in &mut leases[1..count] {
                     drop(slot.take());
@@ -441,7 +418,7 @@ impl<R: Receive> Receiver<'_, R> {
                 self.batch_limit = 1;
                 self.receive.recv(self.input, lease)
             }
-            other => other,
+            Err(err) => Err(err),
         }
     }
 }

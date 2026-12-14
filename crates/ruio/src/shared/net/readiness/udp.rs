@@ -1,26 +1,26 @@
 use std::io;
 use std::net::{self, SocketAddr};
 
-use ruio_kqueue::{Registration, SharedUdp};
 use socket2::SockRef;
 
 use super::datagram::Input;
+use super::engine::Registration;
 use super::{
     Read, RecvFrom, RecvFromStream, RecvMsgStream, RecvStream, SendBatch, SendMsg, SendMsgBatch,
-    SendTo, SendToBatch, UdpCapabilities, UdpRecvOptions, UdpSendMeta, Write, current, first_bound,
-    inet, udp_message,
+    SendTo, SendToBatch, UdpCapabilities, UdpRecvOptions, UdpSendMeta, Write, current, inet,
 };
 use crate::buf::{BufPool, IoBuf, IoBufMut};
 
-/// A nonblocking UDP socket bound to the local kqueue.
+// The system's half: its calls that take several datagrams at once, the
+// socket options and control messages that carry a packet's metadata, and
+// what a socket is bound as where sockets share a port.
+#[path = "../../../kqueue/net/udp/backend.rs"]
+pub(super) mod backend;
+use backend::Binding;
+
+/// A nonblocking UDP socket bound to the current runtime.
 #[derive(Debug)]
 pub struct UdpSocket(Binding);
-
-#[derive(Debug)]
-enum Binding {
-    Plain(Registration),
-    Shared(SharedUdp),
-}
 
 impl UdpSocket {
     /// Binds the first address that works in the current runtime. As with
@@ -29,7 +29,7 @@ impl UdpSocket {
         let handle = current()?;
         let socket = net::UdpSocket::bind(addr)?;
         socket.set_nonblocking(true)?;
-        Ok(Self(Binding::Plain(handle.register_owned(socket.into())?)))
+        Ok(Self(handle.register_owned(socket.into())?.into()))
     }
 
     /// Adopts the original socket, keeping its binding, peer and queued data.
@@ -41,11 +41,9 @@ impl UdpSocket {
         options: UdpRecvOptions,
     ) -> io::Result<(Self, UdpCapabilities)> {
         let handle = current()?;
-        let sock = SockRef::from(&socket);
-        udp_message::check_adoption(&sock)?;
-        let capabilities = udp_message::configure(&sock, Some(options))?;
+        let capabilities = backend::adopt(&SockRef::from(&socket), options)?;
         socket.set_nonblocking(true)?;
-        let socket = Self(Binding::Plain(handle.register_owned(socket.into())?));
+        let socket = Self(handle.register_owned(socket.into())?.into());
         Ok((socket, capabilities))
     }
 
@@ -54,41 +52,15 @@ impl UdpSocket {
     /// through an inbox that does not carry optional controls. Darling uses
     /// payloads and peer addresses only; its controls do not use the native ABI.
     pub fn configure_messages(&mut self, options: UdpRecvOptions) -> io::Result<UdpCapabilities> {
-        let (socket, options) = match &self.0 {
-            Binding::Plain(socket) => (socket, Some(options)),
-            Binding::Shared(member) => (member.socket(), None),
-        };
-        udp_message::configure(&SockRef::from(socket), options)
-    }
-
-    /// Binds one UDP socket per caller to the same local address. With group
-    /// membership and connected peers unchanged, unicast packets from a
-    /// sender are routed to one eligible member in this process. Senders
-    /// need not distribute evenly. To share an ephemeral port, pass the
-    /// first member's [`local_addr`](Self::local_addr) to subsequent binds.
-    ///
-    /// A group has one ingress thread and a bounded queue per member. An
-    /// overflowing queue drops new packets instead of sending them to a
-    /// different core. Sends, peer selection and socket options remain
-    /// native operations on the calling member's independent socket.
-    /// Multicast, broadcast and traffic received by other processes are not
-    /// covered by the unicast routing guarantee.
-    pub fn bind_reuseport(addr: impl net::ToSocketAddrs) -> io::Result<Self> {
-        first_bound(addr, SharedUdp::bind).map(|member| Self(Binding::Shared(member)))
+        self.0.configure(options)
     }
 
     fn socket(&self) -> &Registration {
-        match &self.0 {
-            Binding::Plain(socket) => socket,
-            Binding::Shared(member) => member.socket(),
-        }
+        self.0.socket()
     }
 
     fn input(&self) -> Input<'_> {
-        match &self.0 {
-            Binding::Plain(socket) => Input::Packet(socket),
-            Binding::Shared(member) => Input::Shared(member),
-        }
+        self.0.input()
     }
 
     /// Returns the bound IP address and port.
@@ -107,11 +79,7 @@ impl UdpSocket {
     pub fn connect(&self, addr: impl net::ToSocketAddrs) -> io::Result<()> {
         let mut last = None;
         for peer in addr.to_socket_addrs()? {
-            let result = match &self.0 {
-                Binding::Plain(socket) => SockRef::from(socket).connect(&peer.into()),
-                Binding::Shared(member) => member.connect(peer),
-            };
-            match result {
+            match self.0.connect(peer) {
                 Ok(()) => return Ok(()),
                 Err(e) => last = Some(e),
             }

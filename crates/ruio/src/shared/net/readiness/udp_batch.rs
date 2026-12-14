@@ -1,5 +1,5 @@
-//! Batched UDP sends using Darwin `sendmsg_x` and fast raw IP address
-//! conversion for batched UDP send/receive paths.
+//! Batched UDP sends, and fast raw IP address conversion for the batched
+//! UDP send and receive paths.
 
 use std::io;
 use std::mem::{MaybeUninit, offset_of};
@@ -10,22 +10,22 @@ use std::ptr;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use ruio_kqueue::msgx::{self, MsgHdrX};
-use ruio_kqueue::{Interest, Registration};
 use socket2::{SockAddr, SockRef};
 
+use super::engine::{Interest, Registration};
 use super::op::Operation;
-use super::udp_message::{self, Control, SEND_CONTROL};
+use super::udp::backend::{self, Message};
+use super::udp_message::{self, unbatched};
 use super::{UdpSendMeta, initialized};
 use crate::buf::{BufResult, IoBuf};
 
-/// Maximum number of connected or addressed datagrams sent in one `sendmsg_x` call.
-const SEND_BATCH: usize = msgx::MAX_BATCH;
+/// Maximum number of connected or addressed datagrams sent in one call.
+const SEND_BATCH: usize = backend::MAX_BATCH;
 
-/// Maximum number of control-carrying datagrams sent in one `sendmsg_x` call.
+/// Maximum number of control-carrying datagrams sent in one call.
 const MSG_SEND_BATCH: usize = 32;
 
-/// Compact 28-byte Darwin IPv4/IPv6 socket address for stack-allocated send batches.
+/// Compact IPv4 or IPv6 socket address for stack-allocated send batches.
 #[repr(C)]
 #[derive(Clone, Copy)]
 union RawInetAddr {
@@ -40,6 +40,7 @@ impl RawInetAddr {
             SocketAddr::V4(v4) => (
                 Self {
                     v4: libc::sockaddr_in {
+                        #[cfg(ruio_kqueue)]
                         sin_len: size_of::<libc::sockaddr_in>() as u8,
                         sin_family: libc::AF_INET as libc::sa_family_t,
                         sin_port: v4.port().to_be(),
@@ -54,6 +55,7 @@ impl RawInetAddr {
             SocketAddr::V6(v6) => (
                 Self {
                     v6: libc::sockaddr_in6 {
+                        #[cfg(ruio_kqueue)]
                         sin6_len: size_of::<libc::sockaddr_in6>() as u8,
                         sin6_family: libc::AF_INET6 as libc::sa_family_t,
                         sin6_port: v6.port().to_be(),
@@ -70,7 +72,7 @@ impl RawInetAddr {
     }
 }
 
-/// Decodes a Darwin IPv4 or IPv6 socket address written by the kernel into
+/// Decodes an IPv4 or IPv6 socket address written by the kernel into
 /// `storage` without zero-initializing or copying a full `sockaddr_storage`.
 ///
 /// # Safety
@@ -172,37 +174,27 @@ fn send_connected_batch<B: IoBuf>(socket: &SockRef<'_>, bufs: &[B]) -> io::Resul
     if bufs.is_empty() {
         return Ok(0);
     }
-    if bufs.len() == 1 || !msgx::send_available() {
+    if bufs.len() == 1 || !backend::send_available() {
         socket.send_with_flags(initialized(&bufs[0]), libc::MSG_NOSIGNAL)?;
         return Ok(1);
     }
     let count = bufs.len().min(SEND_BATCH);
     let mut iovs = [MaybeUninit::<libc::iovec>::uninit(); SEND_BATCH];
-    let mut msgs = [MaybeUninit::<MsgHdrX>::uninit(); SEND_BATCH];
+    let mut msgs = [MaybeUninit::<Message>::uninit(); SEND_BATCH];
     for i in 0..count {
         let data = initialized(&bufs[i]);
         let iov_ptr = iovs[i].write(libc::iovec {
             iov_base: data.as_ptr().cast_mut().cast(),
             iov_len: data.len(),
         });
-        msgs[i].write(MsgHdrX {
-            msg_iov: ptr::from_mut(iov_ptr),
-            msg_iovlen: 1,
-            ..MsgHdrX::EMPTY
-        });
+        msgs[i].write(Message::new(ptr::from_mut(iov_ptr), 1));
     }
     // SAFETY: `msgs[..count]` was initialized in the loop above.
-    let msgs = unsafe { msgs[..count].assume_init_ref() };
+    let msgs = unsafe { msgs[..count].assume_init_mut() };
     // SAFETY: `socket` is live and each entry in `msgs` points to
-    // initialized slice storage in `bufs` valid for this call. XNU rejects
-    // `MSG_NOSIGNAL` on connected `sendmsg_x`, and UDP does not raise SIGPIPE.
-    match unsafe { msgx::sendmsg_x(socket.as_raw_fd(), msgs, libc::MSG_DONTWAIT) } {
-        Err(err)
-            if matches!(
-                err.raw_os_error(),
-                Some(libc::ENOSYS | libc::EOPNOTSUPP | libc::ENOTSUP)
-            ) =>
-        {
+    // initialized slice storage in `bufs` valid for this call.
+    match unsafe { backend::send(socket.as_raw_fd(), msgs) } {
+        Err(err) if unbatched(&err) => {
             socket.send_with_flags(initialized(&bufs[0]), libc::MSG_NOSIGNAL)?;
             Ok(1)
         }
@@ -255,7 +247,7 @@ fn send_addressed_batch<B: IoBuf>(
     if packets.is_empty() {
         return Ok(0);
     }
-    if packets.len() == 1 || !msgx::send_available() {
+    if packets.len() == 1 || !backend::send_available() {
         let to = SockAddr::from(packets[0].1);
         socket.send_to_with_flags(initialized(&packets[0].0), &to, libc::MSG_NOSIGNAL)?;
         return Ok(1);
@@ -263,7 +255,7 @@ fn send_addressed_batch<B: IoBuf>(
     let count = packets.len().min(SEND_BATCH);
     let mut addrs = [MaybeUninit::<RawInetAddr>::uninit(); SEND_BATCH];
     let mut iovs = [MaybeUninit::<libc::iovec>::uninit(); SEND_BATCH];
-    let mut msgs = [MaybeUninit::<MsgHdrX>::uninit(); SEND_BATCH];
+    let mut msgs = [MaybeUninit::<Message>::uninit(); SEND_BATCH];
     for i in 0..count {
         let (buf, addr) = &packets[i];
         let (raw_addr, addr_len) = RawInetAddr::encode(*addr);
@@ -273,25 +265,16 @@ fn send_addressed_batch<B: IoBuf>(
             iov_base: data.as_ptr().cast_mut().cast(),
             iov_len: data.len(),
         });
-        msgs[i].write(MsgHdrX {
-            msg_name: ptr::from_mut(addr_ptr).cast(),
-            msg_namelen: addr_len,
-            msg_iov: ptr::from_mut(iov_ptr),
-            msg_iovlen: 1,
-            ..MsgHdrX::EMPTY
-        });
+        msgs[i].write(
+            Message::new(ptr::from_mut(iov_ptr), 1).name(ptr::from_mut(addr_ptr).cast(), addr_len),
+        );
     }
     // SAFETY: `msgs[..count]` was initialized in the loop above.
-    let msgs = unsafe { msgs[..count].assume_init_ref() };
+    let msgs = unsafe { msgs[..count].assume_init_mut() };
     // SAFETY: `socket` is live and each entry in `msgs` points to
     // initialized address and payload storage valid for this call.
-    match unsafe { msgx::sendmsg_x(socket.as_raw_fd(), msgs, libc::MSG_DONTWAIT) } {
-        Err(err)
-            if matches!(
-                err.raw_os_error(),
-                Some(libc::ENOSYS | libc::EOPNOTSUPP | libc::ENOTSUP)
-            ) =>
-        {
+    match unsafe { backend::send(socket.as_raw_fd(), msgs) } {
+        Err(err) if unbatched(&err) => {
             let to = SockAddr::from(packets[0].1);
             socket.send_to_with_flags(initialized(&packets[0].0), &to, libc::MSG_NOSIGNAL)?;
             Ok(1)
@@ -346,38 +329,33 @@ fn send_message_batch<B: IoBuf>(
     if packets.is_empty() {
         return Ok(0);
     }
-    if packets.len() == 1 || !msgx::send_available() {
+    if packets.len() == 1 || !backend::send_available() {
         udp_message::send(socket, initialized(&packets[0].0), packets[0].1)?;
         return Ok(1);
     }
     let max_count = packets.len().min(MSG_SEND_BATCH);
     let mut addrs = [MaybeUninit::<RawInetAddr>::uninit(); MSG_SEND_BATCH];
-    let mut controls = [MaybeUninit::<Control<SEND_CONTROL>>::uninit(); MSG_SEND_BATCH];
+    let mut controls = [const { MaybeUninit::<backend::SendControl>::uninit() }; MSG_SEND_BATCH];
     let mut iovs = [MaybeUninit::<libc::iovec>::uninit(); MSG_SEND_BATCH];
-    let mut msgs = [MaybeUninit::<MsgHdrX>::uninit(); MSG_SEND_BATCH];
+    let mut msgs = [MaybeUninit::<Message>::uninit(); MSG_SEND_BATCH];
 
     let mut count = 0;
     let mut any_control = false;
     for (i, (buf, meta)) in packets[..max_count].iter().enumerate() {
-        let (msg_control, msg_controllen) =
-            if meta.src_ip.is_none() && meta.ecn.is_none() && meta.segment_size.is_none() {
-                (ptr::null_mut(), 0)
-            } else {
-                let control = controls[i].write(Control([0u8; SEND_CONTROL]));
-                let control_len = match udp_message::encode_send_control(socket, *meta, control) {
-                    Ok(len) => len,
-                    Err(err) if count == 0 => return Err(err),
-                    // Transmit the valid prefix so the caller observes exact progress
-                    // and encounters this error at index 0 on the next call.
-                    Err(_) => break,
-                };
-                if control_len != 0 {
-                    any_control = true;
-                    (control.0.as_mut_ptr().cast(), control_len as _)
-                } else {
-                    (ptr::null_mut(), 0)
-                }
-            };
+        let control = match backend::encode_send_control(socket, *meta, &mut controls[i]) {
+            Ok(control) => control,
+            Err(err) if count == 0 => return Err(err),
+            // Transmit the valid prefix so the caller observes exact progress
+            // and encounters this error at index 0 on the next call.
+            Err(_) => break,
+        };
+        // A message without controls names no room for them either.
+        let (control_ptr, control_len) = if control.is_empty() {
+            (ptr::null_mut(), 0)
+        } else {
+            any_control = true;
+            (control.as_ptr().cast_mut().cast(), control.len())
+        };
         let (raw_addr, addr_len) = RawInetAddr::encode(meta.destination);
         let addr_ptr = addrs[i].write(raw_addr);
         let data = initialized(buf);
@@ -385,24 +363,19 @@ fn send_message_batch<B: IoBuf>(
             iov_base: data.as_ptr().cast_mut().cast(),
             iov_len: data.len(),
         });
-        msgs[i].write(MsgHdrX {
-            msg_name: ptr::from_mut(addr_ptr).cast(),
-            msg_namelen: addr_len,
-            msg_iov: ptr::from_mut(iov_ptr),
-            msg_iovlen: 1,
-            msg_control,
-            msg_controllen,
-            msg_flags: 0,
-            msg_datalen: 0,
-        });
+        msgs[i].write(
+            Message::new(ptr::from_mut(iov_ptr), 1)
+                .name(ptr::from_mut(addr_ptr).cast(), addr_len)
+                .control(control_ptr, control_len),
+        );
         count += 1;
     }
 
     // SAFETY: `msgs[..count]` was initialized in the loop above.
-    let msgs = unsafe { msgs[..count].assume_init_ref() };
+    let msgs = unsafe { msgs[..count].assume_init_mut() };
     // SAFETY: `socket` is live and each entry in `msgs` points to
     // initialized address, payload, and control storage valid for this call.
-    match unsafe { msgx::sendmsg_x(socket.as_raw_fd(), msgs, libc::MSG_DONTWAIT) } {
+    match unsafe { backend::send(socket.as_raw_fd(), msgs) } {
         Err(err) if err.raw_os_error() == Some(libc::ENOSYS) => {
             udp_message::send(socket, initialized(&packets[0].0), packets[0].1)?;
             Ok(1)

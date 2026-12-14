@@ -72,7 +72,10 @@ static SEND_FN: OnceLock<Option<SendMsgXFn>> = OnceLock::new();
 static RECV_DISABLED: AtomicBool = AtomicBool::new(false);
 static SEND_DISABLED: AtomicBool = AtomicBool::new(false);
 
-fn is_darling() -> bool {
+/// Whether the process runs under Darling, whose kernel is Linux. Darling
+/// reports a macOS release via `uname`, but its `libsystem_kernel` exports
+/// this kqueue hook, which is not part of native Darwin.
+pub fn is_darling() -> bool {
     static DARLING: OnceLock<bool> = OnceLock::new();
     *DARLING.get_or_init(|| {
         let name = c"__darling_kqueue_register_listen";
