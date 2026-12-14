@@ -10,7 +10,7 @@ use std::time::Duration;
 #[cfg(any(ruio_compat_ring, ruio_compat_generic))]
 use ruio::buf::BufPool;
 use ruio::net::{TcpListener, TcpStream};
-#[cfg(ruio_kqueue)]
+#[cfg(ruio_compat_readiness)]
 use ruio_compat::Adaptable;
 use ruio_compat::Compat;
 #[cfg(any(ruio_compat_ring, ruio_compat_generic))]
@@ -120,7 +120,7 @@ impl Reads {
     }
 
     /// Adapts `stream` to read so.
-    #[cfg(ruio_kqueue)]
+    #[cfg(ruio_compat_readiness)]
     pub(crate) fn adapt<S: Adaptable>(self, stream: S) -> Compat<S> {
         let Reads::Buffer(capacity) = self;
         Compat::with_capacity(capacity, stream)

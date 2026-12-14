@@ -4,7 +4,9 @@
 use ruio_build::{Engine, cfg_contains};
 
 fn main() {
-    println!("cargo::rustc-check-cfg=cfg(ruio_compat_ring, ruio_compat_generic)");
+    println!(
+        "cargo::rustc-check-cfg=cfg(ruio_compat_ring, ruio_compat_generic, ruio_compat_readiness)"
+    );
     match ruio_build::configure_engine() {
         Engine::Uring if !cfg_contains("CARGO_CFG_RUIO_COMPAT", "generic") => {
             println!("cargo::rustc-cfg=ruio_compat_ring");
@@ -12,6 +14,9 @@ fn main() {
         Engine::Uring | Engine::Iocp | Engine::WasiP1 | Engine::WasiP2 => {
             println!("cargo::rustc-cfg=ruio_compat_generic");
         }
-        Engine::Epoll | Engine::Kqueue | Engine::WasmJs | Engine::Park => {}
+        Engine::Kqueue => {
+            println!("cargo::rustc-cfg=ruio_compat_readiness");
+        }
+        Engine::Epoll | Engine::WasmJs | Engine::Park => {}
     }
 }

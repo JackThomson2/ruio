@@ -197,18 +197,14 @@ family's, or call through the trait, as in
 pub mod client;
 #[cfg(feature = "hyper")]
 mod executor;
-#[cfg(all(feature = "futures-io", any(ruio_io, ruio_compat_generic)))]
-mod futures_impls;
 #[cfg(ruio_compat_generic)]
 mod generic;
-#[cfg(all(feature = "hyper", any(ruio_io, ruio_compat_generic)))]
-mod hyper_impls;
-#[cfg(ruio_kqueue)]
-mod kqueue;
 #[cfg(ruio_io)]
 mod portable;
 #[cfg(any(ruio_compat_ring, ruio_compat_generic))]
 mod reader;
+#[cfg(ruio_compat_readiness)]
+mod readiness;
 #[cfg(ruio_compat_ring)]
 mod ring;
 #[cfg(all(
@@ -216,10 +212,10 @@ mod ring;
     not(all(target_arch = "wasm32", target_os = "unknown"))
 ))]
 mod timer;
-#[cfg(all(feature = "tokio", any(ruio_io, ruio_compat_generic)))]
-mod tokio_impls;
 #[cfg(all(feature = "tokio-reactor", ruio_io))]
 mod tokio_reactor;
+#[cfg(any(ruio_compat_ring, ruio_compat_generic, ruio_compat_readiness))]
+mod traits;
 #[cfg(any(ruio_compat_ring, ruio_compat_generic))]
 mod write_buf;
 
@@ -227,10 +223,10 @@ mod write_buf;
 pub use executor::Executor;
 #[cfg(ruio_compat_generic)]
 pub use generic::{Adaptable, Compat, StreamSocket};
-#[cfg(ruio_kqueue)]
-pub use kqueue::{Adaptable, Compat};
 #[cfg(ruio_io)]
 pub use portable::{PortableCompat, PortableReader, PortableStream, PortableWriter};
+#[cfg(ruio_compat_readiness)]
+pub use readiness::{Adaptable, Compat};
 #[cfg(ruio_compat_ring)]
 pub use ring::{Adaptable, Compat, StreamSocket};
 #[cfg(all(

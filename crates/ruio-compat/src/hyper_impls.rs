@@ -17,7 +17,7 @@ impl<S: Adaptable> Read for Compat<S> {
         cx: &mut Context<'_>,
         mut buf: ReadBufCursor<'_>,
     ) -> Poll<io::Result<()>> {
-        #[cfg(ruio_kqueue)]
+        #[cfg(ruio_compat_readiness)]
         {
             let this = self.get_mut();
             // SAFETY: the read writes only initialized bytes, so it
@@ -29,7 +29,7 @@ impl<S: Adaptable> Read for Compat<S> {
             unsafe { buf.advance(read) };
             Poll::Ready(Ok(()))
         }
-        #[cfg(not(ruio_kqueue))]
+        #[cfg(not(ruio_compat_readiness))]
         {
             let room = buf.remaining();
             ready!(

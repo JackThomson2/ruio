@@ -71,7 +71,7 @@ async fn vectored_writes_gather_their_buffers() -> io::Result<()> {
     let written = within(writer.write_vectored(&large)).await?;
     #[cfg(ruio_uring)]
     assert_eq!(written, 256 << 10, "a write takes 256 KiB at most");
-    #[cfg(ruio_kqueue)]
+    #[cfg(ruio_compat_readiness)]
     assert!((1..=first.len() + second.len()).contains(&written));
     within(writer.write_all(&expected[12 + written..])).await?;
     within(writer.shutdown()).await?;

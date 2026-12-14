@@ -2463,11 +2463,14 @@ pool. Park runs no I/O.
   I/O alone opens no AFD handle. Without a live backend a new wait
   fails with `Unsupported`.
 - **An adapter for each kind of engine.** `ruio-compat`'s `Compat` is
-  two types, one to a build, as the engine is. io_uring keeps the one it
-  had, in `src/ring.rs`, which is written against the ring: its reads
-  and writes are the ring's operations, which take a descriptor and
-  borrow nothing, so it holds them unboxed beside the stream it owns; it
-  sends with `MSG_WAITALL`, receives into a pool, and leaves a send in
+  one of three types, one to a build, as the engine is: the ring's, the
+  completion port's, and the one that reads and writes a kqueue's
+  streams as it is polled, in `src/readiness.rs`, which is described
+  with those streams above. io_uring keeps the one it had, in
+  `src/ring.rs`, which is written against the ring: its reads and writes
+  are the ring's operations, which take a descriptor and borrow nothing,
+  so it holds them unboxed beside the stream it owns; it sends with
+  `MSG_WAITALL`, receives into a pool, and leaves a send in
   flight to the ring when it is dropped. Moving it to a file of its own
   changed none of its code: `ruio-bench`'s release binary has the same
   11,571 functions, each of the size it had. The completion port has the
@@ -2502,7 +2505,10 @@ pool. Park runs no I/O.
   Windows suite exercises large-body HTTP/1.1, HTTP/2 and TLS echoes over portable
   streams under ruio's own runtime, as well as the foreign reactor. The
   implementations of the traits, `Executor` and `Timer`, are shared.
-  `build.rs` chooses by the engine,
+  `build.rs` chooses by the engine, and says which it chose with a cfg,
+  `ruio_compat_ring`, `ruio_compat_generic` or `ruio_compat_readiness`,
+  on which the library and its tests gate what an adapter alone has, so
+  that an engine is given an adapter, and its tests, in the one place;
   and a build for io_uring that asks with `--cfg ruio_compat="generic"`
   gets the second adapter, for Unix streams too: there it runs before a
   change reaches a Windows machine.

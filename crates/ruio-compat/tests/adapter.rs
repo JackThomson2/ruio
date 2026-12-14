@@ -69,9 +69,9 @@ mod tokio_io {
             io::Result::Ok(received)
         });
         let written = within(writer.write_vectored(&large)).await?;
-        #[cfg(not(ruio_kqueue))]
+        #[cfg(not(ruio_compat_readiness))]
         assert_eq!(written, 256 << 10, "a write takes 256 KiB at most");
-        #[cfg(ruio_kqueue)]
+        #[cfg(ruio_compat_readiness)]
         assert!((1..=first.len() + second.len()).contains(&written));
         within(writer.write_all(&expected[12 + written..])).await?;
         within(writer.shutdown()).await?;
@@ -342,9 +342,10 @@ mod futures_io {
         Ok(())
     }
 
-    /// A cancelled kqueue write leaves only a readiness wait. The next
-    /// poll may supply unrelated bytes; the peer must not see the old ones.
-    #[cfg(ruio_kqueue)]
+    /// A cancelled write of the readiness adapter leaves only a readiness
+    /// wait. The next poll may supply unrelated bytes; the peer must not
+    /// see the old ones.
+    #[cfg(ruio_compat_readiness)]
     #[ruio::test]
     async fn a_pending_write_retains_no_bytes() -> io::Result<()> {
         use futures_util::io::AsyncWrite;
