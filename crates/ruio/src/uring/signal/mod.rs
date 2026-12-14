@@ -56,43 +56,12 @@ mod loom_tests;
 
 #[path = "../../shared/signal/unix.rs"]
 mod unix;
+// Linux has 64 signal numbers: the word of pending kinds has a bit for each.
+use unix::SIGNALS;
 pub use unix::SignalKind;
 
 /// What a listener dispatching for itself waits for the eventfd to be.
 const READABLE: u32 = libc::POLLIN as u32;
-
-/// How many signal numbers Linux has, `1..=64`; the word of pending kinds
-/// has a bit for each.
-const SIGNALS: usize = 64;
-
-impl SignalKind {
-    /// The signal's index in the word of pending kinds, if it can be
-    /// listened for: a number in `1..=64` that is not `SIGKILL` or
-    /// `SIGSTOP`, which cannot be caught, and not one the kernel sends
-    /// synchronously for a fault in the program, `SIGSEGV`, `SIGBUS`,
-    /// `SIGILL` or `SIGFPE`, which a task could not meaningfully receive.
-    fn index(self) -> io::Result<usize> {
-        let signum = self.as_raw_value();
-        let caught = (1..=SIGNALS as c_int).contains(&signum)
-            && !matches!(
-                signum,
-                libc::SIGKILL
-                    | libc::SIGSTOP
-                    | libc::SIGSEGV
-                    | libc::SIGBUS
-                    | libc::SIGILL
-                    | libc::SIGFPE
-            );
-        if caught {
-            Ok((signum - 1) as usize)
-        } else {
-            Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("signal {signum} cannot be listened for"),
-            ))
-        }
-    }
-}
 
 struct Events {
     /// The eventfd the handlers write to.
@@ -204,14 +173,16 @@ impl Globals {
         if let Some(sender) = self.senders[index].get() {
             return Ok(sender);
         }
-        install(kind.as_raw_value(), index)?;
+        install(index)?;
         let (sender, _) = watch::channel(0);
         Ok(self.senders[index].get_or_init(|| sender))
     }
 }
 
-/// Installs [`handler`] for `signum`, remembering what was there before.
-fn install(signum: c_int, index: usize) -> io::Result<()> {
+/// Installs [`handler`] for the signal whose index is `index`, remembering
+/// what was there before.
+fn install(index: usize) -> io::Result<()> {
+    let signum = SignalKind::of_index(index).as_raw_value();
     // SAFETY: a zeroed `sigaction` is a valid one, filled in below.
     let mut previous: libc::sigaction = unsafe { mem::zeroed() };
     // SAFETY: `previous` is a valid place for the current action; no new

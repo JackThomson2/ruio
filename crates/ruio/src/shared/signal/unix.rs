@@ -1,4 +1,49 @@
+use std::io;
+
 use libc::c_int;
+
+/// How many signal numbers the system has, from one up.
+#[cfg(target_os = "linux")]
+pub(super) const SIGNALS: usize = 64;
+
+/// How many signal numbers the system has, from one up.
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "watchos"))]
+pub(super) const SIGNALS: usize = 31;
+
+/// Whether no task can listen for the signal `signum`: `SIGKILL` and
+/// `SIGSTOP`, which cannot be caught, and those the kernel sends
+/// synchronously for a fault in the program, `SIGSEGV`, `SIGBUS`, `SIGILL`
+/// and `SIGFPE`, which a task could not meaningfully receive.
+#[cfg(target_os = "linux")]
+fn refused(signum: c_int) -> bool {
+    matches!(
+        signum,
+        libc::SIGKILL | libc::SIGSTOP | libc::SIGSEGV | libc::SIGBUS | libc::SIGILL | libc::SIGFPE
+    )
+}
+
+/// Whether no task can listen for the signal `signum`: `SIGKILL` and
+/// `SIGSTOP`, which cannot be caught, those sent for a fault or a trap in
+/// the program, and the stops from the terminal.
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "watchos"))]
+fn refused(signum: c_int) -> bool {
+    matches!(
+        signum,
+        libc::SIGKILL
+            | libc::SIGSTOP
+            | libc::SIGILL
+            | libc::SIGTRAP
+            | libc::SIGABRT
+            | libc::SIGEMT
+            | libc::SIGFPE
+            | libc::SIGBUS
+            | libc::SIGSEGV
+            | libc::SIGSYS
+            | libc::SIGTSTP
+            | libc::SIGTTIN
+            | libc::SIGTTOU
+    )
+}
 
 /// A kind of Unix signal, by its number.
 ///
@@ -16,6 +61,31 @@ impl SignalKind {
     /// The signal's number.
     pub const fn as_raw_value(self) -> c_int {
         self.0
+    }
+
+    /// The signal's place in a module's tables, and its bit in a word of
+    /// pending kinds: its number less one, as a handler finds it from the
+    /// number it is called with.
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::InvalidInput`] for a signal that no task can
+    /// listen for: the system has no such number, or refuses it.
+    pub(super) fn index(self) -> io::Result<usize> {
+        let signum = self.0;
+        if (1..=SIGNALS as c_int).contains(&signum) && !refused(signum) {
+            Ok((signum - 1) as usize)
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("signal {signum} cannot be listened for"),
+            ))
+        }
+    }
+
+    /// The kind whose [`index`](Self::index) is `index`.
+    pub(super) fn of_index(index: usize) -> Self {
+        Self(index as c_int + 1)
     }
 
     /// `SIGALRM`: a timer set with `alarm(2)` has expired.

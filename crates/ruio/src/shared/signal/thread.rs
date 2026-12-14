@@ -7,13 +7,14 @@
 //! Custom handlers are chained with their mask and calling convention.
 //! Do not concurrently replace the action for a signal being installed.
 
+use std::fmt;
 use std::future::poll_fn;
 use std::io::{self, Read as _};
 use std::mem;
 use std::os::fd::{AsRawFd, RawFd};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
-use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::task::{Context, Poll};
 use std::thread;
@@ -23,44 +24,33 @@ use ruio_executor::sync::watch;
 
 #[path = "unix.rs"]
 mod unix;
+// The tables below have a place for each signal the system has, and the
+// word of pending kinds a bit, by `SignalKind::index`.
+use unix::SIGNALS;
 pub use unix::SignalKind;
 
-// <sys/signal.h>: signal numbers are positive and less than NSIG.
-const NSIG: usize = 32;
 static EVENT: AtomicI32 = AtomicI32::new(-1);
-static PENDING: AtomicU32 = AtomicU32::new(0);
-static GENERATION: [AtomicU64; NSIG] = [const { AtomicU64::new(0) }; NSIG];
-static PREVIOUS: [AtomicUsize; NSIG] = [const { AtomicUsize::new(libc::SIG_DFL) }; NSIG];
-static FLAGS: [AtomicI32; NSIG] = [const { AtomicI32::new(0) }; NSIG];
-static SENDERS: [OnceLock<watch::Sender<()>>; NSIG] = [const { OnceLock::new() }; NSIG];
+static PENDING: AtomicU64 = AtomicU64::new(0);
+static GENERATION: [AtomicU64; SIGNALS] = [const { AtomicU64::new(0) }; SIGNALS];
+static PREVIOUS: [AtomicUsize; SIGNALS] = [const { AtomicUsize::new(libc::SIG_DFL) }; SIGNALS];
+static FLAGS: [AtomicI32; SIGNALS] = [const { AtomicI32::new(0) }; SIGNALS];
+static SENDERS: [OnceLock<watch::Sender<()>>; SIGNALS] = [const { OnceLock::new() }; SIGNALS];
 static INSTALL: Mutex<()> = Mutex::new(());
 
-fn valid(kind: SignalKind) -> io::Result<usize> {
-    let n = kind.as_raw_value();
-    if !(1..NSIG as c_int).contains(&n)
-        || matches!(
-            n,
-            libc::SIGKILL
-                | libc::SIGSTOP
-                | libc::SIGILL
-                | libc::SIGTRAP
-                | libc::SIGABRT
-                | libc::SIGEMT
-                | libc::SIGFPE
-                | libc::SIGBUS
-                | libc::SIGSEGV
-                | libc::SIGSYS
-                | libc::SIGTSTP
-                | libc::SIGTTIN
-                | libc::SIGTTOU
-        )
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "signal cannot be listened for",
-        ));
-    }
-    Ok(n as usize)
+/// Where the calling thread's `errno` is.
+#[cfg(target_os = "linux")]
+fn errno_location() -> *mut c_int {
+    // SAFETY: the call takes nothing, and returns the thread's own place
+    // for the number.
+    unsafe { libc::__errno_location() }
+}
+
+/// Where the calling thread's `errno` is.
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "watchos"))]
+fn errno_location() -> *mut c_int {
+    // SAFETY: the call takes nothing, and returns the thread's own place
+    // for the number.
+    unsafe { libc::__error() }
 }
 
 fn start() -> io::Result<()> {
@@ -106,7 +96,9 @@ fn dispatch(mut pipe: io::PipeReader) {
     }
 }
 
-fn install(signum: c_int, slot: usize) -> io::Result<()> {
+/// Installs [`handler`] for the signal whose index is `index`.
+fn install(index: usize) -> io::Result<()> {
+    let signum = SignalKind::of_index(index).as_raw_value();
     // SAFETY: initialized storage for querying a sigaction.
     let mut previous = unsafe { mem::zeroed::<libc::sigaction>() };
     // SAFETY: null queries the current action, writing it into previous.
@@ -120,18 +112,18 @@ fn install(signum: c_int, slot: usize) -> io::Result<()> {
         // SIGCHLD ignore into a handler without changing auto-reaping.
         return Err(io::ErrorKind::Unsupported.into());
     }
-    PREVIOUS[slot].store(previous.sa_sigaction, Ordering::Relaxed);
-    FLAGS[slot].store(previous.sa_flags, Ordering::Release);
+    PREVIOUS[index].store(previous.sa_sigaction, Ordering::Relaxed);
+    FLAGS[index].store(previous.sa_flags, Ordering::Release);
     let custom = !matches!(previous.sa_sigaction, libc::SIG_DFL | libc::SIG_IGN);
-    let action = libc::sigaction {
-        sa_sigaction: handler as extern "C" fn(_, _, _) as usize,
-        sa_mask: previous.sa_mask,
-        sa_flags: (if custom {
-            previous.sa_flags
-        } else {
-            previous.sa_flags | libc::SA_RESTART
-        }) | libc::SA_SIGINFO,
-    };
+    // The previous action with this handler in its place: its mask, and
+    // whatever else a system keeps in one.
+    let mut action = previous;
+    action.sa_sigaction = handler as extern "C" fn(_, _, _) as usize;
+    action.sa_flags = (if custom {
+        previous.sa_flags
+    } else {
+        previous.sa_flags | libc::SA_RESTART
+    }) | libc::SA_SIGINFO;
     // SAFETY: the action uses the SA_SIGINFO ABI, with a valid signal mask.
     if unsafe { libc::sigaction(signum, &action, ptr::null_mut()) } == -1 {
         return Err(io::Error::last_os_error());
@@ -140,11 +132,10 @@ fn install(signum: c_int, slot: usize) -> io::Result<()> {
 }
 
 extern "C" fn handler(n: c_int, info: *mut libc::siginfo_t, ctx: *mut libc::c_void) {
-    // SAFETY: Darwin's __error returns the current thread's errno location.
-    let errno = unsafe { libc::__error() };
+    let errno = errno_location();
     // SAFETY: errno is initialized for the interrupted thread.
     let saved = unsafe { *errno };
-    let i = n as usize;
+    let i = (n - 1) as usize;
     let bit = 1 << i;
     GENERATION[i].fetch_add(1, Ordering::Release);
     if PENDING.fetch_or(bit, Ordering::Release) & bit == 0 {
@@ -184,14 +175,14 @@ extern "C" fn handler(n: c_int, info: *mut libc::siginfo_t, ctx: *mut libc::c_vo
 /// Fault, uncatchable and job-control stop signals are not supported.
 /// A one-shot previous handler, or explicit SIGCHLD ignore, is not replaced.
 pub fn signal(kind: SignalKind) -> io::Result<Signal> {
-    let index = valid(kind)?;
+    let index = kind.index()?;
     let channel = match SENDERS[index].get() {
         Some(channel) => channel,
         None => {
             let _guard = INSTALL.lock().unwrap_or_else(PoisonError::into_inner);
             if SENDERS[index].get().is_none() {
                 start()?;
-                install(kind.as_raw_value(), index)?;
+                install(index)?;
             }
             SENDERS[index].get_or_init(|| watch::channel(()).0)
         }
@@ -200,7 +191,7 @@ pub fn signal(kind: SignalKind) -> io::Result<Signal> {
     // The snapshot, not a lagging dispatcher wakeup, is the subscription
     // boundary. An old wake can never become a new signal.
     Ok(Signal {
-        kind,
+        index,
         arrivals,
         seen: GENERATION[index].load(Ordering::Acquire),
     })
@@ -213,18 +204,19 @@ pub async fn ctrl_c() -> io::Result<()> {
 }
 
 /// A coalescing subscription to one kind of Unix signal.
-#[derive(Debug)]
 #[must_use = "a signal listener has to be received"]
 pub struct Signal {
-    kind: SignalKind,
+    /// The kind's place in the tables, as `SignalKind::index` gave it.
+    index: usize,
     arrivals: watch::Receiver<()>,
+    /// How many of the kind's arrivals the listener has received.
     seen: u64,
 }
 
 impl Signal {
     /// The subscribed kind.
     pub fn kind(&self) -> SignalKind {
-        self.kind
+        SignalKind::of_index(self.index)
     }
 
     /// Receives an arrival, coalescing multiple pending signals into one.
@@ -235,7 +227,7 @@ impl Signal {
     /// Polls for an arrival without relying on the registering runtime.
     pub fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<()>> {
         loop {
-            let latest = GENERATION[self.kind.as_raw_value() as usize].load(Ordering::Acquire);
+            let latest = GENERATION[self.index].load(Ordering::Acquire);
             if latest != self.seen {
                 self.seen = latest;
                 return Poll::Ready(Some(()));
@@ -246,5 +238,13 @@ impl Signal {
                 Poll::Pending => return Poll::Pending,
             }
         }
+    }
+}
+
+impl fmt::Debug for Signal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Signal")
+            .field("kind", &self.kind())
+            .finish_non_exhaustive()
     }
 }
