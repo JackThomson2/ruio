@@ -18,9 +18,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::buf::{BufResult, IoBuf, IoBufMut};
 
-#[path = "../../kqueue/fs/kqueue_allocate.rs"]
-mod kqueue_allocate;
-use kqueue_allocate::allocate;
+// The system's half: the calls on an open file that a system makes in its
+// own way, or that it alone has.
+#[cfg_attr(ruio_kqueue, path = "../../kqueue/fs/backend.rs")]
+mod backend;
+use backend::allocate;
+#[cfg(ruio_kqueue)]
+use backend::barrier;
 #[path = "pool_read_stream.rs"]
 mod pool_read_stream;
 pub use pool_read_stream::ReadStream;
@@ -30,7 +34,9 @@ pub use pool_transfer::{Read, Write};
 #[path = "pool_call.rs"]
 mod pool_call;
 use pool_call::Call;
-pub use pool_call::{FileCall, SetLen, SyncAll, SyncBarrier, SyncData};
+#[cfg(ruio_kqueue)]
+pub use pool_call::SyncBarrier;
+pub use pool_call::{FileCall, SetLen, SyncAll, SyncData};
 #[path = "pool_dir.rs"]
 mod pool_dir;
 pub use pool_dir::{
@@ -57,7 +63,9 @@ use pool_poll::Polling;
 /// pending operations and seek to the logical position before switching
 /// from buffered reads to sequential I/O through another interface.
 pub mod portable {
-    pub use super::{Allocate, File, Read, SetLen, SyncAll, SyncBarrier, SyncData, Write};
+    #[cfg(ruio_kqueue)]
+    pub use super::SyncBarrier;
+    pub use super::{Allocate, File, Read, SetLen, SyncAll, SyncData, Write};
 }
 
 /// The future of [`File::allocate`], which is `Send`.
@@ -93,22 +101,6 @@ fn read_into_spare(
     // SAFETY: the call initialized the first `n` bytes of the spare capacity.
     unsafe { buf.set_len(buf.len() + n) };
     Ok(n)
-}
-
-/// Flushes `file`'s writes to its device and has the device keep them ahead
-/// of every write that follows, as `fcntl(F_BARRIERFSYNC)` does.
-fn barrier(file: &fs::File) -> io::Result<()> {
-    loop {
-        // SAFETY: the descriptor is open for the call, and F_BARRIERFSYNC
-        // takes no argument.
-        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_BARRIERFSYNC) } != -1 {
-            return Ok(());
-        }
-        let err = io::Error::last_os_error();
-        if err.kind() != io::ErrorKind::Interrupted {
-            return Err(err);
-        }
-    }
 }
 
 /// An open file. Sequential operations share its position; await each in
@@ -298,6 +290,7 @@ impl File {
     /// change it records, say, take this rather than [`Self::sync_all`],
     /// whose flush of the device's cache costs far more, as Apple has iOS
     /// apps do unless they need their data durable.
+    #[cfg(ruio_kqueue)]
     pub fn sync_barrier(&self) -> SyncBarrier<'_> {
         FileCall::new(self.inner.clone(), Call::SyncBarrier)
     }

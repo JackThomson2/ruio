@@ -1,10 +1,29 @@
-//! Darwin preallocation and extent queries, run on the blocking pool.
+//! Darwin's half of the pool's file: the calls on an open file that the
+//! system has controls of its own for, each run on the blocking pool. A
+//! flush that orders writes without waiting for them, and preallocation,
+//! with the extent queries that say what is backed.
 
 use std::fs::File;
 use std::io::{self, ErrorKind};
 use std::os::fd::{AsRawFd, RawFd};
 
 use libc::off_t;
+
+/// Flushes `file`'s writes to its device and has the device keep them ahead
+/// of every write that follows, as `fcntl(F_BARRIERFSYNC)` does.
+pub(super) fn barrier(file: &File) -> io::Result<()> {
+    loop {
+        // SAFETY: the descriptor is open for the call, and F_BARRIERFSYNC
+        // takes no argument.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_BARRIERFSYNC) } != -1 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
 
 pub(super) fn allocate(file: &File, offset: u64, len: u64) -> io::Result<()> {
     if len == 0 {
