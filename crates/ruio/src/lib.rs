@@ -315,7 +315,7 @@ pub mod process;
 #[cfg(ruio_io)]
 #[cfg_attr(ruio_uring, path = "uring/signal/mod.rs")]
 #[cfg_attr(ruio_iocp, path = "iocp/signal/mod.rs")]
-#[cfg_attr(ruio_kqueue, path = "kqueue/signal/mod.rs")]
+#[cfg_attr(ruio_kqueue, path = "shared/signal/thread.rs")]
 pub mod signal;
 #[cfg(ruio_wasm_js)]
 #[path = "wasm_js/mod.rs"]

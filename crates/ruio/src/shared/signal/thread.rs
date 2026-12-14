@@ -21,7 +21,7 @@ use std::thread;
 use libc::c_int;
 use ruio_executor::sync::watch;
 
-#[path = "../../shared/signal/unix.rs"]
+#[path = "unix.rs"]
 mod unix;
 pub use unix::SignalKind;
 
