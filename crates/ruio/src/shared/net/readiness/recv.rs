@@ -15,7 +15,7 @@ use super::{MAX_BYTES, writable};
 use crate::buf::{BufBundle, BufLease, BufPool, IoBufMut};
 
 #[cfg(ruio_kqueue)]
-#[path = "../../../kqueue/net/packets.rs"]
+#[path = "packets.rs"]
 mod packets;
 #[cfg(ruio_kqueue)]
 pub use packets::{Datagram, RecvFromStream, RecvMsgStream};

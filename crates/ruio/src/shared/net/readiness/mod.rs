@@ -73,17 +73,14 @@ mod shared;
 mod stream;
 pub use stream::*;
 #[cfg(ruio_kqueue)]
-#[path = "../../../kqueue/net/udp.rs"]
 mod udp;
 #[cfg(ruio_kqueue)]
 pub use udp::UdpSocket;
 #[cfg(ruio_kqueue)]
-#[path = "../../../kqueue/net/udp_batch.rs"]
 mod udp_batch;
 #[cfg(ruio_kqueue)]
 pub use udp_batch::{SendBatch, SendMsgBatch, SendToBatch};
 #[cfg(ruio_kqueue)]
-#[path = "../../../kqueue/net/udp_message.rs"]
 mod udp_message;
 #[cfg(ruio_kqueue)]
 pub use udp_message::SendMsg;
