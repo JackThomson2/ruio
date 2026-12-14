@@ -340,10 +340,12 @@ writers, `copy` and local buffer pools are available. `ruio::fs` runs on
 the blocking pool, as it does on macOS, since epoll watches no regular
 file: `File`, which is `Send` and `Sync` and is `fs::portable::File` too,
 its pooled `read_stream`, the functions that take a path, and `read_dir`
-with `read_dir_with_file_type`. `File::allocate` is `fallocate(2)` there,
-which fills holes. Direct and polled files, registered buffers, vectored
-and linked operations stay with io_uring. `process` and `signal` are not
-available yet. Neither build compiles the other's engine.
+with `read_dir_with_file_type`. A read of what the page cache holds needs
+no job: it is made where it is polled, with `preadv2` and `RWF_NOWAIT`.
+`File::allocate` is `fallocate(2)` there, which fills holes. Direct and
+polled files, registered buffers, vectored and linked operations stay
+with io_uring. `process` and `signal` are not available yet. Neither
+build compiles the other's engine.
 
 On macOS, iOS and watchOS, to echo one TCP connection until EOF, reusing the
 received buffers:

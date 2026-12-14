@@ -213,7 +213,8 @@ packets where it is asked for, and receives them into a pool;
 sockets of a port. [`fs`] runs on the blocking pool, as an epoll instance
 watches no regular file: [`fs::File`] and [`fs::OpenOptions`], file
 syncing, resizing and metadata, the path functions such as [`fs::rename`],
-and [`fs::read_dir`]. Reads and writes stage bytes, and dropping a future
+and [`fs::read_dir`]. A read of what the page cache holds is made at once,
+with no job; other reads, and writes, stage bytes, and dropping a future
 does not cancel a submitted job. [`fs::File`] is `Send` and `Sync` and is
 [`fs::portable::File`], which also reads, writes and seeks through poll
 methods; [`fs::File::read_stream`] yields pooled data at the file's

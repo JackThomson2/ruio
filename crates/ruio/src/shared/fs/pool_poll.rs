@@ -105,6 +105,12 @@ impl File {
     /// A pending read never borrows `dst`; a later poll with a smaller buffer
     /// leaves the unread suffix for the next read. Zero bytes indicates EOF
     /// when `dst` is not empty.
+    #[cfg_attr(
+        ruio_epoll,
+        doc = "
+What the kernel can read without waiting is read into `dst` itself, with
+nothing staged."
+    )]
     pub fn poll_read(
         &mut self,
         cx: &mut Context<'_>,
@@ -116,8 +122,14 @@ impl File {
         if (read && !sought) || state.pos < state.buf.len() || dst.is_empty() {
             return Poll::Ready(Ok(state.copy_into(dst)));
         }
-        let mut buf = state.take_buf();
+        // Nothing is staged and no worker has the cursor: a read made here
+        // goes where the reader is.
         let len = dst.len().min(MAX_BUF);
+        if let Some(n) = ready!(self.poll_read_now(cx, [&mut dst[..len]], None)) {
+            return Poll::Ready(Ok(n.get()));
+        }
+        let state = &mut self.polling;
+        let mut buf = state.take_buf();
         let file = Arc::clone(&self.inner);
         state.job = Some(crate::spawn_blocking(move || {
             while let Err(e) = read_into_spare(&file, &mut buf, len, None) {

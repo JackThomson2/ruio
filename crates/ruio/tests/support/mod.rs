@@ -17,6 +17,20 @@ pub(crate) fn on_emulator(name: &str) -> bool {
     std::env::var("RUIO_TEST_EMULATOR").as_deref() == Ok(name)
 }
 
+/// Says that a test of the epoll build skips what the system cannot run.
+///
+/// # Panics
+///
+/// If `RUIO_REQUIRE_EPOLL_CHECKS` is set, as CI sets it, so that a run
+/// that passes there ran the test.
+pub(crate) fn skipped(reason: &str) {
+    assert!(
+        std::env::var_os("RUIO_REQUIRE_EPOLL_CHECKS").is_none(),
+        "RUIO_REQUIRE_EPOLL_CHECKS is set, but {reason}"
+    );
+    eprintln!("skipped: {reason}");
+}
+
 /// Waits for `future`, failing the test if it takes longer than
 /// [`PATIENCE`].
 pub(crate) async fn within<F: Future>(future: F) -> F::Output {

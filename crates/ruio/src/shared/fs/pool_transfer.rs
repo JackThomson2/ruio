@@ -2,6 +2,7 @@
 //! thread-local; only the bounded staging allocation crosses threads.
 
 use std::io::{self, Write as _};
+use std::iter;
 use std::os::unix::fs::FileExt;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -12,21 +13,25 @@ use ruio_executor::blocking::BlockingHandle;
 
 use super::{File, pool_poll::MAX_BUF, read_into_spare};
 use crate::buf::{BufResult, IoBuf, IoBufMut};
+use crate::io::readiness_op::Deadline;
+use crate::io::readiness_portable::writable;
 use crate::io::{AsyncRead, AsyncWrite};
-use crate::time::{Sleep, sleep};
 
 #[derive(Debug)]
 struct Transfer<'a, B, R> {
     file: &'a File,
-    buf: Option<B>,
-    state: State<R>,
+    offset: Option<u64>,
+    /// The buffer, until the transfer ends, with its job once it has one.
+    active: Option<(B, Option<BlockingHandle<io::Result<R>>>)>,
+    /// The limit on the transfer's wait, counted from its first poll.
+    deadline: Deadline,
 }
 
-#[derive(Debug)]
-enum State<R> {
-    Start(Option<u64>, Option<Duration>),
-    Running(BlockingHandle<io::Result<R>>, Option<Sleep>),
-    Finished,
+/// What a transfer's start comes to: the count of the bytes it moved at
+/// once, or the job that is to move them.
+enum Started<R> {
+    Moved(usize),
+    Job(BlockingHandle<io::Result<R>>),
 }
 
 // No reference or pin into the caller's buffer is retained by the worker.
@@ -36,54 +41,61 @@ impl<'a, B, R> Transfer<'a, B, R> {
     fn new(file: &'a File, buf: B, offset: Option<u64>) -> Self {
         Self {
             file,
-            buf: Some(buf),
-            state: State::Start(offset, None),
+            offset,
+            active: Some((buf, None)),
+            deadline: Deadline::default(),
         }
     }
 
     fn timeout(&mut self, duration: Duration) {
-        if let State::Start(_, limit) = &mut self.state {
-            *limit = Some(duration);
-        }
+        self.deadline.set(duration);
     }
 
+    /// Starts the transfer with `start` when first polled, which is
+    /// `Pending` only for want of a step of the task's budget, and waits
+    /// within the deadline for its job, whose result `finish` makes the
+    /// count of the bytes moved.
     fn poll(
         &mut self,
         cx: &mut Context<'_>,
-        start: impl FnOnce(&File, Option<u64>, &B) -> BlockingHandle<io::Result<R>>,
+        start: impl FnOnce(&File, &mut Context<'_>, Option<u64>, &mut B) -> Poll<Started<R>>,
         finish: impl FnOnce(&File, &mut B, R) -> usize,
     ) -> Poll<BufResult<usize, B>> {
-        if let State::Start(offset, limit) = self.state {
-            let timer = limit.map(sleep);
-            let job = start(
-                self.file,
-                offset,
-                self.buf.as_ref().expect("unstarted transfer"),
-            );
-            self.state = State::Running(job, timer);
-        }
-        let State::Running(job, timer) = &mut self.state else {
-            panic!("polled after completion");
-        };
-        let result = match Pin::new(job).poll(cx) {
-            Poll::Ready(result) => result.map_err(io::Error::other).and_then(|r| r),
-            Poll::Pending => {
-                let Some(timer) = timer else {
-                    return Poll::Pending;
-                };
-                ready!(Pin::new(timer).poll(cx));
-                Err(io::ErrorKind::TimedOut.into())
-            }
-        };
-        self.state = State::Finished;
-        let mut buf = self.buf.take().expect("running transfer");
-        let file = self.file;
-        Poll::Ready((result.map(|r| finish(file, &mut buf, r)), buf))
+        let Self {
+            file,
+            offset,
+            active,
+            deadline,
+        } = self;
+        let moved = ready!(deadline.poll(cx, |cx| {
+            let (buf, job) = active.as_mut().expect("polled after completion");
+            let job = match job {
+                Some(job) => job,
+                None => match ready!(start(file, cx, *offset, buf)) {
+                    Started::Moved(n) => return Poll::Ready(Ok(n)),
+                    Started::Job(started) => job.insert(started),
+                },
+            };
+            let done = ready!(Pin::new(job).poll(cx));
+            let done = done.map_err(io::Error::other).and_then(|done| done);
+            Poll::Ready(done.map(|done| finish(file, buf, done)))
+        }));
+        // Lets go of the job with the buffer: one that the deadline cut
+        // short runs on, and its result goes nowhere.
+        let (buf, _) = active.take().expect("polled after completion");
+        Poll::Ready((moved, buf))
     }
 }
 
 /// A possibly short read. A timeout returns the original buffer; a worker
 /// already submitted can still read and advance the shared position.
+#[cfg_attr(
+    ruio_epoll,
+    doc = "
+A read that the kernel can make without waiting, of what the page cache
+holds, is made as the future is first polled, into the buffer itself,
+and submits no job."
+)]
 #[must_use = "a file read does nothing until polled"]
 #[derive(Debug)]
 pub struct Read<'a, B>(Transfer<'a, B, Vec<u8>>);
@@ -105,18 +117,29 @@ impl<B: IoBufMut> Future for Read<'_, B> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         self.get_mut().0.poll(
             cx,
-            |file, offset, buf| {
+            |file, cx, offset, buf| {
                 let len = buf.bytes_total().min(MAX_BUF);
+                // The buffer is asked for its room only if a read is made
+                // into it here.
+                let room = {
+                    let buf = &mut *buf;
+                    iter::once_with(move || &mut writable(buf)[..len])
+                };
+                if let Some(n) = ready!(file.poll_read_now(cx, room, offset)) {
+                    // SAFETY: the read initialized this prefix of the buffer.
+                    unsafe { buf.set_init(n.get()) };
+                    return Poll::Ready(Started::Moved(n.get()));
+                }
                 let mut bytes = if len == 0 {
                     Vec::new()
                 } else {
                     file.take_staging(len)
                 };
                 let inner = Arc::clone(&file.inner);
-                crate::spawn_blocking(move || {
+                Poll::Ready(Started::Job(crate::spawn_blocking(move || {
                     read_into_spare(&inner, &mut bytes, len, offset)?;
                     Ok(bytes)
-                })
+                })))
             },
             |file, buf, bytes| {
                 let n = bytes.len();
@@ -160,16 +183,16 @@ impl<B: IoBuf> Future for Write<'_, B> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         self.get_mut().0.poll(
             cx,
-            |file, offset, buf| {
+            |file, _, offset, buf| {
                 let bytes = file.stage_bytes(buf, MAX_BUF);
                 let inner = Arc::clone(&file.inner);
-                crate::spawn_blocking(move || {
+                Poll::Ready(Started::Job(crate::spawn_blocking(move || {
                     let n = match offset {
                         Some(at) => inner.write_at(&bytes, at),
                         None => (&*inner).write(&bytes),
                     }?;
                     Ok((n, bytes))
-                })
+                })))
             },
             |file, _, (n, bytes)| {
                 file.return_staging(bytes);

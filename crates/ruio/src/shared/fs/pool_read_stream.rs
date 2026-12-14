@@ -6,6 +6,7 @@ use std::fs;
 use std::future::poll_fn;
 use std::io::{self, IoSliceMut, Read};
 use std::mem::{self, MaybeUninit};
+use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker, ready};
@@ -15,6 +16,7 @@ use ruio_executor::blocking::BlockingHandle;
 
 use super::File;
 use crate::buf::{BufLease, BufPool};
+use crate::io::readiness_portable::writable;
 
 /// The most buffers one read fills ahead of the items taken.
 const AHEAD_BUFFERS: usize = 4;
@@ -42,6 +44,14 @@ impl StagingBufs {
         while self.len < count {
             self.push(vec![0; size].into_boxed_slice());
         }
+    }
+
+    /// Makes one read of `file` at its position into the allocations, in
+    /// order, if the system can make it without waiting, and returns how
+    /// many bytes it took; `None` leaves the read to a job.
+    fn poll_read_now(&mut self, file: &File, cx: &mut Context<'_>) -> Poll<Option<NonZeroUsize>> {
+        let room = self.bufs[..self.len].iter_mut().flatten().map(writable);
+        file.poll_read_now(cx, room, None)
     }
 }
 
@@ -76,6 +86,12 @@ impl File {
 /// [`next`](Self::next) wait preserves the read and its data for the next
 /// wait.
 ///
+#[cfg_attr(
+    ruio_epoll,
+    doc = "A read that the kernel can make without waiting, of what the page cache
+holds, is made on the thread that polls the stream, and is no job.
+"
+)]
 /// The worker fills staging allocations of the stream's own, which it holds
 /// beside the pool. As an item is yielded, its allocation swaps with the
 /// lease's, without copying the payload, and the lease's old storage is
@@ -129,7 +145,7 @@ impl ReadStream<'_> {
     pub fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<io::Result<BufLease>>> {
         if self.ahead.is_empty() {
             if let State::Idle = self.state {
-                self.start_read();
+                ready!(self.start_read(cx));
             }
             if let Err(err) = ready!(self.poll_read(cx)) {
                 return Poll::Ready(Some(Err(err)));
@@ -141,7 +157,8 @@ impl ReadStream<'_> {
         let lease = ready!(self.claim.poll_take(cx));
         let item = self.yield_chunk(lease);
         if self.ahead.is_empty() && matches!(self.state, State::Idle) {
-            self.start_read();
+            // A task out of budget starts the read at its next poll.
+            let _ = self.start_read(cx);
         }
         Poll::Ready(item)
     }
@@ -176,14 +193,29 @@ impl ReadStream<'_> {
         matches!(self.state, State::Ended)
     }
 
-    /// Starts reading into the staging allocations, as many as one read
-    /// fills, made the first time.
-    fn start_read(&mut self) {
+    /// Reads into the staging allocations, as many as one read fills, made
+    /// the first time: here and now if the system can make the read
+    /// without waiting, and as a job of the pool otherwise. `Pending`, with
+    /// nothing started, if the task has no budget left for a read made
+    /// here.
+    fn start_read(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         let size = self.size;
-        let mut bufs = mem::take(&mut self.spare);
-        bufs.fill_to((AHEAD_BYTES / size).clamp(1, AHEAD_BUFFERS), size);
-        let file = Arc::clone(&self.file.inner);
-        self.state = State::Reading(crate::spawn_blocking(move || read_chunks(&file, bufs)));
+        let count = (AHEAD_BYTES / size).clamp(1, AHEAD_BUFFERS);
+        self.spare.fill_to(count, size);
+        let now = ready!(self.spare.poll_read_now(self.file, cx));
+        let bufs = mem::take(&mut self.spare);
+        match now {
+            Some(read) => self.keep(Batch {
+                bufs,
+                read: read.get(),
+            }),
+            None => {
+                let file = Arc::clone(&self.file.inner);
+                let job = crate::spawn_blocking(move || read_chunks(&file, bufs));
+                self.state = State::Reading(job);
+            }
+        }
+        Poll::Ready(())
     }
 
     /// Waits for the read in flight, if there is one, and keeps what it
@@ -194,10 +226,14 @@ impl ReadStream<'_> {
         };
         let result = ready!(Pin::new(job).poll(cx));
         self.state = State::Ended;
-        let Batch { mut bufs, read } = result.map_err(io::Error::other)??;
-        if read > 0 {
-            self.state = State::Idle;
-        }
+        self.keep(result.map_err(io::Error::other)??);
+        Poll::Ready(Ok(()))
+    }
+
+    /// Keeps what a read took to yield, and the allocations it left empty
+    /// for the next. A read that took nothing found the end.
+    fn keep(&mut self, Batch { mut bufs, read }: Batch) {
+        self.state = if read > 0 { State::Idle } else { State::Ended };
         let mut left = read;
         for slot in &mut bufs.bufs[..bufs.len] {
             let Some(data) = slot.take() else {
@@ -211,7 +247,6 @@ impl ReadStream<'_> {
                 self.ahead.push_back(Chunk { data, len });
             }
         }
-        Poll::Ready(Ok(()))
     }
 
     /// Yields the oldest chunk read ahead, if there is one, in `lease`.

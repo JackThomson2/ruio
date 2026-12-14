@@ -5,13 +5,43 @@
 
 use std::fs::File;
 use std::io::{self, ErrorKind};
+use std::mem::MaybeUninit;
+use std::num::NonZeroUsize;
 use std::os::fd::{AsRawFd, RawFd};
+use std::task::{Context, Poll};
 
 use libc::off_t;
 
 // The positioned read, whose offset Darwin has 64 bits wide on every
 // architecture.
 pub(super) use libc::pread;
+
+/// Whether the kernel is asked to make a file's reads without waiting:
+/// never, as Darwin has no read that says it would wait rather than wait.
+/// Every read is left to a job of the pool, and the task's budget is not
+/// asked for one.
+#[derive(Debug)]
+pub(super) struct Nowait;
+
+impl Nowait {
+    /// What `file` is asked.
+    #[inline]
+    pub(super) fn of(_file: &File) -> Self {
+        Self
+    }
+
+    /// Makes no read, and asks for no buffer to make one into.
+    #[inline]
+    pub(super) fn poll_read<'a>(
+        &self,
+        _file: &File,
+        _cx: &mut Context<'_>,
+        _bufs: impl IntoIterator<Item = &'a mut [MaybeUninit<u8>]>,
+        _offset: Option<u64>,
+    ) -> Poll<Option<NonZeroUsize>> {
+        Poll::Ready(None)
+    }
+}
 
 /// Flushes `file`'s writes to its device and has the device keep them ahead
 /// of every write that follows, as `fcntl(F_BARRIERFSYNC)` does.

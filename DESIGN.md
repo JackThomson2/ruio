@@ -1764,14 +1764,45 @@ pool. Park runs no I/O.
   A job costs a wake of a worker and a wake back, and its bytes cross
   between two cores' caches through the staging allocation; the ring
   makes a read of what the page cache holds as it is submitted, with
-  neither. With a file in the page cache of an ext4 file system and a
-  core free for the worker, a read of 4 KiB at an offset takes 7.0 µs
-  where the ring's takes 0.46, and one of 64 KiB 43 µs where the ring's
-  takes 1.9; held to one core with its worker they take 2.5 and 5.3 µs.
-  A write of 4 KiB takes 7.0 µs where the ring's, which the kernel hands
-  to a worker of its own, takes 4.8; `fs::read` of a 4 KiB file 8.0 µs
-  against 2.2, and of 1 MiB 50 µs against 38; a status 6.5 µs against
-  5.1; an open and a close, a job each, 12.3 µs against 1.5.
+  neither. So a read here is tried the same way before it becomes a job:
+  `preadv2(2)` with `RWF_NOWAIT`, on the thread that polls it and into
+  the caller's own buffer, takes what the kernel can give without
+  waiting, and a read that would wait is the pool's as before. So is one
+  that takes nothing, since Linux 5.9 and 5.10 can return no bytes short
+  of the end of a file: where a file ends, a job's read says. A file
+  that cannot say whether a read would wait, as tmpfs's, procfs's and a
+  file server's cannot, refuses the call, as a kernel older than the
+  call does, and is not asked again, so its reads cost what they did:
+  6.7 µs for 4 KiB on tmpfs, before and after. A file open for direct
+  I/O is never read so, as its read waits for the device whatever it is
+  asked; the flag is looked at as the file is opened or adopted, which
+  is every way the build has of coming by such a file, and one set
+  afterwards through the descriptor is not seen. A read made so spends a
+  step of the task's budget, so that a task reading cached data in a
+  loop yields as one whose every read is a job does. With a file in the
+  page cache of an ext4 file system and a core free for the worker, a
+  read of 4 KiB at an offset takes 0.33 µs where it took 6.9 as a job
+  and the ring's takes 0.47, one of 64 KiB 1.9 µs where it took 42 and
+  the ring's takes 1.9, and one of 1 MiB 34 µs where it took 206 and the
+  ring's takes 32; the poll methods' read of 4 KiB takes 0.45 µs where
+  it took 7.0, and the ring's portable file's takes 0.63. A stream takes
+  its batches the same way, each as one vectored read into its staging
+  allocations, and still reads ahead of the last item it yields. With
+  every byte summed, a 64 MiB file in the page cache streams through 4
+  KiB buffers at 4.6 GiB a second where it streamed at 1.5 as jobs, and
+  through 64 KiB buffers at 5.1 where it streamed at 2.8, for 211 and
+  189 µs of CPU a MiB where the jobs took 715 and 379. Through 1 MiB
+  buffers, one a read, it streams at 5.1 GiB a second where a job,
+  copying on a core of its own while the task sums, gave 5.8, for 190 µs
+  of CPU a MiB against 256; held to one core with the worker it streams
+  at 5.1 against 4.9. What stays a job costs what it did: a write of 4
+  KiB takes 7.0 µs where the ring's, which the kernel hands to a worker
+  of its own, takes 4.8; `fs::read` of a 4 KiB file 8.0 µs against 2.2,
+  and of 1 MiB 50 µs against 38; a status 6.5 µs against 5.1; an open
+  and a close, a job each, 12.3 µs against 1.5. `tests/fs_epoll.rs`
+  holds the build to which reads are made so. On a file system that
+  cannot say whether a read would wait its tests skip, or fail under
+  `RUIO_REQUIRE_EPOLL_CHECKS`, as the engine's do.
   What the io_uring build's files have beyond these stays with it:
   direct descriptors, polled files and direct I/O, which a staging
   allocation is not aligned for, registered buffers, vectored and
@@ -5523,17 +5554,15 @@ Since M7:
 - The rest of the epoll engine's I/O. `process` and `signal` are to follow
   the files: compile kqueue's modules for both from `src/shared/`, with a
   backend for what Darwin alone has, `EVFILT_PROC`, as its resolver and its
-  file controls have one. Its files take what the page cache already holds
-  through the blocking pool, at fifteen times the ring's cost for 4 KiB:
-  `preadv2` with `RWF_NOWAIT` makes such a read on the runtime's thread, or
-  says that it would wait, as the ring asks before it hands a read to a
-  worker. A file open for direct I/O, whose read waits for the device
-  whatever the flag, would keep to the pool. Its timers are another question:
-  a wait for descriptors ends a thousandth of its length late, a second's by
-  a millisecond, where io_uring's timeout and the park engine's wait end
-  within the thread's slack. A timerfd in the instance, or a wait cut short
-  by that thousandth and then finished, would end them on time, for a system
-  call or a wake more. And a write that has waited once stays watched, which
-  on a datagram socket reports every datagram taken from then on: unwatching
-  it when a report finds no wait would cost two `epoll_ctl`s for each time a
+  file controls have one. Its files still open, write and report a status
+  through the blocking pool: `openat2` with `RESOLVE_CACHED` opens a file
+  whose path is cached, or says that it is not, as the ring asks before it
+  hands an open to a worker. Its timers are another question: a wait for
+  descriptors ends a thousandth of its length late, a second's by a
+  millisecond, where io_uring's timeout and the park engine's wait end within
+  the thread's slack. A timerfd in the instance, or a wait cut short by that
+  thousandth and then finished, would end them on time, for a system call or
+  a wake more. And a write that has waited once stays watched, which on a
+  datagram socket reports every datagram taken from then on: unwatching it
+  when a report finds no wait would cost two `epoll_ctl`s for each time a
   send blocks.

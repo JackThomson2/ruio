@@ -7,7 +7,12 @@ pool."
     ruio_epoll,
     doc = "File I/O on Linux with the epoll engine, using the executor's blocking
 pool: an epoll instance watches no regular file, which is always ready,
-so every call that may wait for the disk is a job there."
+so every call that may wait for the disk is a job there. A read that the
+kernel can make without waiting, of what the page cache holds, is made
+on the thread that polls it instead, with `preadv2(2)` and `RWF_NOWAIT`,
+and spends a step of the task's budget ([`coop`](crate::coop)). A file
+that cannot say whether a read would wait, as one on tmpfs cannot, has
+every read made as a job."
 )]
 //!
 //! Dropping a future after it submits its job does not cancel the job. A
@@ -19,11 +24,13 @@ use std::ffi::OsString;
 use std::fmt;
 use std::fs;
 use std::io;
-use std::mem;
+use std::mem::{self, MaybeUninit};
+use std::num::NonZeroUsize;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, IntoRawFd, RawFd};
 use std::os::unix::fs::{DirEntryExt, FileExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll};
 
 use crate::buf::{BufResult, IoBuf, IoBufMut};
 
@@ -34,7 +41,7 @@ use crate::buf::{BufResult, IoBuf, IoBufMut};
 mod backend;
 #[cfg(ruio_kqueue)]
 use backend::barrier;
-use backend::{allocate, pread};
+use backend::{Nowait, allocate, pread};
 #[path = "pool_read_stream.rs"]
 mod pool_read_stream;
 pub use pool_read_stream::ReadStream;
@@ -118,6 +125,9 @@ fn read_into_spare(
 /// turn if their order matters.
 pub struct File {
     inner: Arc<fs::File>,
+    /// Whether the kernel is asked to make the file's reads without
+    /// waiting, on the thread that polls them.
+    nowait: Nowait,
     /// Reusable staging allocation for owned-buffer transfers, avoiding a
     /// large `malloc`/`free` and macOS `madvise` page-fault cycle per chunk.
     staging: Mutex<Vec<u8>>,
@@ -154,12 +164,34 @@ impl File {
     }
 
     /// Takes ownership of a standard file without reopening it or seeking.
+    #[cfg_attr(
+        ruio_epoll,
+        doc = "
+A file open for direct I/O (`O_DIRECT`) has every read made as a job: a
+read of it waits for its device, whatever it is asked. The flag is looked
+at here and not again, so one set later through the descriptor has reads
+wait for the device on the thread that polls them."
+    )]
     pub fn from_std(file: fs::File) -> Self {
         Self {
+            nowait: Nowait::of(&file),
             inner: Arc::new(file),
             staging: Mutex::new(Vec::new()),
             polling: Polling::default(),
         }
+    }
+
+    /// Makes a read into `bufs`, in their order, at `offset` or at the
+    /// file's position, on the thread that polls it, if the system can
+    /// make it without waiting, and returns how many bytes it took;
+    /// `None` leaves the read to a job. See the backend's `Nowait`.
+    fn poll_read_now<'a>(
+        &self,
+        cx: &mut Context<'_>,
+        bufs: impl IntoIterator<Item = &'a mut [MaybeUninit<u8>]>,
+        offset: Option<u64>,
+    ) -> Poll<Option<NonZeroUsize>> {
+        self.nowait.poll_read(&self.inner, cx, bufs, offset)
     }
 
     pub(super) fn take_staging(&self, cap: usize) -> Vec<u8> {
