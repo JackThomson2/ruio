@@ -2,7 +2,7 @@
 //! share: the tests name nothing that only one engine has, and run on
 //! io_uring, epoll, kqueue and the I/O completion port alike.
 
-#![cfg(any(ruio_io, ruio_epoll))]
+#![cfg(ruio_io)]
 
 mod support;
 

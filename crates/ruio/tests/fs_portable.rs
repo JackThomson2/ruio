@@ -1,6 +1,6 @@
 //! File operations that can move between threads and runtimes.
 
-#![cfg(any(ruio_io, ruio_epoll))]
+#![cfg(ruio_io)]
 
 mod support;
 

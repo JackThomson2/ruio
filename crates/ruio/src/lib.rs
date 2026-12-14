@@ -269,7 +269,7 @@ pub use ruio_executor::{coop, sync, task_local, time};
 pub use ruio_macros::{main, test};
 
 pub mod buf;
-#[cfg(any(ruio_io, ruio_epoll))]
+#[cfg(ruio_io)]
 mod facade;
 
 // The io_uring driver's own API.
@@ -280,7 +280,7 @@ pub use ruio_executor::driver;
 // a module is in the file that its path in the crate names, and `shared`
 // has what more than one engine compiles, which each names by `#[path]`.
 // A module's engine is chosen here and nowhere else.
-#[cfg(any(ruio_io, ruio_epoll, ruio_wasip1, ruio_wasip2))]
+#[cfg(any(ruio_io, ruio_wasip1, ruio_wasip2))]
 #[cfg_attr(ruio_uring, path = "uring/fs/mod.rs")]
 #[cfg_attr(ruio_iocp, path = "iocp/fs/mod.rs")]
 #[cfg_attr(any(ruio_epoll, ruio_kqueue), path = "shared/fs/pool.rs")]
@@ -290,7 +290,7 @@ pub mod fs;
 #[cfg(all(feature = "futures", any(ruio_uring, ruio_epoll, ruio_kqueue)))]
 #[path = "shared/futures_impls.rs"]
 mod futures_impls;
-#[cfg(any(ruio_io, ruio_epoll, ruio_wasip1, ruio_wasip2, ruio_wasm_js))]
+#[cfg(any(ruio_io, ruio_wasip1, ruio_wasip2, ruio_wasm_js))]
 #[cfg_attr(ruio_uring, path = "uring/io/mod.rs")]
 #[cfg_attr(ruio_epoll, path = "epoll/io/mod.rs")]
 #[cfg_attr(ruio_iocp, path = "iocp/io/mod.rs")]
@@ -299,22 +299,22 @@ mod futures_impls;
 #[cfg_attr(ruio_wasip2, path = "wasip2/io/mod.rs")]
 #[cfg_attr(ruio_wasm_js, path = "wasm_js/io/mod.rs")]
 pub mod io;
-#[cfg(any(ruio_io, ruio_epoll, ruio_wasip1, ruio_wasip2))]
+#[cfg(any(ruio_io, ruio_wasip1, ruio_wasip2))]
 #[cfg_attr(ruio_uring, path = "uring/net/mod.rs")]
 #[cfg_attr(ruio_iocp, path = "iocp/net/mod.rs")]
 #[cfg_attr(any(ruio_epoll, ruio_kqueue), path = "shared/net/readiness/mod.rs")]
 #[cfg_attr(ruio_wasip1, path = "wasip1/net/mod.rs")]
 #[cfg_attr(ruio_wasip2, path = "wasip2/net/mod.rs")]
 pub mod net;
-#[cfg(any(ruio_io, ruio_epoll))]
+#[cfg(ruio_io)]
 #[path = "shared/net/portable/udp.rs"]
 mod portable_udp;
-#[cfg(any(ruio_io, ruio_epoll))]
+#[cfg(ruio_io)]
 #[cfg_attr(ruio_uring, path = "uring/process/mod.rs")]
 #[cfg_attr(ruio_iocp, path = "iocp/process/mod.rs")]
 #[cfg_attr(any(ruio_epoll, ruio_kqueue), path = "shared/process/readiness.rs")]
 pub mod process;
-#[cfg(any(ruio_io, ruio_epoll))]
+#[cfg(ruio_io)]
 #[cfg_attr(ruio_uring, path = "uring/signal/mod.rs")]
 #[cfg_attr(ruio_iocp, path = "iocp/signal/mod.rs")]
 #[cfg_attr(any(ruio_epoll, ruio_kqueue), path = "shared/signal/thread.rs")]

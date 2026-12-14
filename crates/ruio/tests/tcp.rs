@@ -1,6 +1,6 @@
 //! TCP sockets inside the runtime.
 
-#![cfg(any(ruio_io, ruio_epoll))]
+#![cfg(ruio_io)]
 
 mod support;
 

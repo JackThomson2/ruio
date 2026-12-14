@@ -1,7 +1,7 @@
 //! The owned-buffer read and write traits, and what is built on them, as
 //! offered on io_uring, epoll, kqueue and the I/O completion port.
 
-#![cfg(any(ruio_io, ruio_epoll))]
+#![cfg(ruio_io)]
 
 mod support;
 

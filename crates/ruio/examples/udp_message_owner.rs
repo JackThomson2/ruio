@@ -2,7 +2,7 @@
 //! admit borrowed sends from independent tasks, and fill receive slots
 //! from completed messages. No protocol or foreign executor dependency.
 
-#[cfg(any(ruio_io, ruio_epoll))]
+#[cfg(ruio_io)]
 mod example {
     use std::future::poll_fn;
     use std::io::{self, IoSliceMut};
@@ -102,11 +102,11 @@ mod example {
     }
 }
 
-#[cfg(any(ruio_io, ruio_epoll))]
+#[cfg(ruio_io)]
 #[ruio::main]
 async fn main() -> std::io::Result<()> {
     example::run().await
 }
 
-#[cfg(not(any(ruio_io, ruio_epoll)))]
+#[cfg(not(ruio_io))]
 fn main() {}

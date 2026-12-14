@@ -1,5 +1,5 @@
 //! UDP through the public API that the I/O engines share.
-#![cfg(any(ruio_io, ruio_epoll))]
+#![cfg(ruio_io)]
 
 mod support;
 

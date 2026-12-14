@@ -2,10 +2,7 @@
 //! readiness and signals through the `Stream` and `FusedStream` traits of
 //! futures-core, and futures-util's combinators over them.
 
-// The streams of sockets, files and directories run on every engine that
-// has them. Those of signals run where `ruio_io` says the engine has them
-// too.
-#![cfg(any(ruio_io, ruio_epoll))]
+#![cfg(ruio_io)]
 #![cfg(feature = "futures")]
 
 mod support;
@@ -29,7 +26,7 @@ use ruio::fs::File;
 use ruio::io::AsyncFd;
 use ruio::net::UdpSocket;
 use ruio::net::{TcpListener, TcpStream};
-#[cfg(all(unix, ruio_io))]
+#[cfg(unix)]
 use ruio::signal::{SignalKind, signal};
 
 use support::within;
@@ -242,7 +239,7 @@ async fn readiness_streams_each_wakeup() -> io::Result<()> {
 
 /// A server's connections merge with its shutdown signal through `select`:
 /// the connections are served until the signal comes, which ends the loop.
-#[cfg(all(unix, ruio_io))]
+#[cfg(unix)]
 #[ruio::test]
 async fn incoming_merges_with_a_signal_through_select() -> io::Result<()> {
     enum Event {

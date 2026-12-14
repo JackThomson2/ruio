@@ -441,7 +441,7 @@ impl<W: AsyncWrite + ?Sized, B: IoBuf> fmt::Debug for WriteAll<'_, W, B> {
 /// Copies everything `reader` has to `writer`, until the reader ends; see
 /// [`struct@Copy`].
 #[cfg_attr(
-    any(ruio_io, ruio_epoll),
+    ruio_io,
     doc = r#"
 ```no_run
 use ruio::net::portable::TcpStream;

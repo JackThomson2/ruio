@@ -3,7 +3,7 @@
 //! Tests run at once in one process, so each signals and waits for its own
 //! children only.
 
-#![cfg(all(any(ruio_io, ruio_epoll), unix))]
+#![cfg(all(ruio_io, unix))]
 
 #[cfg(ruio_uring)]
 #[path = "process/spawn.rs"]

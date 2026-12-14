@@ -1,5 +1,5 @@
 //! TCP streams handed from one runtime to another.
-#![cfg(any(ruio_io, ruio_epoll))]
+#![cfg(ruio_io)]
 
 mod support;
 

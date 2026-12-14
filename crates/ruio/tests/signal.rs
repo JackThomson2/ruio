@@ -4,7 +4,7 @@
 //! that counts arrivals listens for a kind of its own, and the kinds the
 //! tests share are only ever asked "has it arrived at all".
 
-#![cfg(all(any(ruio_io, ruio_epoll), unix))]
+#![cfg(all(ruio_io, unix))]
 
 mod support;
 
