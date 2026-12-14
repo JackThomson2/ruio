@@ -307,7 +307,7 @@ mod portable_udp;
 #[cfg(ruio_io)]
 #[cfg_attr(ruio_uring, path = "uring/process/mod.rs")]
 #[cfg_attr(ruio_iocp, path = "iocp/process/mod.rs")]
-#[cfg_attr(ruio_kqueue, path = "kqueue/process/mod.rs")]
+#[cfg_attr(ruio_kqueue, path = "shared/process/readiness.rs")]
 pub mod process;
 #[cfg(ruio_io)]
 #[cfg_attr(ruio_uring, path = "uring/signal/mod.rs")]

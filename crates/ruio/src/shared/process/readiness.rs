@@ -19,9 +19,11 @@ use std::io;
 use std::process::ExitStatus;
 use std::sync::Arc;
 
-#[path = "../../shared/process/command.rs"]
+#[path = "command.rs"]
 mod command;
+#[path = "pipe.rs"]
 mod pipe;
+#[path = "reaper.rs"]
 mod reaper;
 
 pub use command::{Command, Stdio};
