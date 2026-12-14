@@ -1484,7 +1484,8 @@ and file, and `process` and `signal` run on the completion port, a
 proof of concept, and `ruio-compat` adapts its streams and files, so
 that hyper and rustls run there. On macOS, iOS and watchOS it offers the local
 TCP, UDP, descriptor and file I/O described below. On epoll it offers
-descriptor I/O and TCP, UDP and Unix sockets. Park runs no I/O.
+descriptor I/O, TCP, UDP and Unix sockets, and files on the blocking
+pool. Park runs no I/O.
 
 - **One engine per build.** The engine is chosen when a binary is built,
   never at run time: io_uring on Linux, or epoll there with
@@ -1743,6 +1744,39 @@ descriptor I/O and TCP, UDP and Unix sockets. Park runs no I/O.
   took 2.61 µs of the process's CPU a datagram, the sender's included,
   where waiting for the second takes 2.33, and bursts of 2 to 64
   measured the same either way, from 2.04 µs down to 1.56.
+  Files compile from `shared/fs/pool.rs` on both engines, each with a
+  `backend` beside it for the system's own calls. An epoll instance
+  refuses a regular file, which is always ready, so here as on kqueue
+  every call that may wait for the disk is a job of the blocking pool,
+  moving its bytes through a staging allocation, and `fs::File` is
+  `Send` and `Sync` and is `fs::portable::File`; the file, its read
+  stream and its poll methods are described with kqueue's below.
+  Linux's half is `fallocate(2)`, which fills a range's holes and grows
+  the file in one call: `File::allocate` reserves there what Darwin's
+  can only check, and is `Unsupported` only where the file system has
+  no such call. `sync_all` and `sync_data` are `fsync(2)` and
+  `fdatasync(2)`, and Linux has no barrier to offer. Offsets are 64
+  bits wide on its 32-bit systems too (`pread64`, `fallocate64`), as
+  the engine's timespec is. `read_dir` reads through the standard
+  library, 64 entries a job, and `read_dir_with_file_type` takes the
+  entries' types in the same job, where asking each entry for its own
+  is a job apiece.
+  A job costs a wake of a worker and a wake back, and its bytes cross
+  between two cores' caches through the staging allocation; the ring
+  makes a read of what the page cache holds as it is submitted, with
+  neither. With a file in the page cache of an ext4 file system and a
+  core free for the worker, a read of 4 KiB at an offset takes 7.0 µs
+  where the ring's takes 0.46, and one of 64 KiB 43 µs where the ring's
+  takes 1.9; held to one core with its worker they take 2.5 and 5.3 µs.
+  A write of 4 KiB takes 7.0 µs where the ring's, which the kernel hands
+  to a worker of its own, takes 4.8; `fs::read` of a 4 KiB file 8.0 µs
+  against 2.2, and of 1 MiB 50 µs against 38; a status 6.5 µs against
+  5.1; an open and a close, a job each, 12.3 µs against 1.5.
+  What the io_uring build's files have beyond these stays with it:
+  direct descriptors, polled files and direct I/O, which a staging
+  allocation is not aligned for, registered buffers, vectored and
+  linked operations, `fallocate`'s modes, `sync_range`, `advise` and
+  `into_std`.
   `ci/check.sh` lints, tests and documents the executor and `ruio` with
   the cfg, as with park's, and fails if a build for io_uring has
   `ruio-epoll` among its dependencies, or one for epoll `ruio-uring` or
@@ -5486,15 +5520,20 @@ Since M7:
   seen again or explained. `ReadStream` and `AcceptStream` take the same
   path from submission to poll, and single-shot receives have no cap; none
   has shown a stall.
-- The rest of the epoll engine's I/O. `fs`, `process` and `signal` are to
-  follow the sockets: compile kqueue's modules for both from `src/shared/`,
-  with a backend for what Darwin alone has: its resolver, `EVFILT_PROC` and
-  its file controls. Its timers are another question: a wait for descriptors
-  ends a thousandth of its length late, a second's by a millisecond, where
-  io_uring's timeout and the park engine's wait end within the thread's
-  slack. A timerfd in the instance, or a wait cut short by that thousandth
-  and then finished, would end them on time, for a system call or a wake
-  more. And a write that has waited once stays watched, which on a datagram
-  socket reports every datagram taken from then on: unwatching it when a
-  report finds no wait would cost two `epoll_ctl`s for each time a send
-  blocks.
+- The rest of the epoll engine's I/O. `process` and `signal` are to follow
+  the files: compile kqueue's modules for both from `src/shared/`, with a
+  backend for what Darwin alone has, `EVFILT_PROC`, as its resolver and its
+  file controls have one. Its files take what the page cache already holds
+  through the blocking pool, at fifteen times the ring's cost for 4 KiB:
+  `preadv2` with `RWF_NOWAIT` makes such a read on the runtime's thread, or
+  says that it would wait, as the ring asks before it hands a read to a
+  worker. A file open for direct I/O, whose read waits for the device
+  whatever the flag, would keep to the pool. Its timers are another question:
+  a wait for descriptors ends a thousandth of its length late, a second's by
+  a millisecond, where io_uring's timeout and the park engine's wait end
+  within the thread's slack. A timerfd in the instance, or a wait cut short
+  by that thousandth and then finished, would end them on time, for a system
+  call or a wake more. And a write that has waited once stays watched, which
+  on a datagram socket reports every datagram taken from then on: unwatching
+  it when a report finds no wait would cost two `epoll_ctl`s for each time a
+  send blocks.

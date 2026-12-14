@@ -1,6 +1,6 @@
 //! Files inside the runtime.
 
-#![cfg(all(ruio_io, not(ruio_kqueue)))]
+#![cfg(all(ruio_io, not(any(ruio_epoll, ruio_kqueue))))]
 
 mod support;
 

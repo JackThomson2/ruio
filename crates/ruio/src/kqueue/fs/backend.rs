@@ -9,6 +9,10 @@ use std::os::fd::{AsRawFd, RawFd};
 
 use libc::off_t;
 
+// The positioned read, whose offset Darwin has 64 bits wide on every
+// architecture.
+pub(super) use libc::pread;
+
 /// Flushes `file`'s writes to its device and has the device keep them ahead
 /// of every write that follows, as `fcntl(F_BARRIERFSYNC)` does.
 pub(super) fn barrier(file: &File) -> io::Result<()> {

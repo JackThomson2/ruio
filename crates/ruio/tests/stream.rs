@@ -2,20 +2,20 @@
 //! readiness and signals through the `Stream` and `FusedStream` traits of
 //! futures-core, and futures-util's combinators over them.
 
-// The sockets' streams run on every engine that has sockets. Those of
-// files, directories and signals run where `ruio_io` says the engine has
-// them too.
+// The streams of sockets, files and directories run on every engine that
+// has them. Those of signals run where `ruio_io` says the engine has them
+// too.
 #![cfg(any(ruio_io, ruio_epoll))]
 #![cfg(feature = "futures")]
 
 mod support;
 
 use std::io;
-#[cfg(all(unix, ruio_io))]
+#[cfg(unix)]
 use std::io::Write as _;
 use std::net::Shutdown;
 use std::net::SocketAddr;
-#[cfg(all(unix, ruio_io))]
+#[cfg(unix)]
 use std::os::fd::OwnedFd;
 #[cfg(ruio_uring)]
 use std::time::Duration;
@@ -23,7 +23,7 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use futures_util::stream::FusedStream;
 use ruio::buf::BufPool;
-#[cfg(all(unix, ruio_io))]
+#[cfg(unix)]
 use ruio::fs::File;
 #[cfg(ruio_uring)]
 use ruio::io::AsyncFd;
@@ -35,10 +35,8 @@ use ruio::signal::{SignalKind, signal};
 use support::within;
 
 /// A directory of the test's own, removed when dropped.
-#[cfg(ruio_io)]
 struct Scratch(std::path::PathBuf);
 
-#[cfg(ruio_io)]
 impl Scratch {
     fn new(name: &str) -> Self {
         let dir = std::env::temp_dir().join(format!("ruio-stream-{name}-{}", std::process::id()));
@@ -48,7 +46,6 @@ impl Scratch {
     }
 }
 
-#[cfg(ruio_io)]
 impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
@@ -160,7 +157,7 @@ async fn recv_from_stream_maps_datagrams_to_their_senders() -> io::Result<()> {
 }
 
 /// A pipe's data streams from a file to its end.
-#[cfg(all(unix, ruio_io))]
+#[cfg(unix)]
 #[ruio::test]
 async fn read_stream_collects_a_pipe_to_its_end() -> io::Result<()> {
     let (reader, mut writer) = io::pipe()?;
@@ -188,7 +185,6 @@ async fn read_stream_collects_a_pipe_to_its_end() -> io::Result<()> {
 /// A directory's entries stream, sorted by name after; the stream is
 /// terminated once they are all taken, and yields between batches as the
 /// reader does.
-#[cfg(ruio_io)]
 #[ruio::test]
 async fn read_dir_streams_its_entries() -> io::Result<()> {
     const COUNT: usize = 2500;

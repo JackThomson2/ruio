@@ -1,5 +1,14 @@
-//! Basic file I/O on macOS, iOS and watchOS, using the executor's blocking
-//! pool.
+#![cfg_attr(
+    ruio_kqueue,
+    doc = "Basic file I/O on macOS, iOS and watchOS, using the executor's blocking
+pool."
+)]
+#![cfg_attr(
+    ruio_epoll,
+    doc = "File I/O on Linux with the epoll engine, using the executor's blocking
+pool: an epoll instance watches no regular file, which is always ready,
+so every call that may wait for the disk is a job there."
+)]
 //!
 //! Dropping a future after it submits its job does not cancel the job. A
 //! write can still modify the file, and sequential I/O can still advance
@@ -20,11 +29,12 @@ use crate::buf::{BufResult, IoBuf, IoBufMut};
 
 // The system's half: the calls on an open file that a system makes in its
 // own way, or that it alone has.
+#[cfg_attr(ruio_epoll, path = "../../epoll/fs/backend.rs")]
 #[cfg_attr(ruio_kqueue, path = "../../kqueue/fs/backend.rs")]
 mod backend;
-use backend::allocate;
 #[cfg(ruio_kqueue)]
 use backend::barrier;
+use backend::{allocate, pread};
 #[path = "pool_read_stream.rs"]
 mod pool_read_stream;
 pub use pool_read_stream::ReadStream;
@@ -39,9 +49,10 @@ pub use pool_call::SyncBarrier;
 pub use pool_call::{FileCall, SetLen, SyncAll, SyncData};
 #[path = "pool_dir.rs"]
 mod pool_dir;
-pub use pool_dir::{
-    DirEntryWithFileType, ReadDir, ReadDirWithFileType, read_dir, read_dir_with_file_type,
+pub use pool_dir::with_file_type::{
+    DirEntryWithFileType, ReadDirWithFileType, read_dir_with_file_type,
 };
+pub use pool_dir::{ReadDir, read_dir};
 #[path = "path_jobs.rs"]
 mod path_jobs;
 use path_jobs::pooled;
@@ -53,9 +64,9 @@ pub use pool_path::*;
 mod pool_poll;
 use pool_poll::Polling;
 
-/// File I/O that can move between threads. On macOS, iOS and watchOS regular
-/// files are not registered with a kqueue: this module re-exports
-/// [`crate::fs::File`]. Untimed operations need no ruio runtime.
+/// File I/O that can move between threads. No engine registers a regular
+/// file here, so this module re-exports [`crate::fs::File`]. Untimed
+/// operations need no ruio runtime.
 /// Operation futures are `Send` when their inputs are; buffers used only
 /// on one thread need not be `Send`.
 ///
@@ -87,10 +98,10 @@ fn read_into_spare(
     let fd = file.as_raw_fd();
     let read = match offset {
         Some(at) => {
-            let at = libc::off_t::try_from(at).map_err(|_| io::ErrorKind::InvalidInput)?;
+            let at = i64::try_from(at).map_err(|_| io::ErrorKind::InvalidInput)?;
             // SAFETY: the kernel writes at most `len` bytes to `spare`, the
             // capacity `buf` reserved, which it owns throughout the call.
-            unsafe { libc::pread(fd, spare, len, at) }
+            unsafe { pread(fd, spare, len, at) }
         }
         None => {
             // SAFETY: as for `pread`.
@@ -267,17 +278,33 @@ impl File {
         Write::new(self, buf, None)
     }
 
-    /// Flushes the file's data and metadata to its device, and has the
-    /// device flush its cache, with `fcntl(F_FULLFSYNC)`, as the standard
-    /// library does. That drains the device's whole queue, which costs time
-    /// and, on a phone, energy and wear: writes that need only reach the
-    /// device in order take [`Self::sync_barrier`] instead.
+    #[cfg_attr(
+        ruio_kqueue,
+        doc = "Flushes the file's data and metadata to its device, and has the
+device flush its cache, with `fcntl(F_FULLFSYNC)`, as the standard
+library does. That drains the device's whole queue, which costs time
+and, on a phone, energy and wear: writes that need only reach the
+device in order take [`Self::sync_barrier`] instead."
+    )]
+    #[cfg_attr(
+        ruio_epoll,
+        doc = "Flushes the file's data and metadata to its device, as `fsync(2)`
+does."
+    )]
     pub fn sync_all(&self) -> SyncAll<'_> {
         FileCall::new(self.inner.clone(), Call::SyncAll)
     }
 
-    /// Flushes the file's data and the metadata needed to retrieve it, as
-    /// [`Self::sync_all`] does: `fcntl(F_FULLFSYNC)` flushes both.
+    #[cfg_attr(
+        ruio_kqueue,
+        doc = "Flushes the file's data and the metadata needed to retrieve it, as
+[`Self::sync_all`] does: `fcntl(F_FULLFSYNC)` flushes both."
+    )]
+    #[cfg_attr(
+        ruio_epoll,
+        doc = "Flushes the file's data, and only the metadata needed to read it
+back, as `fdatasync(2)` does."
+    )]
     pub fn sync_data(&self) -> SyncData<'_> {
         FileCall::new(self.inner.clone(), Call::SyncData)
     }
@@ -304,22 +331,37 @@ impl File {
     /// for writing. If the range reaches past EOF, reserves space from EOF
     /// to the end of the range and extends the file with zeros. It does not
     /// overwrite existing bytes, shrink the file or change its position.
-    ///
-    /// On macOS, iOS and watchOS, this only accepts existing ranges that the
-    /// filesystem can show are backed. It can return `Unsupported` for interior
-    /// holes or filesystems that cannot fully reserve or report the backing. It
-    /// is not equivalent to Linux `fallocate`: physical backing does not
-    /// guarantee that a later write needs no more space (for example, with
-    /// copy-on-write).
-    ///
-    /// Serialize this operation with writes, truncation and other changes
-    /// to the file's size or extents, including through [`Self::as_std`]
-    /// and other opens. Darwin has no atomic grow-only truncate. The worker
-    /// can continue after drop or timeout, and an error can leave space
-    /// reserved or the file extended.
-    ///
-    /// A zero length returns `InvalidInput`; a range ending beyond the
-    /// largest signed file offset returns `FileTooLarge`.
+    #[cfg_attr(
+        ruio_kqueue,
+        doc = "
+On macOS, iOS and watchOS, this only accepts existing ranges that the
+filesystem can show are backed. It can return `Unsupported` for interior
+holes or filesystems that cannot fully reserve or report the backing. It
+is not equivalent to Linux `fallocate`: physical backing does not
+guarantee that a later write needs no more space (for example, with
+copy-on-write).
+
+Serialize this operation with writes, truncation and other changes
+to the file's size or extents, including through [`Self::as_std`]
+and other opens. Darwin has no atomic grow-only truncate. The worker
+can continue after drop or timeout, and an error can leave space
+reserved or the file extended.
+
+A zero length returns `InvalidInput`; a range ending beyond the
+largest signed file offset returns `FileTooLarge`."
+    )]
+    #[cfg_attr(
+        ruio_epoll,
+        doc = "
+On Linux this is `fallocate(2)`, which fills the holes of the range as
+well: a write there then finds its blocks, and cannot run out of space.
+A file system without the call returns `Unsupported`. The worker can
+continue after drop or timeout.
+
+A zero length returns `InvalidInput`, as does an offset or a length
+beyond the largest signed file offset; a range ending beyond it returns
+`FileTooLarge`."
+    )]
     pub fn allocate(&self, offset: u64, len: u64) -> Allocate<'_> {
         FileCall::new(self.inner.clone(), Call::Allocate(offset, len))
     }
@@ -436,8 +478,8 @@ impl OpenOptions {
         pooled(move || options.open(path).map(File::from_std)).await
     }
 
-    /// Opens a [`portable::File`] with these options. On macOS, iOS and watchOS
-    /// this is the same as [`open`](Self::open).
+    /// Opens a [`portable::File`] with these options, which here is the same
+    /// as [`open`](Self::open).
     pub async fn open_portable(&self, path: impl AsRef<Path>) -> io::Result<portable::File> {
         self.open(path).await
     }

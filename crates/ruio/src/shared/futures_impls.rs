@@ -16,7 +16,8 @@ use std::task::{Context, Poll};
 
 use futures_core::stream::{FusedStream, Stream};
 
-use crate::buf::BufBundle;
+use crate::buf::{BufBundle, BufLease};
+use crate::fs::ReadStream;
 use crate::net::{Datagram, Incoming, RecvFromStream, RecvStream};
 
 #[cfg(ruio_uring)]
@@ -76,29 +77,27 @@ impl FusedStream for RecvFromStream<'_> {
     }
 }
 
+impl Stream for ReadStream<'_> {
+    type Item = io::Result<BufLease>;
+
+    #[inline]
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        ReadStream::poll_next(self.get_mut(), cx)
+    }
+}
+
+/// Terminated once the file has ended or an error has been yielded.
+impl FusedStream for ReadStream<'_> {
+    #[inline]
+    fn is_terminated(&self) -> bool {
+        self.is_ended()
+    }
+}
+
 #[cfg(ruio_io)]
 mod full {
     use super::*;
-    use crate::buf::BufLease;
-    use crate::fs::ReadStream;
     use crate::signal::Signal;
-
-    impl Stream for ReadStream<'_> {
-        type Item = io::Result<BufLease>;
-
-        #[inline]
-        fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-            ReadStream::poll_next(self.get_mut(), cx)
-        }
-    }
-
-    /// Terminated once the file has ended or an error has been yielded.
-    impl FusedStream for ReadStream<'_> {
-        #[inline]
-        fn is_terminated(&self) -> bool {
-            self.is_ended()
-        }
-    }
 
     /// Each item is an arrival of the signal, coalesced with any others
     /// delivered since the previous item.

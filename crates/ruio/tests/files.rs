@@ -1,6 +1,6 @@
 //! Filesystem contracts shared by the engines that offer each operation.
 
-#![cfg(ruio_io)]
+#![cfg(any(ruio_io, ruio_epoll))]
 
 mod support;
 

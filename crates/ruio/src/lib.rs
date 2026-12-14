@@ -210,8 +210,15 @@ set with [`io::set_foreign_epoll`]. [`net::UdpSocket`] sends and receives
 datagrams one at a time or several in a call, with the metadata of their
 packets where it is asked for, and receives them into a pool;
 [`net::UdpSocket::bind_reuseport`] has the kernel spread senders among the
-sockets of a port. This build does not use io_uring and has no `fs`,
-`process` or `signal` modules.
+sockets of a port. [`fs`] runs on the blocking pool, as an epoll instance
+watches no regular file: [`fs::File`] and [`fs::OpenOptions`], file
+syncing, resizing and metadata, the path functions such as [`fs::rename`],
+and [`fs::read_dir`]. Reads and writes stage bytes, and dropping a future
+does not cancel a submitted job. [`fs::File`] is `Send` and `Sync` and is
+[`fs::portable::File`], which also reads, writes and seeks through poll
+methods; [`fs::File::read_stream`] yields pooled data at the file's
+position, and [`fs::File::allocate`] is `fallocate(2)`. This build does
+not use io_uring and has no `process` or `signal` modules.
 
 ```
 # #[ruio::main]
@@ -267,10 +274,10 @@ pub use ruio_executor::driver;
 // a module is in the file that its path in the crate names, and `shared`
 // has what more than one engine compiles, which each names by `#[path]`.
 // A module's engine is chosen here and nowhere else.
-#[cfg(any(ruio_io, ruio_wasip1, ruio_wasip2))]
+#[cfg(any(ruio_io, ruio_epoll, ruio_wasip1, ruio_wasip2))]
 #[cfg_attr(ruio_uring, path = "uring/fs/mod.rs")]
 #[cfg_attr(ruio_iocp, path = "iocp/fs/mod.rs")]
-#[cfg_attr(ruio_kqueue, path = "shared/fs/pool.rs")]
+#[cfg_attr(any(ruio_epoll, ruio_kqueue), path = "shared/fs/pool.rs")]
 #[cfg_attr(ruio_wasip1, path = "wasip1/fs/mod.rs")]
 #[cfg_attr(ruio_wasip2, path = "wasip2/fs/mod.rs")]
 pub mod fs;

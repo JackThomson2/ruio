@@ -1,6 +1,6 @@
 //! File operations that can move between threads and runtimes.
 
-#![cfg(ruio_io)]
+#![cfg(any(ruio_io, ruio_epoll))]
 
 mod support;
 
@@ -274,7 +274,7 @@ async fn set_len_shows_in_the_metadata_and_syncs_succeed() -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(not(ruio_kqueue))]
+#[cfg(not(any(ruio_epoll, ruio_kqueue)))]
 #[ruio::test]
 async fn files_convert_to_and_from_the_standard_library() -> io::Result<()> {
     let scratch = Scratch::new("std");
@@ -293,7 +293,7 @@ async fn files_convert_to_and_from_the_standard_library() -> io::Result<()> {
 /// Import an append-only handle off-runtime, with its cursor inside the
 /// file. Positioned writes leave that cursor alone; sequential writes
 /// leave it at the end. Export after flushing a buffered append.
-#[cfg(not(ruio_kqueue))]
+#[cfg(not(any(ruio_epoll, ruio_kqueue)))]
 #[test]
 fn an_imported_append_file_keeps_its_cursor_through_export() -> io::Result<()> {
     use std::io::Seek as _;
@@ -413,7 +413,7 @@ fn a_file_opened_where_no_runtime_runs_is_read_in_one() -> io::Result<()> {
     })
 }
 
-#[cfg(ruio_kqueue)]
+#[cfg(any(ruio_epoll, ruio_kqueue))]
 #[test]
 fn an_unlinked_file_keeps_its_position_across_threads_without_a_runtime() -> io::Result<()> {
     use std::io::{Seek as _, SeekFrom};

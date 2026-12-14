@@ -171,11 +171,8 @@ impl futures_core::stream::FusedStream for ReadDir {
     }
 }
 
-#[cfg(ruio_kqueue)]
-pub use with_file_type::{DirEntryWithFileType, ReadDirWithFileType, read_dir_with_file_type};
-
-#[cfg(ruio_kqueue)]
-mod with_file_type {
+#[cfg(any(ruio_epoll, ruio_kqueue))]
+pub(super) mod with_file_type {
     use super::super::FileType;
     use super::*;
 

@@ -336,8 +336,14 @@ one at a time or several in a call (`sendmmsg`, `recvmmsg`), with the
 packet metadata, segmentation and coalescing that the io_uring build
 has. `net::portable::UdpSocket` waits for an adopted socket's readiness
 around its owner's own calls. The I/O traits, buffered readers and
-writers, `copy` and local buffer pools are available; `fs`, `process` and
-`signal` are not. Neither build compiles the other's engine.
+writers, `copy` and local buffer pools are available. `ruio::fs` runs on
+the blocking pool, as it does on macOS, since epoll watches no regular
+file: `File`, which is `Send` and `Sync` and is `fs::portable::File` too,
+its pooled `read_stream`, the functions that take a path, and `read_dir`
+with `read_dir_with_file_type`. `File::allocate` is `fallocate(2)` there,
+which fills holes. Direct and polled files, registered buffers, vectored
+and linked operations stay with io_uring. `process` and `signal` are not
+available yet. Neither build compiles the other's engine.
 
 On macOS, iOS and watchOS, to echo one TCP connection until EOF, reusing the
 received buffers:

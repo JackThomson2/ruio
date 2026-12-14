@@ -1,5 +1,6 @@
-//! Owned-buffer file operations on macOS.
-#![cfg(ruio_kqueue)]
+//! The blocking pool's file, as kqueue and epoll have it: owned-buffer
+//! operations, pooled streams and typed directory batches.
+#![cfg(any(ruio_epoll, ruio_kqueue))]
 
 mod support;
 
@@ -74,6 +75,7 @@ async fn positioned_io_preserves_the_sequential_position() -> io::Result<()> {
 
 /// A barrier between two writes, the second timed as the other calls on
 /// the blocking pool can be: the file keeps both.
+#[cfg(ruio_kqueue)]
 #[ruio::test]
 async fn a_barrier_between_two_writes_keeps_both() -> io::Result<()> {
     let path = std::env::temp_dir().join(format!("ruio-fs-barrier-{}", std::process::id()));
@@ -96,6 +98,7 @@ async fn a_barrier_between_two_writes_keeps_both() -> io::Result<()> {
 
 // Query aligned offsets well inside each region under test. Never infer
 // backing of a specific offset from the total allocated blocks in stat.
+#[cfg(ruio_kqueue)]
 fn allocation_mapping(file: &File, offset: u64) -> io::Result<Option<bool>> {
     use std::os::fd::AsRawFd as _;
 
@@ -124,10 +127,12 @@ fn allocation_mapping(file: &File, offset: u64) -> io::Result<Option<bool>> {
     })
 }
 
+#[cfg(ruio_kqueue)]
 fn allocation_path(test: &str) -> std::path::PathBuf {
     std::env::temp_dir().join(format!("ruio-fs-allocate-{test}-{}", std::process::id()))
 }
 
+#[cfg(ruio_kqueue)]
 async fn allocation_file(test: &str) -> io::Result<File> {
     let path = allocation_path(test);
     let file = File::options()
@@ -140,6 +145,7 @@ async fn allocation_file(test: &str) -> io::Result<File> {
     Ok(file)
 }
 
+#[cfg(ruio_kqueue)]
 #[ruio::test]
 async fn allocation_backs_a_grown_tail_without_moving_the_cursor() -> io::Result<()> {
     use std::io::{Seek as _, SeekFrom};
@@ -176,6 +182,7 @@ async fn allocation_backs_a_grown_tail_without_moving_the_cursor() -> io::Result
     Ok(())
 }
 
+#[cfg(ruio_kqueue)]
 #[ruio::test]
 async fn allocation_does_not_grow_across_an_interior_hole() -> io::Result<()> {
     const CHUNK: u64 = 128 * 1024;
@@ -196,6 +203,7 @@ async fn allocation_does_not_grow_across_an_interior_hole() -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(ruio_kqueue)]
 #[ruio::test]
 async fn allocation_requires_a_writable_regular_file_and_a_representable_range() -> io::Result<()> {
     let path = allocation_path("validation");
@@ -379,7 +387,6 @@ async fn timing_out_a_file_read_returns_the_untouched_buffer() -> io::Result<()>
     use std::io::Write as _;
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
-    use std::time::Duration;
 
     let (reader, mut peer) = UnixStream::pair()?;
     let file = File::from_std(OwnedFd::from(reader).into());
@@ -401,7 +408,6 @@ async fn close_releases_the_handle_but_not_a_pending_workers_descriptor() -> io:
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
     use std::task::{Context, Waker};
-    use std::time::Duration;
 
     let (reader, mut writer) = UnixStream::pair()?;
     let file = File::from_std(OwnedFd::from(reader).into());
