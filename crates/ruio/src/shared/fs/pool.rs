@@ -18,28 +18,32 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::buf::{BufResult, IoBuf, IoBufMut};
 
+#[path = "../../kqueue/fs/kqueue_allocate.rs"]
 mod kqueue_allocate;
 use kqueue_allocate::allocate;
-mod kqueue_read_stream;
-pub use kqueue_read_stream::ReadStream;
-mod kqueue_transfer;
-pub use kqueue_transfer::{Read, Write};
-#[path = "../../shared/fs/pool_call.rs"]
+#[path = "pool_read_stream.rs"]
+mod pool_read_stream;
+pub use pool_read_stream::ReadStream;
+#[path = "pool_transfer.rs"]
+mod pool_transfer;
+pub use pool_transfer::{Read, Write};
+#[path = "pool_call.rs"]
 mod pool_call;
 use pool_call::Call;
 pub use pool_call::{FileCall, SetLen, SyncAll, SyncBarrier, SyncData};
-#[path = "../../shared/fs/pool_dir.rs"]
+#[path = "pool_dir.rs"]
 mod pool_dir;
 pub use pool_dir::{
     DirEntryWithFileType, ReadDir, ReadDirWithFileType, read_dir, read_dir_with_file_type,
 };
-#[path = "../../shared/fs/path_jobs.rs"]
+#[path = "path_jobs.rs"]
 mod path_jobs;
 use path_jobs::pooled;
 pub use path_jobs::{canonicalize, copy, read_link, remove_dir_all, set_permissions};
-#[path = "../../shared/fs/pool_path.rs"]
+#[path = "pool_path.rs"]
 mod pool_path;
 pub use pool_path::*;
+#[path = "pool_poll.rs"]
 mod pool_poll;
 use pool_poll::Polling;
 

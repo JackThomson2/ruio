@@ -270,7 +270,7 @@ pub use ruio_executor::driver;
 #[cfg(any(ruio_io, ruio_wasip1, ruio_wasip2))]
 #[cfg_attr(ruio_uring, path = "uring/fs/mod.rs")]
 #[cfg_attr(ruio_iocp, path = "iocp/fs/mod.rs")]
-#[cfg_attr(ruio_kqueue, path = "kqueue/fs/mod.rs")]
+#[cfg_attr(ruio_kqueue, path = "shared/fs/pool.rs")]
 #[cfg_attr(ruio_wasip1, path = "wasip1/fs/mod.rs")]
 #[cfg_attr(ruio_wasip2, path = "wasip2/fs/mod.rs")]
 pub mod fs;
