@@ -136,8 +136,9 @@ pub(super) unsafe fn decode_inet_storage(
 /// Sends a batch of datagrams on a connected UDP socket, returning the number
 /// of datagrams transmitted from the front of `bufs` and the original `Vec`.
 ///
-/// Uses Darwin `sendmsg_x` to transmit up to 64 datagrams per syscall and
-/// falls back to a single `send` when `sendmsg_x` is unavailable.
+/// Transmits up to 64 datagrams per syscall, with `sendmsg_x` on Darwin and
+/// `sendmmsg` on Linux, and falls back to a single `send` where the system
+/// lacks the call.
 #[must_use = "futures do nothing unless polled"]
 #[derive(Debug)]
 pub struct SendBatch<'a, B> {
@@ -205,8 +206,9 @@ fn send_connected_batch<B: IoBuf>(socket: &SockRef<'_>, bufs: &[B]) -> io::Resul
 /// Sends a batch of addressed datagrams on a UDP socket, returning the number
 /// of datagrams transmitted from the front of `packets` and the original `Vec`.
 ///
-/// Uses Darwin `sendmsg_x` to transmit up to 64 datagrams per syscall and
-/// falls back to a single `send_to` when `sendmsg_x` is unavailable.
+/// Transmits up to 64 datagrams per syscall, with `sendmsg_x` on Darwin and
+/// `sendmmsg` on Linux, and falls back to a single `send_to` where the
+/// system lacks the call.
 #[must_use = "futures do nothing unless polled"]
 #[derive(Debug)]
 pub struct SendToBatch<'a, B> {
@@ -287,8 +289,9 @@ fn send_addressed_batch<B: IoBuf>(
 /// number of messages transmitted from the front of `packets` and the original
 /// `Vec`.
 ///
-/// Uses Darwin `sendmsg_x` to transmit up to 32 messages per syscall and falls
-/// back to a single `sendmsg` when `sendmsg_x` is unavailable.
+/// Transmits up to 32 messages per syscall, with `sendmsg_x` on Darwin and
+/// `sendmmsg` on Linux, and falls back to a single `sendmsg` where the
+/// system lacks the call.
 #[must_use = "futures do nothing unless polled"]
 #[derive(Debug)]
 pub struct SendMsgBatch<'a, B> {

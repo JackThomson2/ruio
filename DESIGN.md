@@ -1484,7 +1484,7 @@ and file, and `process` and `signal` run on the completion port, a
 proof of concept, and `ruio-compat` adapts its streams and files, so
 that hyper and rustls run there. On macOS, iOS and watchOS it offers the local
 TCP, UDP, descriptor and file I/O described below. On epoll it offers
-descriptor I/O, TCP and Unix sockets. Park runs no I/O.
+descriptor I/O and TCP, UDP and Unix sockets. Park runs no I/O.
 
 - **One engine per build.** The engine is chosen when a binary is built,
   never at run time: io_uring on Linux, or epoll there with
@@ -1716,7 +1716,32 @@ descriptor I/O, TCP and Unix sockets. Park runs no I/O.
   does not. Rather than ask the kernel before every read, a stream starts
   with one lease and doubles the next `readv` batch after a full read,
   up to half the pool or sixteen buffers. A short read or `WouldBlock`
-  takes it back to one. A Unix datagram always takes one lease.
+  takes it back to one.
+  UDP compiles from the same source, over Linux's half of what
+  Darwin's has. `recvmmsg` and `sendmmsg` take the batches that
+  `recvmsg_x` and `sendmsg_x` take there, and `SO_REUSEPORT` is all of
+  `bind_reuseport`, as the kernel hashes each sender to one socket of a
+  port itself. The socket options and control messages that carry a
+  packet's metadata are `ruio_udp::linux`'s, which the io_uring build
+  asks for and reads too, so that a socket takes the same options and
+  reports the same limits on either engine, segmentation and
+  coalescing among them. A kernel older than Linux 4.18 ignores the
+  record that asks for segments, so a segmented send is refused there
+  rather than sent whole. A readiness receive takes its controls beside
+  the buffer: the whole lease is payload, and the controls a socket's
+  earlier owner asked for fit, where a ring receive keeps room for its
+  own in each buffer.
+  Epoll does not tell a datagram stream how much is queued either. One
+  that has been taking a datagram at a time asks for eight once two
+  receives in a row have found one, and from then on doubles a batch
+  that fills and shrinks one that does not, across waits, as on kqueue,
+  for UDP and Unix datagrams alike. Kqueue, with its count of the bytes
+  queued beside it, asks after the first. Here that costs a stream
+  whose datagrams come one at a time the leases of a batch that finds
+  nothing: with 64-byte datagrams on loopback, a `recv_from_stream`
+  took 2.61 µs of the process's CPU a datagram, the sender's included,
+  where waiting for the second takes 2.33, and bursts of 2 to 64
+  measured the same either way, from 2.04 µs down to 1.56.
   `ci/check.sh` lints, tests and documents the executor and `ruio` with
   the cfg, as with park's, and fails if a build for io_uring has
   `ruio-epoll` among its dependencies, or one for epoll `ruio-uring` or
@@ -5460,16 +5485,15 @@ Since M7:
   seen again or explained. `ReadStream` and `AcceptStream` take the same
   path from submission to poll, and single-shot receives have no cap; none
   has shown a stall.
-- The rest of the epoll engine's I/O. UDP, `fs`, `process` and `signal`
-  are to follow TCP and Unix sockets: compile kqueue's modules for both from
-  `src/shared/`, with a backend for what Darwin alone has: its resolver,
-  `recvmsg_x`, its shared UDP sockets, `EVFILT_PROC` and its file
-  controls. Its timers are another question: a wait for descriptors ends
-  a thousandth of its length late, a second's by a millisecond, where
+- The rest of the epoll engine's I/O. `fs`, `process` and `signal` are to
+  follow the sockets: compile kqueue's modules for both from `src/shared/`,
+  with a backend for what Darwin alone has: its resolver, `EVFILT_PROC` and
+  its file controls. Its timers are another question: a wait for descriptors
+  ends a thousandth of its length late, a second's by a millisecond, where
   io_uring's timeout and the park engine's wait end within the thread's
-  slack. A timerfd in the instance, or a wait cut short by that
-  thousandth and then finished, would end them on time, for a system
-  call or a wake more. And a write that has waited once stays watched,
-  which on a datagram socket reports every datagram taken from then on:
-  unwatching it when a report finds no wait would cost two `epoll_ctl`s
-  for each time a send blocks.
+  slack. A timerfd in the instance, or a wait cut short by that thousandth
+  and then finished, would end them on time, for a system call or a wake
+  more. And a write that has waited once stays watched, which on a datagram
+  socket reports every datagram taken from then on: unwatching it when a
+  report finds no wait would cost two `epoll_ctl`s for each time a send
+  blocks.

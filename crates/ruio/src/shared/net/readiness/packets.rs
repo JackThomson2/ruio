@@ -7,6 +7,7 @@ use std::mem::MaybeUninit;
 use std::net::SocketAddr;
 use std::ops::{Deref, DerefMut};
 use std::os::fd::{AsFd, AsRawFd};
+#[cfg(feature = "futures")]
 use std::pin::Pin;
 use std::ptr;
 use std::task::{Context, Poll};
@@ -24,6 +25,7 @@ pub(super) const RECV_BATCH: usize = 32;
 
 /// `kevent64_s.data` (`sb_cc`) threshold above which a cold UDP receive stream
 /// starts directly in batched mode instead of probing singly.
+#[cfg(ruio_kqueue)]
 const UDP_COLD_BURST_BYTES: usize = 2048;
 
 /// The datagrams and their sender addresses arriving on a UDP socket,
@@ -358,6 +360,26 @@ impl Receive for Message {
 }
 
 impl<R: Receive> Receiver<'_, R> {
+    /// The batch that a stream taking one datagram at a time goes to, once
+    /// it has reason to expect several. Kqueue reports the bytes queued
+    /// behind a wake, and takes a receive that found a datagram for a
+    /// reason as well.
+    #[cfg(ruio_kqueue)]
+    fn warm(&self, registration: &Registration) -> Option<u8> {
+        let avail = registration.read_available();
+        (self.run >= 1 || avail > UDP_COLD_BURST_BYTES).then_some(if avail > 8192 { 16 } else { 8 })
+    }
+
+    /// The batch that a stream taking one datagram at a time goes to, once
+    /// it has reason to expect several. Epoll reports nothing of what is
+    /// queued, and one datagram says nothing of a second: a batch asked for
+    /// after each that comes alone claims its leases to hand them back. Two
+    /// receives in a row that found one are the reason.
+    #[cfg(ruio_epoll)]
+    fn warm(&self, _: &Registration) -> Option<u8> {
+        (self.run >= 2).then_some(8)
+    }
+
     pub(super) fn recv_packets(
         &mut self,
         registration: &Registration,
@@ -366,12 +388,10 @@ impl<R: Receive> Receiver<'_, R> {
         if !backend::recv_available() {
             return self.receive.recv(self.input, first);
         }
-        if self.batch_limit == 1 {
-            let avail = registration.read_available();
-            if self.consecutive_ready || avail > UDP_COLD_BURST_BYTES {
-                let target = if avail > 8192 { 16 } else { 8 };
-                self.batch_limit = target.min(R::MAX_BATCH as u8);
-            }
+        if self.batch_limit == 1
+            && let Some(target) = self.warm(registration)
+        {
+            self.batch_limit = target.min(R::MAX_BATCH as u8);
         }
         let want = usize::from(self.batch_limit).min(R::MAX_BATCH);
         if want <= 1 {

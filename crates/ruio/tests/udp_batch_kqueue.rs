@@ -1,5 +1,6 @@
-//! Batched UDP send and receive operations on macOS (`sendmsg_x` / `recvmsg_x`).
-#![cfg(ruio_kqueue)]
+//! Batched UDP send and receive operations on the readiness engines:
+//! `sendmsg_x` and `recvmsg_x` on macOS, `sendmmsg` and `recvmmsg` on Linux.
+#![cfg(any(ruio_epoll, ruio_kqueue))]
 
 mod support;
 
@@ -108,9 +109,9 @@ async fn send_msg_batch_and_recv_msg_stream_preserve_controls_and_partial_errors
     let tx = UdpSocket::bind("[::1]:0")?;
     let from = tx.local_addr()?;
 
-    // Build a batch of 10 valid messages with ECN + src_ip, followed by an
-    // invalid segmented message at index 10: the prefix [0..10] should transmit
-    // first, and retrying index 10 must report Unsupported.
+    // Build a batch of 10 valid messages with ECN + src_ip, followed by a
+    // message at index 10 that the system refuses: the prefix [0..10] should
+    // transmit first, and retrying index 10 must report its error.
     let mut batch = Vec::with_capacity(11);
     for i in 0..10u8 {
         let mut meta = UdpSendMeta::new(to);
@@ -125,7 +126,15 @@ async fn send_msg_batch_and_recv_msg_stream_preserve_controls_and_partial_errors
         batch.push((vec![i; 8], meta));
     }
     let mut bad = UdpSendMeta::new(to);
-    bad.segment_size = NonZeroU16::new(4);
+    // Darwin has no segmentation, and no system sends from an address of
+    // another family than the destination's.
+    let refused = if cfg!(ruio_kqueue) {
+        bad.segment_size = NonZeroU16::new(4);
+        io::ErrorKind::Unsupported
+    } else {
+        bad.src_ip = Some(Ipv4Addr::LOCALHOST.into());
+        io::ErrorKind::InvalidInput
+    };
     batch.push((vec![0xff; 8], bad));
 
     let mut sent = 0;
@@ -139,7 +148,7 @@ async fn send_msg_batch_and_recv_msg_stream_preserve_controls_and_partial_errors
     }
     assert_eq!(pending.len(), 1);
     let (err, returned) = within(tx.send_msg_batch(pending)).await;
-    assert_eq!(err.unwrap_err().kind(), io::ErrorKind::Unsupported);
+    assert_eq!(err.unwrap_err().kind(), refused);
     assert_eq!(returned.len(), 1);
 
     // Also test IPv4 batch send_msg_batch + RecvMsgStream.

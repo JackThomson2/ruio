@@ -14,7 +14,8 @@ use crate::buf::{BufPool, IoBuf, IoBufMut};
 // The system's half: its calls that take several datagrams at once, the
 // socket options and control messages that carry a packet's metadata, and
 // what a socket is bound as where sockets share a port.
-#[path = "../../../kqueue/net/udp/backend.rs"]
+#[cfg_attr(ruio_epoll, path = "../../../epoll/net/udp/backend.rs")]
+#[cfg_attr(ruio_kqueue, path = "../../../kqueue/net/udp/backend.rs")]
 pub(super) mod backend;
 use backend::Binding;
 
@@ -34,8 +35,11 @@ impl UdpSocket {
 
     /// Adopts the original socket, keeping its binding, peer and queued data.
     /// The socket becomes nonblocking and is registered on the current runtime.
-    /// Returns `Unsupported` if `SO_DONTTRUNC` is enabled, since its reads
-    /// can leave a partial datagram queued.
+    #[cfg_attr(
+        ruio_kqueue,
+        doc = "Returns `Unsupported` if `SO_DONTTRUNC` is enabled, since its reads
+can leave a partial datagram queued."
+    )]
     pub fn from_std_with_messages(
         socket: net::UdpSocket,
         options: UdpRecvOptions,
@@ -48,9 +52,18 @@ impl UdpSocket {
     }
 
     /// Enables the requested receive controls when available. Options already
-    /// enabled on the socket are left in place. Reuseport members receive
-    /// through an inbox that does not carry optional controls. Darling uses
-    /// payloads and peer addresses only; its controls do not use the native ABI.
+    /// enabled on the socket are left in place.
+    #[cfg_attr(
+        ruio_kqueue,
+        doc = "Reuseport members receive through an inbox that does not carry
+optional controls. Darling uses payloads and peer addresses only; its
+controls do not use the native ABI."
+    )]
+    #[cfg_attr(
+        ruio_epoll,
+        doc = "Only use [`recv_msg_stream`](Self::recv_msg_stream) to receive if
+coalescing is enabled; ordinary receives cannot report a stride."
+    )]
     pub fn configure_messages(&mut self, options: UdpRecvOptions) -> io::Result<UdpCapabilities> {
         self.0.configure(options)
     }
@@ -104,9 +117,9 @@ impl UdpSocket {
     }
 
     /// Sends a batch of datagrams to the connected peer in a single batched
-    /// syscall (`sendmsg_x` on Darwin, up to 64 datagrams per call). Returns
-    /// the number of datagrams sent from the front of `bufs` along with the
-    /// original `Vec`.
+    /// syscall (`sendmsg_x` on Darwin and `sendmmsg` on Linux, up to 64
+    /// datagrams per call). Returns the number of datagrams sent from the
+    /// front of `bufs` along with the original `Vec`.
     pub fn send_batch<B: IoBuf>(&self, bufs: Vec<B>) -> SendBatch<'_, B> {
         SendBatch::new(self.socket(), bufs)
     }
@@ -133,15 +146,31 @@ impl UdpSocket {
     }
 
     /// Receives datagrams and available packet metadata, using each lease's
-    /// full capacity for payload. Reuseport members yield inbox datagrams
-    /// with no optional metadata.
+    /// full capacity for payload.
+    #[cfg_attr(
+        ruio_kqueue,
+        doc = "Reuseport members yield inbox datagrams with no optional metadata."
+    )]
+    #[cfg_attr(
+        ruio_epoll,
+        doc = "A coalesced receive is one item: size the pool's buffers for the
+largest, and use [`UdpMessage::stride`](super::UdpMessage::stride) before
+handing its data to a packet consumer."
+    )]
     pub fn recv_msg_stream(&self, pool: &BufPool) -> io::Result<RecvMsgStream<'_>> {
         Ok(RecvMsgStream::new(self.input(), pool))
     }
 
     /// Sends one datagram to the given destination, with per-packet source
-    /// and ECN controls if supported. Segmentation is unsupported. The
-    /// send fails rather than transmitting without a requested control
+    /// and ECN controls if supported.
+    #[cfg_attr(ruio_kqueue, doc = "Segmentation is unsupported.")]
+    #[cfg_attr(
+        ruio_epoll,
+        doc = "A send with a segment size goes out as the datagrams that size
+makes of the buffer, and fails if the route or the kernel cannot carry them:
+it is not retried as one datagram."
+    )]
+    /// The send fails rather than transmitting without a requested control
     /// on providers known not to honor it.
     /// Like [`send_to`](Self::send_to), this uses a native addressed send;
     /// use [`send`](Self::send) for a connected socket.
@@ -150,9 +179,9 @@ impl UdpSocket {
     }
 
     /// Sends a batch of UDP messages with per-packet controls in a single
-    /// batched syscall (`sendmsg_x` on Darwin, up to 32 messages per call).
-    /// Returns the number of messages sent from the front of `packets` along
-    /// with the original `Vec`.
+    /// batched syscall (`sendmsg_x` on Darwin and `sendmmsg` on Linux, up to
+    /// 32 messages per call). Returns the number of messages sent from the
+    /// front of `packets` along with the original `Vec`.
     pub fn send_msg_batch<B: IoBuf>(&self, packets: Vec<(B, UdpSendMeta)>) -> SendMsgBatch<'_, B> {
         SendMsgBatch::new(self.socket(), packets)
     }
@@ -163,9 +192,9 @@ impl UdpSocket {
     }
 
     /// Sends a batch of addressed datagrams in a single batched syscall
-    /// (`sendmsg_x` on Darwin, up to 64 datagrams per call). Returns the
-    /// number of datagrams sent from the front of `packets` along with the
-    /// original `Vec`.
+    /// (`sendmsg_x` on Darwin and `sendmmsg` on Linux, up to 64 datagrams
+    /// per call). Returns the number of datagrams sent from the front of
+    /// `packets` along with the original `Vec`.
     pub fn send_to_batch<B: IoBuf>(&self, packets: Vec<(B, SocketAddr)>) -> SendToBatch<'_, B> {
         SendToBatch::new(self.socket(), packets)
     }

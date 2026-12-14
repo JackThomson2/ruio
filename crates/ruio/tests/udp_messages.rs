@@ -1,5 +1,5 @@
-//! Linux UDP packet controls on loopback.
-#![cfg(ruio_uring)]
+//! Linux UDP packet controls on loopback, on either of its engines.
+#![cfg(any(ruio_uring, ruio_epoll))]
 
 mod support;
 
@@ -148,9 +148,16 @@ async fn payload_and_control_loss_are_independent() -> io::Result<()> {
         let payload = vec![42; if extra_controls { 5 } else { 300 }];
         StdUdp::bind("127.0.0.1:0")?.send_to(&payload, socket.local_addr()?)?;
         let msg = within(stream.next()).await.unwrap()?;
+        // io_uring keeps room in each buffer for the controls it asked for,
+        // which inherited ones overflow. Epoll receives them beside the
+        // buffer, with room for these too.
+        let controls_cut = extra_controls && cfg!(ruio_uring);
         assert_eq!(msg.meta.payload_truncated, !extra_controls);
-        assert_eq!(msg.meta.control_truncated, extra_controls);
-        assert_eq!(msg.stride(), None);
+        assert_eq!(msg.meta.control_truncated, controls_cut);
+        assert_eq!(
+            msg.stride(),
+            (extra_controls && !controls_cut).then_some(payload.len())
+        );
         assert!(!msg.data.is_empty());
         assert_eq!(&*msg.data, &payload[..msg.data.len()]);
     }

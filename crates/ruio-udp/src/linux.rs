@@ -9,6 +9,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::num::NonZeroU16;
 use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
 use std::ptr;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use crate::{EcnCodepoint, UdpCapabilities, UdpRecvMeta, UdpRecvOptions, UdpSendMeta};
@@ -51,6 +52,25 @@ fn optional<T>(result: io::Result<T>) -> io::Result<Option<T>> {
     }
 }
 
+/// Whether the kernel splits a send on `socket`, a UDP socket, into the
+/// segments that a `UDP_SEGMENT` control message asks for, as Linux has
+/// since 4.18. An older kernel ignores the message, and sends the buffer as
+/// one datagram. The answer is the kernel's, the same for every UDP socket,
+/// so it is asked for once.
+///
+/// # Errors
+///
+/// What `getsockopt(2)` reports, other than of an option it does not have.
+pub fn segments(socket: BorrowedFd<'_>) -> io::Result<bool> {
+    static SEGMENTS: OnceLock<bool> = OnceLock::new();
+    if let Some(known) = SEGMENTS.get() {
+        return Ok(*known);
+    }
+    let fd = socket.as_raw_fd();
+    let found = optional(getsockopt(fd, libc::IPPROTO_UDP, libc::UDP_SEGMENT))?.is_some();
+    Ok(*SEGMENTS.get_or_init(|| found))
+}
+
 /// Turns on the receive controls that `options` asks for on a UDP socket,
 /// and returns the socket's batching and fragmentation limits. A control
 /// the kernel lacks stays off, and is absent from what is received; an
@@ -88,9 +108,7 @@ pub fn configure(socket: BorrowedFd<'_>, options: UdpRecvOptions) -> io::Result<
     let mut caps = UdpCapabilities::default();
     // Linux UDP_SEGMENT's portable send limit is 64. Later kernels can
     // loop back a GSO skb of up to 128 segments without re-aggregating it.
-    if get(libc::IPPROTO_UDP, libc::UDP_SEGMENT)?.is_some()
-        && get(libc::SOL_SOCKET, libc::SO_NO_CHECK)? == Some(0)
-    {
+    if segments(socket)? && get(libc::SOL_SOCKET, libc::SO_NO_CHECK)? == Some(0) {
         caps.max_transmit_segments = 64;
     }
     if get(libc::IPPROTO_UDP, libc::UDP_GRO)?.is_some_and(|n| n != 0) {

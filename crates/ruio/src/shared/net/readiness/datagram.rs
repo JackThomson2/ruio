@@ -7,13 +7,11 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use super::engine::{Interest, Registration};
-#[cfg(ruio_kqueue)]
-use socket2::MaybeUninitSlice;
-use socket2::{SockAddr, SockAddrStorage, SockRef};
+use socket2::{MaybeUninitSlice, SockAddr, SockAddrStorage, SockRef};
 
 #[cfg(ruio_kqueue)]
-use super::{UdpRecvMeta, engine::SharedUdp, udp_message};
-use super::{initialized, op::Operation, stream::recv_stream, writable};
+use super::engine::SharedUdp;
+use super::{UdpRecvMeta, initialized, op::Operation, stream::recv_stream, udp_message, writable};
 use crate::buf::{BufResult, IoBuf, IoBufMut};
 
 /// Darwin can report the full, untruncated length of a Unix address that
@@ -150,10 +148,10 @@ impl<'a> Input<'a> {
         }
     }
 
-    #[cfg(ruio_kqueue)]
     pub(super) fn addressed<B: IoBufMut>(self, buf: &mut B) -> io::Result<(SocketAddr, bool)> {
         let reg = match self {
             Self::Stream(reg) | Self::Packet(reg) => reg,
+            #[cfg(ruio_kqueue)]
             Self::Shared(member) => {
                 return shared_packet(member, buf).map(|(_, from, cut)| (from, cut));
             }
@@ -170,10 +168,10 @@ impl<'a> Input<'a> {
         Ok((super::inet(addr)?, truncated))
     }
 
-    #[cfg(ruio_kqueue)]
     pub(super) fn message<B: IoBufMut>(self, buf: &mut B) -> io::Result<UdpRecvMeta> {
         match self {
             Self::Packet(reg) => udp_message::recv(reg, buf),
+            #[cfg(ruio_kqueue)]
             Self::Shared(member) => {
                 let (_, from, cut) = shared_packet(member, buf)?;
                 let mut meta = UdpRecvMeta::new(from);

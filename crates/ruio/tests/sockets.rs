@@ -1,8 +1,8 @@
 //! The sockets every engine with I/O offers, through the API the engines
 //! share: the tests name nothing that only one engine has, and run on
-//! io_uring, kqueue and the I/O completion port alike.
+//! io_uring, epoll, kqueue and the I/O completion port alike.
 
-#![cfg(ruio_io)]
+#![cfg(any(ruio_io, ruio_epoll))]
 
 mod support;
 

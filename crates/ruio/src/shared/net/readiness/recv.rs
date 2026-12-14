@@ -1,4 +1,3 @@
-#[cfg(ruio_kqueue)]
 use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::io;
@@ -14,10 +13,8 @@ use super::engine::{Interest, Readiness, Registration};
 use super::{MAX_BYTES, writable};
 use crate::buf::{BufBundle, BufLease, BufPool, IoBufMut};
 
-#[cfg(ruio_kqueue)]
 #[path = "packets.rs"]
 mod packets;
-#[cfg(ruio_kqueue)]
 pub use packets::{Datagram, RecvFromStream, RecvMsgStream};
 
 /// Maximum number of pool buffers filled in a single `readv` call by a
@@ -73,7 +70,6 @@ trait Receive {
     type Item;
 
     /// Upper bound on datagrams received in one call for this mode.
-    #[cfg(ruio_kqueue)]
     const MAX_BATCH: usize = packets::RECV_BATCH;
 
     /// Receives into a lease without waiting. Only byte-stream EOF is `None`.
@@ -83,7 +79,6 @@ trait Receive {
     /// packet socket, returning the first item, which a call that succeeds
     /// always has, and pushing the rest into `buffered`. Unused leases are
     /// dropped before returning.
-    #[cfg(ruio_kqueue)]
     fn recv_batch(
         &self,
         socket: &Registration,
@@ -188,7 +183,6 @@ impl Receive for Payload {
         Ok(bundle)
     }
 
-    #[cfg(ruio_kqueue)]
     fn recv_batch(
         &self,
         socket: &Registration,
@@ -208,15 +202,15 @@ struct Receiver<'a, R: Receive> {
     claim: Claim,
     wait: Option<Readiness>,
     receive: R,
-    #[cfg(ruio_kqueue)]
     buffered: VecDeque<io::Result<R::Item>>,
     /// Start with one lease. Grow the batch only when reads fill it.
     batch_limit: u8,
     /// Upper bound on pool buffers combined into a single byte-stream `readv`
     /// bundle (at most half the pool, capped at [`STREAM_READV_MAX`]).
     max_stream_bufs: u8,
-    #[cfg(ruio_kqueue)]
-    consecutive_ready: bool,
+    /// The receives in a row that have found data, since one last would
+    /// block.
+    run: u8,
     ended: bool,
 }
 
@@ -228,12 +222,10 @@ impl<'a, R: Receive> Receiver<'a, R> {
             claim: Claim::new(pool),
             wait: None,
             receive,
-            #[cfg(ruio_kqueue)]
             buffered: VecDeque::new(),
             batch_limit: 1,
             max_stream_bufs,
-            #[cfg(ruio_kqueue)]
-            consecutive_ready: false,
+            run: 0,
             ended: false,
         }
     }
@@ -291,10 +283,7 @@ impl<'a, R: Receive> Receiver<'a, R> {
                 }
                 self.receive.recv(self.input, first)
             }
-            #[cfg(ruio_kqueue)]
             Input::Packet(registration) => self.recv_packets(registration, first),
-            #[cfg(ruio_epoll)]
-            Input::Packet(_) => self.receive.recv(self.input, first),
             #[cfg(ruio_kqueue)]
             Input::Shared(_) => self.receive.recv(self.input, first),
         }
@@ -305,7 +294,6 @@ impl<'a, R: Receive> Receiver<'a, R> {
             return Poll::Ready(None);
         }
         let mut noop = Context::from_waker(Waker::noop());
-        #[cfg(ruio_kqueue)]
         if !self.buffered.is_empty() {
             let budget = ready!(crate::coop::poll_proceed(
                 cx.as_deref_mut().unwrap_or(&mut noop)
@@ -353,12 +341,11 @@ impl<'a, R: Receive> Receiver<'a, R> {
             match result {
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                    #[cfg(ruio_kqueue)]
-                    {
-                        self.consecutive_ready = false;
-                    }
+                    self.run = 0;
+                    // A stream that has drained goes back to a single recv.
+                    // A datagram socket keeps the batch its bursts fill.
                     #[cfg(ruio_epoll)]
-                    {
+                    if let Input::Stream(_) = self.input {
                         self.batch_limit = 1;
                     }
                     let registration = self.input.registration();
@@ -379,10 +366,7 @@ impl<'a, R: Receive> Receiver<'a, R> {
                             1
                         };
                     }
-                    #[cfg(ruio_kqueue)]
-                    {
-                        self.consecutive_ready = true;
-                    }
+                    self.run = self.run.saturating_add(1);
                     self.wait = None;
                     budget.made_progress();
                     return Poll::Ready(Some(Ok(item)));
@@ -398,7 +382,6 @@ impl<'a, R: Receive> Receiver<'a, R> {
     fn finish(&mut self, result: io::Result<Option<R::Item>>) -> Poll<Option<io::Result<R::Item>>> {
         self.ended = true;
         self.wait = None;
-        #[cfg(ruio_kqueue)]
         self.buffered.clear();
         self.claim.cancel();
         Poll::Ready(result.transpose())

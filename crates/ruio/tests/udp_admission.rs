@@ -1,5 +1,5 @@
 //! Capacity and independent wakeups at a UDP I/O owner's admission queue.
-#![cfg(ruio_io)]
+#![cfg(any(ruio_io, ruio_epoll))]
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

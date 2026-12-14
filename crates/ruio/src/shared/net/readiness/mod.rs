@@ -1,5 +1,5 @@
-//! Nonblocking TCP and Unix sockets on the readiness engines. TCP takes IP
-//! addresses or host names; Unix sockets use pathnames or connected pairs.
+//! Nonblocking TCP, UDP and Unix sockets on the readiness engines. TCP takes
+//! IP addresses or host names; Unix sockets use pathnames or connected pairs.
 //! Operations use nonblocking system calls and wait on the socket's runtime.
 //! One read-side and one write-side wait may be pending per socket;
 //! competing waits in the same direction fail with `AlreadyExists`.
@@ -8,8 +8,8 @@
 #![cfg_attr(
     ruio_kqueue,
     doc = "
-UDP sockets are available on kqueue. On a watch, watchOS keeps BSD sockets
-off the network, which its simulator does not; see
+On a watch, watchOS keeps BSD sockets off the network, which its simulator
+does not; see
 [TN3135](https://developer.apple.com/documentation/technotes/tn3135-low-level-networking-on-watchos)."
 )]
 
@@ -54,35 +54,25 @@ mod dns;
 #[path = "../eyeballs.rs"]
 mod eyeballs;
 use eyeballs::connect_tcp;
-#[cfg(ruio_kqueue)]
 #[path = "../message.rs"]
 mod message;
-#[cfg(ruio_kqueue)]
 pub use message::*;
 mod op;
 mod poll;
 pub use poll::{PollStream, StreamSocket};
 pub mod portable;
 mod recv;
-pub use recv::RecvStream;
-#[cfg(ruio_kqueue)]
-pub use recv::{Datagram, RecvFromStream, RecvMsgStream};
+pub use recv::{Datagram, RecvFromStream, RecvMsgStream, RecvStream};
 #[cfg(ruio_kqueue)]
 #[path = "../../../kqueue/net/shared.rs"]
 mod shared;
 mod stream;
 pub use stream::*;
-#[cfg(ruio_kqueue)]
 mod udp;
-#[cfg(ruio_kqueue)]
 pub use udp::UdpSocket;
-#[cfg(ruio_kqueue)]
 mod udp_batch;
-#[cfg(ruio_kqueue)]
 pub use udp_batch::{SendBatch, SendMsgBatch, SendToBatch};
-#[cfg(ruio_kqueue)]
 mod udp_message;
-#[cfg(ruio_kqueue)]
 pub use udp_message::SendMsg;
 mod unix_datagram;
 pub use unix_datagram::UnixDatagram;

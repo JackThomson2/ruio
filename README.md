@@ -331,9 +331,12 @@ ring. `ruio::io::AsyncFd` waits for nonblocking descriptors and reads and
 writes owned buffers. `ruio::io::portable::AsyncFd` lets a task wait on
 any runtime thread and make its own nonblocking calls. `ruio::net` offers
 TCP and Unix streams and listeners, their `net::portable` counterparts,
-and Unix datagrams. The I/O traits, buffered readers and writers, `copy`
-and local buffer pools are available; UDP, `fs`, `process` and `signal`
-are not. Neither build compiles the other's engine.
+UDP sockets and Unix datagrams. A UDP socket sends and receives datagrams
+one at a time or several in a call (`sendmmsg`, `recvmmsg`), with the
+packet metadata, segmentation and coalescing that the io_uring build
+has. The I/O traits, buffered readers and writers, `copy` and local
+buffer pools are available; `fs`, `process` and `signal` are not.
+Neither build compiles the other's engine.
 
 On macOS, iOS and watchOS, to echo one TCP connection until EOF, reusing the
 received buffers:

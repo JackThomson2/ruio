@@ -17,7 +17,7 @@ use std::task::{Context, Poll};
 use futures_core::stream::{FusedStream, Stream};
 
 use crate::buf::BufBundle;
-use crate::net::{Incoming, RecvStream};
+use crate::net::{Datagram, Incoming, RecvFromStream, RecvStream};
 
 #[cfg(ruio_uring)]
 #[path = "../uring/futures_impls/uring.rs"]
@@ -59,30 +59,29 @@ impl FusedStream for RecvStream<'_> {
     }
 }
 
+impl Stream for RecvFromStream<'_> {
+    type Item = io::Result<Datagram>;
+
+    #[inline]
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        RecvFromStream::poll_next(self.get_mut(), cx)
+    }
+}
+
+/// Terminated once an error has been yielded.
+impl FusedStream for RecvFromStream<'_> {
+    #[inline]
+    fn is_terminated(&self) -> bool {
+        self.is_ended()
+    }
+}
+
 #[cfg(ruio_io)]
 mod full {
     use super::*;
     use crate::buf::BufLease;
     use crate::fs::ReadStream;
-    use crate::net::{Datagram, RecvFromStream};
     use crate::signal::Signal;
-
-    impl Stream for RecvFromStream<'_> {
-        type Item = io::Result<Datagram>;
-
-        #[inline]
-        fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-            RecvFromStream::poll_next(self.get_mut(), cx)
-        }
-    }
-
-    /// Terminated once an error has been yielded.
-    impl FusedStream for RecvFromStream<'_> {
-        #[inline]
-        fn is_terminated(&self) -> bool {
-            self.is_ended()
-        }
-    }
 
     impl Stream for ReadStream<'_> {
         type Item = io::Result<BufLease>;
