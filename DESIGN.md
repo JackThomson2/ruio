@@ -1484,8 +1484,9 @@ and file, and `process` and `signal` run on the completion port, a
 proof of concept, and `ruio-compat` adapts its streams and files, so
 that hyper and rustls run there. On macOS, iOS and watchOS it offers the local
 TCP, UDP, descriptor and file I/O described below. On epoll it offers
-descriptor I/O, TCP, UDP and Unix sockets, and files on the blocking
-pool. Park runs no I/O.
+descriptor I/O, TCP, UDP and Unix sockets, files on the blocking pool,
+child processes and signals, and `ruio-compat` adapts its streams as it
+does kqueue's, so that hyper and rustls run there too. Park runs no I/O.
 
 - **One engine per build.** The engine is chosen when a binary is built,
   never at run time: io_uring on Linux, or epoll there with
@@ -1497,13 +1498,10 @@ pool. Park runs no I/O.
   across the dependency graph, so a library that enabled one would move
   every binary using it off io_uring. The build scripts of `ruio-executor`,
   `ruio` and `ruio-compat` use `ruio-build` to emit `cfg(ruio_uring)`,
-  `cfg(ruio_iocp)` or `cfg(ruio_kqueue)`, and with any of them
-  `cfg(ruio_io)`: what every full OS I/O engine offers is gated on that,
-  and an engine is named only where it differs from the others, so that
-  a new one is a row of `ruio-build`'s. `cfg(ruio_epoll)` still comes
-  without `cfg(ruio_io)`: its build has the modules, and what else is
-  gated on that, `ruio-compat`'s adapters and the suites that name no
-  engine, has yet to be built and run on it. The Cargo manifests
+  `cfg(ruio_epoll)`, `cfg(ruio_iocp)` or `cfg(ruio_kqueue)`, and with any
+  of them `cfg(ruio_io)`: what every full OS I/O engine offers is gated
+  on that, and an engine is named only where it differs from the others,
+  so that a new one is a row of `ruio-build`'s. The Cargo manifests
   select the matching engine dependency, so a build for one engine does not compile
   the others at all. Cargo evaluates a `--cfg` of `RUSTFLAGS` in
   target-specific dependency tables, and a build with another gets a
@@ -1868,6 +1866,21 @@ pool. Park runs no I/O.
   the listener's task waits reaches it in 13 µs where the ring's takes
   6.6: the thread's wake, and the runtime's after it. Held to one core
   they take 3.1 and 7.7 µs against 2.0 and 5.0.
+  `ruio-compat` builds for it as it does for kqueue, its build script
+  giving both the adapter of `src/readiness.rs`: `Compat` reads and
+  writes a local TCP or Unix stream as it is polled and waits on the
+  stream's instance, `PortableCompat` adapts the portable streams, a
+  child's pipes and the portable file, the `client` feature runs
+  hyper-util's client on the portable streams, and `TokioReactor`
+  registers a descriptor with tokio's reactor, whose own epoll instance
+  then watches it beside the runtimes'. With them the build has what
+  `cfg(ruio_io)` stands for, and the suites that name no engine run on
+  it: `tests/tcp.rs`, `tests/foreign_reactor.rs` and the signals of
+  `tests/stream.rs`, and of `ruio-compat` those of the adapters, the
+  client, the pipes, the portable streams and file, TLS and tokio's
+  reactor. One test of them stays with io_uring and the completion port,
+  of sockets adopted from the standard library's: here the portable
+  sockets adopt one (`from_std`), and the local ones do not.
   `ci/check.sh` lints, tests and documents the executor and `ruio` with
   the cfg, as with park's, and fails if a build for io_uring has
   `ruio-epoll` among its dependencies, or one for epoll `ruio-uring` or
@@ -2464,13 +2477,13 @@ pool. Park runs no I/O.
   fails with `Unsupported`.
 - **An adapter for each kind of engine.** `ruio-compat`'s `Compat` is
   one of three types, one to a build, as the engine is: the ring's, the
-  completion port's, and the one that reads and writes a kqueue's
-  streams as it is polled, in `src/readiness.rs`, which is described
-  with those streams above. io_uring keeps the one it had, in
-  `src/ring.rs`, which is written against the ring: its reads and writes
-  are the ring's operations, which take a descriptor and borrow nothing,
-  so it holds them unboxed beside the stream it owns; it sends with
-  `MSG_WAITALL`, receives into a pool, and leaves a send in
+  completion port's, and the one that reads and writes a stream as it is
+  polled, in `src/readiness.rs`, which kqueue and epoll have and which
+  is described with kqueue's streams above. io_uring keeps the one it
+  had, in `src/ring.rs`, which is written against the ring: its reads
+  and writes are the ring's operations, which take a descriptor and
+  borrow nothing, so it holds them unboxed beside the stream it owns; it
+  sends with `MSG_WAITALL`, receives into a pool, and leaves a send in
   flight to the ring when it is dropped. Moving it to a file of its own
   changed none of its code: `ruio-bench`'s release binary has the same
   11,571 functions, each of the size it had. The completion port has the
@@ -5617,9 +5630,17 @@ Since M7:
   seen again or explained. `ReadStream` and `AcceptStream` take the same
   path from submission to poll, and single-shot receives have no cap; none
   has shown a stall.
-- The rest of the epoll engine's I/O. Its build has every module the others
-  have, and what is left is to say so: `cfg(ruio_io)` for it, which brings
-  `ruio-compat` and the suites that name no engine. Its children are waited
+- What the epoll engine's I/O leaves to io_uring's. Its build has every module
+  the others have and `cfg(ruio_io)` with them, and what an io_uring build has
+  beyond it is mostly the ring's own: registered buffers, direct descriptors,
+  zero-copy sends and receives, linked and vectored file operations, `splice`.
+  Some is not. Its local sockets adopt none of the standard library's, where
+  the portable ones do, and its file is not handed back to it (`from_std`,
+  `into_std`); `io::AsyncFd::new` registers its descriptor at once, and so can
+  fail, where the ring's cannot; and `ruio-compat`'s `Compat` receives into no
+  pool (`with_pool`), which is why the crate's examples build for io_uring and
+  the completion port alone. Whether the readiness engines should take those
+  names too, with what they cost there, is undecided. Its children are waited
   for by a thread of the process's and kept by their IDs, as Darwin's are,
   where Linux from 5.3 on could keep each by a pidfd, as the io_uring build
   does: a wait would then be woken by its own engine, and `Child::signal`,

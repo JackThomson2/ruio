@@ -274,12 +274,14 @@ designated port as file and pipe waits.
 "#
 )]
 #[cfg_attr(
-    ruio_kqueue,
-    doc = "On macOS, iOS and watchOS the adapter reads and writes a portable TCP
-or Unix stream directly on the thread that polls it. A pending wait moves to
-that thread's kqueue. There is no foreign socket reactor. For files, reads
-and writes use the blocking-pool staging buffer; flush or shutdown waits for
-an accepted write."
+    any(ruio_epoll, ruio_kqueue),
+    doc = "On the engines that wait for readiness, kqueue's and epoll's, the adapter
+reads and writes a portable TCP or Unix stream, or a child's pipe, directly
+on the thread that polls it. A pending wait moves to that thread's engine;
+on a thread with no runtime of ruio's it goes to the foreign reactor, if the
+thread is one of its executor's, or to the engine the process has set for
+such threads. For files, reads and writes use the blocking-pool staging
+buffer; flush or shutdown waits for an accepted write."
 )]
 #[cfg_attr(
     feature = "tokio",

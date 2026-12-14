@@ -10,9 +10,9 @@ use std::{
 use ruio::net::PollStream;
 pub use ruio::net::StreamSocket as Adaptable;
 
-/// A local kqueue stream with Tokio, futures-io and Hyper I/O traits.
-/// Reads share one read-ahead buffer allocated on demand; writes go directly
-/// to the socket.
+/// A local stream of a readiness engine, kqueue's or epoll's, with Tokio,
+/// futures-io and Hyper I/O traits. Reads share one read-ahead buffer
+/// allocated on demand; writes go directly to the socket.
 #[derive(Debug)]
 pub struct Compat<S> {
     stream: PollStream<S>,

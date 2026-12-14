@@ -2,8 +2,9 @@
 //! reading, writing and seeking over `ruio::fs::portable::File`, as code
 //! written for tokio's file uses them: a file made with `File::create`, or
 //! with `OpenOptions` and `create_new`, and written with `write_all`; under a
-//! ruio runtime, and from Tokio workers on Linux (with a foreign ring),
-//! Windows (with a foreign handle port) or macOS (with the blocking pool).
+//! ruio runtime, and from Tokio workers on io_uring (with a foreign ring),
+//! Windows (with a foreign handle port) or kqueue and epoll (with the
+//! blocking pool).
 
 #![cfg(all(feature = "tokio", feature = "futures-io", ruio_io))]
 

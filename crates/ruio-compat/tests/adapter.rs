@@ -1,5 +1,5 @@
 //! The local adapters through the traits of `tokio::io`, futures-io and
-//! hyper. The TCP exchanges run on io_uring, IOCP and kqueue.
+//! hyper. The TCP exchanges run on io_uring, epoll, IOCP and kqueue.
 
 #![cfg(all(feature = "tokio", feature = "futures-io", feature = "hyper", ruio_io))]
 

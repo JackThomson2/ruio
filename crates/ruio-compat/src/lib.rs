@@ -86,13 +86,14 @@ io_uring has this one instead of the ring's when it asks for it with
 it adapts a `UnixStream` too."#
 )]
 #![cfg_attr(
-    ruio_kqueue,
+    ruio_compat_readiness,
     doc = r#"
-On macOS, iOS and watchOS, [`Compat`] adapts a local [`ruio::net::TcpStream`] or
+On the engines that wait for readiness, kqueue on macOS, iOS and watchOS
+and epoll on Linux, [`Compat`] adapts a local [`ruio::net::TcpStream`] or
 [`ruio::net::UnixStream`]. Reads fill the adapter's buffer, which
 `AsyncBufRead` can lend out. Writes send the
 caller's slices directly and report only the bytes accepted by the socket.
-If it would block, the adapter waits on the stream's kqueue; it retains no
+If it would block, the adapter waits on the stream's engine; it retains no
 unsent bytes. Writes, flush and close respect any explicit `write_behind`
 on the underlying stream. Close shuts down just the writing half. The
 adapter does not move the stream to a Tokio reactor.
@@ -100,7 +101,7 @@ adapter does not move the stream to a Tokio reactor.
 [`PortableCompat`] adapts [`ruio::net::portable::TcpStream`] and
 [`ruio::net::portable::UnixStream`] for reading and writing across ruio
 runtimes. It also adapts a child's standard input, output and error pipes.
-Socket and pipe waits use the polling ruio runtime's kqueue, or a
+Socket and pipe waits use the polling ruio runtime's engine, or a
 configured foreign reactor on its executor. It adapts
 [`ruio::fs::portable::File`] for reading, writing
 and seeking; file operations use the blocking pool without a reactor."#
@@ -146,7 +147,7 @@ deliver signals for portable files, child pipes and child exit.
 Installing `TokioReactor` alone does not enable handle waits."#
 )]
 #![cfg_attr(
-    all(feature = "tokio-reactor", ruio_kqueue),
+    all(feature = "tokio-reactor", any(ruio_epoll, ruio_kqueue)),
     doc = r#"
 Set [`TokioReactor`] with [`ruio::io::set_foreign_reactor`] to let portable
 TCP and Unix streams, listeners and child pipes wait on Tokio threads. This is not

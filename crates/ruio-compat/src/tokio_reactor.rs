@@ -28,18 +28,20 @@ from the threads of a tokio runtime once it is the foreign reactor:"#
 /// ruio::io::set_foreign_reactor(&ruio_compat::TokioReactor);
 /// ```
 #[cfg_attr(
-    ruio_kqueue,
+    any(ruio_epoll, ruio_kqueue),
     doc = r#"
-On macOS, iOS and watchOS this registers a portable TCP, UDP or Unix socket or a
+On the engines that wait for readiness, kqueue's and epoll's, this registers
+a portable TCP, UDP or Unix socket or a
 child pipe with Tokio's `AsyncFd` without transferring descriptor ownership.
 The registration lasts until the descriptor closes or is handed back to its
 owner. It belongs to the first Tokio runtime that registered it; that
 runtime must keep driving I/O for waits on Tokio threads, even if a task
 subsequently moves to another Tokio runtime.
 
-Inside ruio, portable waits prefer the native kqueue. A thread belonging
-to neither runtime can still perform immediate I/O, but an operation
-that needs to wait returns `Unsupported`.
+Inside ruio, portable waits prefer the runtime's own engine. A thread
+belonging to neither runtime can still perform immediate I/O, but an
+operation that needs to wait returns `Unsupported`, unless the process
+has set an engine for such threads to wait on.
 
 # Panics
 

@@ -14,9 +14,9 @@ fn main() {
         Engine::Uring | Engine::Iocp | Engine::WasiP1 | Engine::WasiP2 => {
             println!("cargo::rustc-cfg=ruio_compat_generic");
         }
-        Engine::Kqueue => {
+        Engine::Epoll | Engine::Kqueue => {
             println!("cargo::rustc-cfg=ruio_compat_readiness");
         }
-        Engine::Epoll | Engine::WasmJs | Engine::Park => {}
+        Engine::WasmJs | Engine::Park => {}
     }
 }

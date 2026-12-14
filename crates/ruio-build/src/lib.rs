@@ -7,7 +7,7 @@ use std::env;
 pub enum Engine {
     /// Linux io_uring.
     Uring,
-    /// Linux epoll (`--cfg ruio_engine="epoll"`), with descriptor I/O.
+    /// Linux epoll (`--cfg ruio_engine="epoll"`).
     Epoll,
     /// Windows I/O completion port.
     Iocp,
@@ -51,7 +51,7 @@ pub fn configure_target() {
 
 /// Emits the engine cfg for the calling crate's build script, target capability
 /// cfgs via [`configure_target`], and `cfg(ruio_io)` for the full OS I/O
-/// engines (`io_uring`, `iocp`, `kqueue`).
+/// engines (`io_uring`, `epoll`, `iocp`, `kqueue`).
 ///
 /// Park, whether requested explicitly (`--cfg ruio_engine="park"`) or selected
 /// as the fallback for a target without an engine, emits `cfg(ruio_park)`.
@@ -76,7 +76,7 @@ pub fn configure_engine() -> Engine {
     }
     let (engine, cfg, full_io) = match (os.as_str(), target_env.as_str()) {
         ("linux", _) if cfg_contains("CARGO_CFG_RUIO_ENGINE", "epoll") => {
-            (Engine::Epoll, "ruio_epoll", false)
+            (Engine::Epoll, "ruio_epoll", true)
         }
         ("linux", _) => (Engine::Uring, "ruio_uring", true),
         ("windows", _) => (Engine::Iocp, "ruio_iocp", true),

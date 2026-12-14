@@ -351,8 +351,13 @@ it is told of each exit through a pidfd where the kernel has them (Linux
 or its group through a pidfd of its own, and the sessions that ruio
 spawns a child into itself, stay with io_uring. `ruio::signal` delivers
 Unix signals to tasks through a thread of the process, as on macOS, and
-listens for the kinds the io_uring build does. Neither build compiles the
-other's engine.
+listens for the kinds the io_uring build does. `ruio-compat` adapts the
+build's streams as it does on macOS: `Compat` a local TCP or Unix stream,
+and `PortableCompat` the portable streams, a child's pipes and the
+portable file; its `client` feature runs hyper-util's client on the
+portable streams, and `tokio-reactor` has them wait on tokio's threads.
+Its examples receive into a pool, which that `Compat` does not, and are
+for the io_uring build. Neither build compiles the other's engine.
 
 On macOS, iOS and watchOS, to echo one TCP connection until EOF, reusing the
 received buffers:

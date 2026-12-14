@@ -62,8 +62,9 @@ pub(crate) fn with_foreign_io<T>(test: impl FnOnce() -> T) -> T {
     })
 }
 
-/// The kqueue portable file uses blocking workers, not a foreign engine.
-#[cfg(ruio_kqueue)]
+/// The readiness engines' portable file uses blocking workers, not a
+/// foreign engine.
+#[cfg(any(ruio_epoll, ruio_kqueue))]
 pub(crate) fn with_foreign_io<T>(test: impl FnOnce() -> T) -> T {
     test()
 }

@@ -2,7 +2,7 @@
 //! polled by tokio's runtimes with `TokioReactor` as the foreign reactor:
 //! their waits go to tokio's reactor. No foreign ring is set in this test
 //! binary, so a wait that went to one would fail with `Unsupported` instead;
-//! kqueue and IOCP also return `Unsupported` with nowhere to wait.
+//! kqueue, epoll and IOCP also return `Unsupported` with nowhere to wait.
 
 #![cfg(all(feature = "tokio-reactor", ruio_io))]
 
@@ -423,10 +423,10 @@ fn a_stream_handed_out_has_left_the_reactor() {
 }
 
 /// Leave the native runtime idle after a borrowed-buffer read has armed
-/// its filter. Only the Tokio reactor can wake the new polling task.
-#[cfg(ruio_kqueue)]
+/// its wait there. Only the Tokio reactor can wake the new polling task.
+#[cfg(any(ruio_epoll, ruio_kqueue))]
 #[test]
-fn a_tokio_worker_resumes_a_read_from_an_idle_kqueue() -> io::Result<()> {
+fn a_tokio_worker_resumes_a_read_from_an_idle_runtime() -> io::Result<()> {
     use std::future::poll_fn;
     use std::io::Write as _;
     use std::os::unix::net::UnixStream as StdUnixStream;

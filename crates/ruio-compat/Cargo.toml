@@ -15,7 +15,7 @@ default = ["futures-io", "hyper", "tokio"]
 # with ruio's portable TCP streams, and `client::builder`, which gives the
 # client ruio's executor and timer. The client speaks HTTP/1.1; hyper-util's
 # `http2` feature adds HTTP/2. The connector is available on io_uring,
-# the completion port and kqueue.
+# epoll, the completion port and kqueue.
 client = [
     "hyper",
     "dep:hyper-util",
@@ -35,7 +35,7 @@ tokio = ["dep:tokio"]
 # `TokioReactor`, tokio's reactor as ruio's foreign one, which the portable
 # sockets, and on Unix a child's pipes, wait on from the threads of a tokio
 # runtime. It brings tokio's `net` and `rt`, the reactor's own. Available on
-# io_uring, kqueue and the completion port; park exposes no reactor.
+# io_uring, epoll, kqueue and the completion port; park exposes no reactor.
 tokio-reactor = ["tokio", "tokio/net", "tokio/rt", "dep:socket2"]
 
 [dependencies]
