@@ -40,12 +40,18 @@
 //! the source that `ruio-kqueue` compiles too, here over the instance.
 //! [`set_foreign_epoll`] names the engine that waits for the threads that
 //! have none entered.
+//!
+//! [`ProcessQueue`] is what a reaper of child processes waits on, apart
+//! from any engine: an instance of its own that reports that a child has
+//! exited, through a pidfd, which Linux has from 5.3, for as long as the
+//! reaper keeps the child's [`ProcessWatch`].
 
 mod engine;
 // The waits that follow a task between engines are `ruio-readiness`'s
 // source, compiled here over this engine's instance.
 #[path = "../../ruio-readiness/src/portable.rs"]
 mod portable;
+mod process;
 mod readiness;
 mod sys;
 
@@ -60,4 +66,5 @@ pub use portable::{
     Interest, PortableReadiness, PortableSource, PortableWait, ReadinessEvent,
     clear_foreign as clear_foreign_epoll, set_foreign as set_foreign_epoll,
 };
+pub use process::{ProcessQueue, ProcessWatch};
 pub use readiness::{Readiness, Registration};

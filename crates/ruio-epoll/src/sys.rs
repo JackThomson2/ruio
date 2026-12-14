@@ -114,6 +114,22 @@ pub(crate) fn eventfd() -> io::Result<File> {
     unsafe { owned(fd) }.map(File::from)
 }
 
+/// A new descriptor for the process `pid`, closed across `exec`, which is
+/// readable from the process's exit on.
+///
+/// # Errors
+///
+/// With `ENOSYS` on a kernel older than Linux 5.3, which has no
+/// `pidfd_open`, and with `ESRCH` if there is no such process.
+pub(crate) fn pidfd(pid: u32) -> io::Result<OwnedFd> {
+    // SAFETY: pidfd_open takes a process ID and flags, makes a descriptor
+    // and touches no memory.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid.cast_signed(), 0u32) };
+    // SAFETY: `fd` is what pidfd_open returned just now, and a descriptor
+    // or -1 is no wider than an int.
+    unsafe { owned(fd as c_int) }
+}
+
 #[cfg(test)]
 thread_local! {
     /// How many changes the calling thread has made to what instances watch.
