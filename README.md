@@ -344,8 +344,13 @@ with `read_dir_with_file_type`. A read of what the page cache holds needs
 no job: it is made where it is polled, with `preadv2` and `RWF_NOWAIT`.
 `File::allocate` is `fallocate(2)` there, which fills holes. Direct and
 polled files, registered buffers, vectored and linked operations stay
-with io_uring. `process` and `signal` are not available yet. Neither
-build compiles the other's engine.
+with io_uring. `ruio::process` spawns children through the standard
+library, with nonblocking pipes, and a thread of the process reaps them:
+it is told of each exit through a pidfd where the kernel has them (Linux
+5.3), and looks for it on a timer where it has none. Signalling a child
+or its group through a pidfd of its own, and the sessions that ruio
+spawns a child into itself, stay with io_uring. `signal` is not available
+yet. Neither build compiles the other's engine.
 
 On macOS, iOS and watchOS, to echo one TCP connection until EOF, reusing the
 received buffers:

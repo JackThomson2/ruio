@@ -209,8 +209,8 @@ impl Command {
     }
 
     /// Whether dropping an unwaited `Child` kills it. Off by default.
-    /// On Linux its pidfd also targets the process group it leads; on
-    /// other platforms this kills only the child.
+    /// With io_uring its pidfd also targets the process group it leads; on
+    /// the other engines this kills only the child.
     pub fn kill_on_drop(&mut self, kill_on_drop: bool) -> &mut Self {
         self.kill_on_drop = kill_on_drop;
         self

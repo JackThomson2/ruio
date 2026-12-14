@@ -3,7 +3,7 @@
 //! Tests run at once in one process, so each signals and waits for its own
 //! children only.
 
-#![cfg(all(ruio_io, unix))]
+#![cfg(all(any(ruio_io, ruio_epoll), unix))]
 
 #[cfg(ruio_uring)]
 #[path = "process/spawn.rs"]
@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use ruio::io::{AsyncRead, AsyncWrite};
 use ruio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 
-use support::{PATIENCE, within};
+use support::{PATIENCE, unreaped, within};
 
 fn assert_send<T: Send>(_: &T) {}
 
@@ -67,26 +67,6 @@ fn exits(pidfd: impl AsFd) -> bool {
     let timeout = i32::try_from(PATIENCE.as_millis()).unwrap();
     // SAFETY: poll writes the one `pollfd` it is given.
     unsafe { libc::poll(&mut poll, 1, timeout) == 1 }
-}
-
-/// Whether the child with process ID `pid` is still to be reaped.
-fn unreaped(pid: u32) -> bool {
-    let mut info = MaybeUninit::<libc::siginfo_t>::zeroed();
-    // SAFETY: waitid writes the one `siginfo_t` it is given.
-    let waited = unsafe {
-        libc::waitid(
-            libc::P_PID,
-            pid,
-            info.as_mut_ptr(),
-            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-        )
-    };
-    if waited == 0 {
-        return true;
-    }
-    let err = io::Error::last_os_error();
-    assert_eq!(err.raw_os_error(), Some(libc::ECHILD), "{err}");
-    false
 }
 
 /// The first line the child writes, a process ID of the script's.
@@ -714,7 +694,7 @@ async fn a_waiting_write_wakes_on_broken_pipe() -> io::Result<()> {
     .unwrap()
 }
 
-#[cfg(ruio_kqueue)]
+#[cfg(any(ruio_epoll, ruio_kqueue))]
 #[ruio::test]
 async fn a_pipe_can_be_recovered_after_cancelling_its_waits() -> io::Result<()> {
     use std::io::Read;
@@ -744,7 +724,7 @@ async fn a_pipe_can_be_recovered_after_cancelling_its_waits() -> io::Result<()> 
     Ok(())
 }
 
-#[cfg(ruio_kqueue)]
+#[cfg(any(ruio_epoll, ruio_kqueue))]
 #[test]
 fn cancelled_and_abandoned_children_are_reaped_after_runtime_shutdown() -> io::Result<()> {
     fn until_reaped(pid: u32) {
@@ -787,7 +767,7 @@ fn cancelled_and_abandoned_children_are_reaped_after_runtime_shutdown() -> io::R
     Ok(())
 }
 
-#[cfg(ruio_kqueue)]
+#[cfg(any(ruio_epoll, ruio_kqueue))]
 #[test]
 fn waiting_does_not_need_a_ruio_runtime() -> io::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()

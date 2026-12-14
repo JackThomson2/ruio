@@ -1,18 +1,45 @@
-//! Child processes on macOS, iOS and watchOS. A shared reaper waits for exits
-//! independently of any runtime. Off-runtime, pipes wait on an applicable
-//! [foreign reactor](crate::io::Reactor) or the configured
-//! [foreign kqueue](crate::io::set_foreign_kqueue).
+#![cfg_attr(
+    ruio_kqueue,
+    doc = "Child processes on macOS, iOS and watchOS. A shared reaper waits for exits
+independently of any runtime. Off-runtime, pipes wait on an applicable
+[foreign reactor](crate::io::Reactor) or the configured
+[foreign kqueue](crate::io::set_foreign_kqueue)."
+)]
+#![cfg_attr(
+    ruio_epoll,
+    doc = "Child processes on Linux with the epoll engine. A shared reaper waits for
+exits independently of any runtime: it is told of each through a pidfd of
+the child or, on a kernel older than Linux 5.3, which has none to give,
+looks for it every 25 ms. Off-runtime, pipes wait on an applicable
+[foreign reactor](crate::io::Reactor) or the configured
+[foreign epoll](crate::io::set_foreign_epoll)."
+)]
 //!
 //! Do not reap these children separately, including with `waitpid(-1)`,
-//! or configure `SIGCHLD` to auto-reap children. Darwin does not provide a
-//! process descriptor: only ownership of the unreaped child prevents its
-//! PID from being reused.
-//!
-//! An iOS or watchOS app's sandbox does not let it start other processes,
-//! so [`Command::spawn`] fails there; the simulators allow it. watchOS has
-//! no `fork`, so a command that needs one, with
-//! [`pre_exec`](Command::pre_exec), a user, a group or a `PATH` of its own
-//! for a bare program name, fails with `Unsupported` on the simulator too.
+//! or configure `SIGCHLD` to auto-reap children.
+#![cfg_attr(
+    ruio_kqueue,
+    doc = "Darwin does not provide a
+process descriptor: only ownership of the unreaped child prevents its
+PID from being reused.
+
+An iOS or watchOS app's sandbox does not let it start other processes,
+so [`Command::spawn`] fails there; the simulators allow it. watchOS has
+no `fork`, so a command that needs one, with
+[`pre_exec`](Command::pre_exec), a user, a group or a `PATH` of its own
+for a bare program name, fails with `Unsupported` on the simulator too."
+)]
+#![cfg_attr(
+    ruio_epoll,
+    doc = "A `Child` keeps its process by its
+ID, not by a descriptor: only ownership of the unreaped child prevents
+its PID from being reused.
+
+What the io_uring build's children have beyond these stays with it: a
+pidfd of the child's own, to signal it and the group it leads through,
+and the sessions, terminals and classes that ruio spawns a child into
+itself."
+)]
 
 use std::fmt;
 use std::io;
@@ -28,6 +55,8 @@ mod reaper;
 
 // The engine's queue of children to report the exits of, which the reaper
 // waits on.
+#[cfg(ruio_epoll)]
+use ruio_epoll::ProcessQueue;
 #[cfg(ruio_kqueue)]
 use ruio_kqueue::ProcessQueue;
 

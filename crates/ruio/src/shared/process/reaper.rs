@@ -16,7 +16,9 @@ use super::ProcessQueue;
 use crate::io::readiness_portable::interrupted;
 
 /// Bound the delay if the process filter is unavailable, an exit event is
-/// lost, or NOTE_EXIT arrives before waitpid can see a zombie on XNU.
+/// lost, or NOTE_EXIT arrives before waitpid can see a zombie on XNU. A
+/// Linux kernel without `pidfd_open` has no filter to give, and every
+/// child of its reaper is looked at this often.
 const RETRY: Duration = Duration::from_millis(25);
 // A normally functioning process filter needs no periodic waitpid loop.
 // An occasional sweep also retires a lost notification or failed wakeup.

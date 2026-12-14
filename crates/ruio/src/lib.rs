@@ -218,8 +218,11 @@ with no job; other reads, and writes, stage bytes, and dropping a future
 does not cancel a submitted job. [`fs::File`] is `Send` and `Sync` and is
 [`fs::portable::File`], which also reads, writes and seeks through poll
 methods; [`fs::File::read_stream`] yields pooled data at the file's
-position, and [`fs::File::allocate`] is `fallocate(2)`. This build does
-not use io_uring and has no `process` or `signal` modules.
+position, and [`fs::File::allocate`] is `fallocate(2)`. [`process`] spawns
+children as the standard library does, with nonblocking pipes to their
+standard streams, and a thread of the process reaps them as they exit,
+whether or not a runtime is running. This build does not use io_uring and
+has no `signal` module.
 
 ```
 # #[ruio::main]
@@ -304,10 +307,10 @@ pub mod net;
 #[cfg(any(ruio_io, ruio_epoll))]
 #[path = "shared/net/portable/udp.rs"]
 mod portable_udp;
-#[cfg(ruio_io)]
+#[cfg(any(ruio_io, ruio_epoll))]
 #[cfg_attr(ruio_uring, path = "uring/process/mod.rs")]
 #[cfg_attr(ruio_iocp, path = "iocp/process/mod.rs")]
-#[cfg_attr(ruio_kqueue, path = "shared/process/readiness.rs")]
+#[cfg_attr(any(ruio_epoll, ruio_kqueue), path = "shared/process/readiness.rs")]
 pub mod process;
 #[cfg(ruio_io)]
 #[cfg_attr(ruio_uring, path = "uring/signal/mod.rs")]

@@ -31,6 +31,27 @@ pub(crate) fn skipped(reason: &str) {
     eprintln!("skipped: {reason}");
 }
 
+/// Whether the child with process ID `pid` is still to be reaped.
+#[cfg(unix)]
+pub(crate) fn unreaped(pid: u32) -> bool {
+    let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+    // SAFETY: waitid writes the one `siginfo_t` it is given.
+    let waited = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid,
+            info.as_mut_ptr(),
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if waited == 0 {
+        return true;
+    }
+    let err = std::io::Error::last_os_error();
+    assert_eq!(err.raw_os_error(), Some(libc::ECHILD), "{err}");
+    false
+}
+
 /// Waits for `future`, failing the test if it takes longer than
 /// [`PATIENCE`].
 pub(crate) async fn within<F: Future>(future: F) -> F::Output {

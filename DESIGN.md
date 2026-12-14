@@ -1808,6 +1808,34 @@ pool. Park runs no I/O.
   allocation is not aligned for, registered buffers, vectored and
   linked operations, `fallocate`'s modes, `sync_range`, `advise` and
   `into_std`.
+  Child processes compile from `shared/process` on both engines, with
+  what their reaper waits on named by each. `Command` spawns through the
+  standard library, the parent's ends of the pipes are nonblocking and
+  wait as the portable sockets do, and one thread of the process reaps
+  what exits, whether or not a runtime runs, as described with kqueue's
+  below. Here that thread waits on `ruio_epoll::ProcessQueue`, an epoll
+  instance of its own that watches a pidfd of each child (`pidfd_open`,
+  Linux 5.3) and reports the child's exit, by its process ID, as a hint
+  to go and reap it. The watch is the pidfd, which the reaper keeps
+  beside the child and takes out of the instance before closing it: a
+  process forked meanwhile holds a copy of every descriptor until it
+  execs, an instance watches the open file, and a report left queued
+  would name whichever child was given the process ID next. On a kernel
+  without the call, or in a sandbox that refuses it, no watch can be
+  made, and the reaper looks at each child every 25 ms, as it does on
+  Darwin for one whose filter could not be armed;
+  `tests/process_epoll.rs` runs so, on a thread whose seccomp filter
+  fails the call. A `Child` keeps its process by its ID, as on Darwin,
+  so the same rule holds: nothing else may reap these children. An exit
+  reaches a waiting task by way of the reaper's thread, a wake more than
+  the ring's poll of a pidfd takes: a `/bin/true` is spawned and waited
+  for in 339 µs where the ring's takes 299, for 52 µs of the parent's
+  CPU against 27, and held to one core in 290 µs against 281. What the
+  io_uring build's children have beyond these stays with it:
+  `Child::pidfd`, `signal` and `signal_group`, a kill of the group on
+  drop, and the sessions, terminals, parent-death signals and classes
+  that `Command` spawns a child into itself, all of which go through a
+  pidfd that the `Child` holds from its spawn on.
   `ci/check.sh` lints, tests and documents the executor and `ruio` with
   the cfg, as with park's, and fails if a build for io_uring has
   `ruio-epoll` among its dependencies, or one for epoll `ruio-uring` or
@@ -5551,18 +5579,21 @@ Since M7:
   seen again or explained. `ReadStream` and `AcceptStream` take the same
   path from submission to poll, and single-shot receives have no cap; none
   has shown a stall.
-- The rest of the epoll engine's I/O. `process` and `signal` are to follow
-  the files: compile kqueue's modules for both from `src/shared/`, with a
-  backend for what Darwin alone has, `EVFILT_PROC`, as its resolver and its
-  file controls have one. Its files still open, write and report a status
-  through the blocking pool: `openat2` with `RESOLVE_CACHED` opens a file
-  whose path is cached, or says that it is not, as the ring asks before it
-  hands an open to a worker. Its timers are another question: a wait for
-  descriptors ends a thousandth of its length late, a second's by a
-  millisecond, where io_uring's timeout and the park engine's wait end within
-  the thread's slack. A timerfd in the instance, or a wait cut short by that
-  thousandth and then finished, would end them on time, for a system call or
-  a wake more. And a write that has waited once stays watched, which on a
-  datagram socket reports every datagram taken from then on: unwatching it
-  when a report finds no wait would cost two `epoll_ctl`s for each time a
-  send blocks.
+- The rest of the epoll engine's I/O. `signal` is to follow: kqueue's module
+  compiled for both from `src/shared/`, as the processes' now is. Its
+  children are waited for by a thread of the process's and kept by their IDs,
+  as Darwin's are, where Linux from 5.3 on could keep each by a pidfd, as the
+  io_uring build does: a wait would then be woken by its own engine, and
+  `signal`, `signal_group` and the sessions ruio spawns itself would come to
+  this build on the kernels that have them, for a second way of holding a
+  child. Its files still open, write and report a status through the blocking
+  pool: `openat2` with `RESOLVE_CACHED` opens a file whose path is cached, or
+  says that it is not, as the ring asks before it hands an open to a worker.
+  Its timers are another question: a wait for descriptors ends a thousandth
+  of its length late, a second's by a millisecond, where io_uring's timeout
+  and the park engine's wait end within the thread's slack. A timerfd in the
+  instance, or a wait cut short by that thousandth and then finished, would
+  end them on time, for a system call or a wake more. And a write that has
+  waited once stays watched, which on a datagram socket reports every
+  datagram taken from then on: unwatching it when a report finds no wait
+  would cost two `epoll_ctl`s for each time a send blocks.
