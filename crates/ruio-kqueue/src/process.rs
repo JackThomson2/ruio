@@ -37,15 +37,24 @@ impl ProcessQueue {
     }
 
     /// Delivers up to one batch of process notifications, ignoring user
-    /// wakeups. Returns the total number of events (including wakeups).
-    pub fn wait(&self, timeout: Duration, mut exited: impl FnMut(u32)) -> io::Result<usize> {
+    /// wakeups.
+    pub fn wait(&self, timeout: Duration, mut exited: impl FnMut(u32)) -> io::Result<()> {
         let mut events = [MaybeUninit::uninit(); 32];
-        let events = sys::wait(&self.0, &mut events, Some(timeout))?;
-        for event in events {
+        for event in sys::wait(&self.0, &mut events, Some(timeout))? {
             if event.filter == libc::EVFILT_PROC {
                 exited(event.ident as u32);
             }
         }
-        Ok(events.len())
+        Ok(())
+    }
+
+    /// Discards what is queued: the one-shot notifications of children
+    /// that were reaped before theirs were taken, which would otherwise
+    /// come late, with process IDs that other children may have by then.
+    pub fn drain(&self) {
+        let mut events = [MaybeUninit::uninit(); 32];
+        while sys::wait(&self.0, &mut events, Some(Duration::ZERO))
+            .is_ok_and(|events| !events.is_empty())
+        {}
     }
 }

@@ -12,8 +12,7 @@ use std::task::{Poll, Waker};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ruio_kqueue::ProcessQueue;
-
+use super::ProcessQueue;
 use crate::io::readiness_portable::interrupted;
 
 /// Bound the delay if the process filter is unavailable, an exit event is
@@ -135,11 +134,14 @@ impl Process {
         }
     }
 
-    fn arm(&self, queue: &ProcessQueue) -> bool {
+    /// Has `watch` put the child under a queue's watch, unreaped
+    /// meanwhile, and returns what the queue handed back for it, if the
+    /// queue took the watch.
+    fn arm<W>(&self, watch: impl FnOnce(u32) -> io::Result<W>) -> Option<W> {
         {
             let mut state = self.lock();
             if state.phase != Phase::Running {
-                return false;
+                return None;
             }
             state.phase = Phase::Arming;
         }
@@ -147,9 +149,9 @@ impl Process {
         // XNU. Do not hold the caller's lock across the syscall.
         // No deletion by numeric ID: exit retires the one-shot filter,
         // and the pid can be recycled as soon as waitpid returns.
-        let armed = queue.watch(self.pid).is_ok();
+        let watch = watch(self.pid).ok();
         self.lock().phase = Phase::Running;
-        armed
+        watch
     }
 
     /// Reap if possible and return whether the tracking slot can retire.
@@ -214,7 +216,9 @@ impl Reaper {
     }
 
     fn run(&self) {
-        let mut watched = BTreeMap::<u32, Arc<Process>>::new();
+        // Each child a queue watches, with what the queue handed back for
+        // the watch, which is let go of as the child's entry goes.
+        let mut watched = BTreeMap::new();
         let mut retrying: Vec<Arc<Process>> = Vec::new();
         let mut batch = Vec::new();
         let mut sweep = Instant::now() + SWEEP;
@@ -235,20 +239,22 @@ impl Reaper {
                 std::mem::swap(&mut *incoming, &mut batch);
             }
             for child in batch.drain(..) {
-                let armed = self.queue.as_ref().is_some_and(|q| child.arm(q));
+                let queue = self.queue.as_ref();
+                let watch = queue.and_then(|queue| child.arm(|pid| queue.watch(pid)));
                 // Register before checking. This also handles exit before
                 // registration and an arm that fails with ESRCH.
                 if !child.reap() {
-                    if armed {
-                        watched.insert(child.pid, child);
-                    } else {
-                        retrying.push(child);
+                    match watch {
+                        Some(watch) => {
+                            watched.insert(child.pid, (child, watch));
+                        }
+                        None => retrying.push(child),
                     }
                 }
             }
             let now = Instant::now();
             if now >= sweep {
-                watched.retain(|_, child| !child.reap());
+                watched.retain(|_, (child, _)| !child.reap());
                 sweep = now + SWEEP;
             }
             if !retrying.is_empty() && now >= retry {
@@ -257,9 +263,9 @@ impl Reaper {
             }
             if watched.is_empty() && retrying.is_empty() {
                 // The arm/recheck path can reap without taking a queued
-                // one-shot. Drain those filters before parking when idle.
+                // notification. Discard those before parking when idle.
                 if let Some(queue) = &self.queue {
-                    while queue.wait(Duration::ZERO, |_| ()).is_ok_and(|n| n != 0) {}
+                    queue.drain();
                 }
                 continue;
             }
@@ -276,7 +282,7 @@ impl Reaper {
             let events = queue.wait(timeout, |pid| {
                 // Only probe a std child that we own. A stale PID hint
                 // cannot reap an unrelated child, nor supply its status.
-                if let Some(child) = watched.remove(&pid)
+                if let Some((child, _)) = watched.remove(&pid)
                     && !child.reap()
                 {
                     retrying.push(child);

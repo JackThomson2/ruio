@@ -4,13 +4,11 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
-use ruio_kqueue::Interest;
-
 use crate::buf::{BufResult, IoBuf, IoBufMut};
 use crate::io::pipe::PipeWrites;
 use crate::io::readiness_op::MAX_BYTES;
 use crate::io::readiness_portable::{
-    Portable, Wait, initialized, interrupted, iov_batch, writable,
+    Interest, Portable, Wait, initialized, interrupted, iov_batch, writable,
 };
 use crate::io::{AsyncRead, AsyncWrite};
 

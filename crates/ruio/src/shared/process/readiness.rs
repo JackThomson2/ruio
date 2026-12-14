@@ -26,6 +26,11 @@ mod pipe;
 #[path = "reaper.rs"]
 mod reaper;
 
+// The engine's queue of children to report the exits of, which the reaper
+// waits on.
+#[cfg(ruio_kqueue)]
+use ruio_kqueue::ProcessQueue;
+
 pub use command::{Command, Stdio};
 pub use pipe::{ChildStderr, ChildStdin, ChildStdout, PipeRead, PipeWrite};
 use reaper::{Process, Reaper};
