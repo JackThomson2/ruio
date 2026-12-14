@@ -96,7 +96,10 @@ fn dispatch(mut pipe: io::PipeReader) {
     }
 }
 
-/// Installs [`handler`] for the signal whose index is `index`.
+/// Installs [`handler`] for the signal whose index is `index`, starting
+/// the dispatcher it writes to first, if none runs: but only once the
+/// signal is found to be one whose action can be replaced, so that a
+/// refusal leaves no thread behind. Called with INSTALL held.
 fn install(index: usize) -> io::Result<()> {
     let signum = SignalKind::of_index(index).as_raw_value();
     // SAFETY: initialized storage for querying a sigaction.
@@ -112,6 +115,7 @@ fn install(index: usize) -> io::Result<()> {
         // SIGCHLD ignore into a handler without changing auto-reaping.
         return Err(io::ErrorKind::Unsupported.into());
     }
+    start()?;
     PREVIOUS[index].store(previous.sa_sigaction, Ordering::Relaxed);
     FLAGS[index].store(previous.sa_flags, Ordering::Release);
     let custom = !matches!(previous.sa_sigaction, libc::SIG_DFL | libc::SIG_IGN);
@@ -181,7 +185,6 @@ pub fn signal(kind: SignalKind) -> io::Result<Signal> {
         None => {
             let _guard = INSTALL.lock().unwrap_or_else(PoisonError::into_inner);
             if SENDERS[index].get().is_none() {
-                start()?;
                 install(index)?;
             }
             SENDERS[index].get_or_init(|| watch::channel(()).0)
