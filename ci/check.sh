@@ -1,11 +1,22 @@
 #!/usr/bin/env bash
 # Runs the checks CI runs: formatting, lints, tests and documentation, on the
-# io_uring engine and on the park and epoll engines, the adapters of
-# ruio-compat that Windows has on io_uring, and cross-target library builds.
+# io_uring engine and on the park and epoll engines, ruio-compat with the
+# readiness engines' adapter on epoll and with the one Windows has on
+# io_uring, and cross-target library builds.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 . ci/engines.sh
+
+# ruio-compat with the adapter of the build it is called for, which the
+# caller chooses with RUSTFLAGS and gives a target directory: clippy and the
+# tests of the Cargo targets named, then its doctests and its documentation.
+check_compat() {
+    cargo clippy -p ruio-compat "$@" --all-features --locked -- -D warnings
+    cargo test -p ruio-compat "$@" --all-features --locked
+    cargo test -p ruio-compat --doc --all-features --locked
+    RUSTDOCFLAGS="-D warnings" cargo doc -p ruio-compat --all-features --no-deps --locked
+}
 
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
@@ -34,15 +45,16 @@ if grep -q '^ruio-epoll ' <<<"$uring_deps" || grep -Eq '^ruio-(uring|sys) ' <<<"
     exit 1
 fi
 
+# ruio-compat on epoll, which has the adapter of the readiness engines, as
+# kqueue has: the library and its tests, as the macOS job runs them, and not
+# its examples, which receive into a pool, as that adapter does not.
+RUSTFLAGS="$epoll_cfg" CARGO_TARGET_DIR=target/epoll check_compat --lib --tests
+
 # ruio-compat's adapter for the engines whose streams lend themselves to
 # their own operations, which is the adapter on Windows, built for io_uring,
 # where it can be run. The cfg changes every unit's flags, so it builds in
 # a target directory of its own.
-generic=(env RUSTFLAGS="$generic_cfg" CARGO_TARGET_DIR=target/generic)
-"${generic[@]}" cargo clippy -p ruio-compat --all-targets --all-features --locked -- -D warnings
-"${generic[@]}" cargo test -p ruio-compat --all-targets --all-features --locked
-"${generic[@]}" cargo test -p ruio-compat --doc --all-features --locked
-"${generic[@]}" RUSTDOCFLAGS="-D warnings" cargo doc -p ruio-compat --all-features --no-deps --locked
+RUSTFLAGS="$generic_cfg" CARGO_TARGET_DIR=target/generic check_compat --all-targets
 
 # The executor, ruio and ruio-compat off Linux: kqueue on macOS, iOS and
 # watchOS and the I/O completion port engine of

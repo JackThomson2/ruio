@@ -1882,9 +1882,11 @@ does kqueue's, so that hyper and rustls run there too. Park runs no I/O.
   of sockets adopted from the standard library's: here the portable
   sockets adopt one (`from_std`), and the local ones do not.
   `ci/check.sh` lints, tests and documents the executor and `ruio` with
-  the cfg, as with park's, and fails if a build for io_uring has
-  `ruio-epoll` among its dependencies, or one for epoll `ruio-uring` or
-  `ruio-sys`.
+  the cfg, as with park's, and the library and the tests of
+  `ruio-compat`, as the macOS job does, whose examples are for the
+  adapters that receive into a pool; it fails if a build for io_uring
+  has `ruio-epoll` among its dependencies, or one for epoll `ruio-uring`
+  or `ruio-sys`.
 - **macOS, iOS and watchOS: readiness, not completion.** Each runtime has its
   own kqueue. `kevent` waits for descriptor readiness, a timeout bounded by the
   next timer deadline, or an unpark via `EVFILT_USER`. `ruio::io::AsyncFd`
