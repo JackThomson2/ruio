@@ -9,7 +9,7 @@ use std::os::fd::AsRawFd;
 use std::str::FromStr;
 use std::time::Duration;
 
-use ruio::buf::BufPool;
+use ruio::buf::{BufBundle, BufPool};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::sys;
@@ -20,11 +20,13 @@ pub(crate) const BUFFER_SIZE: u32 = 16 << 10;
 /// An echo server implementation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Server {
-    /// ruio: a multishot accept, and per connection a multishot receive
-    /// into a shared pool; whatever has arrived goes back out with one
-    /// vectored send, written behind.
+    /// ruio: an accept that stays armed, and per connection a receive into
+    /// a shared pool that does; whatever has arrived goes back out with one
+    /// vectored send, written behind. On io_uring both are multishot.
     Ruio,
-    /// The same, with the connections as direct descriptors.
+    /// The same, with the connections as direct descriptors, which a ring
+    /// has.
+    #[cfg(ruio_uring)]
     RuioDirect,
     /// tokio's current-thread runtime, the single-threaded equal of a ruio
     /// runtime: an accept loop, and per connection a task that reads into
@@ -34,12 +36,18 @@ pub(crate) enum Server {
 
 impl Server {
     /// Every server, in the order they are run and reported in.
-    pub(crate) const ALL: &[Server] = &[Server::Tokio, Server::Ruio, Server::RuioDirect];
+    pub(crate) const ALL: &[Server] = &[
+        Server::Tokio,
+        Server::Ruio,
+        #[cfg(ruio_uring)]
+        Server::RuioDirect,
+    ];
 
     /// What the server goes by, on the command line and in the tables.
     pub(crate) const fn name(self) -> &'static str {
         match self {
             Server::Ruio => "ruio",
+            #[cfg(ruio_uring)]
             Server::RuioDirect => "ruio-direct",
             Server::Tokio => "tokio",
         }
@@ -87,6 +95,7 @@ pub(crate) fn run(
 ) -> io::Result<()> {
     let direct = match server {
         Server::Ruio => false,
+        #[cfg(ruio_uring)]
         Server::RuioDirect => true,
         Server::Tokio => return tokio(addr),
     };
@@ -100,13 +109,12 @@ fn ruio(
     direct: bool,
     zc_min_bytes: Option<NonZeroUsize>,
 ) -> io::Result<()> {
-    let mut builder = ruio::Runtime::builder().entries(4096).spin(spin);
-    if direct {
-        builder = builder.files(1 << 16);
-    }
+    let files = direct.then_some(1 << 16);
+    let builder = sys::runtime_builder(4096, files).spin(spin);
     builder.build()?.block_on(async move {
         let listener = ruio::net::TcpListener::bind(addr)?;
         sys::set_nodelay(listener.as_raw_fd())?;
+        #[cfg(ruio_uring)]
         listener.set_direct(direct);
         let pool = BufPool::new(buffers, BUFFER_SIZE)?;
         serve_ruio(listener, pool, zc_min_bytes).await;
@@ -136,18 +144,37 @@ pub(crate) async fn serve_ruio(
                 while let Some(Ok(more)) = received.next_ready() {
                     data.append(more);
                 }
-                let write = if zc_min_bytes.is_some_and(|min| data.len() >= min.get()) {
-                    stream.write_behind_zc(data)
-                } else {
-                    stream.write_behind(data)
-                };
-                if let Err(err) = write.await {
+                if let Err(err) = write_back(&stream, data, zc_min_bytes).await {
                     eprintln!("ruio echo server: write failed: {err}");
                     break;
                 }
             }
         });
     }
+}
+
+/// Writes an echo behind, without a copy from `zc_min_bytes` on, which a
+/// ring can send so.
+#[cfg(ruio_uring)]
+fn write_back(
+    stream: &ruio::net::TcpStream,
+    data: BufBundle,
+    zc_min_bytes: Option<NonZeroUsize>,
+) -> impl Future<Output = io::Result<()>> {
+    if zc_min_bytes.is_some_and(|min| data.len() >= min.get()) {
+        stream.write_behind_zc(data)
+    } else {
+        stream.write_behind(data)
+    }
+}
+
+#[cfg(not(ruio_uring))]
+fn write_back(
+    stream: &ruio::net::TcpStream,
+    data: BufBundle,
+    _zc_min_bytes: Option<NonZeroUsize>,
+) -> impl Future<Output = io::Result<()>> {
+    stream.write_behind(data)
 }
 
 fn tokio(addr: SocketAddr) -> io::Result<()> {

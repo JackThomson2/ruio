@@ -2,7 +2,7 @@
 # Runs the checks CI runs: formatting, lints, tests and documentation, on the
 # io_uring engine and on the park and epoll engines, ruio-compat with the
 # readiness engines' adapter on epoll and with the one Windows has on
-# io_uring, and cross-target library builds.
+# io_uring, the benchmarks on epoll, and cross-target library builds.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -49,6 +49,12 @@ fi
 # kqueue has: the library and its tests, as the macOS job runs them, and not
 # its examples, which receive into a pool, as that adapter does not.
 RUSTFLAGS="$epoll_cfg" CARGO_TARGET_DIR=target/epoll check_compat --lib --tests
+
+# ruio-bench on epoll, which it measures against tokio as it does io_uring,
+# less what only a ring runs: linted and its tests run, so that it goes on
+# building there.
+RUSTFLAGS="$epoll_cfg" CARGO_TARGET_DIR=target/epoll cargo clippy -p ruio-bench --all-targets --all-features --locked -- -D warnings
+RUSTFLAGS="$epoll_cfg" CARGO_TARGET_DIR=target/epoll cargo test -p ruio-bench --all-features --locked
 
 # ruio-compat's adapter for the engines whose streams lend themselves to
 # their own operations, which is the adapter on Windows, built for io_uring,

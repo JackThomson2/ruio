@@ -214,10 +214,19 @@
 //!   `TCP_NODELAY`.
 //! - `hyper get 16`: the same from 16 tasks at once through one client and
 //!   its pool, the server a thread a connection over eight other cores.
+//!
+//! The rows are told as io_uring runs them. A build for the epoll engine
+//! leaves out those that only a ring can run, which `micro/ring.rs` has: the
+//! no-ops, the `sockopt direct` rows, `fallocate`, `advise`, `splice`,
+//! `sendfile`, `readiness stream` and `foreign nop`. Of the others it runs
+//! `write read` on a plain pair, has `spawn session` lead its session from
+//! the hook that tokio's takes, its command having no call for one, and
+//! has an epoll instance for the foreign engine.
 
 mod macros;
 pub(crate) mod portable_tcp;
 mod pty;
+#[cfg(ruio_uring)]
 mod ring;
 pub(crate) mod sync;
 
@@ -236,6 +245,11 @@ use std::sync::{Arc, OnceLock, mpsc as std_mpsc};
 use std::task::Poll;
 use std::thread;
 use std::time::{Duration, Instant};
+
+#[cfg(ruio_epoll)]
+use ruio::io::clear_foreign_epoll as clear_foreign;
+#[cfg(ruio_uring)]
+use ruio::uring::clear_foreign_ring as clear_foreign;
 
 use crate::sys;
 
@@ -294,21 +308,25 @@ impl fmt::Display for Runtime {
 
 /// Every microbenchmark, in the order they are reported.
 pub(crate) const ALL: &[Micro] = &[
+    #[cfg(ruio_uring)]
     Micro {
         name: "nop 1",
         ruio: |load| ring::ruio_nop(load, 1),
         tokio: None,
     },
+    #[cfg(ruio_uring)]
     Micro {
         name: "nop 64",
         ruio: |load| ring::ruio_nop(load, 64),
         tokio: None,
     },
+    #[cfg(ruio_uring)]
     Micro {
         name: "portable nop 1",
         ruio: |load| ring::ruio_portable_nop(load, 1),
         tokio: None,
     },
+    #[cfg(ruio_uring)]
     Micro {
         name: "portable nop 64",
         ruio: |load| ring::ruio_portable_nop(load, 64),
@@ -404,6 +422,7 @@ pub(crate) const ALL: &[Micro] = &[
         ruio: ruio_sockopt,
         tokio: Some(tokio_sockopt),
     },
+    #[cfg(ruio_uring)]
     Micro {
         name: "sockopt direct",
         ruio: ring::ruio_sockopt_direct,
@@ -414,11 +433,13 @@ pub(crate) const ALL: &[Micro] = &[
         ruio: ruio_write_read,
         tokio: Some(tokio_write_read),
     },
+    #[cfg(ruio_uring)]
     Micro {
         name: "sockopt direct in turn",
         ruio: ring::ruio_sockopt_in_turn,
         tokio: Some(ring::tokio_sockopt_in_turn),
     },
+    #[cfg(ruio_uring)]
     Micro {
         name: "sockopt direct batched",
         ruio: ring::ruio_sockopt_batched,
@@ -510,11 +531,13 @@ pub(crate) const ALL: &[Micro] = &[
         ruio: ruio_read_link,
         tokio: Some(tokio_read_link),
     },
+    #[cfg(ruio_uring)]
     Micro {
         name: "fallocate",
         ruio: ring::ruio_fallocate,
         tokio: None,
     },
+    #[cfg(ruio_uring)]
     Micro {
         name: "advise",
         ruio: ring::ruio_advise,
@@ -530,11 +553,13 @@ pub(crate) const ALL: &[Micro] = &[
         ruio: ruio_copy,
         tokio: Some(tokio_copy),
     },
+    #[cfg(ruio_uring)]
     Micro {
         name: "splice",
         ruio: ring::ruio_splice,
         tokio: None,
     },
+    #[cfg(ruio_uring)]
     Micro {
         name: "sendfile",
         ruio: ring::ruio_sendfile,
@@ -570,6 +595,7 @@ pub(crate) const ALL: &[Micro] = &[
         ruio: ruio_readiness,
         tokio: Some(tokio_readiness),
     },
+    #[cfg(ruio_uring)]
     Micro {
         name: "readiness stream",
         ruio: ring::ruio_readiness_stream,
@@ -661,6 +687,7 @@ pub(crate) const ALL: &[Micro] = &[
         ruio: ruio_portable_round_trip,
         tokio: Some(tokio_round_trip),
     },
+    #[cfg(ruio_uring)]
     Micro {
         name: "foreign nop",
         ruio: ring::foreign_nop,
@@ -1922,10 +1949,9 @@ struct Filler {
 }
 
 impl Filler {
-    /// A filler of the socket bound to `to`, whose receive buffer it sets to
-    /// [`FILLED_BUFFER`] bytes through `fd`.
-    fn start(load: &Load, fd: RawFd, to: SocketAddr) -> io::Result<Self> {
-        sys::set_receive_buffer(fd, FILLED_BUFFER)?;
+    /// A filler of the socket bound to `to`, whose receive buffer is of
+    /// [`FILLED_BUFFER`] bytes, as [`ruio_udp`] and [`tokio_udp`] make it.
+    fn start(load: &Load, to: SocketAddr) -> io::Result<Self> {
         let socket = std::net::UdpSocket::bind("127.0.0.1:0")?;
         socket.connect(to)?;
         let (ask, asked) = std_mpsc::channel::<()>();
@@ -2021,20 +2047,33 @@ async fn drain_rate(
     Ok(taken as f64 / taking.as_secs_f64())
 }
 
-/// The file descriptor of a ruio socket, which a UDP socket's always is.
-fn plain_fd(fd: ruio::uring::Fd) -> RawFd {
-    match fd {
-        ruio::uring::Fd::Plain(fd) => fd,
-        ruio::uring::Fd::Direct(_) => unreachable!("UDP sockets have plain descriptors"),
-    }
+/// A ruio UDP socket on the loopback interface for a [`Filler`] to fill,
+/// with a receive buffer of [`FILLED_BUFFER`] bytes. A readiness engine's
+/// socket gives no descriptor to size it through, so the standard library's
+/// is bound, sized and adopted as it is, which is how a ring's own `bind`
+/// makes one.
+fn ruio_udp() -> io::Result<ruio::net::UdpSocket> {
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0")?;
+    sys::set_receive_buffer(socket.as_raw_fd(), FILLED_BUFFER)?;
+    let unchanged = ruio::net::UdpRecvOptions::default();
+    let (socket, _) = ruio::net::UdpSocket::from_std_with_messages(socket, unchanged)?;
+    Ok(socket)
+}
+
+/// tokio's UDP socket on the loopback interface for a [`Filler`] to fill,
+/// with a receive buffer of [`FILLED_BUFFER`] bytes.
+async fn tokio_udp() -> io::Result<tokio::net::UdpSocket> {
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    sys::set_receive_buffer(socket.as_raw_fd(), FILLED_BUFFER)?;
+    Ok(socket)
 }
 
 /// A socket's datagrams taken with `recv_from`, one request a datagram.
 fn ruio_datagrams_in(load: &Load) -> io::Result<f64> {
     let measure = load.measure;
     ruio_runtime()?.block_on(async move {
-        let socket = ruio::net::UdpSocket::bind("127.0.0.1:0")?;
-        let filler = Filler::start(load, plain_fd(socket.fd()), socket.local_addr()?)?;
+        let socket = ruio_udp()?;
+        let filler = Filler::start(load, socket.local_addr()?)?;
         let back = RefCell::new(Some(Vec::with_capacity(DATAGRAM_ROOM)));
         drain_rate(measure, &filler, async || {
             let mut buf = back.borrow_mut().take().expect("the buffer is back");
@@ -2053,10 +2092,10 @@ fn ruio_datagrams_in(load: &Load) -> io::Result<f64> {
 fn ruio_datagrams_in_stream(load: &Load) -> io::Result<f64> {
     let measure = load.measure;
     ruio_runtime()?.block_on(async move {
-        let socket = ruio::net::UdpSocket::bind("127.0.0.1:0")?;
+        let socket = ruio_udp()?;
         let pool = ruio::buf::BufPool::new(256, DATAGRAM_ROOM as u32)?;
         let mut datagrams = socket.recv_from_stream(&pool)?;
-        let filler = Filler::start(load, plain_fd(socket.fd()), socket.local_addr()?)?;
+        let filler = Filler::start(load, socket.local_addr()?)?;
         drain_rate(measure, &filler, async || {
             let datagram = datagrams
                 .next()
@@ -2075,10 +2114,10 @@ fn ruio_datagrams_in_stream(load: &Load) -> io::Result<f64> {
 fn ruio_datagrams_in_without_senders(load: &Load) -> io::Result<f64> {
     let measure = load.measure;
     ruio_runtime()?.block_on(async move {
-        let socket = ruio::net::UdpSocket::bind("127.0.0.1:0")?;
+        let socket = ruio_udp()?;
         let pool = ruio::buf::BufPool::new(256, DATAGRAM_ROOM as u32)?;
         let mut datagrams = socket.recv_stream(&pool);
-        let filler = Filler::start(load, plain_fd(socket.fd()), socket.local_addr()?)?;
+        let filler = Filler::start(load, socket.local_addr()?)?;
         drain_rate(measure, &filler, async || {
             let datagram = datagrams
                 .next()
@@ -2094,8 +2133,8 @@ fn ruio_datagrams_in_without_senders(load: &Load) -> io::Result<f64> {
 fn tokio_datagrams_in(load: &Load) -> io::Result<f64> {
     let measure = load.measure;
     tokio_runtime()?.block_on(async move {
-        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
-        let filler = Filler::start(load, socket.as_raw_fd(), socket.local_addr()?)?;
+        let socket = tokio_udp().await?;
+        let filler = Filler::start(load, socket.local_addr()?)?;
         let mut buf = vec![0; DATAGRAM_ROOM];
         drain_rate(measure, &filler, async || {
             let (len, from) = socket
@@ -2112,8 +2151,8 @@ fn tokio_datagrams_in(load: &Load) -> io::Result<f64> {
 fn tokio_datagrams_in_without_senders(load: &Load) -> io::Result<f64> {
     let measure = load.measure;
     tokio_runtime()?.block_on(async move {
-        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
-        let filler = Filler::start(load, socket.as_raw_fd(), socket.local_addr()?)?;
+        let socket = tokio_udp().await?;
+        let filler = Filler::start(load, socket.local_addr()?)?;
         let mut buf = vec![0; DATAGRAM_ROOM];
         drain_rate(measure, &filler, async || {
             let len = socket.recv(&mut buf).await.expect("the datagram arrives");
@@ -2154,9 +2193,13 @@ fn drain_eventfd(fd: RawFd) {
 /// and reads it.
 fn ruio_readiness(load: &Load) -> io::Result<f64> {
     let measure = load.measure;
-    let event = ruio::io::AsyncFd::new(eventfd()?);
+    let event = eventfd()?;
+    let fd = event.as_raw_fd();
     ruio_runtime()?.block_on(async move {
-        let fd = event.as_raw_fd();
+        let event = ruio::io::AsyncFd::new(event);
+        // A readiness engine registers the descriptor at once, and can fail.
+        #[cfg(not(ruio_uring))]
+        let event = event?;
         Ok(rate(measure, async || {
             signal_eventfd(fd);
             event.readable().await.expect("the eventfd is polled");
@@ -2538,11 +2581,15 @@ fn tokio_sockopt(load: &Load) -> io::Result<f64> {
     })
 }
 
-/// A byte written to the peer and read back from it, on a direct pair.
+/// A byte written to the peer and read back from it, on a direct pair
+/// where the engine has direct descriptors.
 fn ruio_write_read(load: &Load) -> io::Result<f64> {
     let measure = load.measure;
     ruio_runtime()?.block_on(async move {
+        #[cfg(ruio_uring)]
         let (a, b) = ring::ruio_direct_pair().await?;
+        #[cfg(not(ruio_uring))]
+        let (b, a) = ruio_pair().await?;
         let mut buf = Some(Vec::with_capacity(1));
         Ok(rate(measure, async || {
             a.write("x").await.0.expect("the byte is written");
@@ -2789,6 +2836,15 @@ fn mapped() -> Vec<u8> {
     memory
 }
 
+/// Leads a session, in a child between its fork and its exec.
+fn lead_session() -> io::Result<()> {
+    // SAFETY: setsid takes nothing.
+    if unsafe { libc::setsid() } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// `/bin/true` spawned to lead a session and waited for, by a process with
 /// [`MAPPED`] bytes mapped.
 fn ruio_spawn_session(load: &Load) -> io::Result<f64> {
@@ -2796,7 +2852,15 @@ fn ruio_spawn_session(load: &Load) -> io::Result<f64> {
     let _mapped = mapped();
     ruio_runtime()?.block_on(async move {
         let mut command = ruio::process::Command::new("/bin/true");
+        #[cfg(ruio_uring)]
         command.setsid(true);
+        // Only the ring's command leads a session itself: the others take
+        // the hook that tokio's takes, and the fork it costs.
+        #[cfg(not(ruio_uring))]
+        // SAFETY: the hook makes one system call, which a forked child may.
+        unsafe {
+            command.pre_exec(lead_session)
+        };
         Ok(rate(measure, async || {
             let status = command.status().await.expect("the child runs");
             assert!(status.success());
@@ -2810,15 +2874,8 @@ fn tokio_spawn_session(load: &Load) -> io::Result<f64> {
     let _mapped = mapped();
     tokio_runtime()?.block_on(async move {
         let mut command = tokio::process::Command::new("/bin/true");
-        let lead = || {
-            // SAFETY: setsid takes nothing.
-            if unsafe { libc::setsid() } == -1 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        };
         // SAFETY: the hook makes one system call, which a forked child may.
-        unsafe { command.pre_exec(lead) };
+        unsafe { command.pre_exec(lead_session) };
         Ok(rate(measure, async || {
             let status = command.status().await.expect("the child runs");
             assert!(status.success());
@@ -3154,31 +3211,49 @@ fn tokio_round_trip(load: &Load) -> io::Result<f64> {
     })
 }
 
-/// A ruio runtime on a thread of its own, pinned to a CPU, whose ring is
-/// the foreign one, which portable operations polled where no runtime runs
-/// go to, until this is dropped.
-struct ForeignRing {
-    stop: Option<ruio::sync::oneshot::Sender<()>>,
-    thread: Option<thread::JoinHandle<io::Result<()>>>,
+/// Makes the engine of the runtime this is called on the foreign one: its
+/// ring, or its epoll instance.
+#[cfg(ruio_uring)]
+fn set_foreign() -> io::Result<()> {
+    ruio::uring::set_foreign_ring(ruio::handle().ring());
+    Ok(())
 }
 
-impl ForeignRing {
+#[cfg(ruio_epoll)]
+fn set_foreign() -> io::Result<()> {
+    ruio::io::set_foreign_epoll()
+}
+
+/// A ruio runtime on a thread of its own, pinned to a CPU, whose engine is
+/// the foreign one, which what is polled where no runtime runs goes to,
+/// until this is dropped.
+struct ForeignEngine {
+    stop: Option<ruio::sync::oneshot::Sender<()>>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl ForeignEngine {
     fn start(cpu: usize) -> io::Result<Self> {
         let (ready, started) = std_mpsc::channel();
         let (stop, stopped) = ruio::sync::oneshot::channel::<()>();
         let thread = thread::spawn(move || {
             // Not pinned if the host has no such CPU.
             let _ = sys::pin(&[cpu]);
-            ruio_runtime()?.block_on(async move {
-                let _ = ready.send(ruio::handle().ring().clone());
+            let runtime = match ruio_runtime() {
+                Ok(runtime) => runtime,
+                Err(err) => {
+                    let _ = ready.send(Err(err));
+                    return;
+                }
+            };
+            runtime.block_on(async move {
+                let _ = ready.send(set_foreign());
                 let _ = stopped.await;
             });
-            Ok(())
         });
-        let ring = started
+        started
             .recv()
-            .map_err(|_| io::Error::other("the foreign ring's runtime did not start"))?;
-        ruio::uring::set_foreign_ring(&ring);
+            .map_err(|_| io::Error::other("the foreign engine's thread ended"))??;
         Ok(Self {
             stop: Some(stop),
             thread: Some(thread),
@@ -3186,9 +3261,9 @@ impl ForeignRing {
     }
 }
 
-impl Drop for ForeignRing {
+impl Drop for ForeignEngine {
     fn drop(&mut self) {
-        ruio::uring::clear_foreign_ring();
+        clear_foreign();
         drop(self.stop.take());
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -3197,10 +3272,10 @@ impl Drop for ForeignRing {
 }
 
 /// `portable round trip` polled by tokio's current-thread runtime, its waits
-/// on the foreign ring of a ruio runtime on another core.
+/// on the foreign engine, a ruio runtime's on another core.
 fn foreign_round_trip(load: &Load) -> io::Result<f64> {
     let measure = load.measure;
-    let foreign = ForeignRing::start(foreign_cpu(load))?;
+    let foreign = ForeignEngine::start(foreign_cpu(load))?;
     let peers = Peers::start(vec![remote_cpu(load)], serve_echo)?;
     let addr = peers.addr;
     let rate = tokio_runtime()?.block_on(async move {

@@ -23,6 +23,23 @@ pub(crate) fn pin(cpus: &[usize]) -> io::Result<()> {
     check(pinned)
 }
 
+/// A builder of a ruio runtime whose ring, on io_uring, is `entries` deep
+/// and has a table for `files` direct descriptors if the runtime is to have
+/// any. No other engine has either.
+#[cfg(ruio_uring)]
+pub(crate) fn runtime_builder(entries: u32, files: Option<u32>) -> ruio::Builder {
+    let builder = ruio::Runtime::builder().entries(entries);
+    match files {
+        Some(files) => builder.files(files),
+        None => builder,
+    }
+}
+
+#[cfg(not(ruio_uring))]
+pub(crate) fn runtime_builder(_entries: u32, _files: Option<u32>) -> ruio::Builder {
+    ruio::Runtime::builder()
+}
+
 /// Raises the soft limit on open files to the hard limit, for benchmarks
 /// with thousands of connections.
 pub(crate) fn raise_file_limit() -> io::Result<()> {

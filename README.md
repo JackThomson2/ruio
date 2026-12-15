@@ -823,6 +823,7 @@ bash ci/kani.sh    bounded checks for buffer slices, operation ownership and tim
 ci/simulator.sh ios|watchos    the macos job's tests on the iOS or watchOS simulator (a Mac with Xcode)
 cargo run -p ruio-uring --example probe    what the kernel supports
 cargo run --release -p ruio-bench -- echo   the echo benchmark; also http, randread, scale, micro, cold-read
+RUSTFLAGS='--cfg ruio_engine="epoll"' cargo run --release -p ruio-bench -- echo   the same on the epoll engine, less what only a ring runs
 cargo run --release -p ruio-bench -- sync   ruio vs Tokio sync primitives on one CPU, without a scheduler
 cargo run --release -p ruio-bench -- child-pipes   shell first output, 64-byte round trips and bulk stdout/stderr drain
 cargo bench -p ruio-bench --bench mpsc      lossless bounded and unbounded fan-in with one or four producers

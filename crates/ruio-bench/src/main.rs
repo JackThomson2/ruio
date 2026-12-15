@@ -65,6 +65,12 @@
 //! same files, with fresh and reused direct slots, cold and warm. With
 //! `--reuse-paths`, each lane reuses its pathname storage across opens.
 //!
+//! Built for the epoll engine (`RUSTFLAGS='--cfg ruio_engine="epoll"'`), the
+//! benchmarks measure that engine, less what only a ring can run: the echo
+//! server with direct descriptors and its zero-copy sends, the HTTP server
+//! that receives into a pool, `randread`, `tree-scan`, and the rows of
+//! `micro` that say so.
+//!
 //! The server and the load generator also run on their own:
 //!
 //! ```text
@@ -94,6 +100,7 @@ mod child_pipes;
 mod client;
 mod http;
 mod micro;
+#[cfg(ruio_uring)]
 mod randread;
 mod scale;
 mod server;
@@ -154,7 +161,9 @@ fn main() {
         Some("http2") => http(&options, Protocol::Http2),
         Some("http2-server") => http_server(&options, Protocol::Http2),
         Some("http2-client") => http2_client(&options),
+        #[cfg(ruio_uring)]
         Some("randread") => randread::run(&options),
+        #[cfg(ruio_uring)]
         Some("randread-ruio") => randread::run_reader(&options),
         Some("scale") => scale(&options),
         Some("scale-run") => scale_run(&options),
@@ -167,7 +176,12 @@ fn main() {
                 .map_err(|err| err.to_string())
         }
         Some("cold-read") => tree::cold_read(&tree_load(&options)?),
+        #[cfg(ruio_uring)]
         Some("tree-scan") => tree::scan::run(&tree_load(&options)?, options.flag("reuse-paths")),
+        #[cfg(not(ruio_uring))]
+        Some(ring @ ("randread" | "randread-ruio" | "tree-scan")) => {
+            Err(format!("{ring} measures a ring: build for io_uring"))
+        }
         _ => Err(USAGE.to_owned()),
     });
     if let Err(err) = result {
@@ -447,6 +461,9 @@ fn echo_server(options: &Options) -> Result<(), String> {
     let zc_min_bytes = options.optional("zc-min-bytes")?;
     if server == Server::Tokio && zc_min_bytes.is_some() {
         return Err("--zc-min-bytes requires a ruio echo server".into());
+    }
+    if cfg!(not(ruio_uring)) && zc_min_bytes.is_some() {
+        return Err("--zc-min-bytes sends through a ring: build for io_uring".into());
     }
     sys::pin(&[cpu]).map_err(|err| format!("pinning to CPU {cpu}: {err}"))?;
     sys::raise_file_limit().map_err(|err| format!("raising the file limit: {err}"))?;

@@ -32,6 +32,7 @@ use std::time::Instant;
 
 use crate::{median, sys};
 
+#[cfg(ruio_uring)]
 pub(crate) mod scan;
 
 /// What to read, and how.

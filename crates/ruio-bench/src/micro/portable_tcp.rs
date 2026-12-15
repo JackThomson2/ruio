@@ -20,10 +20,16 @@ use ruio::net::{lookup_host, portable::TcpStream};
 use ruio_compat::PortableCompat;
 use tokio::io::AsyncReadExt;
 
-use super::{ForeignRing, TokioReactor, ruio_runtime, tokio_runtime};
+use super::{ForeignEngine, TokioReactor, ruio_runtime, tokio_runtime};
 use crate::sys;
 
 const CHUNK: [u8; 64] = [7; 64];
+
+/// What the build's engine waits on, as the rows name it.
+#[cfg(ruio_uring)]
+const ENGINE: &str = "ring";
+#[cfg(ruio_epoll)]
+const ENGINE: &str = "epoll";
 
 struct Sample {
     elapsed: Duration,
@@ -202,11 +208,11 @@ pub(crate) fn run(cpu: usize, samples: usize) -> io::Result<()> {
     println!("Loopback, CPU {cpu}, {samples} samples per row; 64-byte chunks into 8 KiB.");
     println!("| poller / wait target | operation | p50 (µs) | p99 (µs) | first poll pending |");
     println!("|---|---|---:|---:|---:|");
-    ruio_runtime()?.block_on(measure("worker / ring", samples))?;
+    ruio_runtime()?.block_on(measure(&format!("worker / {ENGINE}"), samples))?;
     let tokio = tokio_runtime()?;
     {
-        let _ring = ForeignRing::start(cpu + 2)?;
-        tokio.block_on(measure("off-worker / foreign ring", samples))?;
+        let _foreign = ForeignEngine::start(cpu + 2)?;
+        tokio.block_on(measure(&format!("off-worker / foreign {ENGINE}"), samples))?;
     }
     let _reactor = TokioReactor::set();
     tokio.block_on(measure("off-worker / Tokio reactor", samples))

@@ -49,7 +49,9 @@ pub(crate) enum HttpServer {
     /// ruio, hyper's I/O going through `ruio_compat::Compat`, which has
     /// hyper's traits, each connection receiving into a buffer of its own.
     Ruio,
-    /// The same, with the connections receiving into a shared pool.
+    /// The same, with the connections receiving into a shared pool, as
+    /// the ring's `Compat` can.
+    #[cfg(ruio_uring)]
     RuioPool,
     /// tokio's current-thread runtime, with `TokioIo`.
     Tokio,
@@ -57,13 +59,18 @@ pub(crate) enum HttpServer {
 
 impl HttpServer {
     /// Every server, in the order they are run and reported in.
-    pub(crate) const ALL: &[HttpServer] =
-        &[HttpServer::Tokio, HttpServer::Ruio, HttpServer::RuioPool];
+    pub(crate) const ALL: &[HttpServer] = &[
+        HttpServer::Tokio,
+        HttpServer::Ruio,
+        #[cfg(ruio_uring)]
+        HttpServer::RuioPool,
+    ];
 
     /// What the server goes by, on the command line and in the tables.
     pub(crate) const fn name(self) -> &'static str {
         match self {
             HttpServer::Ruio => "ruio",
+            #[cfg(ruio_uring)]
             HttpServer::RuioPool => "ruio-pool",
             HttpServer::Tokio => "tokio",
         }
@@ -93,6 +100,10 @@ async fn hello(_: Request<Incoming>) -> Result<Response<Full<Bytes>>, Infallible
 
 /// Runs `server` on `addr`, speaking `protocol`, until the process is
 /// killed. `buffers` sizes ruio's pool.
+#[cfg_attr(
+    not(ruio_uring),
+    expect(unused_variables, reason = "no server but the ring's has a pool")
+)]
 pub(crate) fn run(
     server: HttpServer,
     protocol: Protocol,
@@ -101,14 +112,29 @@ pub(crate) fn run(
 ) -> io::Result<()> {
     match server {
         HttpServer::Ruio => ruio(protocol, addr, None),
+        #[cfg(ruio_uring)]
         HttpServer::RuioPool => ruio(protocol, addr, Some(buffers)),
         HttpServer::Tokio => tokio(protocol, addr),
     }
 }
 
+/// hyper's I/O on a connection, which receives into `pool` if the server
+/// has one.
+#[cfg(ruio_uring)]
+fn adapt(stream: ruio::net::TcpStream, pool: Option<&BufPool>) -> Compat<ruio::net::TcpStream> {
+    match pool {
+        Some(pool) => Compat::with_pool(pool, stream),
+        None => Compat::new(stream),
+    }
+}
+
+#[cfg(not(ruio_uring))]
+fn adapt(stream: ruio::net::TcpStream, _pool: Option<&BufPool>) -> Compat<ruio::net::TcpStream> {
+    Compat::new(stream)
+}
+
 fn ruio(protocol: Protocol, addr: SocketAddr, buffers: Option<u16>) -> io::Result<()> {
-    ruio::Runtime::builder()
-        .entries(4096)
+    sys::runtime_builder(4096, None)
         .build()?
         .block_on(async move {
             let listener = ruio::net::TcpListener::bind(addr)?;
@@ -125,10 +151,7 @@ fn ruio(protocol: Protocol, addr: SocketAddr, buffers: Option<u16>) -> io::Resul
                         continue;
                     }
                 };
-                let io = match &pool {
-                    Some(pool) => Compat::with_pool(pool, stream),
-                    None => Compat::new(stream),
-                };
+                let io = adapt(stream, pool.as_ref());
                 match protocol {
                     Protocol::Http1 => {
                         let connection =

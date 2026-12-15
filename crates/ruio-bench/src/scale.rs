@@ -50,7 +50,8 @@ impl Load {
 
 /// Round trips per second of the cores together, on ruio.
 pub(crate) fn ruio(load: Load) -> io::Result<f64> {
-    let cores = ruio::Cores::first(load.cores)?.builder(ruio::Runtime::builder().entries(1024));
+    let builder = sys::runtime_builder(1024, None);
+    let cores = ruio::Cores::first(load.cores)?.builder(builder);
     // Every core's runtime is ready before any core starts.
     let counts = cores.run(|_| ruio_core(load))?;
     load.rate(counts)

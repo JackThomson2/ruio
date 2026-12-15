@@ -722,6 +722,7 @@ dependencies = [
  "hyper-util",
  "libc",
  "ruio",
+ "ruio-build",
  "ruio-compat",
  "ruio-sync",
  "tokio",

@@ -18,7 +18,7 @@ use ruio::uring::PortableOp;
 use ruio::uring::ops::Nop;
 
 use super::{
-    ForeignRing, Load, Named, drain_eventfd, eventfd, foreign_cpu, rate, remote_cpu, ruio_relay,
+    ForeignEngine, Load, Named, drain_eventfd, eventfd, foreign_cpu, rate, remote_cpu, ruio_relay,
     ruio_runtime, ruio_toggle_nodelay, signal_eventfd, tokio_pair, tokio_runtime,
 };
 use crate::sys;
@@ -350,7 +350,7 @@ fn block_on_plain<F: Future>(future: F) -> F::Output {
 /// runtime, through the foreign ring of a runtime on another core.
 pub(super) fn foreign_nop(load: &Load) -> io::Result<f64> {
     let measure = load.measure;
-    let foreign = ForeignRing::start(foreign_cpu(load))?;
+    let foreign = ForeignEngine::start(foreign_cpu(load))?;
     let rate = block_on_plain(rate(measure, async || {
         PortableOp::new(Nop).await.expect("the no-op completes");
     }));
