@@ -1,8 +1,10 @@
 //! The process setup a fair benchmark needs: CPU pinning, enough file
-//! descriptors, `TCP_NODELAY`, and receive buffers.
+//! descriptors, `TCP_NODELAY`, receive buffers, and listeners that queue as
+//! many connections on either runtime.
 
 use std::io;
 use std::mem;
+use std::net::SocketAddr;
 use std::os::fd::RawFd;
 use std::ptr;
 
@@ -53,6 +55,31 @@ pub(crate) fn set_nodelay(fd: RawFd) -> io::Result<()> {
     })
 }
 
+/// The connections a server's listener asks the kernel to queue for it: as
+/// many as ruio's listeners ask for.
+const BACKLOG: u32 = 1024;
+
+/// A listener on `addr` for a server on tokio, made on its runtime: with
+/// [`BACKLOG`], where `tokio::net::TcpListener::bind` asks for 128, and with
+/// `TCP_NODELAY`, which its connections inherit (see [`set_nodelay`]).
+///
+/// With 128, the kernel turns away what a load of a thousand connections or
+/// more makes while the server has that many yet to accept, and each such
+/// connection tries again a second later, or two, or four: the server is
+/// measured the same once they are all there, but the run takes that much
+/// longer to start.
+pub(crate) fn tokio_listener(addr: SocketAddr) -> io::Result<tokio::net::TcpListener> {
+    let socket = match addr {
+        SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4()?,
+        SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6()?,
+    };
+    // As `TcpListener::bind` does.
+    socket.set_reuseaddr(true)?;
+    socket.set_nodelay(true)?;
+    socket.bind(addr)?;
+    socket.listen(BACKLOG)
+}
+
 /// Sets a socket's receive buffer to `bytes` (`SO_RCVBUF`), which the kernel
 /// caps at what the host allows a socket, `net.core.rmem_max`.
 pub(crate) fn set_receive_buffer(fd: RawFd, bytes: usize) -> io::Result<()> {
@@ -98,7 +125,45 @@ pub(crate) fn parse_cpus(list: &str) -> Result<Vec<usize>, String> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::fd::AsRawFd;
+
     use super::*;
+
+    /// How many connections the kernel queues for a listening socket: what
+    /// it made of the backlog the socket was listened on with.
+    fn queued(listener: &impl AsRawFd) -> io::Result<u32> {
+        // SAFETY: all zeroes is a `tcp_info` for the kernel to fill.
+        let mut info: libc::tcp_info = unsafe { mem::zeroed() };
+        let mut len = size_of::<libc::tcp_info>() as libc::socklen_t;
+        // SAFETY: `getsockopt` writes one `tcp_info`, of `len` bytes.
+        check(unsafe {
+            libc::getsockopt(
+                listener.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_INFO,
+                ptr::from_mut(&mut info).cast(),
+                &mut len,
+            )
+        })?;
+        // Of a listening socket this is how many connections may wait to be
+        // accepted, as `tcpi_unacked` is how many do.
+        Ok(info.tcpi_sacked)
+    }
+
+    /// A load's connections find as much room at tokio's servers as at
+    /// ruio's, whatever ruio's listeners ask for.
+    #[test]
+    fn tokios_listener_queues_as_many_connections_as_ruios() -> io::Result<()> {
+        let addr = SocketAddr::from(([127, 0, 0, 1], 0));
+        let ruio = ruio::Runtime::new()?
+            .block_on(async { queued(&ruio::net::TcpListener::bind(addr)?) })?;
+        let tokio = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()?
+            .block_on(async { queued(&tokio_listener(addr)?) })?;
+        assert_eq!(tokio, ruio);
+        Ok(())
+    }
 
     #[test]
     fn cpu_lists_parse() {

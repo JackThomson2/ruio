@@ -2758,8 +2758,8 @@ performance or efficiency core.
   left. A send cut short part of the way reports the bytes it sent rather
   than `ECANCELED`; the next request, with no time left, is what fails with
   `TimedOut`, and the buffer still comes back.
-- Listeners bind with a backlog of 1024, as tokio's do, instead of the
-  standard library's 128, which a burst of clients overflows. On request
+- Listeners bind with a backlog of 1024 instead of the 128 of the standard
+  library's and of tokio's, which a burst of clients overflows. On request
   (`set_direct`) they accept direct descriptors, whose options and
   addresses cost a little more to reach, as the next item says. When the
   file table is full the kernel closes the connection it could not install
@@ -3689,6 +3689,18 @@ with a budget of 50 µs, 96k round trips a second with 64 B messages
 (2.05×, 99th percentile 13 µs against 29), 90k with 1 KiB (2.04×, 15 against
 30), 45k with 16 KiB (1.44×, 29 against 41) and 21k with 64 KiB (1.22×, 52
 against 75); with 16 connections nothing changes, the server being busy.
+
+The listeners' backlog decides how long a run with many connections takes to
+begin, not what it measures. tokio's servers ask for ruio's 1024, through a
+`TcpSocket`: `tokio::net::TcpListener::bind` asks for 128, as the standard
+library does, and of 10,000 connections made a hundred at a time the kernel
+then turned away between 1,100 and 1,500, and of 1,024 between 100 and 200,
+each to try again one, two or four seconds later. Runs with 10,000 took 3 to
+22 seconds longer to begin and those with 1,024 one, and measured the same
+once every connection was there: the rates within 1% and the 99th
+percentiles within 4%. With 1024 tokio's listener still turns away some 450
+of 10,000, which come faster than its loop accepts them, where ruio's turns
+away none.
 
 Loaded, both servers spend 95% or more of their CPU in the kernel: over
 loopback a server's CPU runs the transmit path of every echo and the receive

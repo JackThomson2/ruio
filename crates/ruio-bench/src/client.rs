@@ -79,8 +79,11 @@ pub(crate) fn run(addr: SocketAddr, load: Load) -> io::Result<Measurement> {
         .enable_io()
         .build()?;
     runtime.block_on(async move {
-        // A hundred connections at a time, so that the server's backlog
-        // never overflows, which would stall a connection for a second.
+        // A hundred connections at a time, to spare the server's backlog. A
+        // connection is made, as far as its client can tell, before the
+        // server accepts it, so this bounds how fast they come and not how
+        // many wait: a listener that queues too few still turns some away,
+        // each of which tries again a second or more later.
         let permits = Arc::new(Semaphore::new(100));
         let connects: Vec<_> = (0..load.connections)
             .map(|_| {

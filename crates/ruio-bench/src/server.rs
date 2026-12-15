@@ -142,9 +142,7 @@ fn tokio(addr: SocketAddr) -> io::Result<()> {
         .enable_io()
         .build()?;
     runtime.block_on(async move {
-        let listener = tokio::net::TcpListener::bind(addr).await?;
-        sys::set_nodelay(listener.as_raw_fd())?;
-        serve_tokio(listener).await;
+        serve_tokio(sys::tokio_listener(addr)?).await;
         Ok(())
     })
 }

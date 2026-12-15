@@ -144,8 +144,7 @@ pub(crate) fn tokio(load: Load) -> io::Result<f64> {
 }
 
 async fn tokio_core(load: Load) -> io::Result<u64> {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    sys::set_nodelay(listener.as_raw_fd())?;
+    let listener = sys::tokio_listener(SocketAddr::from(([127, 0, 0, 1], 0)))?;
     let addr = listener.local_addr()?;
     let server = tokio::spawn(server::serve_tokio(listener));
     let from = Instant::now() + load.warmup;

@@ -156,8 +156,7 @@ fn tokio(protocol: Protocol, addr: SocketAddr) -> io::Result<()> {
         .enable_io()
         .build()?;
     runtime.block_on(async move {
-        let listener = tokio::net::TcpListener::bind(addr).await?;
-        sys::set_nodelay(listener.as_raw_fd())?;
+        let listener = sys::tokio_listener(addr)?;
         loop {
             let stream = match listener.accept().await {
                 Ok((stream, _)) => stream,
