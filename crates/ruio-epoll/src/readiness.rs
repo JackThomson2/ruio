@@ -503,6 +503,16 @@ impl Registration {
         self.0.watch.handle.is_current()
     }
 
+    /// Whether the last turn of this registration's engine, a submit or a
+    /// park, delivered reports of more than one descriptor: a measure of
+    /// the load on the thread. A thread that waits on one peer at a time,
+    /// as a single connection's does, sees one descriptor a turn, in
+    /// whichever of its directions; a loaded one sees several.
+    #[inline]
+    pub fn reported_several_last_turn(&self) -> bool {
+        self.0.watch.handle.reported_several_last_turn()
+    }
+
     /// Waits for a read to be worth retrying (including at the end of the
     /// stream or on a socket error) from the first poll on, whatever
     /// readiness was known before.

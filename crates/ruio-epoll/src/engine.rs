@@ -81,6 +81,8 @@ pub(crate) struct Inner {
     /// turn has delivered yet, a direction of one at a time. Nested turns
     /// share it.
     ready: RefCell<VecDeque<Report>>,
+    /// Whether the last turn delivered reports of more than one descriptor.
+    several: Cell<bool>,
 }
 
 /// The half of an engine that threads other than its own may use, for the
@@ -179,21 +181,26 @@ impl Inner {
 
     /// Delivers the reports taken, one at a time: a waker that is not the
     /// executor's is the task's own code, which may turn the engine again,
-    /// and that turn then finds the rest.
+    /// and that turn then finds the rest. Notes whether they are of more
+    /// than one descriptor.
     fn deliver(&self) {
         // No more than are there now, so that wakers that have more taken
         // cannot hold the turn.
         let taken = self.ready.borrow().len();
+        let mut first = None;
+        let mut several = false;
         for _ in 0..taken {
             let Some(report) = self.ready.borrow_mut().pop_front() else {
-                return;
+                break;
             };
+            several |= *first.get_or_insert(report.key()) != report.key();
             if report.key() & PORTABLE != 0 {
                 self.shared.portable.deliver(report);
             } else if let Some(waker) = self.sources.deliver(report) {
                 waker.wake();
             }
         }
+        self.several.set(several);
     }
 
     /// Looks at the instance and delivers what it and the looks before it
@@ -382,6 +389,7 @@ impl Build for Builder {
                 timers: WakeTimers::default(),
                 sources: Sources::default(),
                 ready: RefCell::default(),
+                several: Cell::new(false),
             }),
         })
     }
@@ -435,6 +443,13 @@ impl Handle {
         self.0
             .upgrade()
             .is_some_and(|inner| CURRENT.try_with(Cell::get) == Ok(inner.id))
+    }
+
+    /// Whether the last turn of the handle's engine delivered reports of
+    /// more than one descriptor: not once the engine has gone.
+    #[inline]
+    pub(crate) fn reported_several_last_turn(&self) -> bool {
+        self.0.upgrade().is_some_and(|inner| inner.several.get())
     }
 
     /// The handle's engine, if it is still there.

@@ -203,6 +203,40 @@ fn readiness_reported_without_a_wait_is_kept() {
     assert!(is_ready(&mut reg.ready(Interest::Readable)));
 }
 
+/// What a turn says of the load on its thread is whether it had something
+/// to report of more than one descriptor, in however many directions each.
+#[test]
+fn a_turn_tells_one_descriptor_from_several() {
+    let (engine, socket, mut peer) = setup();
+    let (other, mut others_peer) = UnixStream::pair().unwrap();
+    other.set_nonblocking(true).unwrap();
+    let reg = engine.handle().register_owned(socket.into()).unwrap();
+    let other = engine.handle().register_owned(other.into()).unwrap();
+    assert!(!reg.reported_several_last_turn());
+
+    // One descriptor, with room to write and something to read.
+    let (mut read, mut write) = (reg.readable(), reg.writable());
+    assert!(poll(&mut read, Waker::noop()).is_pending());
+    assert!(poll(&mut write, Waker::noop()).is_pending());
+    peer.write_all(b"x").unwrap();
+    engine.park(Some(LIMIT)).unwrap();
+    assert!(is_ready(&mut read) && is_ready(&mut write));
+    assert!(!reg.reported_several_last_turn());
+
+    // Two descriptors in one turn.
+    let (mut read, mut others_read) = (reg.readable(), other.readable());
+    assert!(poll(&mut read, Waker::noop()).is_pending());
+    assert!(poll(&mut others_read, Waker::noop()).is_pending());
+    others_peer.write_all(b"y").unwrap();
+    engine.park(Some(LIMIT)).unwrap();
+    assert!(is_ready(&mut read) && is_ready(&mut others_read));
+    assert!(other.reported_several_last_turn());
+
+    // A turn that finds nothing.
+    engine.submit().unwrap();
+    assert!(!reg.reported_several_last_turn());
+}
+
 /// The instance reports a direction once as it becomes ready, so a level
 /// wait for one it has reported already has the kernel look again.
 #[test]

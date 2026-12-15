@@ -267,6 +267,79 @@ async fn what_has_arrived_is_taken_from_a_stream_without_waiting() -> io::Result
     Ok(())
 }
 
+/// Has the engine watch a stream that has nothing, by a wait that ends
+/// without it, so that what is then sent comes with a turn of the engine.
+#[cfg(ruio_epoll)]
+async fn watch(stream: &mut ruio::net::RecvStream<'_>) {
+    let waited = ruio::time::timeout(Duration::from_millis(10), stream.next()).await;
+    assert!(waited.is_err(), "nothing has been sent");
+}
+
+/// While the thread waits on one peer at a time, which a turn that reports
+/// one descriptor tells, the task is left to answer what an item brought
+/// before the stream reads on: the first probe after the item finds
+/// nothing, and the next has the rest.
+#[cfg(ruio_epoll)]
+#[ruio::test]
+async fn an_idle_thread_takes_a_message_a_read_at_a_time() -> io::Result<()> {
+    let (_listener, client, server) = pair().await?;
+    let pool = BufPool::new(8, 16)?;
+    let mut arriving = server.recv_stream(&pool);
+    watch(&mut arriving).await;
+    within(client.write_all(pattern(40))).await.0?;
+    let first = within(arriving.next()).await.expect("the first of it")?;
+    assert_eq!(first.len(), 16);
+    assert!(arriving.next_ready().is_none());
+    let rest = arriving.next_ready().expect("the rest")?;
+    assert_eq!(rest.len(), 24);
+    Ok(())
+}
+
+/// A wait that found nothing after an item has made the read that the
+/// stream would hold back for, so what comes later is there for the first
+/// probe.
+#[cfg(ruio_epoll)]
+#[ruio::test]
+async fn nothing_is_held_back_once_a_read_has_found_nothing() -> io::Result<()> {
+    let (_listener, client, server) = pair().await?;
+    let pool = BufPool::new(8, 16)?;
+    let mut arriving = server.recv_stream(&pool);
+    watch(&mut arriving).await;
+    // A message that just fills a buffer: the stream cannot tell that it
+    // has it all.
+    within(client.write_all(pattern(16))).await.0?;
+    let whole = within(arriving.next()).await.expect("the message")?;
+    assert_eq!(whole.len(), 16);
+    watch(&mut arriving).await;
+    within(client.write_all(pattern(5))).await.0?;
+    // A turn of the engine, which reports the stream.
+    ruio::time::sleep(Duration::from_millis(10)).await;
+    let more = arriving.next_ready().expect("what came later")?;
+    assert_eq!(more.len(), 5);
+    Ok(())
+}
+
+/// Under load, which a turn that reports two descriptors tells, the probe
+/// after an item takes what has arrived, for one answer to all of it.
+#[cfg(ruio_epoll)]
+#[ruio::test]
+async fn a_loaded_thread_gathers_what_has_arrived() -> io::Result<()> {
+    let (_listener, client, server) = pair().await?;
+    let (_others_listener, others_client, other) = pair().await?;
+    let pool = BufPool::new(8, 16)?;
+    let mut arriving = server.recv_stream(&pool);
+    let mut others = other.recv_stream(&pool);
+    watch(&mut arriving).await;
+    watch(&mut others).await;
+    within(others_client.write_all(pattern(8))).await.0?;
+    within(client.write_all(pattern(40))).await.0?;
+    let first = within(arriving.next()).await.expect("the first of it")?;
+    assert_eq!(first.len(), 16);
+    let rest = arriving.next_ready().expect("the rest, at once")?;
+    assert_eq!(rest.len(), 24);
+    Ok(())
+}
+
 #[ruio::test]
 async fn several_buffers_are_written_as_one() -> io::Result<()> {
     let (_listener, client, server) = pair().await?;

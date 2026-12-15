@@ -1726,6 +1726,30 @@ does kqueue's, so that hyper and rustls run there too. Park runs no I/O.
   with one lease and doubles the next `readv` batch after a full read,
   up to half the pool or sixteen buffers. A short read or `WouldBlock`
   takes it back to one.
+  While the thread waits on one peer at a time, which a turn of the
+  engine that reports one descriptor at most tells
+  (`Registration::reported_several_last_turn`), the stream's
+  `next_ready` finds nothing the first time it is asked after an item. A
+  task that gathers what has arrived before it answers, as an echo does,
+  then answers each read as it comes: its peer, which is waiting,
+  receives the first of the answer while the rest of its message is
+  read, and a read that would block comes after an answer that is whole,
+  not before it. That is tokio's echo, which writes back each read, and
+  what io_uring's stream gets by asking for a buffer less than a message
+  while its thread is quiet. One connection echoing over loopback (see
+  [TCP echo](#tcp-echo)) gains 7% with 16 KiB messages, 17% with 32 KiB,
+  23% with 64 KiB and 11% with 128 KiB. Against tokio's rate, which
+  itself moves by up to 5% from one sitting to the next, it ran at 0.94×
+  to 0.99×, 0.86×, 0.75× and 1.17×, and runs at 1.00× to 1.05×, 1.01×,
+  0.92× to 0.94× and 1.30×. Messages that fit a buffer are as they were,
+  since a short read tells the stream that it has all there is. A
+  message of 256 KiB, which goes back in five sends where it went in one
+  or two, loses 4% (1.36× to 1.30×), and one of 1 MiB as much (2.10× to
+  2.02×). Under load, which a turn that reports more descriptors tells,
+  `next_ready` gathers as it did, as each send then costs the kernel a
+  transmit and the peer a wake for nothing: with 2 to 1,024 connections
+  the rates are within 1% of what they were, or above. Kqueue's stream,
+  whose first read takes what is queued, is as it was.
   UDP compiles from the same source, over Linux's half of what
   Darwin's has. `recvmmsg` and `sendmmsg` take the batches that
   `recvmsg_x` and `sendmsg_x` take there, and `SO_REUSEPORT` is all of

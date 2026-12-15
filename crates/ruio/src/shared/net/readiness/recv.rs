@@ -1,6 +1,8 @@
 use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::io;
+#[cfg(ruio_epoll)]
+use std::mem;
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, AsRawFd};
 use std::pin::Pin;
@@ -56,6 +58,11 @@ impl<'a> RecvStream<'a> {
     }
 
     /// Takes the next item without waiting or registering interest in it.
+    ///
+    /// On epoll a byte stream has none the first time it is asked after an
+    /// item, while the thread waits on one peer at a time: the task answers
+    /// what it has, and what else has arrived is there the next time it
+    /// asks, or waits. Under load the items come as long as there is data.
     pub fn next_ready(&mut self) -> Option<io::Result<BufBundle>> {
         self.0.next_ready()
     }
@@ -211,6 +218,11 @@ struct Receiver<'a, R: Receive> {
     /// The receives in a row that have found data, since one last would
     /// block.
     run: u8,
+    /// Whether the task has an item of a byte stream's whose read left
+    /// more to find, and nothing has looked for it since: the item to hold
+    /// back for; see [`holds_back`](Self::holds_back).
+    #[cfg(ruio_epoll)]
+    handed: bool,
     ended: bool,
 }
 
@@ -226,6 +238,8 @@ impl<'a, R: Receive> Receiver<'a, R> {
             batch_limit: 1,
             max_stream_bufs,
             run: 0,
+            #[cfg(ruio_epoll)]
+            handed: false,
             ended: false,
         }
     }
@@ -347,6 +361,7 @@ impl<'a, R: Receive> Receiver<'a, R> {
                     #[cfg(ruio_epoll)]
                     if let Input::Stream(_) = self.input {
                         self.batch_limit = 1;
+                        self.handed = false;
                     }
                     let registration = self.input.registration();
                     registration.clear_ready(Interest::Readable);
@@ -360,11 +375,13 @@ impl<'a, R: Receive> Receiver<'a, R> {
                     // and go back to a single recv as soon as we drain it.
                     #[cfg(ruio_epoll)]
                     if let Input::Stream(registration) = self.input {
-                        self.batch_limit = if registration.is_ready(Interest::Readable) {
+                        let more = registration.is_ready(Interest::Readable);
+                        self.batch_limit = if more {
                             (self.batch_limit * 2).min(self.max_stream_bufs)
                         } else {
                             1
                         };
+                        self.handed = more;
                     }
                     self.run = self.run.saturating_add(1);
                     self.wait = None;
@@ -387,7 +404,29 @@ impl<'a, R: Receive> Receiver<'a, R> {
         Poll::Ready(result.transpose())
     }
 
+    /// Whether a probe leaves a byte stream's socket alone, as the first
+    /// after an item does while the thread waits on one peer at a time,
+    /// which the engine's last turn reporting one descriptor tells. The
+    /// task then has what the item brought to answer with before it comes
+    /// for more: its peer, which waits for the answer, receives the first
+    /// of it while the rest of the message is read, and no read that would
+    /// block is made ahead of an answer that is whole. Under load the
+    /// probe gathers what has arrived, for one answer to take all of it:
+    /// each send costs the kernel a transmit and the peer a wake-up, which
+    /// pay only while the thread would otherwise wait for the peer.
+    ///
+    /// Kqueue, whose filter says how much is queued, reads a message whole
+    /// where it fits a batch, and has no parts of it to hold back between.
+    #[cfg(ruio_epoll)]
+    fn holds_back(&mut self) -> bool {
+        mem::take(&mut self.handed) && !self.input.registration().reported_several_last_turn()
+    }
+
     fn next_ready(&mut self) -> Option<io::Result<R::Item>> {
+        #[cfg(ruio_epoll)]
+        if self.holds_back() {
+            return None;
+        }
         match self.step(None) {
             Poll::Ready(item) => item,
             Poll::Pending => None,
