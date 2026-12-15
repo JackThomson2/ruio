@@ -1,6 +1,7 @@
 //! Random reads with direct I/O: ruio's reader, and fio's for comparison.
 
 use std::cell::Cell;
+use std::env;
 use std::fs;
 use std::io::{self, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -12,7 +13,7 @@ use ruio::buf::{AlignedBuf, FixedBuffers};
 use ruio::fs::{File, OpenOptions};
 use ruio::time::sleep;
 
-use crate::sys;
+use crate::{Options, median, sys, thousands};
 
 /// What to read, and how.
 #[derive(Clone, Debug)]
@@ -30,6 +31,103 @@ pub(crate) struct Load {
     /// Whether the reads are polled: ruio's on its polled ring, and fio's
     /// with `hipri`, both `IORING_SETUP_IOPOLL`.
     pub(crate) polled: bool,
+}
+
+/// The load of a random-read run, from the options.
+fn read_load(options: &Options, depth: usize) -> Result<Load, String> {
+    Ok(Load {
+        path: options.positional::<String>(0, "path")?.into(),
+        depth,
+        block: options.get("block", 4096)?,
+        warmup: options.duration("warmup", 1.0)?,
+        measure: options.duration("seconds", 5.0)?,
+        cpu: options.get("cpu", 0)?,
+        polled: options.flag("polled"),
+    })
+}
+
+/// Compares ruio's random reads with fio's, each in a process of its own on
+/// the same CPU, run by run in turns, for each queue depth; polled on both
+/// sides with `--polled`.
+pub(crate) fn run(options: &Options) -> Result<(), String> {
+    let exe = env::current_exe().map_err(|err| err.to_string())?;
+    let fio: String = options.get("fio", "fio".to_owned())?;
+    let runs: usize = options.get("runs", 3)?;
+    let depths: String = options.get("depths", "1,4,16,32,64,128".to_owned())?;
+    let depths = sys::parse_cpus(&depths)?;
+    let load = read_load(options, 1)?;
+    check_direct_io(&load.path, load.block)
+        .map_err(|err| format!("{} does not take direct I/O: {err}", load.path.display()))?;
+    let (how, fio_column, ruio_column) = if load.polled {
+        ("direct and polled", "fio --hipri", "ruio polled")
+    } else {
+        ("direct", "fio", "ruio")
+    };
+    println!(
+        "{} B random reads of {}, {how}, on CPU {}: reads per second, medians of {runs} runs.",
+        load.block,
+        load.path.display(),
+        load.cpu
+    );
+    println!();
+    println!("| depth | {fio_column} | {ruio_column} |");
+    println!("|---:|---:|---:|");
+    for depth in depths {
+        let load = read_load(options, depth)?;
+        let (mut fio_runs, mut ruio_runs) = (Vec::new(), Vec::new());
+        for round in 1..=runs {
+            eprintln!("depth {depth}, run {round}");
+            fio_runs.push(self::fio(&fio, &load)?);
+            ruio_runs.push(read_child(&exe, &load)?);
+        }
+        let (fio, ruio) = (median(fio_runs.into_iter()), median(ruio_runs.into_iter()));
+        println!(
+            "| {depth} | {} | {} ({:.2}x) |",
+            thousands(fio),
+            thousands(ruio),
+            ruio / fio
+        );
+    }
+    Ok(())
+}
+
+/// Runs ruio's reader in a process of its own, and returns its rate.
+fn read_child(exe: &Path, load: &Load) -> Result<f64, String> {
+    let mut reader = Command::new(exe);
+    reader
+        .arg("randread-ruio")
+        .arg(&load.path)
+        .args(["--depth", &load.depth.to_string()])
+        .args(["--block", &load.block.to_string()])
+        .args(["--warmup", &load.warmup.as_secs_f64().to_string()])
+        .args(["--seconds", &load.measure.as_secs_f64().to_string()])
+        .args(["--cpu", &load.cpu.to_string()]);
+    if load.polled {
+        reader.arg("--polled");
+    }
+    let output = reader
+        .output()
+        .map_err(|err| format!("could not run the reader: {err}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    stdout
+        .trim()
+        .strip_prefix("rate=")
+        .and_then(|rate| rate.parse().ok())
+        .ok_or_else(|| {
+            format!(
+                "the reader failed: {}{}",
+                stdout,
+                String::from_utf8_lossy(&output.stderr)
+            )
+        })
+}
+
+/// Reads with ruio in this process, for [`run`], and prints the rate.
+pub(crate) fn run_reader(options: &Options) -> Result<(), String> {
+    let load = read_load(options, options.get("depth", 32)?)?;
+    let rate = ruio(&load).map_err(|err| err.to_string())?;
+    println!("rate={rate:.0}");
+    Ok(())
 }
 
 /// The size of the file or device at `path`.
