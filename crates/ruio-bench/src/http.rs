@@ -22,7 +22,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use ruio::buf::BufPool;
 use ruio_compat::{Compat, Executor};
 
-use crate::sys;
+use crate::{server, sys};
 
 /// What every response says.
 pub(crate) const BODY: &[u8] = b"Hello, World!";
@@ -56,32 +56,31 @@ pub(crate) enum HttpServer {
 }
 
 impl HttpServer {
-    pub(crate) const ALL: [HttpServer; 3] =
-        [HttpServer::Tokio, HttpServer::Ruio, HttpServer::RuioPool];
+    /// Every server, in the order they are run and reported in.
+    pub(crate) const ALL: &[HttpServer] =
+        &[HttpServer::Tokio, HttpServer::Ruio, HttpServer::RuioPool];
+
+    /// What the server goes by, on the command line and in the tables.
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            HttpServer::Ruio => "ruio",
+            HttpServer::RuioPool => "ruio-pool",
+            HttpServer::Tokio => "tokio",
+        }
+    }
 }
 
 impl FromStr for HttpServer {
     type Err = String;
 
     fn from_str(name: &str) -> Result<Self, String> {
-        match name {
-            "ruio" => Ok(HttpServer::Ruio),
-            "ruio-pool" => Ok(HttpServer::RuioPool),
-            "tokio" => Ok(HttpServer::Tokio),
-            _ => Err(format!(
-                "unknown server {name:?}; try ruio, ruio-pool or tokio"
-            )),
-        }
+        server::named(Self::ALL, Self::name, name)
     }
 }
 
 impl fmt::Display for HttpServer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            HttpServer::Ruio => "ruio",
-            HttpServer::RuioPool => "ruio-pool",
-            HttpServer::Tokio => "tokio",
-        })
+        f.write_str(self.name())
     }
 }
 

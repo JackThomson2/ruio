@@ -33,31 +33,44 @@ pub(crate) enum Server {
 }
 
 impl Server {
-    pub(crate) const ALL: [Server; 3] = [Server::Tokio, Server::Ruio, Server::RuioDirect];
+    /// Every server, in the order they are run and reported in.
+    pub(crate) const ALL: &[Server] = &[Server::Tokio, Server::Ruio, Server::RuioDirect];
+
+    /// What the server goes by, on the command line and in the tables.
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Server::Ruio => "ruio",
+            Server::RuioDirect => "ruio-direct",
+            Server::Tokio => "tokio",
+        }
+    }
+}
+
+/// The one of `all` that `name_of` gives `name`, or an error that names
+/// them all.
+pub(crate) fn named<S: Copy>(
+    all: &[S],
+    name_of: fn(S) -> &'static str,
+    name: &str,
+) -> Result<S, String> {
+    let found = all.iter().copied().find(|&server| name_of(server) == name);
+    found.ok_or_else(|| {
+        let names: Vec<_> = all.iter().map(|&server| name_of(server)).collect();
+        format!("unknown server {name:?}; try {}", names.join(", "))
+    })
 }
 
 impl FromStr for Server {
     type Err = String;
 
     fn from_str(name: &str) -> Result<Self, String> {
-        match name {
-            "ruio" => Ok(Server::Ruio),
-            "ruio-direct" => Ok(Server::RuioDirect),
-            "tokio" => Ok(Server::Tokio),
-            _ => Err(format!(
-                "unknown server {name:?}; try ruio, ruio-direct or tokio"
-            )),
-        }
+        named(Self::ALL, Self::name, name)
     }
 }
 
 impl fmt::Display for Server {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Server::Ruio => "ruio",
-            Server::RuioDirect => "ruio-direct",
-            Server::Tokio => "tokio",
-        })
+        f.write_str(self.name())
     }
 }
 

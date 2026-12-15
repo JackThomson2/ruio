@@ -708,12 +708,12 @@ fn echo(options: &Options) -> Result<(), String> {
         // host does falls on all of them alike.
         let mut samples: Vec<Vec<Row>> = Server::ALL.iter().map(|_| Vec::new()).collect();
         for round in 1..=runs {
-            for (server, samples) in Server::ALL.into_iter().zip(&mut samples) {
+            for (server, samples) in Server::ALL.iter().zip(&mut samples) {
                 eprintln!("{server}: {connections} connections, {size} B messages, run {round}");
                 let run = Run {
                     exe: &exe,
                     benchmark: "echo",
-                    server: server.to_string(),
+                    server: server.name(),
                     server_cpu,
                     client_cpus: &client_cpus,
                     connections,
@@ -809,12 +809,12 @@ fn http(options: &Options, protocol: Protocol) -> Result<(), String> {
     for connections in counts {
         let mut samples: Vec<Vec<Row>> = HttpServer::ALL.iter().map(|_| Vec::new()).collect();
         for round in 1..=runs {
-            for (server, samples) in HttpServer::ALL.into_iter().zip(&mut samples) {
+            for (server, samples) in HttpServer::ALL.iter().zip(&mut samples) {
                 eprintln!("{server}: {connections} connections, run {round}");
                 let run = Run {
                     exe: &exe,
                     benchmark: name,
-                    server: server.to_string(),
+                    server: server.name(),
                     server_cpu,
                     client_cpus: &client_cpus,
                     connections,
@@ -856,7 +856,7 @@ struct Run<'a> {
     /// `echo`, `http` or `http2`: what the server and client subcommands
     /// start with.
     benchmark: &'static str,
-    server: String,
+    server: &'static str,
     server_cpu: usize,
     client_cpus: &'a str,
     connections: usize,
@@ -877,7 +877,7 @@ impl Run<'_> {
         let mut server = Command::new(self.exe);
         server
             .arg(format!("{}-server", self.benchmark))
-            .arg(&self.server)
+            .arg(self.server)
             .arg(addr.to_string())
             .args(["--cpu", &self.server_cpu.to_string()])
             .args(["--buffers", &self.pool_buffers().to_string()]);
