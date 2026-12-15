@@ -5,6 +5,7 @@ mod support;
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr};
+use std::os::fd::{AsRawFd, BorrowedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
@@ -13,11 +14,18 @@ use std::time::Duration;
 use futures_util::FutureExt;
 use ruio::io::unix::AsyncFd;
 use ruio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
-use socket2::{Domain, Socket, Type};
+use socket2::{Domain, SockAddr, SockRef, Socket, Type};
 use support::within;
 
 fn loopback() -> SocketAddr {
     ([127, 0, 0, 1], 0).into()
+}
+
+/// The address of the socket that `listener`'s descriptor is of.
+fn bound(listener: &impl AsRawFd) -> io::Result<SockAddr> {
+    // SAFETY: the listener keeps its descriptor open while it is borrowed.
+    let fd = unsafe { BorrowedFd::borrow_raw(listener.as_raw_fd()) };
+    SockRef::from(&fd).local_addr()
 }
 
 #[ruio::test]
@@ -68,6 +76,15 @@ async fn tcp_roundtrip_after_cancelled_accept_and_read() -> io::Result<()> {
     .await
 }
 
+/// A listener gives the descriptor of its socket, as io_uring's do, for the
+/// options ruio has no call of its own for.
+#[ruio::test]
+async fn a_listener_gives_its_sockets_descriptor() -> io::Result<()> {
+    let listener = TcpListener::bind(loopback())?;
+    assert_eq!(bound(&listener)?.as_socket(), Some(listener.local_addr()?));
+    Ok(())
+}
+
 #[ruio::test]
 async fn connect_reports_refusal() -> io::Result<()> {
     // Reserve a port without listening: it cannot be claimed by another test.
@@ -97,6 +114,7 @@ async fn unix_listener_accepts_after_cancellation() -> io::Result<()> {
         .join(std::ffi::OsStr::from_bytes(b"listener-\xff"));
     let listener = UnixListener::bind(&path)?;
     assert_eq!(listener.local_addr()?.as_pathname(), Some(path.as_path()));
+    assert_eq!(bound(&listener)?.as_pathname(), Some(path.as_path()));
     assert!(UnixListener::bind(&path).is_err());
     let mut incoming = listener.incoming();
     assert!(incoming.next().now_or_never().is_none());

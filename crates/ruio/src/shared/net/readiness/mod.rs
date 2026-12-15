@@ -18,7 +18,7 @@ use std::future::poll_fn;
 use std::io;
 use std::mem::offset_of;
 use std::net::{self, SocketAddr};
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::SocketAddr as UnixAddr;
 use std::path::Path;
@@ -306,6 +306,12 @@ impl TcpListener {
     }
 }
 
+impl AsRawFd for TcpListener {
+    fn as_raw_fd(&self) -> RawFd {
+        self.registration.as_fd().as_raw_fd()
+    }
+}
+
 /// A pathname Unix listener bound to the current runtime.
 #[derive(Debug)]
 pub struct UnixListener(Registration);
@@ -330,6 +336,12 @@ impl UnixListener {
     /// Accepts incoming connections without their peer addresses.
     pub fn incoming(&self) -> Incoming<'_, UnixStream> {
         Incoming::new(&self.0, UnixStream::new)
+    }
+}
+
+impl AsRawFd for UnixListener {
+    fn as_raw_fd(&self) -> RawFd {
+        self.0.as_fd().as_raw_fd()
     }
 }
 
