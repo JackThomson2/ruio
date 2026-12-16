@@ -1546,9 +1546,20 @@ fn is_regular(file: &std::fs::File) -> bool {
 fn cached_status<T>(fd: RawFd, mask: u32, read: impl FnOnce(&libc::statx) -> T) -> Option<T> {
     let mut status = mem::MaybeUninit::<libc::statx>::uninit();
     let flags = libc::AT_EMPTY_PATH | libc::AT_STATX_DONT_SYNC;
+    // The call is made by its number, as glibc has a `statx` to link against
+    // only from 2.28.
     // SAFETY: statx(2) reads the empty path, which is nul-terminated, and
     // writes at most one `statx` into `status`, which has room for it.
-    let done = unsafe { libc::statx(fd, c"".as_ptr(), flags, mask, status.as_mut_ptr()) };
+    let done = unsafe {
+        libc::syscall(
+            libc::SYS_statx,
+            fd,
+            c"".as_ptr(),
+            flags,
+            mask,
+            status.as_mut_ptr(),
+        )
+    };
     if done != 0 {
         return None;
     }
