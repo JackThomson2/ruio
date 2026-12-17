@@ -12,6 +12,9 @@
 //! The servers each run on one thread: ruio, tokio's current-thread runtime,
 //! and a raw epoll loop. A ring also runs ruio with direct descriptors.
 //!
+//! `ruio-bench overhead` compares server CPU time per verified echo with
+//! the raw loop, for one connection count and message size.
+//!
 //! `ruio-bench http` runs the HTTP/1.1 benchmark the same way: hyper
 //! serving a short plaintext response on one thread, on ruio through its
 //! adapters, each connection receiving into a buffer of its own or into a
@@ -76,6 +79,8 @@
 //! ```text
 //! ruio-bench echo [--quick] [--connections LIST] [--runs N] [--seconds S] [--warmup S]
 //!                 [--server-cpu N] [--client-cpus LIST] [--spin US]
+//! ruio-bench overhead [--connections N] [--size BYTES] [--runs N] [--seconds S] [--warmup S]
+//!                     [--server-cpu N] [--client-cpus LIST]
 //! ruio-bench echo-server ruio|ruio-direct|tokio|epoll ADDR [--cpu N] [--buffers N] [--spin US]
 //!                       [--zc-min-bytes BYTES]
 //! ruio-bench echo-client ADDR [--connections N] [--size BYTES] [--seconds S] [--warmup S]
@@ -100,6 +105,7 @@ mod child_pipes;
 mod client;
 mod http;
 mod micro;
+mod overhead;
 #[cfg(ruio_uring)]
 mod randread;
 mod scale;
@@ -123,6 +129,8 @@ use server::Server;
 const USAGE: &str =
     "usage: ruio-bench echo [--quick] [--connections LIST] [--runs N] [--seconds S] \
                      [--warmup S] [--server-cpu N] [--client-cpus LIST] [--spin US]
+       ruio-bench overhead [--connections N] [--size BYTES] [--runs N] [--seconds S] [--warmup S] \
+                         [--server-cpu N] [--client-cpus LIST]
        ruio-bench echo-server ruio|ruio-direct|tokio|epoll ADDR [--cpu N] [--buffers N] [--spin US] \
                      [--zc-min-bytes BYTES]
        ruio-bench echo-client ADDR [--connections N] [--size BYTES] [--seconds S] \
@@ -153,6 +161,7 @@ fn main() {
     let command = args.next();
     let result = Options::parse(args).and_then(|options| match command.as_deref() {
         Some("echo") => echo(&options),
+        Some("overhead") => overhead::run(&options),
         Some("echo-server") => echo_server(&options),
         Some("echo-client") => echo_client(&options),
         Some("http") => http(&options, Protocol::Http1),
@@ -794,6 +803,13 @@ struct Run<'a> {
 
 impl Run<'_> {
     fn measure(&self) -> Result<Row, String> {
+        self.with_server(|addr, _| self.client(addr))
+    }
+
+    fn with_server<T>(
+        &self,
+        measure: impl FnOnce(SocketAddr, u32) -> Result<T, String>,
+    ) -> Result<T, String> {
         let addr = free_addr().map_err(|err| format!("finding a free port: {err}"))?;
         let mut server = Command::new(self.exe);
         server
@@ -809,14 +825,14 @@ impl Run<'_> {
             .stdin(Stdio::null())
             .spawn()
             .map_err(|err| format!("starting the {} server: {err}", self.server))?;
-        let measured = self.client(addr, &mut server);
+        let measured =
+            wait_until_listening(addr, &mut server).and_then(|()| measure(addr, server.id()));
         let _ = server.kill();
         let _ = server.wait();
         measured
     }
 
-    fn client(&self, addr: SocketAddr, server: &mut Child) -> Result<Row, String> {
-        wait_until_listening(addr, server)?;
+    fn client(&self, addr: SocketAddr) -> Result<Row, String> {
         let mut client = Command::new(self.exe);
         client
             .arg(format!("{}-client", self.benchmark))

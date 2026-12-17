@@ -71,6 +71,32 @@ impl Measurement {
     }
 }
 
+/// Opens the connections for one run of the load generator.
+pub(crate) async fn connect(addr: SocketAddr, connections: usize) -> io::Result<Vec<TcpStream>> {
+    // A hundred connections at a time, to spare the server's backlog. A
+    // connection is made, as far as its client can tell, before the
+    // server accepts it, so this bounds how fast they come and not how
+    // many wait: a listener that queues too few still turns some away,
+    // each of which tries again a second or more later.
+    let permits = Arc::new(Semaphore::new(100));
+    let connects: Vec<_> = (0..connections)
+        .map(|_| {
+            let permits = Arc::clone(&permits);
+            tokio::spawn(async move {
+                let _permit = permits.acquire_owned().await.map_err(io::Error::other)?;
+                let stream = TcpStream::connect(addr).await?;
+                stream.set_nodelay(true)?;
+                io::Result::Ok(stream)
+            })
+        })
+        .collect();
+    let mut streams = Vec::with_capacity(connections);
+    for connect in connects {
+        streams.push(connect.await.map_err(io::Error::other)??);
+    }
+    Ok(streams)
+}
+
 /// Connects `load.connections` clients to `addr` and measures their round
 /// trips.
 pub(crate) fn run(addr: SocketAddr, load: Load) -> io::Result<Measurement> {
@@ -79,28 +105,7 @@ pub(crate) fn run(addr: SocketAddr, load: Load) -> io::Result<Measurement> {
         .enable_io()
         .build()?;
     runtime.block_on(async move {
-        // A hundred connections at a time, to spare the server's backlog. A
-        // connection is made, as far as its client can tell, before the
-        // server accepts it, so this bounds how fast they come and not how
-        // many wait: a listener that queues too few still turns some away,
-        // each of which tries again a second or more later.
-        let permits = Arc::new(Semaphore::new(100));
-        let connects: Vec<_> = (0..load.connections)
-            .map(|_| {
-                let permits = Arc::clone(&permits);
-                tokio::spawn(async move {
-                    let _permit = permits.acquire_owned().await.map_err(io::Error::other)?;
-                    let stream = TcpStream::connect(addr).await?;
-                    stream.set_nodelay(true)?;
-                    io::Result::Ok(stream)
-                })
-            })
-            .collect();
-        let mut streams = Vec::with_capacity(load.connections);
-        for connect in connects {
-            streams.push(connect.await.map_err(io::Error::other)??);
-        }
-
+        let streams = connect(addr, load.connections).await?;
         let from = Instant::now() + load.warmup;
         let until = from + load.measure;
         let tasks: Vec<_> = streams
@@ -268,7 +273,7 @@ async fn round_trips(
 }
 
 /// Sends `message`, tagged with `number`, and reads its echo into `echo`.
-async fn echo(
+pub(crate) async fn echo(
     stream: &mut TcpStream,
     message: &mut [u8],
     echo: &mut [u8],
