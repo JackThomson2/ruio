@@ -87,8 +87,7 @@ struct Pool {
     /// its data fills, from where the last left off, and the kernel keeps
     /// the buffer in the ring until it is full.
     incremental: bool,
-    /// For each buffer in the ring, how much of it the kernel has filled;
-    /// only ever above zero in incremental mode.
+    /// In incremental mode only, how much of each buffer the kernel has filled.
     filled: Box<[Cell<u32>]>,
     /// For each buffer, how many leases of parts of it there are, in
     /// incremental mode.
@@ -155,6 +154,8 @@ impl BufPool {
         let ring = Mapping::anonymous(usize::from(count) * size_of::<sys::io_uring_buf>())?;
         let memory = Mapping::anonymous(usize::from(count) * size as usize)?;
         let cells = |value| (0..count).map(|_| Cell::new(value)).collect();
+        let incremental = flags & sys::IOU_PBUF_RING_INC != 0;
+        let shared = if incremental { count } else { 0 };
         let pool = Pool {
             driver: driver.downgrade(),
             group: driver.next_buffer_group(),
@@ -171,9 +172,9 @@ impl BufPool {
             spare: RefCell::new(Vec::with_capacity(usize::from(count))),
             available: Cell::new(0),
             waiters: RefCell::new(VecDeque::new()),
-            incremental: flags & sys::IOU_PBUF_RING_INC != 0,
-            filled: (0..count).map(|_| Cell::new(0)).collect(),
-            shares: (0..count).map(|_| Cell::new(0)).collect(),
+            incremental,
+            filled: (0..shared).map(|_| Cell::new(0)).collect(),
+            shares: (0..shared).map(|_| Cell::new(0)).collect(),
         };
         for bid in 0..count {
             pool.put(bid);
@@ -306,14 +307,14 @@ impl BufPool {
         );
         let start = pool.positions[usize::from(first)].get();
         let total = usize::try_from(res).unwrap_or(0);
-        // The slots from the first buffer's on hold the buffers the kernel
-        // filled, each to the length its entry gives: the kernel shortens the
-        // last buffer it maps to the data it expects. The first walk checks
-        // each slot still holds what the kernel took from it, a buffer in the
-        // ring put there at that position, and counts them.
-        let mut count: u16 = 0;
-        let mut left = total;
-        loop {
+        // The completion already names the first buffer. Usually its
+        // entry covers the whole receive, even if the kernel shortened it.
+        // Only the rest need looking up by slot. Check all of them before
+        // taking any, since a take can refill the ring.
+        let first_len = total.min(pool.entry_len(start));
+        let mut count: u16 = 1;
+        let mut left = total - first_len;
+        while left != 0 {
             let position = start.wrapping_add(count);
             let bid = pool.slots[pool.slot(position)].get();
             let in_ring = pool.in_ring[usize::from(bid)].get()
@@ -325,29 +326,23 @@ impl BufPool {
             );
             left -= left.min(pool.entry_len(position));
             count += 1;
-            if left == 0 {
-                break;
-            }
         }
         // The second walk takes them. Taking puts spare buffers only in the
         // slot of the tail, whose last position was reported taken before
         // any of these, so it is none of theirs.
-        let mut left = total;
-        let mut lease = |index: u16| {
-            let position = start.wrapping_add(index);
-            let bid = pool.slots[pool.slot(position)].get();
-            let len = left.min(pool.entry_len(position));
-            left -= len;
-            pool.take(bid);
-            pool.lease_taken(bid, len)
-        };
-        let first = lease(0);
-        // Most messages fit one buffer, whose bundle allocates nothing.
-        let rest = if count > 1 {
-            (1..count).map(lease).collect()
-        } else {
-            Vec::new()
-        };
+        pool.take(first);
+        let first = pool.lease_taken(first, first_len);
+        let mut left = total - first_len;
+        let rest = (1..count)
+            .map(|index| {
+                let position = start.wrapping_add(index);
+                let bid = pool.slots[pool.slot(position)].get();
+                let len = left.min(pool.entry_len(position));
+                left -= len;
+                pool.take(bid);
+                pool.lease_taken(bid, len)
+            })
+            .collect();
         Some(BufBundle {
             first: Some(first),
             rest,
@@ -597,7 +592,9 @@ impl Pool {
         self.slots[slot].set(bid);
         self.positions[usize::from(bid)].set(tail);
         self.in_ring[usize::from(bid)].set(true);
-        self.filled[usize::from(bid)].set(0);
+        if self.incremental {
+            self.filled[usize::from(bid)].set(0);
+        }
         let entry = self
             .ring
             .ptr()
