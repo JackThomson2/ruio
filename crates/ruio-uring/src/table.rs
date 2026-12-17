@@ -262,27 +262,6 @@ impl<P> Table<P> {
         }
     }
 
-    /// Wakes `wake`: a local one here, as the executor is on this thread,
-    /// and a foreign one by returning it, for the caller to wake after
-    /// releasing the table. `wake` stays as it is.
-    #[inline]
-    fn wake(&self, wake: &mut Wake) -> Option<Waker> {
-        match wake {
-            Wake::None => None,
-            Wake::Local(data) => {
-                let local = self.local.expect("a local wake comes from a local waker");
-                // SAFETY: `data` is retained through this table's local
-                // waker, so the task it names is alive.
-                unsafe { (local.wake)(*data) };
-                None
-            }
-            Wake::Foreign(_) => match mem::replace(wake, Wake::None) {
-                Wake::Foreign(waker) => Some(waker),
-                _ => unreachable!(),
-            },
-        }
-    }
-
     /// Wakes `wake` and lets go of it: a local one here, handing its
     /// reference to the executor, which queues the task by it, and a
     /// foreign one by returning it, for the caller to wake after releasing
@@ -609,22 +588,20 @@ impl<P> Table<P> {
                     self.in_flight -= 1;
                 }
                 let was_empty = stream.completions.push_back(completion);
-                // The retained local waker was already notified if the
-                // queue was nonempty. A poll only registers a waker when
-                // there is nothing to take, and either way of draining the
-                // queue makes the next completion notify it again.
-                if !was_empty && matches!(stream.waker, Wake::Local(_)) {
+                // A local waker stays in the slot. Notify it only on the
+                // transition to a nonempty queue, until the task drains it.
+                if let Wake::Local(data) = stream.waker {
+                    if was_empty {
+                        let local = self.local.expect("a local wake comes from a local waker");
+                        // SAFETY: the slot retains `data` through this table's
+                        // local waker for as long as it names the task.
+                        unsafe { (local.wake)(data) };
+                    }
                     return Outcome::Wake(None);
                 }
-                // A local waker stays, so the stream's next poll finds it
-                // and clones nothing; a foreign one is taken to be woken.
-                let mut wake = mem::replace(&mut stream.waker, Wake::None);
-                let waker = self.wake(&mut wake);
-                let State::Streaming(stream) = &mut self.slots[index as usize].state else {
-                    unreachable!();
-                };
-                stream.waker = wake;
-                Outcome::Wake(waker)
+                // A foreign waker is taken to be called outside the table.
+                let wake = mem::replace(&mut stream.waker, Wake::None);
+                Outcome::Wake(self.wake_release(wake))
             }
             State::OrphanedStream(orphan) => {
                 if is_last(&completion) {
