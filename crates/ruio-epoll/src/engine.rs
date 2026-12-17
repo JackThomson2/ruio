@@ -25,8 +25,11 @@ use crate::sys::{self, Event, Resolution};
 /// The ID the next engine gets. IDs are never reused.
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
-/// How many events a look takes from the instance at the most.
-const EVENT_BATCH: usize = 256;
+/// How many events a look takes from the instance at the most: as many as
+/// the executor runs tasks between turns (its `BUDGET`), so that the tasks
+/// a look wakes run before the next look wakes more. With 1024 busy
+/// connections echoing 1 KiB, 256 cost about 4% more server CPU per echo.
+const EVENT_BATCH: usize = 64;
 
 thread_local! {
     /// The engines entered on this thread, the latest last.
