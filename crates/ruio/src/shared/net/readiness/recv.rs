@@ -28,9 +28,10 @@ const STREAM_READV_MAX: usize = 16;
 ///
 /// For byte streams, a receive may fill multiple pool buffers in one
 /// [`BufBundle`]. Kqueue reports how much data is queued; epoll starts
-/// with one buffer and grows the batch after full reads. For datagrams, each item is one message (possibly empty),
-/// and a tail that does not fit is discarded. A byte stream ends at EOF;
-/// either kind ends after yielding an error.
+/// with one buffer and, under load, sizes reads for the preceding burst.
+/// For datagrams, each item is one message (possibly empty), and a tail
+/// that does not fit is discarded. A byte stream ends at EOF; either kind
+/// ends after yielding an error.
 ///
 /// An idle socket holds no lease. When all buffers are leased, a socket
 /// with data waits for a buffer to return without consuming the data.
@@ -103,6 +104,12 @@ trait Receive {
     ) -> io::Result<Option<Self::Item>> {
         Err(io::ErrorKind::Unsupported.into())
     }
+
+    /// Pool buffers filled to capacity by a byte-stream read.
+    #[cfg(ruio_epoll)]
+    fn full_buffers(_item: &Self::Item) -> u8 {
+        0
+    }
 }
 
 #[derive(Debug)]
@@ -117,6 +124,13 @@ impl Receive for Payload {
             return Ok(None);
         }
         Ok(Some(BufBundle::of(lease)))
+    }
+
+    #[cfg(ruio_epoll)]
+    fn full_buffers(item: &BufBundle) -> u8 {
+        // Only the last lease can be short.
+        let last = item.into_iter().next_back();
+        item.buffers() as u8 - u8::from(last.is_some_and(|lease| lease.len() < lease.capacity()))
     }
 
     fn recv_stream_batch(
@@ -218,6 +232,9 @@ struct Receiver<'a, R: Receive> {
     /// The receives in a row that have found data, since one last would
     /// block.
     run: u8,
+    /// Full buffers read from a byte stream since the last drain.
+    #[cfg(ruio_epoll)]
+    filled: u8,
     /// Whether the task has an item of a byte stream's whose read left
     /// more to find, and nothing has looked for it since: the item to hold
     /// back for; see [`holds_back`](Self::holds_back).
@@ -238,6 +255,8 @@ impl<'a, R: Receive> Receiver<'a, R> {
             batch_limit: 1,
             max_stream_bufs,
             run: 0,
+            #[cfg(ruio_epoll)]
+            filled: 0,
             #[cfg(ruio_epoll)]
             handed: false,
             ended: false,
@@ -356,12 +375,9 @@ impl<'a, R: Receive> Receiver<'a, R> {
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                     self.run = 0;
-                    // A stream that has drained goes back to a single recv.
-                    // A datagram socket keeps the batch its bursts fill.
                     #[cfg(ruio_epoll)]
-                    if let Input::Stream(_) = self.input {
-                        self.batch_limit = 1;
-                        self.handed = false;
+                    if let Input::Stream(registration) = self.input {
+                        self.burst_ended(registration);
                     }
                     let registration = self.input.registration();
                     registration.clear_ready(Interest::Readable);
@@ -371,17 +387,15 @@ impl<'a, R: Receive> Receiver<'a, R> {
                     self.wait = Some(registration.ready(Interest::Readable));
                 }
                 Ok(Some(item)) => {
-                    // epoll gives no queued byte count. Grow after full reads
-                    // and go back to a single recv as soon as we drain it.
                     #[cfg(ruio_epoll)]
                     if let Input::Stream(registration) = self.input {
-                        let more = registration.is_ready(Interest::Readable);
-                        self.batch_limit = if more {
-                            (self.batch_limit * 2).min(self.max_stream_bufs)
+                        self.filled = self.filled.saturating_add(R::full_buffers(&item));
+                        if registration.is_ready(Interest::Readable) {
+                            self.batch_limit = (self.batch_limit * 2).min(self.max_stream_bufs);
+                            self.handed = true;
                         } else {
-                            1
-                        };
-                        self.handed = more;
+                            self.burst_ended(registration);
+                        }
                     }
                     self.run = self.run.saturating_add(1);
                     self.wait = None;
@@ -402,6 +416,21 @@ impl<'a, R: Receive> Receiver<'a, R> {
         self.buffered.clear();
         self.claim.cancel();
         Poll::Ready(result.transpose())
+    }
+
+    /// Ask for one more buffer than the last burst filled. A repeat then
+    /// fits in one short read even on a buffer boundary, without a second
+    /// call to discover WouldBlock. Keep the first read small for a lone
+    /// peer, so it can be answered before reading on.
+    #[cfg(ruio_epoll)]
+    fn burst_ended(&mut self, registration: &Registration) {
+        self.handed = false;
+        let filled = mem::take(&mut self.filled);
+        self.batch_limit = if filled != 0 && registration.reported_several_last_turn() {
+            filled.saturating_add(1).min(self.max_stream_bufs)
+        } else {
+            1
+        };
     }
 
     /// Whether a probe leaves a byte stream's socket alone, as the first

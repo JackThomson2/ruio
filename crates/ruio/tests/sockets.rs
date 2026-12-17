@@ -337,6 +337,16 @@ async fn a_loaded_thread_gathers_what_has_arrived() -> io::Result<()> {
     assert_eq!(first.len(), 16);
     let rest = arriving.next_ready().expect("the rest, at once")?;
     assert_eq!(rest.len(), 24);
+    drop((first, rest));
+
+    // A second burst of the same size fits in the first read, including
+    // the partial buffer at the end.
+    within(client.write_all(pattern(40))).await.0?;
+    let whole = within(arriving.next()).await.expect("another burst")?;
+    assert_eq!(whole.to_vec(), pattern(40));
+    assert_eq!(pool.available(), 5);
+    drop(whole);
+    assert_eq!(pool.available(), 8);
     Ok(())
 }
 
