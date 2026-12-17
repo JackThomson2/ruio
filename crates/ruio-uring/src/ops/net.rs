@@ -409,10 +409,10 @@ fn prepare_send<B: IoBuf>(sqe: &mut sys::io_uring_sqe, fd: Fd, buf: &B, flags: i
 /// connected socket, like `sendmsg(2)` with a vector of them: a stream
 /// socket sends them as one stream of bytes.
 ///
-/// A single buffer, or what of a single one is left after
-/// [`skip`](SendVectored::skip) and [`limit`](SendVectored::limit), goes as
-/// a plain [`Send`]. At most `IOV_MAX` (1024) buffers go in one send; the
-/// rest wait for another. The buffers come back with the result.
+/// If the bytes left after [`skip`](SendVectored::skip) and
+/// [`limit`](SendVectored::limit) are contiguous, they can go as a plain
+/// [`Send`]. At most `IOV_MAX` (1024) buffers go in one send; the rest wait
+/// for another. The buffers come back with the result.
 pub struct SendVectored<V> {
     fd: Fd,
     bufs: V,
@@ -518,9 +518,9 @@ impl<V: IoBufs> SendVectored<V> {
         });
     }
 
-    /// A send of more than one buffer names a vector of them in the entry
-    /// itself (`IORING_SEND_VECTORIZED`, Linux 6.17) when available. Use a
-    /// message header on older kernels and for a vectored zero-copy send.
+    /// A discontiguous send names a vector in the entry itself
+    /// (`IORING_SEND_VECTORIZED`, Linux 6.17) when available. Use a message
+    /// header on older kernels and for a vectored zero-copy send.
     fn prepare_entry<const ZC: bool>(&mut self, sqe: &mut sys::io_uring_sqe) {
         let bufs = &self.bufs;
         let mut count = bufs.buf_count();
@@ -544,18 +544,8 @@ impl<V: IoBufs> SendVectored<V> {
             first if first < count => bufs.buf(first),
             _ => (ptr::null(), 0),
         };
+        let start = start.wrapping_add(offset);
         let len = (len - offset.min(len)).min(self.limit);
-        if count - first <= 1 || len == self.limit {
-            sqe.opcode = if ZC {
-                sys::IORING_OP_SEND_ZC
-            } else {
-                sys::IORING_OP_SEND
-            };
-            sqe.addr = start.wrapping_add(offset).expose_provenance() as u64;
-            sqe.len = u32::try_from(len).unwrap_or(u32::MAX);
-            return;
-        }
-        self.iovecs.clear();
         let buffers = (count - first).min(Self::MAX_BUFFERS);
         let mut left = self.limit;
         let parts = (first..first + buffers).map_while(move |index| {
@@ -571,6 +561,36 @@ impl<V: IoBufs> SendVectored<V> {
                 iov_len: len,
             })
         });
+        // Consecutive pool buffers often make one range. Check the same
+        // bounded window the vector would name, without making a Rust
+        // slice across buffers. The operation still owns every fragment.
+        let contiguous = if buffers <= 1 || len == self.limit {
+            Some(len)
+        } else {
+            parts
+                .clone()
+                .skip(1)
+                .try_fold(len, |bytes, part| {
+                    if part.iov_len != 0
+                        && part.iov_base.addr() != start.addr().checked_add(bytes)?
+                    {
+                        return None;
+                    }
+                    bytes.checked_add(part.iov_len)
+                })
+                .filter(|&bytes| u32::try_from(bytes).is_ok())
+        };
+        if let Some(bytes) = contiguous {
+            sqe.opcode = if ZC {
+                sys::IORING_OP_SEND_ZC
+            } else {
+                sys::IORING_OP_SEND
+            };
+            sqe.addr = start.expose_provenance() as u64;
+            sqe.len = u32::try_from(bytes).unwrap_or(u32::MAX);
+            return;
+        }
+        self.iovecs.clear();
         // A byte-only cap can end long before IOV_MAX. A planned window
         // already bounds the storage, without a second walk.
         let reserve = if self.span.is_none() && self.limit != usize::MAX {
@@ -1372,5 +1392,45 @@ unsafe impl Operation for Shutdown {
 
     fn complete(self, completion: Completion) -> Self::Output {
         completion.result().map(drop)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adjacent_parts_use_the_bounded_range_without_a_vector() {
+        let data = &b"abcdefghij"[..];
+        let parts = [&data[..2], &data[2..5], &[], &data[5..8], &data[8..]];
+        let mut send = SendVectored::new(-1, parts)
+            .from_buffer(1, 1)
+            .limit_span(9, 3);
+        let mut sqe = sys::io_uring_sqe::default();
+        send.prepare_entry::<false>(&mut sqe);
+        assert_eq!(sqe.opcode, sys::IORING_OP_SEND);
+        assert_eq!(sqe.ioprio, 0);
+        assert_eq!(sqe.addr, data[3..].as_ptr().addr() as u64);
+        assert_eq!(sqe.len, 5);
+        assert_eq!(send.iovecs.capacity(), 0);
+
+        let mut send = SendVectored::new(-1, parts).skip(3).limit(4);
+        let mut sqe = sys::io_uring_sqe::default();
+        send.prepare_entry::<true>(&mut sqe);
+        assert_eq!(sqe.opcode, sys::IORING_OP_SEND_ZC);
+        assert_eq!(sqe.addr, data[3..].as_ptr().addr() as u64);
+        assert_eq!(sqe.len, 4);
+        assert!(send.header.is_none());
+    }
+
+    #[test]
+    fn a_gap_between_parts_still_needs_a_vector() {
+        let data = &b"abc_def"[..];
+        let mut send = SendVectored::new(-1, [&data[..3], &data[4..]]);
+        let mut sqe = sys::io_uring_sqe::default();
+        send.prepare_entry::<true>(&mut sqe);
+        assert_eq!(sqe.opcode, sys::IORING_OP_SENDMSG_ZC);
+        assert_eq!(send.iovecs.len(), 2);
+        assert_eq!(send.iovecs[1].iov_base.addr(), data[4..].as_ptr().addr());
     }
 }
