@@ -28,7 +28,8 @@ const STREAM_READV_MAX: usize = 16;
 ///
 /// For byte streams, a receive may fill multiple pool buffers in one
 /// [`BufBundle`]. Kqueue reports how much data is queued; epoll starts
-/// with one buffer and, under load, sizes reads for the preceding burst.
+/// with one buffer, grows the batch on full reads and, under load, sizes
+/// the next burst's first read for the preceding burst.
 /// For datagrams, each item is one message (possibly empty), and a tail
 /// that does not fit is discarded. A byte stream ends at EOF; either kind
 /// ends after yielding an error.
@@ -214,6 +215,18 @@ impl Receive for Payload {
     }
 }
 
+/// How far the caller has looked past a full byte-stream read.
+#[cfg(ruio_epoll)]
+#[derive(Debug, Default)]
+enum Probe {
+    #[default]
+    None,
+    /// The caller has the item and has not probed for more.
+    Handed,
+    /// The first probe left the caller to answer a lone peer.
+    HeldBack,
+}
+
 /// A reader either waits for socket readiness or queues a pool claim,
 /// never both. It only holds a checked-out lease during a synchronous read
 /// (plus any datagrams already drained by a batched receive).
@@ -235,11 +248,8 @@ struct Receiver<'a, R: Receive> {
     /// Full buffers read from a byte stream since the last drain.
     #[cfg(ruio_epoll)]
     filled: u8,
-    /// Whether the task has an item of a byte stream's whose read left
-    /// more to find, and nothing has looked for it since: the item to hold
-    /// back for; see [`holds_back`](Self::holds_back).
     #[cfg(ruio_epoll)]
-    handed: bool,
+    probe: Probe,
     ended: bool,
 }
 
@@ -258,7 +268,7 @@ impl<'a, R: Receive> Receiver<'a, R> {
             #[cfg(ruio_epoll)]
             filled: 0,
             #[cfg(ruio_epoll)]
-            handed: false,
+            probe: Probe::None,
             ended: false,
         }
     }
@@ -293,7 +303,15 @@ impl<'a, R: Receive> Receiver<'a, R> {
                     .div_ceil(first.capacity())
                     .min(max_bufs);
                 #[cfg(ruio_epoll)]
-                let want = usize::from(self.batch_limit).min(max_bufs);
+                let want = {
+                    // Waiting after a probe held back starts small again:
+                    // the caller can reply while its peer is still writing.
+                    // A second probe clears HeldBack and keeps the batch.
+                    if matches!(self.probe, Probe::HeldBack) {
+                        self.batch_limit = 1;
+                    }
+                    usize::from(self.batch_limit).min(max_bufs)
+                };
                 if want > 1 {
                     let mut leases: [Option<BufLease>; STREAM_READV_MAX] =
                         [const { None }; STREAM_READV_MAX];
@@ -392,7 +410,7 @@ impl<'a, R: Receive> Receiver<'a, R> {
                         self.filled = self.filled.saturating_add(R::full_buffers(&item));
                         if registration.is_ready(Interest::Readable) {
                             self.batch_limit = (self.batch_limit * 2).min(self.max_stream_bufs);
-                            self.handed = true;
+                            self.probe = Probe::Handed;
                         } else {
                             self.burst_ended(registration);
                         }
@@ -424,8 +442,9 @@ impl<'a, R: Receive> Receiver<'a, R> {
     /// peer, so it can be answered before reading on.
     #[cfg(ruio_epoll)]
     fn burst_ended(&mut self, registration: &Registration) {
-        self.handed = false;
+        self.probe = Probe::None;
         let filled = mem::take(&mut self.filled);
+        // A short first buffer needs no lookup of the engine's load.
         self.batch_limit = if filled != 0 && registration.reported_several_last_turn() {
             filled.saturating_add(1).min(self.max_stream_bufs)
         } else {
@@ -448,7 +467,13 @@ impl<'a, R: Receive> Receiver<'a, R> {
     /// where it fits a batch, and has no parts of it to hold back between.
     #[cfg(ruio_epoll)]
     fn holds_back(&mut self) -> bool {
-        mem::take(&mut self.handed) && !self.input.registration().reported_several_last_turn()
+        if matches!(mem::take(&mut self.probe), Probe::Handed)
+            && !self.input.registration().reported_several_last_turn()
+        {
+            self.probe = Probe::HeldBack;
+            return true;
+        }
+        false
     }
 
     fn next_ready(&mut self) -> Option<io::Result<R::Item>> {

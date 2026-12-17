@@ -286,9 +286,13 @@ async fn an_idle_thread_takes_a_message_a_read_at_a_time() -> io::Result<()> {
     let pool = BufPool::new(8, 16)?;
     let mut arriving = server.recv_stream(&pool);
     watch(&mut arriving).await;
-    within(client.write_all(pattern(40))).await.0?;
+    within(client.write_all(pattern(56))).await.0?;
     let first = within(arriving.next()).await.expect("the first of it")?;
     assert_eq!(first.len(), 16);
+    assert!(arriving.next_ready().is_none());
+    // Waiting again takes one buffer. Probing twice still gathers.
+    let second = within(arriving.next()).await.expect("the second part")?;
+    assert_eq!(second.len(), 16);
     assert!(arriving.next_ready().is_none());
     let rest = arriving.next_ready().expect("the rest")?;
     assert_eq!(rest.len(), 24);
