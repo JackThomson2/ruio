@@ -5,6 +5,7 @@ mod support;
 
 use std::future::poll_fn;
 use std::io::{self, ErrorKind, IoSlice};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use futures_util::FutureExt;
@@ -35,6 +36,76 @@ async fn a_borrowed_writer_and_close_do_not_overtake_a_detached_send() -> io::Re
     .await?;
     assert_eq!(sent, 1);
     within(poll_fn(|cx| writer.poll_shutdown_write(cx))).await?;
+    let (read, bytes) = within(reading).await.unwrap();
+    read?;
+    assert!(bytes == expected);
+    Ok(())
+}
+
+/// How many of `bytes` are `value`.
+fn count(bytes: &[u8], value: u8) -> usize {
+    bytes.iter().filter(|&&byte| byte == value).count()
+}
+
+#[ruio::test]
+async fn a_detached_send_waits_beside_a_write_already_waiting() -> io::Result<()> {
+    let (writer, reader) = UnixStream::pair()?;
+    let len = 4 << 20;
+    // More than the socket holds, so the write waits for room past the gate.
+    let mut waiting = writer.write_all(vec![1; len]);
+    assert!((&mut waiting).now_or_never().is_none());
+    // An empty write needs neither room on the socket nor a detached task.
+    within(writer.write_behind(Vec::<Vec<u8>>::new())).await?;
+    assert!(matches!(writer.try_flush(), Some(Ok(()))));
+    within(writer.write_behind([vec![2; len]])).await?;
+    let reading = ruio::spawn(async move { reader.read_to_end(Vec::new()).await });
+    within(waiting).await.0?;
+    within(writer.flush()).await?;
+    drop(writer);
+    let (read, bytes) = within(reading).await.unwrap();
+    read?;
+    assert_eq!((count(&bytes, 1), count(&bytes, 2)), (len, len));
+    Ok(())
+}
+
+#[ruio::test]
+async fn a_detached_send_waits_beside_a_borrowed_writer() -> io::Result<()> {
+    let (writer, reader) = UnixStream::pair()?;
+    let mut writer = PollStream::new(writer);
+    let piece = [1; 64 << 10];
+    let mut cx = Context::from_waker(Waker::noop());
+    // Fill the socket until the borrowed writer is left waiting for room.
+    let mut filled = 0;
+    while let Poll::Ready(sent) = writer.poll_write_vectored(&mut cx, &[IoSlice::new(&piece)]) {
+        filled += sent?;
+    }
+    let len = 4 << 20;
+    within(writer.get_ref().write_behind([vec![2; len]])).await?;
+    let reading = ruio::spawn(async move { reader.read_to_end(Vec::new()).await });
+    let sent = within(poll_fn(|cx| {
+        writer.poll_write_vectored(cx, &[IoSlice::new(&piece)])
+    }))
+    .await?;
+    within(poll_fn(|cx| writer.poll_shutdown_write(cx))).await?;
+    let (read, bytes) = within(reading).await.unwrap();
+    read?;
+    assert_eq!(bytes[filled..filled + len], vec![2; len][..], "in order");
+    assert_eq!((count(&bytes, 1), count(&bytes, 2)), (filled + sent, len));
+    Ok(())
+}
+
+#[ruio::test]
+async fn detached_sends_under_backpressure_go_out_in_order() -> io::Result<()> {
+    let (writer, reader) = UnixStream::pair()?;
+    let pieces: Vec<Vec<u8>> = (0..8u8).map(|i| vec![i; 1 << 20]).collect();
+    let expected = pieces.concat();
+    let reading = ruio::spawn(async move { reader.read_to_end(Vec::new()).await });
+    // Each piece is more than the socket holds, so each leaves a tail
+    // that the next waits for.
+    for piece in pieces {
+        within(writer.write_behind([piece])).await?;
+    }
+    within(writer.shutdown(std::net::Shutdown::Write)).await?;
     let (read, bytes) = within(reading).await.unwrap();
     read?;
     assert!(bytes == expected);

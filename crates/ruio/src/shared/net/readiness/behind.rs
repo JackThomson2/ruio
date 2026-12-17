@@ -12,7 +12,7 @@ use std::rc::{Rc, Weak};
 use std::task::{Context, Poll, Waker, ready};
 use std::time::Duration;
 
-use super::engine::Registration;
+use super::engine::{Interest, Registration};
 use socket2::SockRef;
 
 use super::{op::Deadline, stream::poll_write_all_vectored, vectored::Cursor};
@@ -61,11 +61,21 @@ impl State {
 }
 
 #[derive(Debug, Default)]
-pub(super) struct Behind(OnceCell<Rc<State>>);
+pub(super) struct Behind {
+    state: OnceCell<Rc<State>>,
+    /// The writers that may wait for the stream's registration to be
+    /// writable between any two of their polls: each write past the gate
+    /// until its [`Turn`] drops, and a `PollStream` for the stream's life.
+    #[cfg(ruio_epoll)]
+    writers: Cell<usize>,
+}
 
 impl Behind {
     pub(super) fn status(&self) -> Option<io::Result<()>> {
-        self.0.get().map_or(Phase::Idle, |s| s.phase.get()).status()
+        self.state
+            .get()
+            .map_or(Phase::Idle, |s| s.phase.get())
+            .status()
     }
 
     pub(super) fn poll_done(
@@ -73,7 +83,7 @@ impl Behind {
         cx: &mut Context<'_>,
         waiter: &mut Option<Rc<Waker>>,
     ) -> Poll<io::Result<()>> {
-        let Some(state) = self.0.get() else {
+        let Some(state) = self.state.get() else {
             return Poll::Ready(Ok(()));
         };
         loop {
@@ -101,8 +111,31 @@ impl Behind {
         }
     }
 
+    /// Counts a writer that may wait on the stream's registration, until
+    /// its turn drops or, for one that owns the stream, for good.
+    pub(super) fn count_writer(&self) {
+        #[cfg(ruio_epoll)]
+        self.writers.set(self.writers.get() + 1);
+    }
+
+    fn release_writer(&self) {
+        #[cfg(ruio_epoll)]
+        self.writers.set(self.writers.get() - 1);
+    }
+
+    /// On epoll, share the stream's persistent watch if no other writer
+    /// can claim its one write wait. Otherwise give the tail a descriptor
+    /// of its own, as on kqueue with its one-shot filter.
+    fn tail_registration(&self, stream: &Registration) -> io::Result<Registration> {
+        #[cfg(ruio_epoll)]
+        if self.writers.get() == 0 {
+            return Ok(stream.clone());
+        }
+        super::current().and_then(|handle| handle.register(stream.as_fd()))
+    }
+
     fn begin(&self) -> Completion {
-        let state = self.0.get_or_init(Rc::default);
+        let state = self.state.get_or_init(Rc::default);
         state.phase.set(Phase::Sending);
         Completion(Some(Rc::clone(state)))
     }
@@ -111,7 +144,40 @@ impl Behind {
         let phase = err
             .raw_os_error()
             .map_or(Phase::Failed(err.kind()), Phase::OsError);
-        self.0.get_or_init(Rc::default).finish(phase);
+        self.state.get_or_init(Rc::default).finish(phase);
+    }
+}
+
+/// A write's turn on the stream: first the wait for an admitted write to
+/// finish, then its place among the writers until it completes or drops.
+#[derive(Debug)]
+pub(super) enum Turn<'a> {
+    Waiting(Flush<'a>),
+    Writing(&'a Behind),
+}
+
+impl<'a> Turn<'a> {
+    pub(super) fn new(behind: &'a Behind) -> Self {
+        Self::Waiting(Flush::new(behind))
+    }
+
+    /// Waits for an admitted write to finish, once.
+    pub(super) fn poll(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let Self::Waiting(flush) = self {
+            ready!(Pin::new(&mut *flush).poll(cx))?;
+            let behind = flush.behind;
+            behind.count_writer();
+            *self = Self::Writing(behind);
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        if let Self::Writing(behind) = *self {
+            behind.release_writer();
+        }
     }
 }
 
@@ -222,8 +288,10 @@ impl<V: IoBufs> Future for WriteBehind<'_, V> {
         let budget = ready!(crate::coop::poll_proceed(cx));
         ready!(Pin::new(&mut this.gate).poll(cx))?;
         let bufs = this.bufs.take().expect("polled after completion");
+        let behind = this.gate.behind;
+        let stream = this.registration;
         let mut cursor = Cursor::default();
-        let socket = SockRef::from(this.registration);
+        let socket = SockRef::from(stream);
         let first = loop {
             match cursor.send(&socket, &bufs) {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -231,37 +299,37 @@ impl<V: IoBufs> Future for WriteBehind<'_, V> {
             }
         };
         budget.made_progress();
-        match first {
+        let blocked = match first {
             Ok(true) => return Poll::Ready(Ok(())),
-            Err(e) if e.kind() != io::ErrorKind::WouldBlock => {
-                this.gate.behind.fail(&e);
+            // A short send may only have reached the batch's limit.
+            Ok(false) => false,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => true,
+            Err(e) => {
+                behind.fail(&e);
                 return Poll::Ready(Err(e));
             }
-            _ => {}
-        }
+        };
 
-        let done = this.gate.behind.begin();
+        let done = behind.begin();
         let mut deadline = Deadline::Started(this.timeout.map(crate::time::sleep));
-
-        // A borrowed-buffer writer can still own the original fd's write
-        // filter. Give the detached tail its own fd and one-shot filter;
-        // dropping the stream or a previous wait cannot disarm this one.
-        let reg =
-            match super::current().and_then(|handle| handle.register(this.registration.as_fd())) {
-                Ok(reg) => reg,
-                Err(e) => return Poll::Ready(done.finish(Err(e))),
-            };
+        let reg = match behind.tail_registration(stream) {
+            Ok(reg) => reg,
+            Err(e) => return Poll::Ready(done.finish(Err(e))),
+        };
+        if blocked {
+            reg.clear_ready(Interest::Writable);
+        }
         drop(crate::spawn(async move {
-            let result = {
-                let mut wait = None;
-                poll_fn(|cx| {
-                    deadline.poll(cx, |cx| {
-                        poll_write_all_vectored(cx, &reg, &mut wait, &mut cursor, &bufs)
-                    })
+            let mut wait = None;
+            let result = poll_fn(|cx| {
+                deadline.poll(cx, |cx| {
+                    poll_write_all_vectored(cx, &reg, &mut wait, &mut cursor, &bufs)
                 })
-                .await
-            };
-            drop(bufs);
+            })
+            .await;
+            // Release every registration reference before waking a flush:
+            // send_to needs sole ownership to take the descriptor back.
+            drop((wait, reg, bufs));
             let _ = done.finish(result);
         }));
         Poll::Ready(Ok(()))

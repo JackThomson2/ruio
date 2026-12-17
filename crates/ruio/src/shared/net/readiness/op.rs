@@ -1,12 +1,12 @@
 use std::io;
-use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use super::engine::{Interest, Readiness, Registration};
 use socket2::SockRef;
 
-use super::{Flush, behind::Behind, poll_retry};
+use super::behind::{Behind, Turn};
+use super::poll_retry;
 use crate::buf::BufResult;
 use crate::io::readiness_op;
 
@@ -16,19 +16,19 @@ pub(super) use readiness_op::Deadline;
 #[derive(Debug)]
 pub(super) struct Operation<'a, B> {
     op: readiness_op::Operation<'a, B>,
-    gate: Option<Flush<'a>>,
+    turn: Option<Turn<'a>>,
 }
 
 impl<'a, B> Operation<'a, B> {
     pub(super) fn new(registration: &'a Registration, buf: B) -> Self {
         Self {
             op: readiness_op::Operation::new(registration, buf),
-            gate: None,
+            turn: None,
         }
     }
 
     pub(super) fn after(mut self, behind: &'a Behind) -> Self {
-        self.gate = Some(Flush::new(behind));
+        self.turn = Some(Turn::new(behind));
         self
     }
 
@@ -46,15 +46,14 @@ impl<'a, B> Operation<'a, B> {
             &mut B,
         ) -> Poll<io::Result<T>>,
     ) -> Poll<BufResult<T, B>> {
-        let Self { op: inner, gate } = self;
+        let Self { op: inner, turn } = self;
         let result = ready!(inner.poll(cx, |cx, reg, wait, buf| {
-            if let Some(flush) = gate {
-                ready!(Pin::new(flush).poll(cx))?;
-                *gate = None;
+            if let Some(turn) = turn {
+                ready!(turn.poll(cx))?;
             }
             op(cx, reg, wait, buf)
         }));
-        *gate = None;
+        *turn = None;
         Poll::Ready(result)
     }
 
@@ -71,7 +70,7 @@ impl<'a, B> Operation<'a, B> {
     }
 
     pub(super) fn complete<T>(&mut self, result: io::Result<T>) -> Poll<BufResult<T, B>> {
-        self.gate = None;
+        self.turn = None;
         self.op.complete(result)
     }
 }

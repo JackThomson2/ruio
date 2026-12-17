@@ -20,6 +20,8 @@ mod sealed {
             waiter: &mut Option<Rc<Waker>>,
         ) -> Poll<io::Result<()>>;
         fn write_status(&self) -> Option<io::Result<()>>;
+        /// Counts a writer that lives as long as the stream.
+        fn count_writer(&self);
     }
 
     macro_rules! stream_socket {
@@ -37,6 +39,9 @@ mod sealed {
                 }
                 fn write_status(&self) -> Option<io::Result<()>> {
                     self.try_flush()
+                }
+                fn count_writer(&self) {
+                    self.behind.count_writer()
                 }
             }
         };
@@ -81,6 +86,9 @@ pub(super) fn recv(
 impl<S: StreamSocket> PollStream<S> {
     /// Takes ownership without duplicating or re-registering the descriptor.
     pub fn new(stream: S) -> Self {
+        // This wrapper can keep a write wait across polls. A write_behind
+        // through get_ref must be able to wait independently.
+        stream.count_writer();
         Self {
             stream,
             read: None,
