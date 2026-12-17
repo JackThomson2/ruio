@@ -4,8 +4,8 @@
 
 use std::io;
 use std::mem;
-use std::net::SocketAddr;
-use std::os::fd::RawFd;
+use std::net::{SocketAddr, TcpListener};
+use std::os::fd::{AsRawFd, RawFd};
 use std::ptr;
 
 /// Pins the calling thread, and every thread it starts from then on, to
@@ -76,6 +76,16 @@ pub(crate) fn set_nodelay(fd: RawFd) -> io::Result<()> {
 /// many as ruio's listeners ask for.
 const BACKLOG: u32 = 1024;
 
+/// A nonblocking listener for the raw epoll loop.
+pub(crate) fn std_listener(addr: SocketAddr) -> io::Result<TcpListener> {
+    let listener = TcpListener::bind(addr)?;
+    // SAFETY: adjust std's backlog on the live listener before accepting.
+    check(unsafe { libc::listen(listener.as_raw_fd(), BACKLOG as i32) })?;
+    set_nodelay(listener.as_raw_fd())?;
+    listener.set_nonblocking(true)?;
+    Ok(listener)
+}
+
 /// A listener on `addr` for a server on tokio, made on its runtime: with
 /// [`BACKLOG`], where `tokio::net::TcpListener::bind` asks for 128, and with
 /// `TCP_NODELAY`, which its connections inherit (see [`set_nodelay`]).
@@ -113,7 +123,7 @@ pub(crate) fn set_receive_buffer(fd: RawFd, bytes: usize) -> io::Result<()> {
     })
 }
 
-fn check(ret: libc::c_int) -> io::Result<()> {
+pub(crate) fn check(ret: libc::c_int) -> io::Result<()> {
     if ret == 0 {
         Ok(())
     } else {
@@ -179,6 +189,7 @@ mod tests {
             .build()?
             .block_on(async { queued(&tokio_listener(addr)?) })?;
         assert_eq!(tokio, ruio);
+        assert_eq!(queued(&std_listener(addr)?)?, ruio);
         Ok(())
     }
 

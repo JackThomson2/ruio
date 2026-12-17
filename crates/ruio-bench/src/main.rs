@@ -9,8 +9,8 @@
 //! round-trip time, each the median of a few runs, which the servers take
 //! in turns.
 //!
-//! The servers each run on one thread: ruio, with plain and with direct
-//! descriptors, and tokio's current-thread runtime.
+//! The servers each run on one thread: ruio, tokio's current-thread runtime,
+//! and a raw epoll loop. A ring also runs ruio with direct descriptors.
 //!
 //! `ruio-bench http` runs the HTTP/1.1 benchmark the same way: hyper
 //! serving a short plaintext response on one thread, on ruio through its
@@ -76,7 +76,7 @@
 //! ```text
 //! ruio-bench echo [--quick] [--connections LIST] [--runs N] [--seconds S] [--warmup S]
 //!                 [--server-cpu N] [--client-cpus LIST] [--spin US]
-//! ruio-bench echo-server ruio|ruio-direct|tokio ADDR [--cpu N] [--buffers N] [--spin US]
+//! ruio-bench echo-server ruio|ruio-direct|tokio|epoll ADDR [--cpu N] [--buffers N] [--spin US]
 //!                       [--zc-min-bytes BYTES]
 //! ruio-bench echo-client ADDR [--connections N] [--size BYTES] [--seconds S] [--warmup S]
 //!                             [--cpus LIST]
@@ -123,7 +123,7 @@ use server::Server;
 const USAGE: &str =
     "usage: ruio-bench echo [--quick] [--connections LIST] [--runs N] [--seconds S] \
                      [--warmup S] [--server-cpu N] [--client-cpus LIST] [--spin US]
-       ruio-bench echo-server ruio|ruio-direct|tokio ADDR [--cpu N] [--buffers N] [--spin US] \
+       ruio-bench echo-server ruio|ruio-direct|tokio|epoll ADDR [--cpu N] [--buffers N] [--spin US] \
                      [--zc-min-bytes BYTES]
        ruio-bench echo-client ADDR [--connections N] [--size BYTES] [--seconds S] \
                      [--warmup S] [--cpus LIST]
@@ -459,7 +459,7 @@ fn echo_server(options: &Options) -> Result<(), String> {
     let buffers = options.get("buffers", 1024)?;
     let spin = Duration::from_micros(options.get("spin", 0)?);
     let zc_min_bytes = options.optional("zc-min-bytes")?;
-    if server == Server::Tokio && zc_min_bytes.is_some() {
+    if !server.is_ruio() && zc_min_bytes.is_some() {
         return Err("--zc-min-bytes requires a ruio echo server".into());
     }
     if cfg!(not(ruio_uring)) && zc_min_bytes.is_some() {

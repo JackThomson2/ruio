@@ -14,6 +14,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::sys;
 
+mod epoll;
+
 /// The size of the buffers every server receives into.
 pub(crate) const BUFFER_SIZE: u32 = 16 << 10;
 
@@ -32,6 +34,8 @@ pub(crate) enum Server {
     /// runtime: an accept loop, and per connection a task that reads into
     /// a buffer of its own and writes back what it read.
     Tokio,
+    /// The same per-connection buffer, without a task or runtime.
+    Epoll,
 }
 
 impl Server {
@@ -41,7 +45,17 @@ impl Server {
         Server::Ruio,
         #[cfg(ruio_uring)]
         Server::RuioDirect,
+        Server::Epoll,
     ];
+
+    pub(crate) const fn is_ruio(self) -> bool {
+        match self {
+            Server::Ruio => true,
+            #[cfg(ruio_uring)]
+            Server::RuioDirect => true,
+            Server::Tokio | Server::Epoll => false,
+        }
+    }
 
     /// What the server goes by, on the command line and in the tables.
     pub(crate) const fn name(self) -> &'static str {
@@ -50,6 +64,7 @@ impl Server {
             #[cfg(ruio_uring)]
             Server::RuioDirect => "ruio-direct",
             Server::Tokio => "tokio",
+            Server::Epoll => "epoll",
         }
     }
 }
@@ -83,7 +98,7 @@ impl fmt::Display for Server {
 }
 
 /// Runs `server` on `addr` until the process is killed. `buffers` sizes
-/// ruio's pool; tokio's connections have a buffer each. `spin` is how long
+/// ruio's pool; tokio and raw epoll use a buffer per connection. `spin` is how long
 /// a ruio runtime polls before it parks (see
 /// [`ruio::Builder::spin`]); tokio's parks at once.
 pub(crate) fn run(
@@ -98,6 +113,7 @@ pub(crate) fn run(
         #[cfg(ruio_uring)]
         Server::RuioDirect => true,
         Server::Tokio => return tokio(addr),
+        Server::Epoll => return epoll::run(addr),
     };
     ruio(addr, buffers, spin, direct, zc_min_bytes)
 }
