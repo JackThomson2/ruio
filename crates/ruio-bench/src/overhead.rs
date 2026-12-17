@@ -10,20 +10,27 @@ use tokio::net::TcpStream;
 
 use crate::{Options, Run, Server, client, median, sys};
 
+mod perf;
+
 struct Sample {
     rate: f64,
     p99: f64,
     cpu_ns: f64,
     idle_bytes: Option<f64>,
+    cycles: Option<f64>,
+    instructions: Option<f64>,
+    syscalls: Option<f64>,
 }
 
 pub(crate) fn run(options: &Options) -> Result<(), String> {
     let runs: usize = options.get("runs", 3)?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let mut load = Run {
+    // Compare ordinary file descriptors on all three servers.
+    let servers = [Server::Epoll, Server::Ruio, Server::Tokio];
+    let load = Run {
         exe: &exe,
         benchmark: "echo",
-        server: Server::Epoll.name(),
+        server: servers[0].name(),
         server_cpu: options.get("server-cpu", 0)?,
         client_cpus: &options.get("client-cpus", "2-25".to_owned())?,
         connections: options.get("connections", 256)?,
@@ -48,13 +55,15 @@ pub(crate) fn run(options: &Options) -> Result<(), String> {
         .build()
         .map_err(|e| e.to_string())?;
 
-    let servers = [Server::Epoll, Server::Ruio, Server::Tokio];
     let mut rows = servers.map(|_| Vec::new());
     for round in 0..runs {
         // Rotate who goes first, while keeping the baseline first in the report.
         for offset in 0..servers.len() {
             let index = (round + offset) % servers.len();
-            load.server = servers[index].name();
+            let load = Run {
+                server: servers[index].name(),
+                ..load
+            };
             eprintln!("{}: run {}", load.server, round + 1);
             let sample = load.with_server(|addr, pid| {
                 runtime
@@ -64,29 +73,40 @@ pub(crate) fn run(options: &Options) -> Result<(), String> {
             rows[index].push(sample);
         }
     }
+    let engine = if cfg!(ruio_uring) {
+        "io_uring"
+    } else {
+        "epoll"
+    };
     println!(
-        "{} connections, {} B, median of {runs} runs; server CPU {}, client CPUs {}.",
+        "ruio/{engine}, {} connections, {} B, median of {runs} runs; server CPU {}, client CPUs {}.",
         load.connections, load.size, load.server_cpu, load.client_cpus
     );
+    println!("Server counters per echo; - means unavailable.");
     println!(
-        "| server | echoes/s | p99 RTT µs | CPU ns/echo | CPU vs epoll | idle Δ anon B/conn |"
+        "| server | echoes/s | p99 RTT µs | CPU ns/echo | CPU vs epoll | cycles | user instructions | syscalls | idle Δ anon B/conn |"
     );
-    println!("|---|---:|---:|---:|---:|---:|");
+    println!("|---|---:|---:|---:|---:|---:|---:|---:|---:|");
     let baseline = median(rows[0].iter().map(|s| s.cpu_ns));
     for (server, samples) in servers.iter().zip(rows) {
         let rate = median(samples.iter().map(|s| s.rate));
         let p99 = median(samples.iter().map(|s| s.p99));
         let cpu = median(samples.iter().map(|s| s.cpu_ns));
         let delta = (cpu / baseline - 1.0) * 100.0;
-        let idle = optional_median(samples.iter().map(|s| s.idle_bytes));
-        println!("| {server} | {rate:.0} | {p99:.1} | {cpu:.1} | {delta:+.1}% | {idle} |");
+        let idle = optional_median(samples.iter().map(|s| s.idle_bytes), 0);
+        let cycles = optional_median(samples.iter().map(|s| s.cycles), 0);
+        let instructions = optional_median(samples.iter().map(|s| s.instructions), 0);
+        let syscalls = optional_median(samples.iter().map(|s| s.syscalls), 3);
+        println!(
+            "| {server} | {rate:.0} | {p99:.1} | {cpu:.1} | {delta:+.1}% | {cycles} | {instructions} | {syscalls} | {idle} |"
+        );
     }
     Ok(())
 }
 
-fn optional_median(values: impl Iterator<Item = Option<f64>>) -> String {
+fn optional_median(values: impl Iterator<Item = Option<f64>>, precision: usize) -> String {
     match values.collect::<Option<Vec<_>>>() {
-        Some(values) => format!("{:.0}", median(values.into_iter())),
+        Some(values) => format!("{:.*}", precision, median(values.into_iter())),
         None => "-".into(),
     }
 }
@@ -98,7 +118,8 @@ struct Peer {
     reply: Vec<u8>,
 }
 
-/// Every connection exchanges at least one message, even at zero warmup.
+/// Exchange echoes for `duration`, returning round-trip times in nanoseconds
+/// if `record` is set. Every connection exchanges at least one message, even at zero warmup.
 /// Joining all the tasks drains the last replies without closing sockets.
 async fn phase(peers: &mut Vec<Peer>, duration: Duration, record: bool) -> io::Result<Vec<u32>> {
     let until = Instant::now()
@@ -150,15 +171,17 @@ async fn measure(load: &Run<'_>, addr: SocketAddr, pid: u32) -> io::Result<Sampl
         .zip(anonymous_bytes(pid))
         .map(|(before, after)| (after as f64 - before as f64) / load.connections as f64);
 
+    let counters = perf::start(pid);
     let cpu = cpu_time(pid)?;
     let start = Instant::now();
     let mut latencies = phase(&mut peers, load.seconds, true).await?;
     let elapsed = start.elapsed();
     let used = cpu_time(pid)?.saturating_sub(cpu);
-    if used.is_zero() || latencies.is_empty() {
+    if used.is_zero() {
         return Err(io::Error::other("no measurable work; increase --seconds"));
     }
     let count = latencies.len() as f64;
+    let per_echo = |counter: Option<perf::Counter>| Some(counter?.read()? / count);
     let index = ((count - 1.0) * 0.99).round() as usize;
     let (_, p99, _) = latencies.select_nth_unstable(index);
     Ok(Sample {
@@ -166,6 +189,9 @@ async fn measure(load: &Run<'_>, addr: SocketAddr, pid: u32) -> io::Result<Sampl
         p99: f64::from(*p99) / 1000.0,
         cpu_ns: used.as_nanos() as f64 / count,
         idle_bytes,
+        cycles: per_echo(counters.cycles),
+        instructions: per_echo(counters.instructions),
+        syscalls: per_echo(counters.syscalls),
     })
 }
 
@@ -193,4 +219,10 @@ fn anonymous_bytes(pid: u32) -> Option<u64> {
         .parse::<u64>()
         .ok()?
         .checked_mul(1024)
+}
+
+#[test]
+fn a_missing_counter_is_not_a_zero_or_a_smaller_sample() {
+    assert_eq!(optional_median([Some(0.0)].into_iter(), 3), "0.000");
+    assert_eq!(optional_median([Some(1.0), None].into_iter(), 3), "-");
 }

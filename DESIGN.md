@@ -3652,6 +3652,44 @@ Compared against tokio (epoll), monoio, compio and glommio:
 Measured: throughput, p99 latency, system calls per operation and CPU time per
 request. A CI job fails on regressions.
 
+### CPU cost of an echo
+
+Compare the ordinary-descriptor servers with a single-threaded epoll
+loop, without a runtime on the reference server. On Linux, for example,
+on a machine where CPUs 2 and 4–11 are on separate cores:
+
+```sh
+RUSTFLAGS='--cfg ruio_engine="epoll"' cargo build --release -p ruio-bench
+target/release/ruio-bench overhead --connections 256 --size 64 \
+    --server-cpu 2 --client-cpus 4-11 --runs 5 --warmup 1 --seconds 3
+```
+
+The raw `epoll` server uses level triggering and one 16 KiB buffer per
+connection, as large as tokio's. It watches for writes instead of reads
+only while it has unsent bytes. It also runs in `echo`, or on its own
+as `echo-server epoll ADDR`. The load generator verifies every reply.
+
+`overhead` rotates the order of fresh server processes. It warms each
+connection (at least one exchange), drains all replies, measures another
+phase through its last reply and only then closes the connections. Rates
+use actual elapsed time. CPU ns/echo is the server process CPU clock
+difference, including kernel time charged to it, divided by completed
+echoes. CPU vs epoll compares the median costs, not the rates. It can
+be negative: ruio can batch reads and writes differently. This is not
+an isolated measure of executor overhead. The p99 is client round-trip
+time, not time from a kernel event to a task poll.
+
+The idle memory estimate is the change in anonymous resident bytes in
+`smaps_rollup` from before connecting to after warmup, divided by the
+connection count. It includes pool and allocator effects, not kernel
+socket buffers, allocation counts or untouched pages. Use many connections.
+
+Where permitted, Linux perf counts cycles, userspace instructions and
+`raw_syscalls:sys_enter` on the server thread per echo. A dash means a
+reading was unavailable in at least one run, not zero. The syscall count
+needs readable tracefs event IDs and tracepoint permission. Counting can
+itself affect timings; compare runs with the same counters available.
+
 ### TCP echo
 
 `ruio-bench echo` runs each server in a process of its own on one CPU, with
