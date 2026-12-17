@@ -20,7 +20,7 @@ use ruio_engine::{Build, Engine, LocalWaker, ParkPermit, Unpark, WakeTimers, Win
 use crate::Interest;
 use crate::portable::{PORTABLE, PortableWaits};
 use crate::readiness::{Report, Sources, WAKE};
-use crate::sys::{self, Resolution};
+use crate::sys::{self, Event, Resolution};
 
 /// The ID the next engine gets. IDs are never reused.
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -54,6 +54,11 @@ fn begun(window: Window) -> bool {
     window.earliest() <= sys::now()
 }
 
+/// What `events`, the events of a look, report, in order.
+fn reports(events: &[Event]) -> impl Iterator<Item = Report> {
+    events.iter().copied().flat_map(Report::of)
+}
+
 /// The engine of one thread: an epoll instance, which the thread parks on,
 /// and which watches the descriptors registered through the engine's
 /// [`Handle`]. Dropping it wakes the waits for those; neither they nor its
@@ -78,8 +83,9 @@ pub(crate) struct Inner {
     timers: WakeTimers,
     pub(crate) sources: Sources,
     /// What looks at the instance have taken of its descriptors and no
-    /// turn has delivered yet, a direction of one at a time. Nested turns
-    /// share it.
+    /// turn has delivered yet, a direction of one at a time: what a look
+    /// ahead of a turn took, and what a turn left of its look's batch for
+    /// the code it ran to find. Nested turns share it.
     ready: RefCell<VecDeque<Report>>,
     /// Whether the last turn delivered reports of more than one descriptor.
     several: Cell<bool>,
@@ -154,22 +160,38 @@ impl Inner {
             || self.timers.window().is_some_and(begun)
     }
 
-    /// Takes what the instance has to report within `timeout`, and returns
-    /// whether any of it is a registration's, which is then kept to be
-    /// delivered. A look that fails has taken nothing.
-    fn look(&self, timeout: Option<Duration>) -> io::Result<bool> {
-        let mut events = [MaybeUninit::uninit(); EVENT_BATCH];
-        let taken = match sys::wait(self.instance(), &mut events, timeout, self.resolution) {
-            Ok(taken) => taken,
+    /// Takes what the instance has to report within `timeout` into
+    /// `events`, and returns what it took. A look that fails has taken
+    /// nothing.
+    fn look<'a>(
+        &self,
+        events: &'a mut [MaybeUninit<Event>],
+        timeout: Option<Duration>,
+    ) -> io::Result<&'a [Event]> {
+        match sys::wait(self.instance(), events, timeout, self.resolution) {
             // A signal's handler ran instead: a caller with time left looks
             // again.
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => return Ok(false),
-            Err(e) => return Err(e),
-        };
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => Ok(&[]),
+            taken => taken,
+        }
+    }
+
+    /// Looks at the instance without waiting, ahead of the turn that is to
+    /// deliver what it takes, and returns whether any of that is a
+    /// registration's.
+    fn look_ahead(&self) -> io::Result<bool> {
+        let mut events = [MaybeUninit::uninit(); EVENT_BATCH];
+        let taken = self.look(&mut events, Some(Duration::ZERO))?;
+        Ok(self.queue(reports(taken)) != 0)
+    }
+
+    /// Queues `reports` behind those taken before, and returns how many
+    /// it queued.
+    fn queue(&self, reports: impl Iterator<Item = Report>) -> usize {
         let mut ready = self.ready.borrow_mut();
         let kept = ready.len();
-        ready.extend(taken.iter().copied().flat_map(Report::of));
-        Ok(ready.len() != kept)
+        ready.extend(reports);
+        ready.len() - kept
     }
 
     /// Forgets what the looks so far took of the registration of `key`,
@@ -179,24 +201,42 @@ impl Inner {
         self.ready.borrow_mut().retain(|report| report.key() != key);
     }
 
-    /// Delivers the reports taken, one at a time: a waker that is not the
-    /// executor's is the task's own code, which may turn the engine again,
-    /// and that turn then finds the rest. Notes whether they are of more
+    /// Delivers the reports queued and then those of `taken`, the events
+    /// of the turn's look, one at a time. Notes whether they are of more
     /// than one descriptor.
-    fn deliver(&self) {
-        // No more than are there now, so that wakers that have more taken
-        // cannot hold the turn.
-        let taken = self.ready.borrow().len();
+    ///
+    /// The batch is walked where it lies, unless older reports are queued,
+    /// which it then goes behind. A waker that is not the executor's, or a
+    /// portable wait's, is the task's own code, which may turn the engine
+    /// again or forget what was taken of a registration: what is left of
+    /// the batch is queued before it runs, where that turn finds it.
+    fn deliver(&self, taken: &[Event]) {
+        let mut batch = reports(taken);
+        // How many queued reports the turn takes at the most: those queued
+        // now, so that wakers that have more taken cannot hold it. While
+        // any are left to take, so is none of the batch.
+        let mut queued = self.ready.borrow().len();
+        if queued != 0 {
+            queued += self.queue(&mut batch);
+        }
         let mut first = None;
         let mut several = false;
-        for _ in 0..taken {
-            let Some(report) = self.ready.borrow_mut().pop_front() else {
+        loop {
+            let report = if queued == 0 {
+                batch.next()
+            } else {
+                queued -= 1;
+                self.ready.borrow_mut().pop_front()
+            };
+            let Some(report) = report else {
                 break;
             };
             several |= *first.get_or_insert(report.key()) != report.key();
             if report.key() & PORTABLE != 0 {
+                queued += self.queue(&mut batch);
                 self.shared.portable.deliver(report);
             } else if let Some(waker) = self.sources.deliver(report) {
+                queued += self.queue(&mut batch);
                 waker.wake();
             }
         }
@@ -212,6 +252,7 @@ impl Inner {
         let waits = parking && self.ready.borrow().is_empty();
         // Whether the park has taken an unpark, which is one for it to take.
         let mut unparked = false;
+        let mut events = [MaybeUninit::uninit(); EVENT_BATCH];
         let looked = loop {
             let parked = waits && permit.begin_park();
             unparked |= waits && !parked;
@@ -223,16 +264,19 @@ impl Inner {
             // A look that does not wait finds nothing in an instance that
             // watches no descriptor.
             let looked = if left != Some(Duration::ZERO) || self.watches() {
-                self.look(left)
+                self.look(&mut events, left)
             } else {
-                Ok(false)
+                Ok(&[][..])
             };
             unparked |= parked && permit.end_park();
             // A wait that took nothing with time left ended for a signal,
             // or for the write of an unparker that found an earlier park,
             // which took its unpark as it ended: the wait goes on.
+            let none = looked
+                .as_ref()
+                .is_ok_and(|taken| reports(taken).next().is_none());
             let over = || until.is_some_and(|until| until <= sys::now());
-            if !matches!(looked, Ok(false)) || !parked || unparked || over() {
+            if !none || !parked || unparked || over() {
                 break looked;
             }
         };
@@ -240,8 +284,7 @@ impl Inner {
             permit.consume_notified();
         }
         self.timers.fire_due(sys::now);
-        looked?;
-        self.deliver();
+        self.deliver(looked?);
         Ok(())
     }
 }
@@ -283,7 +326,7 @@ impl Engine for Epoll {
             return inner.turn(false, None);
         }
         inner.timers.fire_due(sys::now);
-        inner.deliver();
+        inner.deliver(&[]);
         Ok(())
     }
 
@@ -291,7 +334,7 @@ impl Engine for Epoll {
         let inner = &*self.inner;
         // A look that fails leaves its error to the turn that follows,
         // which looks again.
-        inner.has_work() || inner.watches() && inner.look(Some(Duration::ZERO)).unwrap_or(false)
+        inner.has_work() || inner.watches() && inner.look_ahead().unwrap_or(false)
     }
 
     fn park(&self, timeout: Option<Duration>) -> io::Result<()> {

@@ -485,6 +485,36 @@ fn a_nested_park_can_deliver_the_rest_of_a_ready_batch() {
     assert!(ON_WAKE.take().is_none(), "neither direction woke the task");
 }
 
+/// What a waker has a look take during a turn waits for the next turn,
+/// which bounds what one turn delivers by what it found.
+#[test]
+fn a_look_during_delivery_is_left_to_the_next_turn() {
+    let (engine, socket, mut peer) = setup();
+    let (other, mut others_peer) = UnixStream::pair().unwrap();
+    other.set_nonblocking(true).unwrap();
+    let engine = Rc::new(engine);
+    let reg = engine.handle().register_owned(socket.into()).unwrap();
+    let other = engine.handle().register_owned(other.into()).unwrap();
+    let mut others_read = other.readable();
+    assert!(poll(&mut others_read, Waker::noop()).is_pending());
+    peer.write_all(b"x").unwrap(); // both directions are ready
+    let (mut read, mut write) = (reg.readable(), reg.writable());
+    assert!(poll(&mut read, Waker::noop()).is_pending());
+    assert!(poll(&mut write, &Arc::new(Reenter).into()).is_pending());
+
+    let nested = engine.clone();
+    ON_WAKE.set(Some(Box::new(move || {
+        others_peer.write_all(b"y").unwrap();
+        assert!(nested.has_work());
+    })));
+    engine.park(Some(LIMIT)).unwrap();
+    assert!(ON_WAKE.take().is_none(), "the write did not wake its task");
+    assert!(is_ready(&mut read) && is_ready(&mut write));
+    assert!(poll(&mut others_read, Waker::noop()).is_pending());
+    engine.submit().unwrap();
+    assert!(is_ready(&mut others_read));
+}
+
 #[test]
 fn a_waker_can_cancel_and_rearm_during_delivery() {
     let (engine, socket, mut peer) = setup();
