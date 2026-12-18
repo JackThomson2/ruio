@@ -5,26 +5,15 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 
-use self::word::Word;
 use crate::TryLockError;
 use crate::sync::atomic::Ordering;
 use crate::sync::const_fn;
+use crate::word::Word;
 
 #[cfg(all(test, ruio_loom))]
 mod loom_tests;
 #[cfg(all(test, not(ruio_loom), not(target_family = "wasm")))]
 mod tests;
-
-// The lock word sleeps on a futex on Linux and Android, and behind a
-// condition variable's gate everywhere else. Loom models the gate.
-#[cfg_attr(
-    all(
-        any(target_os = "linux", target_os = "android"),
-        not(all(test, ruio_loom))
-    ),
-    path = "unfair_mutex/futex.rs"
-)]
-mod word;
 
 // The word is 32 bits wide on every system, because a futex is: the lock
 // has one set of states however it sleeps.

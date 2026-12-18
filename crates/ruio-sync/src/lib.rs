@@ -36,6 +36,7 @@ mod sync;
 pub mod task_tracker;
 pub mod unfair_mutex;
 pub mod watch;
+mod word;
 
 pub use barrier::{Barrier, BarrierWait, BarrierWaitResult};
 /// Alias for [`BarrierWait`], matching `ruio`'s original barrier future name.

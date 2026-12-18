@@ -1,5 +1,5 @@
-//! The lock word as a futex: the kernel keeps the threads that sleep on
-//! it, so nothing sits beside the word.
+//! A word that is a futex: the kernel keeps the threads that sleep on it,
+//! so nothing sits beside the word.
 
 use std::ops::Deref;
 use std::ptr;
@@ -7,17 +7,17 @@ use std::sync::atomic::AtomicU32;
 
 /// An atomic word, reached through [`Deref`], that a thread can sleep on
 /// until another, having changed it, wakes a sleeper.
-pub(super) struct Word(AtomicU32);
+pub(crate) struct Word(AtomicU32);
 
 impl Word {
-    pub(super) const fn new(value: u32) -> Self {
+    pub(crate) const fn new(value: u32) -> Self {
         Self(AtomicU32::new(value))
     }
 
     /// Sleeps until [`wake_one`](Self::wake_one) picks this thread, unless
     /// the word no longer holds `expected`. It may also return for no
     /// reason, so the caller looks at the word again.
-    pub(super) fn wait(&self, expected: u32) {
+    pub(crate) fn wait(&self, expected: u32) {
         // The kernel compares and sleeps in one step. A wake, another
         // value and a signal all send the caller back to the word, so
         // the result has nothing to add.
@@ -38,7 +38,7 @@ impl Word {
     /// The caller has already changed the word.
     #[cold]
     #[inline(never)]
-    pub(super) fn wake_one(&self) {
+    pub(crate) fn wake_one(&self) {
         // SAFETY: The word outlives the call. The kernel uses its address
         // as a key and does not read it.
         unsafe {

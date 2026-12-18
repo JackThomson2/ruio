@@ -1,5 +1,5 @@
-//! The lock word where the system cannot sleep on it, and for Loom: a
-//! condition variable's gate beside the word.
+//! A word with a condition variable's gate beside it, for the systems that
+//! cannot sleep on the word itself, and for Loom.
 
 use std::ops::Deref;
 use std::sync::PoisonError;
@@ -14,7 +14,7 @@ use crate::sync::const_fn;
 
 /// An atomic word, reached through [`Deref`], that a thread can sleep on
 /// until another, having changed it, wakes a sleeper.
-pub(super) struct Word {
+pub(crate) struct Word {
     value: AtomicU32,
     // Closes the gap between a waiter reading the word and going to
     // sleep. It protects no data.
@@ -24,7 +24,7 @@ pub(super) struct Word {
 
 impl Word {
     const_fn! {
-        pub(super) const fn new(value: u32) -> Self {
+        pub(crate) const fn new(value: u32) -> Self {
             Self {
                 value: AtomicU32::new(value),
                 gate: Mutex::new(()),
@@ -36,7 +36,7 @@ impl Word {
     /// Sleeps until [`wake_one`](Self::wake_one) picks this thread, unless
     /// the word no longer holds `expected`. It may also return for no
     /// reason, so the caller looks at the word again.
-    pub(super) fn wait(&self, expected: u32) {
+    pub(crate) fn wait(&self, expected: u32) {
         let gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
         // A waker changes the word before it passes the gate. Either that
         // change is visible here, or the waker finds us asleep.
@@ -53,7 +53,7 @@ impl Word {
     /// The caller has already changed the word.
     #[cold]
     #[inline(never)]
-    pub(super) fn wake_one(&self) {
+    pub(crate) fn wake_one(&self) {
         // A waiter that read the old word holds the gate until it is
         // asleep, and passing through waits for it. Release the gate
         // before waking so the waiter can immediately reacquire it.
