@@ -49,8 +49,24 @@ fn says_when_a_read_would_wait(file: &std::fs::File) -> bool {
         iov_base: byte.as_mut_ptr().cast(),
         iov_len: 1,
     };
+    // bionic's preadv2() is there from API level 33 on, so the call is made
+    // by its number, as the library makes it: each argument a long, and
+    // the offset, 0, as two, the low half first.
+    let fd = libc::c_long::from(file.as_raw_fd());
+    let (count, at_low, at_high): (libc::c_long, libc::c_long, libc::c_long) = (1, 0, 0);
+    let flags = libc::c_long::from(libc::RWF_NOWAIT);
     // SAFETY: the kernel writes at most the one byte the iovec names.
-    let read = unsafe { libc::preadv2(file.as_raw_fd(), &room, 1, 0, libc::RWF_NOWAIT) };
+    let read = unsafe {
+        libc::syscall(
+            libc::SYS_preadv2,
+            fd,
+            &raw const room,
+            count,
+            at_low,
+            at_high,
+            flags,
+        )
+    };
     let says = read >= 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EAGAIN);
     if !says {
         skipped("the file system does not say whether a read would wait");

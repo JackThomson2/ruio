@@ -53,6 +53,14 @@ fn errno_location() -> *mut c_int {
 }
 
 /// Where the calling thread's `errno` is.
+#[cfg(target_os = "android")]
+fn errno_location() -> *mut c_int {
+    // SAFETY: the call takes nothing, and returns the thread's own place
+    // for the number.
+    unsafe { libc::__errno() }
+}
+
+/// Where the calling thread's `errno` is.
 #[cfg(any(target_os = "macos", target_os = "ios", target_os = "watchos"))]
 fn errno_location() -> *mut c_int {
     // SAFETY: the call takes nothing, and returns the thread's own place

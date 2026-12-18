@@ -30,28 +30,28 @@ fn has_pidfd_open() -> bool {
 /// and processes it starts: by a seccomp filter, which a thread may install
 /// for itself once it has given up gaining privileges.
 fn hide_pidfd_open() -> io::Result<()> {
-    let instruction = |code, jf, k| libc::sock_filter {
-        code: code as u16,
-        jt: 0,
-        jf,
-        k,
-    };
+    // Classic BPF's opcodes, as <linux/filter.h> numbers them on every
+    // architecture: the libc crate has them on Linux, not on Android.
+    const BPF_LD: u16 = 0x00;
+    const BPF_W: u16 = 0x00;
+    const BPF_ABS: u16 = 0x20;
+    const BPF_JMP: u16 = 0x05;
+    const BPF_JEQ: u16 = 0x10;
+    const BPF_K: u16 = 0x00;
+    const BPF_RET: u16 = 0x06;
+    let instruction = |code, jf, k| libc::sock_filter { code, jt: 0, jf, k };
     // Loads the system call's number, the first field of the kernel's
     // `struct seccomp_data`; goes on to fail the call if it is
     // `pidfd_open`'s, and skips that to allow any other.
     let filter = [
-        instruction(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0),
+        instruction(BPF_LD | BPF_W | BPF_ABS, 0, 0),
+        instruction(BPF_JMP | BPF_JEQ | BPF_K, 1, libc::SYS_pidfd_open as u32),
         instruction(
-            libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
-            1,
-            libc::SYS_pidfd_open as u32,
-        ),
-        instruction(
-            libc::BPF_RET | libc::BPF_K,
+            BPF_RET | BPF_K,
             0,
             libc::SECCOMP_RET_ERRNO | libc::ENOSYS as u32,
         ),
-        instruction(libc::BPF_RET | libc::BPF_K, 0, libc::SECCOMP_RET_ALLOW),
+        instruction(BPF_RET | BPF_K, 0, libc::SECCOMP_RET_ALLOW),
     ];
     let program = libc::sock_fprog {
         len: filter.len() as u16,

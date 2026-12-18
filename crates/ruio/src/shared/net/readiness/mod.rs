@@ -18,7 +18,11 @@ use std::future::poll_fn;
 use std::io;
 use std::mem::offset_of;
 use std::net::{self, SocketAddr};
+#[cfg(all(ruio_epoll, target_os = "android"))]
+use std::os::android::net::SocketAddrExt;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
+#[cfg(all(ruio_epoll, target_os = "linux"))]
+use std::os::linux::net::SocketAddrExt;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::SocketAddr as UnixAddr;
 use std::path::Path;
@@ -103,8 +107,6 @@ fn pathname(path: &Path) -> io::Result<SockAddr> {
 fn unix_destination(addr: &UnixAddr) -> io::Result<SockAddr> {
     #[cfg(ruio_epoll)]
     {
-        use std::os::linux::net::SocketAddrExt;
-
         if let Some(name) = addr.as_abstract_name() {
             // Abstract names include a leading NUL on the wire and may
             // contain further NULs. The standard address already fits.
@@ -139,7 +141,6 @@ fn unix_addr(addr: SockAddr) -> io::Result<UnixAddr> {
     let bytes = &bytes[offset..];
     #[cfg(ruio_epoll)]
     if let Some(name) = bytes.strip_prefix(&[0]) {
-        use std::os::linux::net::SocketAddrExt;
         return UnixAddr::from_abstract_name(name);
     }
     let path = CStr::from_bytes_until_nul(bytes).map_or(bytes, CStr::to_bytes);

@@ -1314,7 +1314,7 @@ fn the_path_functions_run_on_any_core() {
 /// does, is read to its end, as the reads find it.
 #[ruio::test]
 async fn read_takes_a_file_to_its_end_whatever_its_size() -> io::Result<()> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         assert_eq!(std::fs::metadata("/proc/self/status")?.len(), 0);
         let status = within(fs::read_to_string("/proc/self/status")).await?;
@@ -1371,7 +1371,7 @@ async fn read_takes_files_of_every_size_whole() -> io::Result<()> {
 /// How many of the process's descriptors are open on the directory `dir`,
 /// as `/proc/self/fd` tells: each that links to its path, which is the
 /// scratch directory of one test, so no other test opens it.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn opened_on(dir: &std::path::Path) -> usize {
     let dir = std::fs::canonicalize(dir).unwrap();
     std::fs::read_dir("/proc/self/fd")
@@ -1383,7 +1383,7 @@ fn opened_on(dir: &std::path::Path) -> usize {
 
 /// Waits, turning the ring, until no descriptor is open on the directory
 /// `dir`.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 async fn closed_on(dir: &std::path::Path) {
     within(async {
         while opened_on(dir) != 0 {
@@ -1449,7 +1449,7 @@ fn a_reader_moves_to_another_core() {
                         names.push(entry.file_name());
                     }
                     drop(entries);
-                    #[cfg(target_os = "linux")]
+                    #[cfg(any(target_os = "linux", target_os = "android"))]
                     closed_on(&dir).await;
                     io::Result::Ok((names, ruio::core().unwrap().index()))
                 });
@@ -1469,7 +1469,7 @@ fn a_reader_moves_to_another_core() {
 /// The directory's descriptor closes once the reader and its entries are
 /// gone: after the status read through it, and after a batch being read
 /// when the reader was dropped.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[ruio::test]
 async fn a_directory_closes_once_its_reader_and_entries_are_gone() -> io::Result<()> {
     const COUNT: usize = 3000;

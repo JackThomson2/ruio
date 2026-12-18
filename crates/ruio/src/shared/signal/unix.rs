@@ -3,7 +3,7 @@ use std::io;
 use libc::c_int;
 
 /// How many signal numbers the system has, from one up.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(super) const SIGNALS: usize = 64;
 
 /// How many signal numbers the system has, from one up.
@@ -14,7 +14,7 @@ pub(super) const SIGNALS: usize = 31;
 /// `SIGSTOP`, which cannot be caught, and those the kernel sends
 /// synchronously for a fault in the program, `SIGSEGV`, `SIGBUS`, `SIGILL`
 /// and `SIGFPE`, which a task could not meaningfully receive.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn refused(signum: c_int) -> bool {
     matches!(
         signum,
