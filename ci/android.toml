@@ -1,0 +1,16 @@
+# Runs a test built for Android on the device that adb reaches,
+# ANDROID_SERIAL's if it is set: pushed to /data/local/tmp/ruio, the shell's
+# to write to, emptied first of what an interrupted run left, and run there
+# by the shell, with a TMPDIR inside it, then deleted. Cargo supplies the test executable as $0 of the runner's shell,
+# and the test's arguments after it, which reach the device's shell quoted.
+# Each binary has three minutes, where the slowest takes seconds, so that a
+# test that hangs fails the run rather than stalling it.
+[target.x86_64-linux-android]
+runner = [
+    "timeout", "-k", "5s", "3m",
+    "bash", "-c",
+    '''dir=/data/local/tmp/ruio test=${0##*/} args=
+(($#)) && args=$(printf ' %q' "$@")
+adb shell "rm -rf $dir && mkdir -p $dir/tmp" && adb push -q "$0" "$dir/$test" &&
+exec adb shell "cd $dir && TMPDIR=$dir/tmp ${RUST_BACKTRACE+RUST_BACKTRACE=$RUST_BACKTRACE }./$test$args; status=\$?; rm -f $test; exit \$status"''',
+]

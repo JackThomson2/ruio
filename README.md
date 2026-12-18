@@ -832,6 +832,7 @@ bash ci/miri.sh    the sync primitives, portable executor and buffers under Miri
 bash ci/loom.sh    model cross-thread channel, lock, notification, runtime and driver handoffs
 bash ci/kani.sh    bounded checks for buffer slices, operation ownership and timer wake bounds (Linux)
 ci/simulator.sh ios|watchos    the macos job's tests on the iOS or watchOS simulator (a Mac with Xcode)
+ci/android.sh [--setup]    the epoll engine's tests on an Android emulator (x86_64 Linux with KVM)
 cargo run -p ruio-uring --example probe    what the kernel supports
 cargo run --release -p ruio-bench -- echo   the echo benchmark; also http, randread, scale, micro, cold-read
 RUSTFLAGS='--cfg ruio_engine="epoll"' cargo run --release -p ruio-bench -- echo   the same on the epoll engine, less what only a ring runs
@@ -877,6 +878,29 @@ for backtraces. A simulator program runs on the Mac's own kernel, so the
 suite checks the build for the platform, its link and its userland, not
 the kernel of a device. The process tests spawn the Mac's own `cat` and
 `sh`, which the simulators allow and an app's sandbox does not.
+
+### Run the Android tests on an emulator
+
+On x86_64 Linux with KVM, fetch the emulator, an x86_64 Android 16
+image, platform-tools and the NDK into `~/.cache/ruio-android`, about
+1.9 GB of downloads and 6 GB on disk, and run the suite that the
+simulators run on the epoll engine:
+
+```sh
+ci/android.sh --setup    # fetch, then run the suite
+ci/android.sh            # run it again
+ci/android.sh -p ruio --test epoll -- --nocapture
+```
+
+The script boots the emulator headless unless adb reaches a device,
+which must be x86_64, and links the tests against Android 11's
+libraries, the oldest ruio runs on. Each test is pushed with adb and run
+by the device's shell. That is not an app's sandbox: the shell runs
+under no seccomp filter, so a call that an app would be killed for
+passes there. The tests that make socket files or hard links are
+skipped, as the shell's SELinux domain may not make them in
+`/data/local/tmp`. CI lints `aarch64-linux-android` and
+`x86_64-linux-android` but does not run them.
 
 ### Run Windows and macOS tests on Linux
 
