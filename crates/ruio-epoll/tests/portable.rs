@@ -1,6 +1,6 @@
 //! The waits that follow a task between engines, on an epoll instance,
 //! without the executor or the facade.
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "android"))]
 
 use std::io::{self, Read, Write};
 use std::net::Shutdown;

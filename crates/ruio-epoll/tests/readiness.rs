@@ -1,6 +1,6 @@
 //! Nonblocking socketpair I/O through the engine's registrations, without
 //! the executor or the facade.
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "android"))]
 
 use std::cell::RefCell;
 use std::fs::File;

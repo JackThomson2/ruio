@@ -1,5 +1,5 @@
 //! The queue a reaper of child processes waits on.
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "android"))]
 
 use std::io;
 use std::mem::MaybeUninit;
