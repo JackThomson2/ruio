@@ -22,13 +22,16 @@ mod tests;
 
 const UNLOCKED: u8 = 0;
 const LOCKED: u8 = 1;
+// Locked, and a thread may be asleep: whoever unlocks wakes one.
 const CONTENDED: u8 = 2;
 
-// Only `state` grants ownership. The gate closes the gap between marking
-// the lock contended and going to sleep; it never protects user data.
+// Only `state` grants ownership. A contender that has finished spinning
+// marks it CONTENDED and sleeps for as long as the mark stays. The gate
+// closes the gap between reading the mark and going to sleep; it
+// protects no data.
 struct RawMutex {
     state: AtomicU8,
-    gate: Mutex<usize>,
+    gate: Mutex<()>,
     ready: Condvar,
 }
 
@@ -37,7 +40,7 @@ impl RawMutex {
         const fn new() -> Self {
             Self {
                 state: AtomicU8::new(UNLOCKED),
-                gate: Mutex::new(0),
+                gate: Mutex::new(()),
                 ready: Condvar::new(),
             }
         }
@@ -54,7 +57,7 @@ impl RawMutex {
     fn lock_slow(&self) {
         // Space out reads even if yielding is a no-op. Give a descheduled
         // owner a chance to run before competing for its cache line again.
-        // Bound both the spins and yields before registering a sleeper.
+        // Bound both the spins and yields before going to sleep.
         #[cfg(not(any(miri, all(test, ruio_loom))))]
         for pauses in [16, 32, 64, 128, 256] {
             for _ in 0..pauses {
@@ -70,19 +73,11 @@ impl RawMutex {
         // responsible for a wake. Re-arm that wake after sleeping: other
         // threads can still be asleep, even if bargers acquired and
         // released the lock many times while our wake was in flight.
-        let mut sleepers = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        // Nothing tells us whether we are the last sleeper, so the mark
+        // stays once we own the lock and our own release makes a wake
+        // call that may find nobody.
         while self.state.swap(CONTENDED, Ordering::Acquire) != UNLOCKED {
-            *sleepers += 1;
-            sleepers = self
-                .ready
-                .wait(sleepers)
-                .unwrap_or_else(PoisonError::into_inner);
-            *sleepers -= 1;
-        }
-        // We own both the lock and the gate, so nobody else can register
-        // a waiter until we return. Skip the wake on the last unlock.
-        if *sleepers == 0 {
-            self.state.store(LOCKED, Ordering::Relaxed);
+            self.wait(CONTENDED);
         }
     }
 
@@ -93,11 +88,29 @@ impl RawMutex {
         }
     }
 
+    /// Sleeps until [`wake_one`](Self::wake_one) picks this thread, unless
+    /// the word no longer holds `expected`. It may also return for no
+    /// reason, so the caller looks at the word again.
+    fn wait(&self, expected: u8) {
+        let gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        // A waker changes the word before it passes the gate. Either that
+        // change is visible here, or the waker finds us asleep.
+        if self.state.load(Ordering::Relaxed) == expected {
+            drop(
+                self.ready
+                    .wait(gate)
+                    .unwrap_or_else(PoisonError::into_inner),
+            );
+        }
+    }
+
+    /// Wakes one thread asleep in [`wait`](Self::wait), if there is one.
+    /// The caller has already changed the word.
     #[cold]
     #[inline(never)]
     fn wake_one(&self) {
-        // If a waiter marked us CONTENDED but hasn't slept yet, acquiring
-        // the gate waits for its atomic unlock-and-wait. Release the gate
+        // A waiter that read the old word holds the gate until it is
+        // asleep, and passing through waits for it. Release the gate
         // before waking so the waiter can immediately reacquire it.
         drop(self.gate.lock().unwrap_or_else(PoisonError::into_inner));
         self.ready.notify_one();

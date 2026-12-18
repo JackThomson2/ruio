@@ -19,22 +19,49 @@ fn panic_unlocks_without_poisoning() {
     assert_eq!(*LOCK.try_lock().unwrap(), 42);
 }
 
+// Nothing in the lock counts its sleepers. The kernel knows which threads
+// are asleep, and tells through /proc. Where there is no /proc, Loom alone
+// checks this.
+#[cfg(all(any(target_os = "linux", target_os = "android"), not(miri)))]
 #[test]
 fn one_release_drains_sleepers() {
-    let lock = UnfairMutex::new(0);
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::OnceLock;
+
+    /// Whether the kernel reports the thread with this `/proc` directory
+    /// asleep.
+    fn asleep(task: &Path) -> bool {
+        // "pid (name) state ...", where the name may hold a parenthesis too.
+        fs::read_to_string(task.join("stat")).is_ok_and(|stat| {
+            stat.rsplit_once(") ")
+                .is_some_and(|(_, rest)| rest.starts_with('S'))
+        })
+    }
+
+    let lock = &UnfairMutex::new(0);
+    let tasks: [OnceLock<PathBuf>; 3] = Default::default();
     thread::scope(|s| {
         let mut owner = lock.lock();
-        for _ in 0..3 {
-            s.spawn(|| *lock.lock() += 1);
+        for task in &tasks {
+            s.spawn(move || {
+                let own = fs::read_link("/proc/thread-self").unwrap();
+                task.set(Path::new("/proc").join(own)).unwrap();
+                *lock.lock() += 1;
+            });
         }
-        // Wait for real registrations, not a delay that guesses whether
-        // the contenders have got past their spin phase.
-        while *lock.raw.gate.lock().unwrap() != 3 {
+        // Wait for real sleeps, not a delay that guesses whether the
+        // contenders have got past their spin phase. Once it has named
+        // itself, a contender has nowhere to sleep but inside `lock`.
+        while !tasks
+            .iter()
+            .all(|task| task.get().is_some_and(|task| asleep(task)))
+        {
             thread::yield_now();
         }
         *owner = 1;
     });
-    assert_eq!(lock.into_inner(), 4);
+    assert_eq!(*lock.lock(), 4);
 }
 
 #[test]
