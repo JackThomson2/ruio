@@ -20,6 +20,8 @@ cross_targets=(
     aarch64-apple-ios
     aarch64-apple-watchos
     x86_64-pc-windows-msvc
+    aarch64-linux-android
+    x86_64-linux-android
 )
 
 # The crate of the engine ruio runs on for a target, by the target's system
@@ -31,6 +33,7 @@ engine_crate() {
     env=$(sed -n 's/^target_env="\(.*\)"$/\1/p' <<<"$cfg")
     case "$os:$env" in
         linux:*) echo ruio-uring ;;
+        android:*) echo ruio-epoll ;;
         windows:*) echo ruio-iocp ;;
         macos:* | ios:* | watchos:*) echo ruio-kqueue ;;
         wasi:p1) echo ruio-wasip1 ;;

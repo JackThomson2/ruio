@@ -63,8 +63,8 @@ RUSTFLAGS="$epoll_cfg" CARGO_TARGET_DIR=target/epoll cargo test -p ruio-bench --
 RUSTFLAGS="$generic_cfg" CARGO_TARGET_DIR=target/generic check_compat --all-targets
 
 # The executor, ruio and ruio-compat off Linux: kqueue on macOS, iOS and
-# watchOS and the I/O completion port engine of
-# ruio-iocp on Windows, built, not run, for want of the systems. Of
+# watchOS, the I/O completion port engine of ruio-iocp on Windows and
+# epoll on Android, built, not run, for want of the systems. Of
 # ruio-compat it is the library that is built: its tests need a C compiler
 # for the target, for the cryptography TLS is tested with. ci/engines.sh has
 # the targets and the engine crate of each. A target that is not installed
@@ -102,8 +102,15 @@ for target in "${cross_targets[@]}"; do
         CARGO_TARGET_DIR=target/cross cargo check -p ruio-sync --lib --no-default-features --locked --target "$target"
         continue
     fi
+    # Android's thread-locals are emulated, and there the pinned clippy
+    # reports initializers already written `const { ... }` as ones that could
+    # be, a false positive (rust-lang/rust-clippy#18099).
+    lints=(-D warnings)
+    if [[ "$target" == *-android ]]; then
+        lints+=(-A clippy::missing_const_for_thread_local)
+    fi
     CARGO_TARGET_DIR=target/cross cargo clippy -p ruio-sync -p ruio-executor -p ruio -p "$engine" --all-targets \
-        --all-features --locked --target "$target" -- -D warnings
+        --all-features --locked --target "$target" -- "${lints[@]}"
     CARGO_TARGET_DIR=target/cross cargo clippy -p ruio-compat --lib --all-features --locked \
-        --target "$target" -- -D warnings
+        --target "$target" -- "${lints[@]}"
 done
