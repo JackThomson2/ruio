@@ -331,7 +331,7 @@ mod windows {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod linux {
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::thread;

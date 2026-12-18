@@ -12,7 +12,7 @@ mod system;
 #[cfg(windows)]
 #[path = "qos/windows.rs"]
 mod system;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[path = "qos/linux.rs"]
 mod system;
 
@@ -22,6 +22,7 @@ mod system;
     target_os = "ios",
     target_os = "watchos",
     target_os = "linux",
+    target_os = "android",
     windows
 )))]
 mod system {
@@ -158,7 +159,7 @@ impl Qos {
     /// It makes system calls and nothing else, and leaves the class ruio
     /// remembers for the thread alone (see [`raise`](Self::raise)), so a
     /// child may call it that shares its parent's memory until it execs.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub fn enter_for_exec(self) {
         system::enter_for_exec(self);
     }

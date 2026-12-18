@@ -226,9 +226,9 @@ impl Cores {
     /// Set placement before allocating the worker's runtime and its engine.
     fn build_on(&self, core: Core) -> io::Result<crate::Runtime> {
         let cpu = core.cpu;
-        #[cfg(any(target_os = "linux", windows))]
+        #[cfg(any(target_os = "linux", target_os = "android", windows))]
         affinity::pin(cpu)?;
-        #[cfg(not(any(target_os = "linux", windows)))]
+        #[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
         affinity::validate(cpu)?;
         #[cfg(target_os = "macos")]
         if self.affinity_hints {
@@ -552,11 +552,15 @@ impl Drop for Clear {
 
 /// The CPUs the process may run on, and pinning a thread to one, through
 /// Linux's affinity masks.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod affinity {
     use std::io;
     use std::mem;
     use std::process;
+
+    /// `CPU_SETSIZE`, as many CPUs as a set has bits for, which the libc
+    /// crate gives as an int on Linux and as a size on Android.
+    const CPU_SETSIZE: usize = 8 * mem::size_of::<libc::cpu_set_t>();
 
     /// The CPUs the process may run on, in order: those of its main thread,
     /// whose ID is the process's, since the thread asking may be a core's,
@@ -572,7 +576,7 @@ mod affinity {
         if ret != 0 {
             return Err(io::Error::last_os_error());
         }
-        let cpus = (0..libc::CPU_SETSIZE as usize)
+        let cpus = (0..CPU_SETSIZE)
             // SAFETY: the index is below the set's size.
             .filter(|&cpu| unsafe { libc::CPU_ISSET(cpu, &set) })
             .collect();
@@ -581,7 +585,7 @@ mod affinity {
 
     /// Pins the calling thread to `cpu`.
     pub(super) fn pin(cpu: usize) -> io::Result<()> {
-        if cpu >= libc::CPU_SETSIZE as usize {
+        if cpu >= CPU_SETSIZE {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("no CPU {cpu}"),
@@ -770,7 +774,12 @@ mod affinity {
 }
 
 /// Select logical slots where the OS does not expose hard CPU pinning.
-#[cfg(not(any(target_os = "linux", windows, target_family = "wasm")))]
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    windows,
+    target_family = "wasm"
+)))]
 mod affinity {
     use std::io;
     use std::thread;

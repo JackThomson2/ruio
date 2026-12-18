@@ -11,7 +11,7 @@ use ruio_executor::sync::{mpsc, oneshot};
 use ruio_executor::time::sleep;
 use ruio_executor::{Core, Cores, core, spawn, spawn_on};
 // What the tests that look at the CPUs use besides.
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "android", windows))]
 use ruio_executor::{JoinSet, Runtime, core_count};
 
 /// A few cores, however many CPUs the machine has: on one with fewer, some
@@ -24,7 +24,7 @@ fn few() -> Cores {
 /// The CPU the calling thread is on, as [`Cores`] numbers CPUs. Linux and
 /// Windows pin a core's thread to its CPU, so the tests that look are
 /// theirs.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn current_cpu() -> usize {
     // SAFETY: sched_getcpu reads the thread's CPU and changes nothing.
     usize::try_from(unsafe { libc::sched_getcpu() }).unwrap()
@@ -223,7 +223,7 @@ fn runtime_threads_run_at_the_priority_of_the_requested_qos() -> std::io::Result
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 fn runtime_threads_take_the_settings_of_the_requested_qos() -> std::io::Result<()> {
     use ruio_executor::{Builder, Qos};
@@ -307,7 +307,7 @@ fn runtime_threads_take_the_settings_of_the_requested_qos() -> std::io::Result<(
     Ok(())
 }
 
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "android", windows))]
 #[test]
 fn each_core_runs_main_pinned_to_its_cpu() {
     let cores = few();
@@ -338,7 +338,7 @@ fn each_core_runs_main_pinned_to_its_cpu() {
 }
 
 /// Each core spawns onto the next, which runs the task as itself.
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "android", windows))]
 #[test]
 fn cores_spawn_onto_each_other() {
     let cores = few();
@@ -366,7 +366,7 @@ fn cores_spawn_onto_each_other() {
 
 /// A set spawns onto every core of the run, and the outputs come as those of
 /// the set's own tasks do.
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "android", windows))]
 #[test]
 fn a_set_spawns_onto_other_cores() {
     let cores = few();

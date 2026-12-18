@@ -503,7 +503,7 @@ mod qos {
 /// Spawns `f` on `pool` from a thread that ruio put in `qos`, on the
 /// systems that cannot say which class a thread is in, where a thread's
 /// class is the one ruio last put it in.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "android"))]
 fn spawn_from_class<R: Send + 'static>(
     pool: &Pool,
     qos: ruio_executor::Qos,
@@ -574,7 +574,7 @@ mod qos_windows {
 
 /// Jobs and the quality-of-service classes they run in on Linux, by the
 /// timer slack the classes give a thread.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod qos_linux {
     use ruio_executor::Qos;
 

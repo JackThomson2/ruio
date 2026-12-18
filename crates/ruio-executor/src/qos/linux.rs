@@ -34,6 +34,12 @@ struct SchedAttr {
 /// for the thread's control group.
 const UNCLAMPED: u32 = u32::MAX;
 
+/// The `sched_setattr` flags that keep the thread's policy and its
+/// parameters and set its clamps, which the libc crate names on Linux, not
+/// on Android.
+const SCHED_FLAG_KEEP_ALL: u64 = 0x18;
+const SCHED_FLAG_UTIL_CLAMP: u64 = 0x60;
+
 /// The kernel's timer slack for a thread that asks for none, in
 /// nanoseconds.
 const DEFAULT_SLACK: libc::c_ulong = 50_000;
@@ -92,7 +98,7 @@ fn clamp(qos: Qos) {
     let attr = SchedAttr {
         size: size_of::<SchedAttr>() as u32,
         policy: 0,
-        flags: (libc::SCHED_FLAG_KEEP_ALL | libc::SCHED_FLAG_UTIL_CLAMP) as u64,
+        flags: SCHED_FLAG_KEEP_ALL | SCHED_FLAG_UTIL_CLAMP,
         nice: 0,
         priority: 0,
         runtime: 0,
@@ -127,6 +133,12 @@ fn slacken(qos: Qos) {
 /// beside others' at utility, and only when no one else wants the disk in
 /// the background. Only some of the kernel's I/O schedulers heed it.
 fn prioritize_io(qos: Qos) {
+    // bionic lists ioprio_set for 64-bit processes alone, and a 32-bit
+    // Android app's seccomp filter kills the process for a call it does not
+    // list.
+    if cfg!(all(target_os = "android", target_pointer_width = "32")) {
+        return;
+    }
     let priority = match qos {
         Qos::UserInteractive | Qos::UserInitiated | Qos::Default => IO_AS_PROCESSOR,
         Qos::Utility => IO_LAST,
