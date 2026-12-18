@@ -34,8 +34,9 @@ libc.workspace = true
 ruio-sys.workspace = true
 ruio-uring.workspace = true
 
-# Descriptor readiness and local buffers on Linux with the epoll engine.
-[target.'cfg(all(target_os = "linux", ruio_engine = "epoll", not(ruio_engine = "park")))'.dependencies]
+# Descriptor readiness and local buffers with the epoll engine: on Android,
+# and on Linux when built with `--cfg ruio_engine="epoll"`.
+[target.'cfg(all(any(target_os = "android", all(target_os = "linux", ruio_engine = "epoll")), not(ruio_engine = "park")))'.dependencies]
 ruio-buf = { workspace = true, features = ["local-pool"] }
 ruio-epoll.workspace = true
 socket2 = { version = "0.6.5", features = ["all"] }

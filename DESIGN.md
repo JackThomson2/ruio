@@ -1475,8 +1475,8 @@ baseline are used only when probed.
 
 An engine is a thread's source of events, which the executor turns
 between its tasks and parks on while none is ready: io_uring's ring on
-Linux, or an epoll instance where a build asks for one, an I/O completion
-port on Windows, and kqueue on macOS, iOS and watchOS.
+Linux, or an epoll instance where a build asks for one and on Android,
+an I/O completion port on Windows, and kqueue on macOS, iOS and watchOS.
 io_uring stays the engine ruio is measured by, and the others must cost it
 nothing. `ruio` builds on any engine. Its I/O runs in full on io_uring;
 on Windows a part of `net`, `fs` and `io`, with their portable sockets
@@ -1490,7 +1490,8 @@ does kqueue's, so that hyper and rustls run there too. Park runs no I/O.
 
 - **One engine per build.** The engine is chosen when a binary is built,
   never at run time: io_uring on Linux, or epoll there with
-  `--cfg ruio_engine="epoll"`; an I/O completion port on
+  `--cfg ruio_engine="epoll"`; epoll on Android, whose SELinux policy
+  refuses rings; an I/O completion port on
   Windows; kqueue on macOS, iOS and watchOS; the park engine of `ruio-engine`
   elsewhere and on any target with
   `--cfg ruio_engine="park"`, in `RUSTFLAGS` or the binary's

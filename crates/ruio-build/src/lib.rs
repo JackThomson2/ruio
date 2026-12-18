@@ -7,7 +7,7 @@ use std::env;
 pub enum Engine {
     /// Linux io_uring.
     Uring,
-    /// Linux epoll (`--cfg ruio_engine="epoll"`).
+    /// Linux epoll (`--cfg ruio_engine="epoll"`), and Android's engine.
     Epoll,
     /// Windows I/O completion port.
     Iocp,
@@ -57,6 +57,7 @@ pub fn configure_target() {
 /// as the fallback for a target without an engine, emits `cfg(ruio_park)`.
 /// On Linux `--cfg ruio_engine="epoll"` selects epoll in place of io_uring,
 /// as `cfg(ruio_epoll)`; on another system the request changes nothing.
+/// Android runs epoll, its SELinux policy refusing io_uring.
 pub fn configure_engine() -> Engine {
     println!("cargo::rerun-if-changed=build.rs");
     println!(
@@ -79,6 +80,7 @@ pub fn configure_engine() -> Engine {
             (Engine::Epoll, "ruio_epoll", true)
         }
         ("linux", _) => (Engine::Uring, "ruio_uring", true),
+        ("android", _) => (Engine::Epoll, "ruio_epoll", true),
         ("windows", _) => (Engine::Iocp, "ruio_iocp", true),
         ("macos" | "ios" | "watchos", _) => (Engine::Kqueue, "ruio_kqueue", true),
         ("wasi", "p2") => (Engine::WasiP2, "ruio_wasip2", false),
