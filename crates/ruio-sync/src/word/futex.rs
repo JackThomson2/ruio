@@ -34,21 +34,26 @@ impl Word {
         }
     }
 
-    /// Wakes one thread asleep in [`wait`](Self::wait), if there is one.
-    /// The caller has already changed the word.
+    /// Wakes one thread asleep in [`wait`](Self::wait) and says whether
+    /// there was one. The caller has already changed the word.
+    ///
+    /// `true` promises that a thread which slept here is awake or about
+    /// to be, and no more: it need not be this call that woke it.
     #[cold]
     #[inline(never)]
-    pub(crate) fn wake_one(&self) {
+    pub(crate) fn wake_one(&self) -> bool {
         // SAFETY: The word outlives the call. The kernel uses its address
         // as a key and does not read it.
-        unsafe {
+        let woken = unsafe {
             libc::syscall(
                 libc::SYS_futex,
                 self.0.as_ptr(),
                 libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG,
                 1,
-            );
-        }
+            )
+        };
+        // The number of threads woken. A call that failed woke none.
+        woken > 0
     }
 }
 

@@ -16,9 +16,9 @@ use crate::sync::const_fn;
 /// until another, having changed it, wakes a sleeper.
 pub(crate) struct Word {
     value: AtomicU32,
-    // Closes the gap between a waiter reading the word and going to
-    // sleep. It protects no data.
-    gate: Mutex<()>,
+    // Counts the threads asleep behind it. Holding it closes the gap
+    // between a waiter reading the word and going to sleep.
+    gate: Mutex<usize>,
     ready: Condvar,
 }
 
@@ -27,7 +27,7 @@ impl Word {
         pub(crate) const fn new(value: u32) -> Self {
             Self {
                 value: AtomicU32::new(value),
-                gate: Mutex::new(()),
+                gate: Mutex::new(0),
                 ready: Condvar::new(),
             }
         }
@@ -37,28 +37,39 @@ impl Word {
     /// the word no longer holds `expected`. It may also return for no
     /// reason, so the caller looks at the word again.
     pub(crate) fn wait(&self, expected: u32) {
-        let gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut asleep = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
         // A waker changes the word before it passes the gate. Either that
-        // change is visible here, or the waker finds us asleep.
+        // change is visible here, or the waker finds us counted and asleep.
         if self.value.load(Ordering::Relaxed) == expected {
-            drop(
-                self.ready
-                    .wait(gate)
-                    .unwrap_or_else(PoisonError::into_inner),
-            );
+            *asleep += 1;
+            asleep = self
+                .ready
+                .wait(asleep)
+                .unwrap_or_else(PoisonError::into_inner);
+            *asleep -= 1;
         }
     }
 
-    /// Wakes one thread asleep in [`wait`](Self::wait), if there is one.
-    /// The caller has already changed the word.
+    /// Wakes one thread asleep in [`wait`](Self::wait) and says whether
+    /// there was one. The caller has already changed the word.
+    ///
+    /// `true` promises that a thread which slept here is awake or about
+    /// to be, and no more: it need not be this call that woke it.
     #[cold]
     #[inline(never)]
-    pub(crate) fn wake_one(&self) {
+    pub(crate) fn wake_one(&self) -> bool {
         // A waiter that read the old word holds the gate until it is
-        // asleep, and passing through waits for it. Release the gate
-        // before waking so the waiter can immediately reacquire it.
-        drop(self.gate.lock().unwrap_or_else(PoisonError::into_inner));
-        self.ready.notify_one();
+        // counted and asleep, and passing through waits for it. A sleeper
+        // counts until it runs again, even once an earlier wake has chosen
+        // it. Release the gate before waking so the waiter can immediately
+        // reacquire it.
+        let gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        let asleep = *gate != 0;
+        drop(gate);
+        if asleep {
+            self.ready.notify_one();
+        }
+        asleep
     }
 }
 
