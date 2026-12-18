@@ -1,8 +1,8 @@
 //! Runtime-agnostic async synchronization primitives and channels for `ruio`.
 //!
 //! All primitives work on `ruio`, Tokio, `futures::executor`, and plain threads,
-//! and build for `wasm32-unknown-unknown` with zero mandatory third-party
-//! dependencies.
+//! and build for `wasm32-unknown-unknown`. The only mandatory third-party
+//! dependency is `libc`, on Linux and Android, for [`UnfairMutex`]'s futex.
 //!
 //! - Channels: [`mpsc`] (bounded and unbounded), [`oneshot`], [`broadcast`],
 //!   [`watch`], plus single-thread zero-atomic [`local`] channels.

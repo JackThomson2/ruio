@@ -1401,11 +1401,12 @@ baseline are used only when probed.
 - `sync::UnfairMutex` is instead a blocking lock for short sections on
   threads. It releases the lock before waking a sleeper, so a running
   thread can take it again immediately. This can starve waiters. After
-  a bounded spin, a contender marks the lock word and sleeps behind a
-  condition variable's gate until a release wakes it. A woken thread
-  re-arms the wake for any remaining sleepers, so the release after a
-  contended spell can make one wake call that finds nobody; intervening
-  owners make none.
+  a bounded spin, a contender marks the lock word and sleeps until a
+  release wakes it: on the word itself, as a futex, on Linux and
+  Android, and behind a condition variable's gate elsewhere. A woken
+  thread re-arms the wake for any remaining sleepers, so the release
+  after a contended spell can make one wake call that finds nobody;
+  intervening owners make none.
 - The `RwLock` records the access wanted by the head of its queue in the
   same word as the active readers and writer. A release can both lock
   the queue and reserve that access in one step. By default a queued

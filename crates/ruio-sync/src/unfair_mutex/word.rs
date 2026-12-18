@@ -1,5 +1,5 @@
-//! The lock word and the means to sleep on it: a condition variable's
-//! gate beside the word.
+//! The lock word where the system cannot sleep on it, and for Loom: a
+//! condition variable's gate beside the word.
 
 use std::ops::Deref;
 use std::sync::PoisonError;

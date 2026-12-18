@@ -14,6 +14,16 @@ use crate::sync::const_fn;
 mod loom_tests;
 #[cfg(all(test, not(ruio_loom), not(target_family = "wasm")))]
 mod tests;
+
+// The lock word sleeps on a futex on Linux and Android, and behind a
+// condition variable's gate everywhere else. Loom models the gate.
+#[cfg_attr(
+    all(
+        any(target_os = "linux", target_os = "android"),
+        not(all(test, ruio_loom))
+    ),
+    path = "unfair_mutex/futex.rs"
+)]
 mod word;
 
 // The word is 32 bits wide on every system, because a futex is: the lock
