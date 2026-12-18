@@ -85,6 +85,33 @@ pub(crate) fn spin_wait(_: &mut u32) {
     loom::thread::yield_now();
 }
 
+/// Makes `attempt` after each of a bounded run of waits and says whether
+/// one succeeded. It gives up after the last: the caller goes to sleep.
+///
+/// Each wait is a longer string of pauses, which space out reads even
+/// where yielding is a no-op, and then a yield, which gives a descheduled
+/// owner a chance to run before the attempt competes for its cache line.
+#[cfg(not(any(miri, all(test, ruio_loom))))]
+#[inline]
+pub(crate) fn spin_briefly(mut attempt: impl FnMut() -> bool) -> bool {
+    for pauses in [16, 32, 64, 128, 256] {
+        for _ in 0..pauses {
+            std::hint::spin_loop();
+        }
+        std::thread::yield_now();
+        if attempt() {
+            return true;
+        }
+    }
+    false
+}
+
+/// An interpreter and a model gain nothing by waiting: go on to sleep.
+#[cfg(any(miri, all(test, ruio_loom)))]
+pub(crate) fn spin_briefly(_: impl FnMut() -> bool) -> bool {
+    false
+}
+
 // Loom's atomics and locks have to be created inside a model. Keep a
 // single constructor body, const in every build except that unit test.
 macro_rules! const_fn {

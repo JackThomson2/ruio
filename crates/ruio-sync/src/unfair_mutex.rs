@@ -7,7 +7,7 @@ use std::ops::{Deref, DerefMut};
 
 use crate::TryLockError;
 use crate::sync::atomic::Ordering;
-use crate::sync::const_fn;
+use crate::sync::{const_fn, spin_briefly};
 use crate::word::Word;
 
 #[cfg(all(test, ruio_loom))]
@@ -46,18 +46,8 @@ impl RawMutex {
 
     #[inline(never)]
     fn lock_slow(&self) {
-        // Space out reads even if yielding is a no-op. Give a descheduled
-        // owner a chance to run before competing for its cache line again.
-        // Bound both the spins and yields before going to sleep.
-        #[cfg(not(any(miri, all(test, ruio_loom))))]
-        for pauses in [16, 32, 64, 128, 256] {
-            for _ in 0..pauses {
-                std::hint::spin_loop();
-            }
-            std::thread::yield_now();
-            if self.state.load(Ordering::Relaxed) == UNLOCKED && self.try_lock() {
-                return;
-            }
+        if spin_briefly(|| self.state.load(Ordering::Relaxed) == UNLOCKED && self.try_lock()) {
+            return;
         }
 
         // Each exchange either takes a free lock or makes the owner
