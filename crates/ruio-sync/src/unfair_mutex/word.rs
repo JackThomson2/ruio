@@ -9,13 +9,13 @@ use loom::sync::{Condvar, Mutex};
 #[cfg(not(all(test, ruio_loom)))]
 use std::sync::{Condvar, Mutex};
 
-use crate::sync::atomic::{AtomicU8, Ordering};
+use crate::sync::atomic::{AtomicU32, Ordering};
 use crate::sync::const_fn;
 
 /// An atomic word, reached through [`Deref`], that a thread can sleep on
 /// until another, having changed it, wakes a sleeper.
 pub(super) struct Word {
-    value: AtomicU8,
+    value: AtomicU32,
     // Closes the gap between a waiter reading the word and going to
     // sleep. It protects no data.
     gate: Mutex<()>,
@@ -24,9 +24,9 @@ pub(super) struct Word {
 
 impl Word {
     const_fn! {
-        pub(super) const fn new(value: u8) -> Self {
+        pub(super) const fn new(value: u32) -> Self {
             Self {
-                value: AtomicU8::new(value),
+                value: AtomicU32::new(value),
                 gate: Mutex::new(()),
                 ready: Condvar::new(),
             }
@@ -36,7 +36,7 @@ impl Word {
     /// Sleeps until [`wake_one`](Self::wake_one) picks this thread, unless
     /// the word no longer holds `expected`. It may also return for no
     /// reason, so the caller looks at the word again.
-    pub(super) fn wait(&self, expected: u8) {
+    pub(super) fn wait(&self, expected: u32) {
         let gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
         // A waker changes the word before it passes the gate. Either that
         // change is visible here, or the waker finds us asleep.
@@ -63,10 +63,10 @@ impl Word {
 }
 
 impl Deref for Word {
-    type Target = AtomicU8;
+    type Target = AtomicU32;
 
     #[inline]
-    fn deref(&self) -> &AtomicU8 {
+    fn deref(&self) -> &AtomicU32 {
         &self.value
     }
 }

@@ -16,10 +16,12 @@ mod loom_tests;
 mod tests;
 mod word;
 
-const UNLOCKED: u8 = 0;
-const LOCKED: u8 = 1;
+// The word is 32 bits wide on every system, because a futex is: the lock
+// has one set of states however it sleeps.
+const UNLOCKED: u32 = 0;
+const LOCKED: u32 = 1;
 // Locked, and a thread may be asleep: whoever unlocks wakes one.
-const CONTENDED: u8 = 2;
+const CONTENDED: u32 = 2;
 
 // Only `state` grants ownership. A contender that has finished spinning
 // marks it CONTENDED and sleeps for as long as the mark stays.
