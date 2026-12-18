@@ -38,5 +38,9 @@ tokio = { version = "1.53.1", default-features = false, features = ["rt", "rt-mu
 name = "unfair_mutex"
 harness = false
 
+[[bench]]
+name = "unfair_rwlock"
+harness = false
+
 [lints]
 workspace = true
