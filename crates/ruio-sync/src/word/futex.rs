@@ -55,6 +55,23 @@ impl Word {
         // The number of threads woken. A call that failed woke none.
         woken > 0
     }
+
+    /// Wakes every thread asleep in [`wait`](Self::wait). The caller has
+    /// already changed the word.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn wake_all(&self) {
+        // SAFETY: The word outlives the call. The kernel uses its address
+        // as a key and does not read it.
+        unsafe {
+            libc::syscall(
+                libc::SYS_futex,
+                self.0.as_ptr(),
+                libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG,
+                i32::MAX,
+            );
+        }
+    }
 }
 
 impl Deref for Word {

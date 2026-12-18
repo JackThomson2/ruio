@@ -71,6 +71,20 @@ impl Word {
         }
         asleep
     }
+
+    /// Wakes every thread asleep in [`wait`](Self::wait). The caller has
+    /// already changed the word.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn wake_all(&self) {
+        // As in `wake_one`: pass the gate, then wake outside it.
+        let gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        let asleep = *gate != 0;
+        drop(gate);
+        if asleep {
+            self.ready.notify_all();
+        }
+    }
 }
 
 impl Deref for Word {

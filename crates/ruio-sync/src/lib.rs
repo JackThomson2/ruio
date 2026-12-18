@@ -2,13 +2,15 @@
 //!
 //! All primitives work on `ruio`, Tokio, `futures::executor`, and plain threads,
 //! and build for `wasm32-unknown-unknown`. The only mandatory third-party
-//! dependency is `libc`, on Linux and Android, for [`UnfairMutex`]'s futex.
+//! dependency is `libc`, on Linux and Android, for the futex under
+//! [`UnfairMutex`] and [`UnfairRwLock`].
 //!
 //! - Channels: [`mpsc`] (bounded and unbounded), [`oneshot`], [`broadcast`],
 //!   [`watch`], plus single-thread zero-atomic [`local`] channels.
 //! - Synchronization: [`Mutex`], [`RwLock`], [`Semaphore`], [`Notify`],
 //!   [`OnceCell`], [`Barrier`], [`CancellationToken`], and [`TaskTracker`].
-//! - Blocking synchronization for threads: [`UnfairMutex`].
+//! - Blocking synchronization for threads: [`UnfairMutex`] and
+//!   [`UnfairRwLock`].
 //! - Cooperative scheduling: [`coop`].
 
 use std::fmt;
@@ -35,6 +37,7 @@ pub mod semaphore;
 mod sync;
 pub mod task_tracker;
 pub mod unfair_mutex;
+pub mod unfair_rwlock;
 pub mod watch;
 mod word;
 
@@ -64,6 +67,7 @@ pub use semaphore::{
 };
 pub use task_tracker::{TaskTracker, TaskTrackerToken, TaskTrackerWaitFuture, TrackedFuture};
 pub use unfair_mutex::{UnfairMutex, UnfairMutexGuard};
+pub use unfair_rwlock::{UnfairRwLock, UnfairRwLockReadGuard, UnfairRwLockWriteGuard};
 
 /// Error returned from `try_lock`, `try_read`, and `try_write` when a lock is
 /// currently held.

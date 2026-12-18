@@ -1407,6 +1407,19 @@ baseline are used only when probed.
   thread re-arms the wake for any remaining sleepers, so the release
   after a contended spell can make one wake call that finds nobody;
   intervening owners make none.
+- `sync::UnfairRwLock` is its reader-writer counterpart, on two such
+  words. One counts the readers, or says that a writer holds the lock,
+  and carries a mark for sleeping readers and one for sleeping writers;
+  readers sleep on it. Writers sleep on the other, which counts the wakes
+  sent to them, because readers come and go on the first. Writers go
+  first: a reader does not pass a sleeping writer, and a release wakes
+  one writer, or every reader if no writer was asleep to take over. A
+  woken thread gets no hold on the lock, though. Running writers barge as
+  the mutex's threads do, and a running reader can take the lock before
+  a writer that was just woken, so writers can starve readers and a
+  steady reader can keep a writer out. A reader spins only while nobody
+  is asleep: behind a mark it sleeps at once, since the release that
+  clears the readers' mark wakes it.
 - The `RwLock` records the access wanted by the head of its queue in the
   same word as the active readers and writer. A release can both lock
   the queue and reserve that access in one step. By default a queued

@@ -20,7 +20,7 @@ tokio-coop = ["dep:tokio"]
 futures-core = { workspace = true, optional = true }
 tokio = { version = "1.53.1", default-features = false, features = ["rt"], optional = true }
 
-# `UnfairMutex` sleeps on a futex there.
+# `UnfairMutex` and `UnfairRwLock` sleep on a futex there.
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 libc.workspace = true
 
