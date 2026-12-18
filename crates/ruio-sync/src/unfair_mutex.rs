@@ -4,21 +4,17 @@ use std::cell::UnsafeCell;
 use std::fmt;
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
-use std::sync::PoisonError;
 
-#[cfg(all(test, ruio_loom))]
-use loom::sync::{Condvar, Mutex};
-#[cfg(not(all(test, ruio_loom)))]
-use std::sync::{Condvar, Mutex};
-
+use self::word::Word;
 use crate::TryLockError;
-use crate::sync::atomic::{AtomicU8, Ordering};
+use crate::sync::atomic::Ordering;
 use crate::sync::const_fn;
 
 #[cfg(all(test, ruio_loom))]
 mod loom_tests;
 #[cfg(all(test, not(ruio_loom), not(target_family = "wasm")))]
 mod tests;
+mod word;
 
 const UNLOCKED: u8 = 0;
 const LOCKED: u8 = 1;
@@ -26,22 +22,16 @@ const LOCKED: u8 = 1;
 const CONTENDED: u8 = 2;
 
 // Only `state` grants ownership. A contender that has finished spinning
-// marks it CONTENDED and sleeps for as long as the mark stays. The gate
-// closes the gap between reading the mark and going to sleep; it
-// protects no data.
+// marks it CONTENDED and sleeps for as long as the mark stays.
 struct RawMutex {
-    state: AtomicU8,
-    gate: Mutex<()>,
-    ready: Condvar,
+    state: Word,
 }
 
 impl RawMutex {
     const_fn! {
         const fn new() -> Self {
             Self {
-                state: AtomicU8::new(UNLOCKED),
-                gate: Mutex::new(()),
-                ready: Condvar::new(),
+                state: Word::new(UNLOCKED),
             }
         }
     }
@@ -77,43 +67,15 @@ impl RawMutex {
         // stays once we own the lock and our own release makes a wake
         // call that may find nobody.
         while self.state.swap(CONTENDED, Ordering::Acquire) != UNLOCKED {
-            self.wait(CONTENDED);
+            self.state.wait(CONTENDED);
         }
     }
 
     #[inline]
     fn unlock(&self) {
         if self.state.swap(UNLOCKED, Ordering::Release) == CONTENDED {
-            self.wake_one();
+            self.state.wake_one();
         }
-    }
-
-    /// Sleeps until [`wake_one`](Self::wake_one) picks this thread, unless
-    /// the word no longer holds `expected`. It may also return for no
-    /// reason, so the caller looks at the word again.
-    fn wait(&self, expected: u8) {
-        let gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
-        // A waker changes the word before it passes the gate. Either that
-        // change is visible here, or the waker finds us asleep.
-        if self.state.load(Ordering::Relaxed) == expected {
-            drop(
-                self.ready
-                    .wait(gate)
-                    .unwrap_or_else(PoisonError::into_inner),
-            );
-        }
-    }
-
-    /// Wakes one thread asleep in [`wait`](Self::wait), if there is one.
-    /// The caller has already changed the word.
-    #[cold]
-    #[inline(never)]
-    fn wake_one(&self) {
-        // A waiter that read the old word holds the gate until it is
-        // asleep, and passing through waits for it. Release the gate
-        // before waking so the waiter can immediately reacquire it.
-        drop(self.gate.lock().unwrap_or_else(PoisonError::into_inner));
-        self.ready.notify_one();
     }
 }
 
