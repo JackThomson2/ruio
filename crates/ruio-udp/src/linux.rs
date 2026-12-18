@@ -12,7 +12,16 @@ use std::ptr;
 use std::sync::OnceLock;
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
+use libc::SO_NO_CHECK;
+
 use crate::{EcnCodepoint, UdpCapabilities, UdpRecvMeta, UdpRecvOptions, UdpSendMeta};
+
+/// `SO_NO_CHECK`, which turns off the checksums of a socket's sends, as
+/// segmentation offload cannot. The libc crate names it on Linux, not on
+/// Android, whose architectures all number it as the generic one does.
+#[cfg(target_os = "android")]
+const SO_NO_CHECK: i32 = 11;
 
 /// The integer option `name` of `level` of the socket `fd`.
 fn getsockopt(fd: RawFd, level: i32, name: i32) -> io::Result<i32> {
@@ -108,7 +117,7 @@ pub fn configure(socket: BorrowedFd<'_>, options: UdpRecvOptions) -> io::Result<
     let mut caps = UdpCapabilities::default();
     // Linux UDP_SEGMENT's portable send limit is 64. Later kernels can
     // loop back a GSO skb of up to 128 segments without re-aggregating it.
-    if segments(socket)? && get(libc::SOL_SOCKET, libc::SO_NO_CHECK)? == Some(0) {
+    if segments(socket)? && get(libc::SOL_SOCKET, SO_NO_CHECK)? == Some(0) {
         caps.max_transmit_segments = 64;
     }
     if get(libc::IPPROTO_UDP, libc::UDP_GRO)?.is_some_and(|n| n != 0) {
@@ -309,7 +318,9 @@ pub fn decode(
                 let info = native!(value, libc::in6_pktinfo);
                 meta.dst_ip =
                     Some(IpAddr::V6(Ipv6Addr::from(info.ipi6_addr.s6_addr)).to_canonical());
-                meta.interface_index = Some(info.ipi6_ifindex).filter(|i| *i != 0);
+                // glibc's is an unsigned int, bionic's an int; the kernel's
+                // index is positive.
+                meta.interface_index = Some(info.ipi6_ifindex as u32).filter(|i| *i != 0);
             }
             (libc::IPPROTO_IP, libc::IP_TOS) => {
                 meta.ecn = Some(EcnCodepoint::from_traffic_class(native!(value, u8)));

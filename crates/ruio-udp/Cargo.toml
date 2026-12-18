@@ -6,8 +6,9 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
-# The socket options and control messages that carry the metadata on Linux.
-[target.'cfg(target_os = "linux")'.dependencies]
+# The socket options and control messages that carry the metadata on Linux,
+# Android's kernel included.
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 libc.workspace = true
 
 [lints]

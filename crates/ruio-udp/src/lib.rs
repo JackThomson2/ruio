@@ -5,8 +5,9 @@ use std::num::{NonZeroU16, NonZeroUsize};
 use std::ops::Deref;
 use std::time::Duration;
 
-// How Linux carries the metadata, for the engines that run there.
-#[cfg(target_os = "linux")]
+// How Linux carries the metadata, for the engines that run on it, on
+// Android too.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod linux;
 
 /// The low two bits of the IP traffic class. `Some(NotEct)` on receive is
