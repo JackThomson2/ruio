@@ -124,6 +124,69 @@ pub(crate) mod test_rt {
             .block_on(future)
     }
 
+    /// Threads that a test must find asleep before it goes on, by the
+    /// kernel's account: where a lock's sleepers are the kernel's to keep,
+    /// only `/proc` says which threads sleep.
+    #[cfg(all(
+        not(ruio_loom),
+        not(miri),
+        any(target_os = "linux", target_os = "android")
+    ))]
+    pub(crate) mod sleepers {
+        use std::fs;
+        use std::path::{Path, PathBuf};
+        use std::sync::Mutex;
+        use std::thread;
+
+        /// The `/proc` directories of the threads that have entered.
+        pub(crate) struct Sleepers {
+            count: usize,
+            tasks: Mutex<Vec<PathBuf>>,
+        }
+
+        impl Sleepers {
+            /// For `count` threads to enter.
+            pub(crate) fn new(count: usize) -> Self {
+                Self {
+                    count,
+                    tasks: Mutex::new(Vec::new()),
+                }
+            }
+
+            /// Names the calling thread as a sleeper. From here on it must
+            /// have nowhere to sleep but in the call under test.
+            pub(crate) fn enter(&self) {
+                let own = fs::read_link("/proc/thread-self").expect("a /proc that names threads");
+                self.tasks
+                    .lock()
+                    .unwrap()
+                    .push(Path::new("/proc").join(own));
+            }
+
+            /// Waits until every sleeper has entered and is asleep.
+            pub(crate) fn wait(&self) {
+                loop {
+                    let tasks = self.tasks.lock().unwrap();
+                    if tasks.len() == self.count && tasks.iter().all(|task| asleep(task)) {
+                        return;
+                    }
+                    drop(tasks);
+                    thread::yield_now();
+                }
+            }
+        }
+
+        /// Whether the kernel reports the thread with this `/proc` directory
+        /// asleep.
+        fn asleep(task: &Path) -> bool {
+            // "pid (name) state ...", where the name may hold a parenthesis too.
+            fs::read_to_string(task.join("stat")).is_ok_and(|stat| {
+                stat.rsplit_once(") ")
+                    .is_some_and(|(_, rest)| rest.starts_with('S'))
+            })
+        }
+    }
+
     pub(crate) async fn join_biased<A: Future, B: Future>(a: A, b: B) -> (A::Output, B::Output) {
         let mut a = pin!(a);
         let mut b = pin!(b);

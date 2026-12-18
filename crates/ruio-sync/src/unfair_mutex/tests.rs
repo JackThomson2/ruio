@@ -25,43 +25,26 @@ fn panic_unlocks_without_poisoning() {
 #[cfg(all(any(target_os = "linux", target_os = "android"), not(miri)))]
 #[test]
 fn one_release_drains_sleepers() {
-    use std::fs;
-    use std::path::{Path, PathBuf};
-    use std::sync::OnceLock;
+    use crate::test_rt::sleepers::Sleepers;
 
-    /// Whether the kernel reports the thread with this `/proc` directory
-    /// asleep.
-    fn asleep(task: &Path) -> bool {
-        // "pid (name) state ...", where the name may hold a parenthesis too.
-        fs::read_to_string(task.join("stat")).is_ok_and(|stat| {
-            stat.rsplit_once(") ")
-                .is_some_and(|(_, rest)| rest.starts_with('S'))
-        })
-    }
+    const CONTENDERS: usize = 3;
 
     let lock = &UnfairMutex::new(0);
-    let tasks: [OnceLock<PathBuf>; 3] = Default::default();
+    let sleepers = &Sleepers::new(CONTENDERS);
     thread::scope(|s| {
         let mut owner = lock.lock();
-        for task in &tasks {
+        for _ in 0..CONTENDERS {
             s.spawn(move || {
-                let own = fs::read_link("/proc/thread-self").unwrap();
-                task.set(Path::new("/proc").join(own)).unwrap();
+                sleepers.enter();
                 *lock.lock() += 1;
             });
         }
         // Wait for real sleeps, not a delay that guesses whether the
-        // contenders have got past their spin phase. Once it has named
-        // itself, a contender has nowhere to sleep but inside `lock`.
-        while !tasks
-            .iter()
-            .all(|task| task.get().is_some_and(|task| asleep(task)))
-        {
-            thread::yield_now();
-        }
+        // contenders have got past their spin phase.
+        sleepers.wait();
         *owner = 1;
     });
-    assert_eq!(*lock.lock(), 4);
+    assert_eq!(*lock.lock(), 1 + CONTENDERS);
 }
 
 #[test]
