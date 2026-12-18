@@ -12,6 +12,7 @@
 //! A park waits on the instance until the earlier of its timeout and the
 //! engine's timer. The wait is `epoll_pwait2`, whose timeout is in
 //! nanoseconds, or, on a kernel older than Linux 5.11, which lacks it,
+//! and on Android before 15, whose apps may not make the call,
 //! `epoll_wait`, whose timeout is in milliseconds, rounded up; an engine
 //! finds out which as it is built. Either ends as late as the kernel puts
 //! a timed wait for descriptors off: by the thread's timer slack, or by a

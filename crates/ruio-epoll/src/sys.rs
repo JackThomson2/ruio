@@ -67,6 +67,13 @@ impl Resolution {
     /// does not wait finds out. The instance must have nothing to report,
     /// as that wait would take it.
     pub(crate) fn probe(instance: &OwnedFd) -> io::Result<Self> {
+        // An Android app's seccomp filter kills the process for a call that
+        // bionic does not list, rather than failing it, and bionic lists
+        // this one from Android 15, API level 35, on.
+        #[cfg(target_os = "android")]
+        if api_level() < 35 {
+            return Ok(Self::Millis);
+        }
         let mut events = [MaybeUninit::uninit()];
         match wait(instance, &mut events, Some(Duration::ZERO), Self::Nanos) {
             Ok(_) => Ok(Self::Nanos),
@@ -79,6 +86,24 @@ impl Resolution {
             Err(e) => Err(e),
         }
     }
+}
+
+/// The API level of the Android the process runs on, or 0, the oldest's,
+/// if the system's properties do not say: a level taken for newer than it
+/// is would let the engine make a call that kills the process.
+#[cfg(target_os = "android")]
+fn api_level() -> u32 {
+    let mut level = [0u8; libc::PROP_VALUE_MAX as usize];
+    // SAFETY: the name is a C string, and the call writes at most
+    // PROP_VALUE_MAX bytes to `level`, the terminating NUL among them,
+    // and returns how many of them come before it.
+    let len = unsafe {
+        libc::__system_property_get(c"ro.build.version.sdk".as_ptr(), level.as_mut_ptr().cast())
+    };
+    str::from_utf8(&level[..len as usize])
+        .ok()
+        .and_then(|level| level.parse().ok())
+        .unwrap_or(0)
 }
 
 /// Takes ownership of the descriptor a system call made, or reports the

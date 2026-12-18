@@ -45,6 +45,21 @@ fn has_epoll_pwait2() -> bool {
     waited == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::EBADF)
 }
 
+/// Whether Android lets its apps make `epoll_pwait2`, as it does from
+/// Android 15, API level 35, on: below the level that `Resolution::probe`
+/// checks for too, the engine does not try the call.
+#[cfg(target_os = "android")]
+fn apps_may_make_epoll_pwait2() -> bool {
+    let level = std::process::Command::new("getprop")
+        .arg("ro.build.version.sdk")
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&level.stdout)
+        .trim()
+        .parse::<u32>()
+        .is_ok_and(|level| level >= 35)
+}
+
 /// Has the kernel fail the calling thread's `epoll_pwait2` from now on
 /// with `ENOSYS`, as a kernel older than the call does, and that of the
 /// threads it starts: by a seccomp filter, which a thread may install for
@@ -101,6 +116,10 @@ fn the_engine_keeps_the_contract() {
 /// A timeout in milliseconds, rounded up, would take one whole.
 #[test]
 fn a_park_keeps_time_within_the_millisecond() {
+    #[cfg(target_os = "android")]
+    if !apps_may_make_epoll_pwait2() {
+        return skipped("Android before 15 does not let its apps make epoll_pwait2");
+    }
     if !has_epoll_pwait2() {
         return skipped("the kernel has no epoll_pwait2");
     }
