@@ -368,9 +368,30 @@ mod linux {
         (slack, io, (attr.util_min, attr.util_max))
     }
 
+    /// Whether the calling thread may set its utilization clamps. A kernel
+    /// built without them refuses, and so does Android's to an unprivileged
+    /// thread: ruio leaves the clamps as they were, and they go unchecked.
+    fn may_clamp() -> bool {
+        let attr = SchedAttr {
+            size: size_of::<SchedAttr>() as u32,
+            // SCHED_FLAG_KEEP_ALL | SCHED_FLAG_UTIL_CLAMP, which the libc
+            // crate does not name on Android.
+            flags: 0x18 | 0x60,
+            // Both clamps back to the kernel's own, as Qos::Default asks.
+            util_min: u32::MAX,
+            util_max: u32::MAX,
+            ..SchedAttr::default()
+        };
+        // SAFETY: the kernel reads the attributes during the call, and sets
+        // the calling thread's clamps alone.
+        let set = unsafe { libc::syscall(libc::SYS_sched_setattr, 0, &raw const attr, 0) };
+        set == 0
+    }
+
     #[test]
     fn raise_elevates_nests_and_restores_linux_settings() {
-        thread::spawn(|| {
+        let clamps = may_clamp();
+        thread::spawn(move || {
             let _rt = Builder::new().qos(Qos::Background).build().unwrap();
             let bg = settings();
             assert_eq!((bg.0, bg.1), (30_000_000, 3 << 13));
@@ -382,21 +403,21 @@ mod linux {
             let g_inter = Qos::UserInteractive.raise().unwrap();
             let inter = settings();
             assert_eq!(inter.0, 50_000);
-            if inter.2.1 != 0 {
+            if clamps {
                 assert_eq!(inter.2, (512, 1024));
             }
 
             // Lower raise does not downgrade.
             let g_default = Qos::Default.raise().unwrap();
             assert_eq!(settings().0, 50_000);
-            if inter.2.1 != 0 {
+            if clamps {
                 assert_eq!(settings().2, (512, 1024));
             }
 
             // Drop out of order: interactive first -> steps down to Default.
             drop(g_inter);
             assert_eq!(settings().0, 50_000);
-            if inter.2.1 != 0 {
+            if clamps {
                 assert_eq!(settings().2, (0, 1024));
             }
 

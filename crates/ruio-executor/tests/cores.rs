@@ -261,6 +261,26 @@ fn runtime_threads_take_the_settings_of_the_requested_qos() -> std::io::Result<(
         (slack, io, (attr.util_min, attr.util_max))
     }
 
+    /// Whether the calling thread may set its utilization clamps. A kernel
+    /// built without them refuses, and so does Android's to an unprivileged
+    /// thread: ruio leaves the clamps as they were, and they go unchecked.
+    fn may_clamp() -> bool {
+        let attr = SchedAttr {
+            size: size_of::<SchedAttr>() as u32,
+            // SCHED_FLAG_KEEP_ALL | SCHED_FLAG_UTIL_CLAMP, which the libc
+            // crate does not name on Android.
+            flags: 0x18 | 0x60,
+            // Both clamps back to the kernel's own, as Qos::Default asks.
+            util_min: u32::MAX,
+            util_max: u32::MAX,
+            ..SchedAttr::default()
+        };
+        // SAFETY: the kernel reads the attributes during the call, and sets
+        // the calling thread's clamps alone.
+        let set = unsafe { libc::syscall(libc::SYS_sched_setattr, 0, &raw const attr, 0) };
+        set == 0
+    }
+
     let classes = [
         Qos::UserInteractive,
         Qos::Utility,
@@ -278,8 +298,7 @@ fn runtime_threads_take_the_settings_of_the_requested_qos() -> std::io::Result<(
     assert_eq!((utility.0, utility.1), (4_000_000, 2 << 13 | 7));
     assert_eq!((background.0, background.1), (30_000_000, 3 << 13));
     assert_eq!((interactive.0, default.0), (50_000, 50_000));
-    // A kernel with the clamps leaves the most at the whole 1,024.
-    if default.2.1 != 0 {
+    if may_clamp() {
         assert_eq!(interactive.2, (512, 1024));
         assert_eq!(utility.2, (0, 512));
         assert_eq!(background.2, (0, 256));
